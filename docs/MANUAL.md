@@ -134,11 +134,34 @@ DC/AC coupling. At least one channel stays enabled.
 **Run / Single / Stop** — continuous capture, one capture, or stop. Settings changed while
 running apply to the next capture.
 
+**Two voltage axes** — CH1 uses the **left** axis and CH2 the **right** axis, each with its
+numbers in the channel's colour and each spanning its own input range. They are independent:
+- **Scroll or drag on the left axis** to zoom or move CH1 only; on the **right axis** for CH2
+  only (like the position and volts/div knobs of a bench scope).
+- Inside the plot the mouse zooms and pans the **time** axis (both channels together).
+- **Reset Y axes** (below the plot) sets both axes back to their input ranges; changing a
+  channel's range does the same for that channel.
+- The trigger-level line is drawn on the trigger source's axis.
+
+**Reference waveforms** — above the plot, one slot per channel:
+
+| Control | Function |
+|---|---|
+| Colour swatch | Click to choose the reference colour |
+| Checkbox | Show / hide the reference (labelled with the time it was stored) |
+| **Store** | Keep the channel's last captured waveform as its reference |
+| **Clear** | Remove the reference |
+
+References are drawn dashed on their channel's axis, behind the live traces, positioned
+relative to the trigger point, so you can compare a new signal with an earlier one.
+
 **Generator**
 - **Start Generator / Stop Generator** button (green while the generator runs). Starting the generator while the scope is
   stopped also starts the scope, so you see the signal at once.
-- **Waveform**: Sine, Square, Triangle, DC, Noise. **Frequency** (up to 2 MHz),
-  **Amplitude** (V peak, up to 12 V).
+- **Waveform**: Sine, Square, Triangle, DC, Noise. **Frequency** (up to 2 MHz).
+- **Amplitude**: a slider from 0 V up to the generator's maximum (12 V peak on the HS3), in
+  10 mV steps, with the value shown next to it. Arrow keys move it by 10 mV, Page Up / Page
+  Down by 1 V; double-click the value to return to 1 V.
 - **Offset**: a slider from −12 V to +12 V in 10 mV steps, with the value shown next to it.
   Arrow keys move it by 10 mV, Page Up / Page Down by 1 V; double-click the value to return to
   0 V. With a waveform the HS3 outputs at most ±11.5 V of offset (±12 V for DC), and the

@@ -9,8 +9,9 @@ light and dark themes.
 
 ## Features
 
-- **Oscilloscope** — 2 channels, ±0.2 … ±80 V, AC/DC, 12/14/16 bit; edge trigger (auto/normal)
-  with draggable level; run/single; Vpp, Vrms, mean and frequency per channel; full control of
+- **Oscilloscope** — 2 channels, ±0.2 … ±80 V, AC/DC, 12/14/16 bit, each on its own voltage
+  axis, with a reference waveform per channel; edge trigger (auto/normal) with draggable level;
+  run/single; Vpp, Vrms, mean and frequency per channel; full control of
   the built-in generator (sine, square, triangle, DC, noise; up to 2 MHz, ±12 V) with live
   changes.
 - **Bode plot** — stepped-sine gain/phase from 0.1 Hz to 2 MHz with automatic ranging, points

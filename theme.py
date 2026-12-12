@@ -307,7 +307,8 @@ def apply(name):
             for item in w.scene().items():
                 if isinstance(item, pg.AxisItem):
                     item.setPen(t["axis"])
-                    item.setTextPen(t["axis"])
+                    own = getattr(item, "_theme_text_color", None)   # e.g. a channel's axis
+                    item.setTextPen(map_color(own) if own else t["axis"])
                 elif isinstance(item, pg.LegendItem):
                     item.setLabelTextColor(t["text"])
                     item.setBrush(pg.mkBrush(QColor(t["panel"]).darker(105 if name == "dark" else 100)))

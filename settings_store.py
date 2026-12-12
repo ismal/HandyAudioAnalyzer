@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSp
 import app_info
 
 try:
-    from scope_tab import OffsetSlider
+    from scope_tab import ValueSlider as OffsetSlider
 except ImportError:                                  # pragma: no cover
     OffsetSlider = ()
 

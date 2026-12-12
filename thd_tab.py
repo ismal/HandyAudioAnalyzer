@@ -69,7 +69,7 @@ CLIP_FRACTION = 0.97      # |x| above this fraction of the range counts as clipp
 HEADROOM = 1.15           # auto range: range >= 1.15 x peak
 SIM_EXT_FREQ = 997.0      # simulated "external" source
 CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: yellow / cyan)
-REF_COLORS = ("#9467bd", "#ff7f0e")       # default reference colours per channel
+from ref_slot import REF_COLORS, ChannelRefSlot
 CHANNEL_CHOICES = [("CH1", [0]), ("CH2", [1]), ("CH1 + CH2", [0, 1])]
 
 
@@ -87,67 +87,6 @@ class _SpectrumViewBox(pg.ViewBox):
         if axis is None and self.area_x_only:
             axis = 0
         super().mouseDragEvent(ev, axis)
-
-
-class SpectrumRefSlot(QFrame):
-    """One reference spectrum for one channel: colour swatch, show box, Store, Clear."""
-
-    def __init__(self, ch, on_store, on_change):
-        super().__init__()
-        self.ch = ch
-        self.data = None                  # dict(f, dbv, v1_dbv, f0, name)
-        self.color = REF_COLORS[ch]
-        self._on_store, self._on_change = on_store, on_change
-        self.setFrameShape(QFrame.StyledPanel)
-        self.swatch = QPushButton()
-        self.swatch.setFixedSize(22, 22)
-        self.swatch.setToolTip("Change colour")
-        self.swatch.clicked.connect(self.pick_color)
-        self.show_box = QCheckBox()
-        self.show_box.setChecked(True)
-        self.show_box.toggled.connect(lambda _: self._on_change())
-        self.store_btn = QPushButton("Store")
-        self.store_btn.setToolTip(f"Keep the current CH{ch + 1} spectrum as its reference")
-        self.store_btn.clicked.connect(lambda: self._on_store(self.ch))
-        self.clear_btn = QPushButton("Clear")
-        self.clear_btn.clicked.connect(self.clear)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(6, 3, 6, 3)
-        lay.addWidget(self.swatch)
-        lay.addWidget(self.show_box, 1)
-        lay.addWidget(self.store_btn)
-        lay.addWidget(self.clear_btn)
-        self._refresh()
-
-    def set_data(self, data):
-        self.data = data
-        self.show_box.setChecked(True)
-        self._refresh()
-        self._on_change()
-
-    def clear(self):
-        self.data = None
-        self._refresh()
-        self._on_change()
-
-    def pick_color(self):
-        c = QColorDialog.getColor(QColor(self.color), self, f"Reference CH{self.ch + 1} colour")
-        if c.isValid():
-            self.color = c.name()
-            self._refresh()
-            self._on_change()
-
-    def visible(self):
-        return self.data is not None and self.show_box.isChecked()
-
-    def _refresh(self):
-        self.swatch.setStyleSheet(f"QPushButton {{ background: {self.color}; "
-                                  "border: 1px solid #888888; border-radius: 3px; }")
-        name = self.data["name"] if self.data else "(empty)"
-        self.show_box.setText(f"Ref CH{self.ch + 1} · {name}" if self.data
-                              else f"Ref CH{self.ch + 1} {name}")
-        self.show_box.setEnabled(self.data is not None)
-        self.clear_btn.setEnabled(self.data is not None)
 
 
 def fmt_freq_precise(f):
@@ -810,7 +749,7 @@ class ThdTab(QWidget):
         self.spec_plot.scene().sigMouseMoved.connect(self._on_mouse)
 
         # reference slots (one per channel)
-        self.ref_slots = [SpectrumRefSlot(ch, self._store_ref, self._redraw_refs)
+        self.ref_slots = [ChannelRefSlot(ch, self._store_ref, self._redraw_refs, what="spectrum")
                           for ch in (0, 1)]
         self.fit_y_btn = QPushButton("Fit Y")
         self.fit_y_btn.setToolTip("Auto-scale the level axes.\nTwo channels: scroll or drag "

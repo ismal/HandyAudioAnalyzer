@@ -25,6 +25,16 @@ from PySide6.QtWidgets import (
 )
 
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
+from ref_slot import ChannelRefSlot
+
+
+def _themed(c):
+    """Colour as the active theme shows it (for setters the theme does not hook)."""
+    try:
+        import theme
+        return theme.map_color(c)
+    except Exception:
+        return c
 
 CH_COLORS = ("#1f77b4", "#d62728")
 DEFAULT_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]
@@ -559,25 +569,26 @@ def _fmt_range(r):
     return f"±{r:g} V"
 
 
-class OffsetSlider(QWidget):
-    """Generator offset: a slider from -12 to +12 V in 10 mV steps with a readout.
-    Same interface as a QDoubleSpinBox (value, setValue, setRange, valueChanged).
-    Arrow keys: 10 mV; Page Up/Down: 1 V; double-click the readout: back to 0 V."""
+class ValueSlider(QWidget):
+    """A slider in 10 mV steps with a readout, e.g. generator offset (-12 … +12 V) or
+    amplitude (0 … max). Same interface as a QDoubleSpinBox (value, setValue, setRange,
+    valueChanged). Arrow keys: 10 mV; Page Up/Down: 1 V; double-click the readout: reset."""
     valueChanged = Signal(float)
     STEP = 0.01
 
-    def __init__(self, lo=-12.0, hi=12.0):
+    def __init__(self, lo=-12.0, hi=12.0, fmt="{:+.2f} V", reset=0.0, tick=4.0):
         super().__init__()
+        self.fmt, self.reset = fmt, reset
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setSingleStep(1)
         self.slider.setPageStep(100)
         self.slider.setTickPosition(QSlider.TicksBelow)
-        self.slider.setTickInterval(400)                 # a tick every 4 V
+        self.slider.setTickInterval(int(round(tick / self.STEP)))
         self.readout = QLabel()
-        self.readout.setMinimumWidth(58)
+        self.readout.setMinimumWidth(70)
         self.readout.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.readout.setToolTip("Double-click: 0 V")
-        self.readout.mouseDoubleClickEvent = lambda e: self.setValue(0.0)
+        self.readout.setToolTip(f"Double-click: {fmt.format(reset)}")
+        self.readout.mouseDoubleClickEvent = lambda e: self.setValue(self.reset)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.slider, 1)
@@ -591,7 +602,7 @@ class OffsetSlider(QWidget):
         self.valueChanged.emit(self.value())
 
     def _show(self):
-        self.readout.setText(f"{self.value():+.2f} V")
+        self.readout.setText(self.fmt.format(self.value()))
 
     def value(self):
         return round(self.slider.value() * self.STEP, 3)
@@ -610,6 +621,20 @@ class OffsetSlider(QWidget):
 
     def setKeyboardTracking(self, _):
         pass
+
+
+OffsetSlider = ValueSlider        # name used before the amplitude slider existed
+
+
+class _TimeOnlyAreaViewBox(pg.ViewBox):
+    """Mouse inside the plot moves/zooms only the time axis; the left axis passes
+    axis=1 and so still zooms/moves CH1's voltage axis."""
+
+    def wheelEvent(self, ev, axis=None):
+        super().wheelEvent(ev, 0 if axis is None else axis)
+
+    def mouseDragEvent(self, ev, axis=None):
+        super().mouseDragEvent(ev, 0 if axis is None else axis)
 
 
 class ScopeTab(QWidget):
@@ -733,12 +758,9 @@ class ScopeTab(QWidget):
         self.gen_freq = QLineEdit("1k")
         self.gen_freq.setToolTip("Hz. Accepts 10, 1k, 2.5M, 1e6 …  (HS3 generator: up to 2 MHz)")
         self.gen_freq.editingFinished.connect(self._on_gen_freq_edited)
-        self.gen_amp = QDoubleSpinBox()
-        self.gen_amp.setDecimals(3)
-        self.gen_amp.setSingleStep(0.1)
-        self.gen_amp.setSuffix(" V pk")
-        self.gen_amp.setKeyboardTracking(False)
-        self.gen_offset = OffsetSlider(-12.0, 12.0)
+        self.gen_amp = ValueSlider(0.0, GEN_DEFAULT_LIMITS["amp_max"], fmt="{:.2f} V pk",
+                                   reset=1.0, tick=2.0)
+        self.gen_offset = ValueSlider(-12.0, 12.0)
         self._apply_gen_limits()
         self.gen_amp.setValue(1.0)
         self.gen_offset.setValue(0.0)
@@ -787,7 +809,7 @@ class ScopeTab(QWidget):
         scroll.setFixedWidth(310)
 
         # ---- plot ----
-        self.plot = pg.PlotWidget()
+        self.plot = pg.PlotWidget(viewBox=_TimeOnlyAreaViewBox())
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self.plot.setLabel("bottom", "Time", units="s")        # auto SI prefix: ms, µs
         self.plot.setLabel("left", "Voltage", units="V")
@@ -795,29 +817,80 @@ class ScopeTab(QWidget):
         self.plot.getAxis("left").setWidth(70)
         self.plot.setClipToView(True)
         self.plot.setDownsampling(auto=True, mode="peak")
-        self.plot.addLegend(offset=(10, 10))
-        self.curves = [self.plot.plot([], [], name=f"CH{i + 1}",
-                                      pen=pg.mkPen(CH_COLORS[i], width=1.5)) for i in range(2)]
-        self.trig_line = pg.InfiniteLine(angle=0, movable=True,
-                                         pen=pg.mkPen(CH_COLORS[0], width=1.5, style=Qt.DashLine))
-        self.trig_line.setToolTip("Trigger level (drag to change)")
-        self.trig_line.sigPositionChangeFinished.connect(
-            lambda line: self.trig_level.setValue(round(line.value(), 3)))
+        legend = self.plot.addLegend(offset=(10, 10))
+        # CH1 on the left axis (main view), CH2 on the right axis (own view, time linked):
+        # scroll/drag on an axis zooms/moves only that channel; in the plot, only time.
+        pi = self.plot.getPlotItem()
+        self.vb1 = pi.getViewBox()
+        self.vb2 = pg.ViewBox()
+        self.vb2.setZValue(-1)           # below the main view, which gets the plot-area mouse
+        pi.scene().addItem(self.vb2)
+        pi.showAxis("right")
+        pi.getAxis("right").linkToView(self.vb2)
+        self.vb2.setXLink(self.vb1)
+        self.vb1.sigResized.connect(self._sync_vb2)
+        for side, i in (("left", 0), ("right", 1)):
+            ax = self.plot.getAxis(side)
+            ax.enableAutoSIPrefix(False)
+            ax.setWidth(70)
+            ax.setLabel(f"CH{i + 1}", units="V")
+            ax._theme_text_color = CH_COLORS[i]           # numbers in the channel colour
+            ax.setTextPen(_themed(CH_COLORS[i]))
+        self.curves = [self.plot.plot([], [], name="CH1", pen=pg.mkPen(CH_COLORS[0], width=1.5))]
+        c2 = pg.PlotDataItem([], [], pen=pg.mkPen(CH_COLORS[1], width=1.5))
+        c2.setClipToView(True)
+        c2.setDownsampling(auto=True, method="peak")
+        self.vb2.addItem(c2)
+        legend.addItem(c2, "CH2")
+        self.curves.append(c2)
+        # stored reference waveforms, one per channel, dashed on the channel's axis
+        self.ref_curves = []
+        for i, vb in enumerate((self.vb1, self.vb2)):
+            rc = pg.PlotDataItem([], [], pen=pg.mkPen("#9467bd", width=1.2, style=Qt.DashLine))
+            rc.setClipToView(True)
+            rc.setDownsampling(auto=True, method="peak")
+            rc.setZValue(-10)
+            vb.addItem(rc)
+            self.ref_curves.append(rc)
+        self.ref_slots = [ChannelRefSlot(i, self._store_ref, self._redraw_refs, what="waveform")
+                          for i in range(2)]
+        # one trigger-level line per channel axis; the trigger source's line is shown
+        self.trig_lines = []
+        for i, vb in enumerate((self.vb1, self.vb2)):
+            ln = pg.InfiniteLine(angle=0, movable=True,
+                                 pen=pg.mkPen(CH_COLORS[i], width=1.5, style=Qt.DashLine))
+            ln.setToolTip("Trigger level (drag to change)")
+            ln.sigPositionChangeFinished.connect(
+                lambda line: self.trig_level.setValue(round(line.value(), 3)))
+            vb.addItem(ln, ignoreBounds=True)
+            self.trig_lines.append(ln)
+        self.trig_line = self.trig_lines[0]
         self.t0_line = pg.InfiniteLine(pos=0, angle=90,
                                        pen=pg.mkPen("#888", width=1, style=Qt.DotLine))
-        self.plot.addItem(self.trig_line, ignoreBounds=True)
         self.plot.addItem(self.t0_line, ignoreBounds=True)
         self.trig_state = pg.TextItem("", color="#555", anchor=(1, 0))
         self.plot.addItem(self.trig_state, ignoreBounds=True)
         self.plot.getViewBox().sigRangeChanged.connect(self._place_trig_state)
 
+        self.reset_y_btn = QPushButton("Reset Y axes")
+        self.reset_y_btn.setToolTip("Both channel axes back to their input range.\n"
+                                    "Scroll or drag on the left / right axis to zoom or move "
+                                    "CH1 / CH2 only; in the plot, the time axis.")
+        self.reset_y_btn.clicked.connect(self._update_y_range)
         self.meas = QLabel("")
         self.meas.setTextFormat(Qt.RichText)
         self.meas.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
 
         right = QVBoxLayout()
+        refs = QHBoxLayout()
+        for slot in self.ref_slots:
+            refs.addWidget(slot, 1)
+        right.addLayout(refs)
         right.addWidget(self.plot, 1)
-        right.addWidget(self.meas)
+        below = QHBoxLayout()
+        below.addWidget(self.meas, 1)
+        below.addWidget(self.reset_y_btn, 0, Qt.AlignTop)
+        right.addLayout(below)
 
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
@@ -975,9 +1048,11 @@ class ScopeTab(QWidget):
     def _apply_gen_limits(self):
         g = self.gen_limits
         self.gen_amp.blockSignals(True)
-        self.gen_amp.setRange(g["amp_min"], g["amp_max"])
+        self.gen_amp.setRange(0.0, g["amp_max"])            # 0 … the instrument's maximum
         self.gen_amp.blockSignals(False)
-        self.gen_amp.setToolTip(f"Peak amplitude, {g['amp_min']:g} … {g['amp_max']:g} V")
+        self.gen_amp.setToolTip(
+            f"Peak amplitude, 0 … {g['amp_max']:g} V (arrow keys 10 mV, Page Up/Down 1 V; "
+            "double-click the value for 1 V).")
         # the offset slider always spans -12 … +12 V; the instrument limits what it outputs
         self.gen_offset.setToolTip(
             "DC offset, -12 … +12 V (arrow keys 10 mV, Page Up/Down 1 V; double-click the "
@@ -987,22 +1062,48 @@ class ScopeTab(QWidget):
     def _update_trigger_line(self):
         src = self.trig_source.currentIndex()
         free = src == 2
-        self.trig_line.setVisible(not free)
+        for i, ln in enumerate(self.trig_lines):
+            ln.setVisible(not free and i == src)
         self.t0_line.setVisible(not free)
         self.trig_edge.setEnabled(not free)
         self.trig_level.setEnabled(not free)
         self.trig_mode.setEnabled(not free)
         if not free:
-            self.trig_line.setPen(pg.mkPen(CH_COLORS[src], width=1.5, style=Qt.DashLine))
+            self.trig_line = self.trig_lines[src]
             self.trig_line.setValue(self.trig_level.value())
 
     def _update_x_range(self, span):
         self.plot.setXRange(-span / 2, span / 2, padding=0)
 
-    def _update_y_range(self):
-        r = max((c.currentData() for c, e in zip(self.ch_range, self.ch_en) if e.isChecked()),
-                default=8.0)
-        self.plot.setYRange(-r, r, padding=0.02)
+    def _update_y_range(self, *_):
+        """Each channel's axis spans its own input range."""
+        for vb, c in zip((self.vb1, self.vb2), self.ch_range):
+            r = c.currentData() or 8.0
+            vb.setYRange(-r, r, padding=0.02)
+
+    # ------------------------------------------------------------ references
+    def _store_ref(self, ch):
+        fr = self.last_frame
+        y = fr["ys"][ch] if fr is not None and ch < len(fr["ys"]) else None
+        if y is None:
+            QMessageBox.information(self, "Nothing to store",
+                                    f"Capture CH{ch + 1} first, then store it as its reference.")
+            return
+        t = (np.arange(len(y)) - fr["trig_idx"]) / fr["fs"]
+        self.ref_slots[ch].set_data(dict(t=t, y=np.array(y, dtype=float),
+                                         name=time.strftime("%H:%M:%S")))
+
+    def _redraw_refs(self):
+        for slot, curve in zip(self.ref_slots, self.ref_curves):
+            curve.setPen(pg.mkPen(slot.color, width=1.2, style=Qt.DashLine))
+            if slot.visible():
+                curve.setData(slot.data["t"], slot.data["y"])
+            else:
+                curve.setData([], [])
+
+    def _sync_vb2(self):
+        self.vb2.setGeometry(self.vb1.sceneBoundingRect())
+        self.vb2.linkedViewChanged(self.vb1, self.vb2.XAxis)
 
     def _update_rate_estimate(self):
         if self.is_running():
