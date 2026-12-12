@@ -1,6 +1,6 @@
-# HS3 Analyzer
+# HandyAudioAnalyzer
 
-Python measurement suite for the **TiePie Handyscope HS3** (with built-in AWG), using
+Python audio/analog measurement suite for the **TiePie Handyscope HS3** (with built-in AWG), using
 TiePie's `libtiepie-hw` SDK (`python-libtiepie`).
 
 | Tab | File(s) | Status |
