@@ -1,4 +1,4 @@
-# Target hardware: TiePie Handyscope HS3-10 (serial 20828)
+# Target hardware: TiePie Handyscope HS3-10
 
 Measured on 2026-12-12 with python-libtiepie 1.5.7 (LibTiePie-hw 1.5.7.3), generator output
 split with a T straight into CH1 and CH2. Constants live in `config.py`.

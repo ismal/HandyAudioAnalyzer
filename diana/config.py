@@ -1,6 +1,6 @@
 """All hardware and analysis constants in one place (see HARDWARE.md for the evidence)."""
 
-# --- Handyscope HS3-10 (serial 20828), measured / read from the device ---
+# --- Handyscope HS3-10, measured / read from the device ---
 RANGES_V = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]   # full-scale, +- volts
 RESOLUTIONS = [12, 14, 16]                                      # bits (14/16 = enhanced)
 # max sample rate per resolution is read from the device (scp.sample_rate_max)

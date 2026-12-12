@@ -1,0 +1,370 @@
+# HandyAudioAnalyzer — User Manual
+
+HandyAudioAnalyzer turns a **TiePie Handyscope HS3** USB oscilloscope with its built-in
+arbitrary waveform generator (AWG) into a small audio and analog measurement lab:
+
+| Tab | What it does |
+|---|---|
+| **Oscilloscope** | Live two-channel scope with trigger, measurements and generator control |
+| **Bode plot** | Gain and phase of a circuit versus frequency (stepped-sine network analyzer), with 4 reference traces |
+| **THD** | Single-shot / continuous harmonic distortion: THD, THD+N, SINAD, SNR, spectrum, harmonics table |
+| **Distortion** | DiAna-style averaging distortion analyzer: measures far below one capture's noise floor, cancels the generator's own distortion in two-channel mode |
+
+All numbers quoted in this manual were measured on an HS3-10 (10 MSa/s model) unless stated
+otherwise.
+
+---
+
+## Contents
+
+1. [Requirements and installation](#1-requirements-and-installation)
+2. [Starting the program](#2-starting-the-program)
+3. [Wiring](#3-wiring)
+4. [General behaviour](#4-general-behaviour)
+5. [Oscilloscope tab](#5-oscilloscope-tab)
+6. [Bode plot tab](#6-bode-plot-tab)
+7. [THD tab](#7-thd-tab)
+8. [Distortion tab](#8-distortion-tab)
+9. [Light and dark theme](#9-light-and-dark-theme)
+10. [Command-line Bode sweep](#10-command-line-bode-sweep)
+11. [Measured performance of the HS3](#11-measured-performance-of-the-hs3)
+12. [Troubleshooting](#12-troubleshooting)
+13. [Project structure](#13-project-structure)
+14. [Running the tests](#14-running-the-tests)
+
+---
+
+## 1. Requirements and installation
+
+**Hardware**
+- TiePie Handyscope HS3 (any speed variant: HS3-10/25/50/100) with the built-in AWG.
+- Windows 10/11, 64 bit (Linux should work with libtiepie-hw for Linux, but was not tested).
+
+**Software**
+1. Install the TiePie **WinUSB driver** (version 10 or newer) from TiePie's HS3 download page.
+2. Install Python 3.10 or newer.
+3. In the project folder:
+
+   ```powershell
+   python -m venv venv
+   venv\Scripts\activate
+   pip install -r requirements.txt
+   ```
+
+   This installs `python-libtiepie` (TiePie's official bindings for libtiepie-hw, which bring
+   the DLLs with them), `numpy`, `PySide6`, `pyqtgraph`, `matplotlib` (command-line plots) and
+   `pytest` (tests).
+
+## 2. Starting the program
+
+```powershell
+python tiepie_gui.py
+```
+
+The window opens on the **Bode plot** tab. Every tab has a **Simulate** checkbox, so the whole
+program can be explored without an instrument connected.
+
+## 3. Wiring
+
+The HS3 has one generator output (BNC, 50 Ω) and two inputs (CH1, CH2; 1 MΩ). Use a BNC
+T-piece to split the generator output.
+
+**Bode plot and Distortion reference mode** — measure the device under test (DUT):
+
+```
+ AWG out ──┬──────────────► DUT input
+           │                   │
+           └──► CH1            DUT output ──► CH2
+```
+
+CH1 measures the signal that actually arrives at the DUT, so the generator's 50 Ω output
+impedance and cable effects cancel out of the result.
+
+**Self-test / loop-back** — both inputs directly on the generator (no DUT). A Bode sweep should
+then read about 0 dB / 0°, and the distortion tabs measure the HS3's own floor.
+
+**THD tab and single-channel Distortion** — the generator (or an external source) through the
+DUT into the selected input channel.
+
+> The generator can output up to ±12 V. Check that the amplitude is safe for your circuit
+> before starting a measurement.
+
+## 4. General behaviour
+
+- **One user of the HS3 at a time.** The tabs share the instrument through a lock. If you start
+  a measurement while another tab is using the HS3, you get an *Instrument busy* message.
+- **Leaving a tab stops it.** Switching away from the Oscilloscope tab, or from a continuous
+  THD / Distortion measurement, stops the measurement and frees the instrument.
+- **The HS3 is released after each measurement**, so other programs (including TiePie's own
+  software or a second copy of this program) can use it when this one is idle. While a program
+  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#12-troubleshooting).
+- **Frequency fields** accept engineering notation: `10`, `1k`, `2.5M`, `1e6`, `250 Hz`,
+  `1.5 kHz`.
+- **Closing the window** stops everything and switches the generator output off.
+
+## 5. Oscilloscope tab
+
+![Oscilloscope](screenshots/oscilloscope.png)
+
+**Channels** — CH1 and CH2 each have an enable box, an input range (±0.2 V … ±80 V) and
+DC/AC coupling. At least one channel stays enabled.
+
+**Timebase**
+- **Time span**: the total time shown, from 10 µs to 5 s (1-2-5 presets, or type e.g. `200u`,
+  `10 ms`).
+- **Record length**: 1 k … 200 k samples.
+- **Resolution**: 12, 14 or 16 bit. Higher resolution means less noise but a lower maximum
+  sample rate.
+- The panel shows the resulting sample rate (record length ÷ span, limited by the instrument).
+
+**Trigger**
+- **Source**: CH1, CH2 or *Free run*. **Edge**: rising or falling. **Level** in volts (also
+  draggable as the dashed line in the plot).
+- **Mode**: *Auto* shows a capture even without a trigger (after a short timeout);
+  *Normal* waits for a trigger.
+- The trigger point is in the middle of the screen (t = 0, dotted line). The indicator at the
+  top right shows *Trig'd*, *Auto (no trigger)* or *Free run*.
+
+**Run / Single / Stop** — continuous capture, one capture, or stop. Settings changed while
+running apply to the next capture.
+
+**Generator**
+- **Generator ON/OFF** button (green when on). Starting the generator while the scope is
+  stopped also starts the scope, so you see the signal at once.
+- **Waveform**: Sine, Square, Triangle, DC, Noise. **Frequency** (up to 2 MHz),
+  **Amplitude** (V peak, up to 12 V), **Offset**.
+- Changes apply **live** while the generator runs.
+
+**Measurements** (below the plot, per enabled channel): Vpp, Vrms (AC), mean (DC) and
+frequency ("–" when there is no clean periodic signal), plus an *OVER RANGE* warning.
+
+**Simulate** feeds the generator signal to CH1 and the same signal through a simulated 10 kHz
+RC low-pass to CH2.
+
+> With the generator output switched **off**, an open, T-connected line reads about +1.6 V on
+> both inputs. That is the floating line, not a fault.
+
+## 6. Bode plot tab
+
+![Bode plot](screenshots/bode.png)
+
+*Screenshot: Simulate mode (10 kHz RC low-pass) with two reference traces.*
+
+### Settings
+| Setting | Meaning |
+|---|---|
+| Start / Stop frequency | Sweep range, 0.1 Hz … 2 MHz |
+| Points / decade | Number of frequencies per decade |
+| Spacing | **Round**: 1, 2, 3 … 9 × 10ⁿ (with 9 points/decade: 10, 20 … 90, 100, 200 …). **Even on log axis**: 10^(k/N), equal gaps on the plot — better for narrow resonances |
+| Total points | Resulting number of measurement points (start and stop are always included) |
+| Amplitude | Generator amplitude in V peak |
+| Resolution | 12 bit is needed above a few hundred kHz; 14/16 bit give less noise at low frequencies |
+| Simulate | Built-in 10 kHz RC low-pass, no hardware needed |
+
+### How it measures
+A **stepped sine**: for each frequency the generator plays a continuous sine, the program waits
+for the DUT to settle (20 ms + 5 periods), then records CH1 and CH2 simultaneously (about 20
+periods, 10 000 samples, or more periods at high frequencies). Each channel's input range is
+adjusted automatically when it clips or is too large. A least-squares sine fit at the known
+frequency gives the amplitude and phase of each channel; **H(f) = CH2 / CH1**. Harmonics and
+noise are largely rejected. The phase is unwrapped, so it does not jump at ±180°.
+
+### Reading the plots
+- Gain in dB (top) and phase in degrees (bottom) on a log frequency axis labelled in Hz / kHz /
+  MHz. The two plots zoom and pan together (mouse wheel / drag; right-click → *View All*).
+- Hover over a plot to read the nearest point. The panel on the left shows the latest point,
+  including the input/output voltages and the ranges used.
+- **Save CSV…** saves `freq_hz, gain_db, phase_deg, vin_pk, vout_pk, fs, range_ch1, range_ch2`.
+
+### Reference traces
+Four slots above the plots let you compare measurements:
+
+| Control | Function |
+|---|---|
+| Colour swatch | Click to choose the trace colour |
+| Checkbox | Show / hide the trace (labelled with its name) |
+| **Store** | Copy the current sweep into the slot (asks before overwriting) |
+| **⋯** menu | **Load CSV…**, **Export CSV…**, **Clear** |
+
+Reference traces are drawn dashed in their slot colour on both plots, behind the live
+measurement. *Load CSV* accepts this program's files and those of other tools: comma,
+semicolon or tab separated, with headers such as `Frequency (Hz);Gain (dB);Phase (deg)`, or no
+header at all (then the first three columns are frequency, gain, phase).
+
+### Accuracy
+A loop-back sweep (both channels on the generator, 2 V range) reads flat within
+**0.12 dB and 0.4° from 10 Hz to 2 MHz**. The remaining curve — a ~0.09 dB step with a 0.3°
+phase bump around 12 kHz — is a small CH1/CH2 front-end mismatch; swapping the cables does not
+change it, so it is the instrument, not the cables. If you need better than that, measure a
+loop-back sweep and use it as a reference (or subtract it).
+
+## 7. THD tab
+
+![THD](screenshots/thd.png)
+
+### Settings
+- **Signal source**: *Internal generator* (waveform sine/square/triangle, frequency, amplitude)
+  or *External signal* (generator off; fundamental found automatically, optional hint).
+- **Input**: channel, range (*Auto* picks the smallest range that does not clip, or a fixed
+  value), coupling.
+- **Analysis**: number of harmonics (default 10), averages (power spectra averaged, default 4),
+  record length, window (Blackman-Harris 7-term by default; 4-term and Hann available),
+  optional THD+N bandwidth (e.g. `20k`).
+- **Sampling**: *Automatic* chooses the highest resolution whose sample rate keeps the top
+  harmonic below 80 % of Nyquist (16 bit for low frequencies, 14 or 12 bit higher up). The
+  chosen resolution and rate are shown; you can override them.
+
+### Buttons
+**Measure** (one averaged measurement), **Continuous** (repeat until stopped), **Stop**,
+**Export CSV…** (summary and harmonics table).
+
+### Results
+- Tiles: **THD** (% and dB, with the estimated noise floor), **THD+N** (with its bandwidth),
+  **SINAD** (with ENOB), **SNR**, **fundamental** (frequency and V rms).
+- Spectrum in dBV or dBc, linear or log frequency axis, harmonics marked and numbered.
+- Harmonics bar chart (dBc), table (order, frequency, V rms, dBc, %) and a time view of four
+  periods. Harmonics close to the noise floor are shown grey.
+- Harmonics above Nyquist (or the THD+N band) are reported as unavailable, never aliased.
+
+Definitions: THD = √(V₂² + … + V_N²) / V₁. THD+N includes everything except the fundamental and
+DC within the analysis bandwidth. SNR excludes the harmonics.
+
+### Typical results (generator → CH1 directly, 1 V peak, 4 averages)
+| Signal | THD | THD+N |
+|---|---|---|
+| 1 kHz sine | 0.030 % (−70.4 dB) | 0.056 % |
+| 10 kHz sine | 0.029 % (−70.8 dB) | 0.084 % |
+| 100 kHz sine | 0.034 % (−69.4 dB) | 0.104 % |
+| 1 kHz square | 42.80 % (theory 42.88 % for H2–H10) | |
+| 1 kHz triangle | 12.04 % (theory 12.05 %) | |
+
+THD+N rises with frequency mostly because the analysis bandwidth grows; set a fixed THD+N
+bandwidth to compare like with like.
+
+## 8. Distortion tab
+
+![Distortion](screenshots/distortion.png)
+
+The Distortion tab implements the method of **DiAna** (a sound-card distortion analyzer
+discussed on diyAudio). Each capture's harmonics are measured as complex numbers relative to
+the fundamental's phase and **averaged over many captures**: random noise falls by √N, while
+distortion, which is locked to the fundamental, stays. 64 captures lower the noise per harmonic
+by 18 dB.
+
+### Settings
+- **Signal source**: *Use the HS3 generator* with frequency and amplitude.
+  **Lock to sample clock (coherent)** — keep this on: the HS3's generator and sampling share one
+  clock, so the program picks the nearest frequency with a whole number of periods per record
+  (1 kHz becomes 998.38 Hz) and analyses it exactly with a plain FFT. Off (or with an external
+  signal), a windowed per-capture analysis is used instead.
+- **Input**: channel; **Reference mode** (see below); polarity (*auto*, *normal*, *inverting*);
+  range (*Auto* keeps the peak ≤ 60 % of full scale, because the converter distorts near full
+  scale).
+- **Analysis**: number of harmonics K (default 23), number of captures (0 = until Stop), record
+  length, optional THD+N band.
+
+**Start / Stop / Reset / Export CSV…** — settings changed while running restart the average.
+
+### Results
+- **Bar chart** of H2 … HK in dB relative to the fundamental. Solid bars are harmonics that are
+  really there; a red mark shows the *noise of the average* for each harmonic.
+  A harmonic only counts as **found** when it is significantly above that noise (noise alone
+  passes once in 1000 cases); otherwise it is drawn pale at its **upper limit**. If nothing is
+  found, THD is shown as an upper limit, e.g. "< −95 dB" — never as a value made of noise.
+- **Residual**: the distortion waveform over one period of the fundamental (with the noise
+  averaged away), with the fundamental's shape dashed behind it for orientation.
+- **Results panel**: frequency, fundamental (V rms), THD, THD+N, noise, captures used /
+  dropped / skipped / clipped, analysis path, sample rate, record length, ranges, and the
+  largest harmonics.
+- Hints appear for a range that is too large, too few periods, harmonics above Nyquist, clipping
+  and automatic restarts (e.g. when the signal frequency or level changes).
+
+### Reference mode: cancel the generator's own distortion
+Put the **other** channel on the DUT's **input** and the selected channel on its **output**
+(see [Wiring](#3-wiring)). The program measures the gain and phase at the fundamental and
+removes the part of the output's harmonics that the input's harmonics explain. What remains is
+the DUT's own distortion. Polarity (inverting or not) is decided automatically from the phase
+and, when that is ambiguous, from the even harmonics; the basis of the decision is shown, and you
+can set it by hand.
+
+The floor of this mode is the mismatch between the two inputs: **about −80 dB THD** on the HS3
+(loop-back, 64 captures), while the generator's own H2 at −70 dB is cancelled.
+
+### Tips
+- For small signals use the **0.4 V or 0.8 V range**: ranges of 2 V and above switch in an
+  attenuator with about 12 dB more noise. The tab shows a hint when a smaller range would fit.
+- Single-channel measurements include the generator's distortion (H2 ≈ −70 dBc at 1 V).
+  Use reference mode, or a cleaner source, to see below that.
+- The HS3 has no steep anti-alias filter at the slow 16-bit rates. Out-of-band content folding
+  back raises THD+N, not THD. A 30–50 kHz RC low-pass on the generator output helps.
+
+## 9. Light and dark theme
+
+**View → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
+choice is remembered. In the dark theme CH1 / gain traces are yellow and CH2 / phase traces
+cyan, as on most bench oscilloscopes; panels are blue-grey, plot areas a shade darker.
+
+## 10. Command-line Bode sweep
+
+```powershell
+python bode_hs3.py --fstart 10 --fstop 1e6 --points 60 --amplitude 1
+python bode_hs3.py --simulate            # without hardware
+python bode_hs3.py --help
+```
+
+Writes `bode.csv` and `bode.png` (matplotlib). Points are spaced evenly on a log axis.
+
+## 11. Measured performance of the HS3
+
+Measured on an HS3-10 with python-libtiepie 1.5.7.
+
+| Quantity | Value |
+|---|---|
+| Inputs | 2, ±0.2 … ±80 V, 1 MΩ, DC/AC |
+| Resolution / max. sample rate (accepted by the instrument) | 12 bit 10 MSa/s · 14 bit 6.25 MSa/s · 16 bit 390.6 kSa/s |
+| Max. record length | 262 144 samples |
+| Generator | sine/square/triangle/DC/noise, up to 2 MHz, ±12 V, 50 Ω |
+| Generator and sampling clock | shared (measured frequency equals the setting to 2·10⁻⁹) |
+| Bode loop-back flatness, 10 Hz – 2 MHz | ±0.12 dB, ±0.4° |
+| Single-channel THD (generator + input), 1 kHz, 1 V | −70 dB (mostly the generator's H2) |
+| Two-channel reference floor | −80 dB THD |
+| Noise of the averaged harmonics, 64 captures | −119 dB |
+| Attenuator switch-over | at the 2 V range (≈ 12 dB more noise from there up) |
+
+Some limits differ from the datasheet (16 bit: 390.6 kSa/s instead of 195 kSa/s). The
+instrument also rounds requested sample rates *down*; the program compensates for that.
+
+## 12. Troubleshooting
+
+| Problem | Cause and remedy |
+|---|---|
+| *No TiePie instrument found* | Another program is using the HS3 — while it does, the HS3 is invisible to every other program. Close the other program (or stop its measurement) and try again. Otherwise check the USB cable and the WinUSB driver. |
+| *Instrument busy* | Another tab in this window is using the HS3. Stop it there (switching away from the scope tab stops it automatically). |
+| Bode gain not flat in loop-back | Up to ±0.12 dB / ±0.4° is the instrument's channel mismatch. More than that: check the cables and the T-piece. |
+| Scope shows nothing in *Normal* trigger mode | The trigger level is outside the signal. Drag the trigger line into the signal or use *Auto*. |
+| Distortion tab: high THD+N, normal THD | Aliased out-of-band content (generator images) or too large an input range; use a smaller range and/or an RC low-pass on the generator. |
+| Distortion tab: "upper limit" instead of a value | The harmonics are below the noise of the average. Increase the number of captures. |
+
+## 13. Project structure
+
+| File | Contents |
+|---|---|
+| `tiepie_gui.py` | Main window, Bode tab, frequency axis, tab management |
+| `bode_hs3.py` | Bode measurement core (HS3 + simulated backend, sine fit) and command-line tool |
+| `bode_refs.py` | Bode reference-trace slots and CSV import/export |
+| `scope_tab.py` | Oscilloscope tab and the shared instrument lock (`DeviceGuard`) |
+| `thd_tab.py`, `thd_analysis.py` | THD tab and its pure-numpy analysis |
+| `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |
+| `theme.py` | Light/dark themes and the View → Theme menu |
+| `si_units.py` | Frequency/time parsing and formatting |
+| `hs3_*.csv/png` | Example loop-back measurements of an HS3-10 |
+
+## 14. Running the tests
+
+```powershell
+python -m pytest diana/tests -q
+```
+
+22 tests check the distortion engine against synthetic signals with known harmonics, noise and
+quantisation (including that a pure sine never reports noise as distortion, and the two-channel
+cancellation for normal and inverting devices).

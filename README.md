@@ -1,38 +1,84 @@
 # HandyAudioAnalyzer
 
-Python audio/analog measurement suite for the **TiePie Handyscope HS3** (with built-in AWG), using
-TiePie's `libtiepie-hw` SDK (`python-libtiepie`).
+A Python measurement suite that turns a **TiePie Handyscope HS3** USB oscilloscope with its
+built-in generator into an audio and analog test lab: oscilloscope, Bode plotter (network
+analyzer), THD meter and a high-resolution averaging distortion analyzer — in one window, with
+light and dark themes.
 
-| Tab | File(s) | Status |
-|---|---|---|
-| Oscilloscope (with generator control) | `scope_tab.py` | working |
-| Bode plot (stepped sine, 4 reference slots) | `tiepie_gui.py`, `bode_hs3.py`, `bode_refs.py` | working |
-| THD / THD+N / SINAD | `thd_tab.py`, `thd_analysis.py` | working |
-| Distortion analyzer (DiAna-style averaging, two-channel reference mode) | `diana/` (see `diana/README.md`, `diana/HARDWARE.md`) | working |
-| Light / dark theme (View → Theme) | `theme.py` | working |
+![Distortion analyzer, dark theme](docs/screenshots/distortion.png)
 
-Only one tab (or program) can use the HS3 at a time; the tabs share a lock and release
-the device when they stop.
+## Features
 
-## Setup (Windows)
+- **Oscilloscope** — 2 channels, ±0.2 … ±80 V, AC/DC, 12/14/16 bit; edge trigger (auto/normal)
+  with draggable level; run/single; Vpp, Vrms, mean and frequency per channel; full control of
+  the built-in generator (sine, square, triangle, DC, noise; up to 2 MHz, ±12 V) with live
+  changes.
+- **Bode plot** — stepped-sine gain/phase from 0.1 Hz to 2 MHz with automatic ranging, points
+  per decade (round 1-2-3…9 × 10ⁿ or log-even), CH2/CH1 measurement that cancels generator and
+  cable effects, and **4 reference traces** (store, show/hide, recolour, CSV import/export).
+- **THD** — THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
+  averaging, automatic resolution/sample-rate choice, spectrum, harmonics table and bar chart.
+- **Distortion analyzer** — the DiAna method: harmonics averaged as complex numbers over many
+  captures, so noise falls by √N while distortion stays; coherent sampling (the HS3's generator
+  and sampling share one clock); a statistical test so noise is never reported as distortion;
+  residual waveform; **two-channel reference mode** that cancels the generator's own distortion.
+- **Light / dark theme** (View → Theme, follows Windows by default).
+- Every tab has a **Simulate** mode, so the program runs without hardware.
 
-1. Install the TiePie WinUSB driver (v10 or newer) for the HS3.
-2. `pip install -r requirements.txt`
-3. `python tiepie_gui.py`
+## Screenshots
 
-`python bode_hs3.py --help` runs a Bode sweep from the command line
-(`--simulate` works without hardware).
+| Oscilloscope | Bode plot |
+|---|---|
+| ![Oscilloscope](docs/screenshots/oscilloscope.png) | ![Bode](docs/screenshots/bode.png) |
+| **THD** | **Distortion** |
+| ![THD](docs/screenshots/thd.png) | ![Distortion](docs/screenshots/distortion.png) |
 
-## Bode measurement wiring
+Oscilloscope, THD and Distortion: real HS3-10 measurements (generator connected straight to the
+inputs). Bode: Simulate mode (10 kHz RC low-pass) with two reference traces.
 
-```
-AWG out ──┬──────────► DUT in
-          └─► CH1      DUT out ─► CH2
-```
+## Quick start (Windows)
 
-CH1 measures the signal actually at the DUT input, so H(f) = CH2 / CH1. Each point is a
-steady-state sine; gain and phase come from a least-squares sine fit at the known frequency.
+1. Install the TiePie **WinUSB driver** (v10 or newer) for the HS3.
+2. ```powershell
+   pip install -r requirements.txt
+   python tiepie_gui.py
+   ```
 
-Measured floor of an HS3-10 with both channels on the generator (10 Hz – 2 MHz, 2 V range):
-within 0.12 dB / 0.4°, caused mainly by a small CH1/CH2 front-end mismatch
-(`hs3_through_2MHz*.csv`).
+Full instructions, wiring, every control and troubleshooting: **[User manual](docs/MANUAL.md)**.
+
+## What the HS3 achieves with this software
+
+Measured on an HS3-10:
+
+| | |
+|---|---|
+| Bode loop-back flatness, 10 Hz – 2 MHz | ±0.12 dB, ±0.4° |
+| THD, generator → input, 1 kHz, 1 V | −70 dB (mostly the generator's H2) |
+| Two-channel reference floor | −80 dB THD |
+| Noise of averaged harmonics, 64 captures | −119 dB |
+| Square / triangle THD (H2–H10) | 42.80 % / 12.04 % (theory 42.88 % / 12.05 %) |
+
+Instrument details measured along the way (real sample-rate limits, attenuator switch-over,
+shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
+
+## Project layout
+
+| Path | Contents |
+|---|---|
+| `tiepie_gui.py` | Main window and Bode tab |
+| `bode_hs3.py` | Bode measurement core and command-line sweep tool |
+| `bode_refs.py` | Bode reference traces |
+| `scope_tab.py` | Oscilloscope tab, shared instrument lock |
+| `thd_tab.py`, `thd_analysis.py` | THD tab and analysis |
+| `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
+| `theme.py` | Light/dark themes |
+| `docs/` | User manual and screenshots |
+
+Tests: `python -m pytest diana/tests -q`.
+
+## Credits
+
+- Distortion method after **DiAna**, a software distortion analyzer presented on the
+  diyAudio forum ("DiAna, a software distortion analyzer").
+- Uses TiePie engineering's **libtiepie-hw** SDK via `python-libtiepie`. TiePie and Handyscope
+  are trademarks of TiePie engineering; this project is not affiliated with them.
