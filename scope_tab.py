@@ -1,0 +1,1103 @@
+"""
+Oscilloscope tab for the HS3 analyzer GUI.
+
+Acquisition runs in a QThread (ScopeWorker) that owns the instrument for as
+long as the scope runs. The GUI never calls libtiepie itself: it hands the
+worker a new ScopeSettings object (under a lock) and the worker applies it
+between captures. Scope and generator settings are applied separately, so
+changing e.g. the generator frequency doesn't reconfigure the scope.
+
+DeviceGuard is shared with the Bode tab so only one of them opens the HS3.
+"""
+
+import threading
+import time
+from dataclasses import dataclass, fields
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+    QScrollArea, QVBoxLayout, QWidget,
+)
+
+from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
+
+CH_COLORS = ("#1f77b4", "#d62728")
+DEFAULT_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]
+SPANS = [k * 10.0 ** e for e in range(-5, 1) for k in (1, 2, 5)]          # 10 µs … 5 s
+RECORD_LENGTHS = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000]
+PRE_SAMPLE_RATIO = 0.5                       # trigger point mid-screen
+AUTO_TIMEOUT_MIN = 0.1                       # s, Auto mode: free-run after this
+MAX_FPS = 30
+
+# Generator signal types: name -> libtiepie ST_* constant name and its bit in
+# gen.signal_types (same values as libtiepie's ST_* constants, checked on the HS3).
+WAVEFORMS = [("Sine", "ST_SINE", 1), ("Square", "ST_SQUARE", 4),
+             ("Triangle", "ST_TRIANGLE", 2), ("DC", "ST_DC", 8), ("Noise", "ST_NOISE", 16)]
+GEN_DEFAULT_LIMITS = dict(freq_min=1e-3, freq_max=2e6, amp_min=0.0, amp_max=12.0,
+                          offset_min=-12.0, offset_max=12.0)
+
+# Simulated HS3 limits (12/14/16 bit), as read from the HS3-10 with both channels on
+SIM_SR_MAX = {12: 10e6, 14: 6.25e6, 16: 390625.0}
+SIM_RL_MAX = 262144
+
+
+# --------------------------------------------------------------------------- #
+# Shared instrument guard
+# --------------------------------------------------------------------------- #
+class DeviceGuard:
+    """Who currently holds the HS3 (None = free). Owned by MainWindow and
+    shared by the tabs; only hardware use takes it, simulations don't."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._owner = None
+
+    def acquire(self, owner):
+        with self._lock:
+            if self._owner in (None, owner):
+                self._owner = owner
+                return True
+            return False
+
+    def release(self, owner):
+        with self._lock:
+            if self._owner == owner:
+                self._owner = None
+
+    @property
+    def owner(self):
+        return self._owner
+
+
+# --------------------------------------------------------------------------- #
+# Settings
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class ScopeSettings:
+    simulate: bool = False
+    enabled: tuple = (True, True)
+    ranges: tuple = (8.0, 8.0)
+    ac: tuple = (False, False)
+    span: float = 5e-3                 # s, total time on screen
+    record_length: int = 10000
+    resolution: int = 12
+    trig_source: object = 0            # 0 = CH1, 1 = CH2, None = free run
+    trig_rising: bool = True
+    trig_level: float = 0.0            # V
+    trig_auto: bool = True
+    gen_on: bool = False
+    gen_wave: str = "Sine"
+    gen_freq: float = 1e3
+    gen_amp: float = 1.0               # V peak
+    gen_offset: float = 0.0
+
+    _GEN = ("gen_on", "gen_wave", "gen_freq", "gen_amp", "gen_offset")
+
+    def scope_key(self):
+        return tuple(getattr(self, f.name) for f in fields(self) if f.name not in self._GEN)
+
+    def gen_key(self):
+        return tuple(getattr(self, n) for n in self._GEN)
+
+
+# --------------------------------------------------------------------------- #
+# Signal analysis
+# --------------------------------------------------------------------------- #
+def schmitt_rising(x, lo, hi):
+    """Indices k where x reaches >= hi after having been below lo."""
+    s = np.zeros(len(x), np.int8)
+    s[x >= hi] = 1
+    s[x < lo] = -1
+    idx = np.where(s != 0, np.arange(len(x)), 0)
+    np.maximum.accumulate(idx, out=idx)
+    st = s[idx]                                         # forward-filled state
+    return np.flatnonzero((st[1:] == 1) & (st[:-1] == -1)) + 1
+
+
+def measure_frequency(x, fs, lsb):
+    """Frequency from interpolated rising zero (mean) crossings with hysteresis.
+    Returns None if there is no clear periodic signal (fewer than 2 full periods,
+    signal too small, or irregular periods)."""
+    if len(x) < 8:
+        return None
+    a = x - x.mean()
+    pk = (a.max() - a.min()) / 2
+    if pk < 4 * lsb:
+        return None
+    h = 0.2 * pk
+    k = schmitt_rising(a, -h, h)
+    if len(k) < 3:
+        return None
+    last_le = np.where(a <= 0, np.arange(len(a)), -1)
+    np.maximum.accumulate(last_le, out=last_le)
+    j = last_le[k - 1]
+    j = j[(j >= 0) & (j + 1 < len(a))]
+    if len(j) < 3:
+        return None
+    denom = a[j + 1] - a[j]
+    tc = j + np.where(denom != 0, -a[j] / np.where(denom != 0, denom, 1), 0)
+    periods = np.diff(tc)
+    if periods.mean() <= 0 or periods.std() > 0.05 * periods.mean():
+        return None
+    return fs * (len(tc) - 1) / (tc[-1] - tc[0])
+
+
+def measure(x, fs, rng, bits):
+    x = np.asarray(x, dtype=np.float64)
+    lsb = 2 * rng / 2 ** bits
+    return dict(vpp=float(np.ptp(x)), vrms=float(x.std()), mean=float(x.mean()),
+                freq=measure_frequency(x, fs, lsb),
+                over=bool(np.max(np.abs(x)) >= 0.995 * rng))
+
+
+def wave(kind, f, amp, offset, t, rng):
+    if kind == "DC":
+        return np.full(len(t), float(offset))
+    if kind == "Noise":
+        return offset + amp * np.clip(rng.normal(0, 1 / 3, len(t)), -1, 1)
+    ph = 2 * np.pi * f * t
+    if kind == "Square":
+        y = np.where(np.sin(ph) >= 0, 1.0, -1.0)
+    elif kind == "Triangle":
+        y = 2 / np.pi * np.arcsin(np.sin(ph))
+    else:
+        y = np.sin(ph)
+    return offset + amp * y
+
+
+# --------------------------------------------------------------------------- #
+# Backends: both have open() -> info, configure(s) -> cfg, set_generator(s) -> gen,
+# capture(abort) -> frame dict or None, close().
+# --------------------------------------------------------------------------- #
+class SimScope:
+    """Simulated HS3: generator output goes to CH1 directly and to CH2 through
+    a 10 kHz RC low-pass, so the two traces are distinguishable."""
+
+    FC = 10e3
+    NOISE = 2e-3      # V rms
+
+    def __init__(self):
+        self.rng = np.random.default_rng()
+        self.s = ScopeSettings()
+        self.fs, self.n = 1e6, 1000
+        self.gen = None
+
+    def open(self):
+        return dict(name="Simulated HS3", ranges=list(DEFAULT_RANGES), resolutions=[12, 14, 16],
+                    waveforms=[w[0] for w in WAVEFORMS], ac=True, **GEN_DEFAULT_LIMITS)
+
+    def configure(self, s):
+        self.s = s
+        fs = min(s.record_length / s.span, SIM_SR_MAX[s.resolution])
+        self.fs = fs
+        self.n = int(min(max(round(s.span * fs), 16), SIM_RL_MAX))
+        return dict(fs=fs, n=self.n, ranges=list(s.ranges), resolution=s.resolution,
+                    sr_max=SIM_SR_MAX[s.resolution], rl_max=SIM_RL_MAX)
+
+    def set_generator(self, s):
+        if not s.gen_on:
+            self.gen = None
+            return dict(on=False)
+        self.gen = (s.gen_wave, s.gen_freq, s.gen_amp, s.gen_offset)
+        return dict(on=True, wave=s.gen_wave, freq=s.gen_freq, amp=s.gen_amp, offset=s.gen_offset)
+
+    def _sleep(self, dt, abort):
+        end = time.monotonic() + dt
+        while time.monotonic() < end:
+            if abort():
+                return False
+            time.sleep(min(0.01, max(0.0, end - time.monotonic())))
+        return True
+
+    def capture(self, abort):
+        s, fs, n = self.s, self.fs, self.n
+        if not self._sleep(max(0.01, min(n / fs, 1.0)), abort):   # "acquisition time"
+            return None
+        guard = min(int(5 / (2 * np.pi * self.FC) * fs) + 2, n)   # RC start-up, discarded
+        m = 2 * n + guard
+        t = self.rng.uniform(0, 1) + np.arange(m) / fs             # random phase
+        if self.gen:
+            g = wave(*self.gen, t, self.rng)
+        else:
+            g = np.zeros(m)
+        spec = np.fft.rfft(g)
+        spec *= 1 / (1 + 1j * np.fft.rfftfreq(m, 1 / fs) / self.FC)
+        sigs = [g, np.fft.irfft(spec, m)]
+        proc = []
+        for ch in range(2):
+            r = s.ranges[ch]
+            x = sigs[ch] - (sigs[ch][guard:].mean() if s.ac[ch] else 0)
+            x = x + self.rng.normal(0, self.NOISE, m)
+            q = 2 * r / 2 ** s.resolution
+            proc.append(np.clip(np.round(x / q) * q, -r, r))
+
+        mode = "free"
+        start, trig_idx = guard, n // 2
+        if s.trig_source is not None:
+            pre = int(round(PRE_SAMPLE_RATIO * n))
+            x = proc[s.trig_source]
+            r = s.ranges[s.trig_source]
+            h = max(0.01 * 2 * r, 3 * 2 * r / 2 ** s.resolution)
+            L = s.trig_level
+            k = schmitt_rising(x, L - h, L) if s.trig_rising else schmitt_rising(-x, -L - h, -L)
+            k = k[(k >= guard + pre) & (k - pre + n <= m)]
+            if len(k):
+                start, trig_idx, mode = k[0] - pre, pre, "trig"
+            elif s.trig_auto:
+                trig_idx, mode = pre, "auto"
+                self._sleep(AUTO_TIMEOUT_MIN, abort)
+            else:
+                self._sleep(0.05, abort)                     # Normal: keep waiting
+                return None
+        ys = [p[start:start + n].astype(np.float32) for p in proc]
+        return dict(fs=fs, n=n, trig_idx=trig_idx, mode=mode,
+                    ys=[ys[i] if s.enabled[i] else None for i in range(2)])
+
+    def close(self):
+        self.gen = None
+
+
+class HwScope:
+    """The real HS3 via libtiepie."""
+
+    def __init__(self):
+        import libtiepie
+        self.lt = libtiepie
+        self.scp = self.gen = None
+        self.serial = None
+        self.s = None
+        self.pre_ratio = 0.0
+        self.trig_on = False
+
+    def open(self):
+        lt = self.lt
+        lt.device_list.update()
+        for item in lt.device_list:
+            if item.can_open(lt.DEVICETYPE_OSCILLOSCOPE) and \
+               item.can_open(lt.DEVICETYPE_GENERATOR):
+                self.scp = item.open_oscilloscope()
+                self.gen = item.open_generator()
+                self.serial = item.serial_number
+                name = f"{item.name} (serial {item.serial_number})"
+                break
+        else:
+            raise RuntimeError("No TiePie instrument with scope + generator found.\n"
+                               "Is the HS3 plugged in? Another program may also be using it.")
+        scp, gen = self.scp, self.gen
+        scp.measure_mode = lt.MM_BLOCK
+        ch = scp.channels[0]
+        types = gen.signal_types
+        return dict(
+            name=name, ranges=sorted(float(r) for r in ch.ranges),
+            resolutions=[int(r) for r in scp.resolutions if r >= 12],
+            waveforms=[w for w, _st, bit in WAVEFORMS if types & bit],
+            ac=bool(ch.couplings & lt.CK_ACV),
+            freq_min=gen.frequency_min, freq_max=gen.frequency_max,
+            amp_min=gen.amplitude_min, amp_max=gen.amplitude_max,
+            offset_min=gen.offset_min, offset_max=gen.offset_max)
+
+    def configure(self, s):
+        lt, scp = self.lt, self.scp
+        if scp.resolution != s.resolution:
+            scp.resolution = s.resolution
+        ranges = []
+        for i, ch in enumerate(scp.channels):
+            # the trigger source must be enabled even if its trace isn't shown
+            ch.enabled = bool(s.enabled[i] or s.trig_source == i)
+            ch.range = s.ranges[i]
+            ch.coupling = lt.CK_ACV if s.ac[i] else lt.CK_DCV
+            ch.trigger.enabled = False
+            ranges.append(ch.range)
+        scp.sample_rate = min(s.record_length / s.span, scp.sample_rate_max)
+        fs = scp.sample_rate
+        rl_max = scp.record_length_max
+        n = int(min(max(round(s.span * fs), 16), rl_max))   # samples shown on screen
+
+        self.trig_on = s.trig_source is not None
+        # The HS3 can't wait for its pre-samples to fill (no presamples_valid), so a
+        # trigger often arrives early and part of the left half of the screen is
+        # missing. When triggered, record twice the screen with the trigger at 1/4;
+        # if the pre-samples are incomplete, capture() re-finds the same edge
+        # further into the record in software (see _window).
+        self.double = self.trig_on and 2 * n <= rl_max and n / fs <= 0.2
+        scp.record_length = 2 * n if self.double else n
+        self.n_hw = scp.record_length
+        self.n = n = self.n_hw // 2 if self.double else self.n_hw
+        if self.trig_on:
+            self.pre_ratio = (n // 2) / self.n_hw
+            scp.pre_sample_ratio = self.pre_ratio
+            ch = scp.channels[s.trig_source]
+            tr = ch.trigger
+            tr.kind = lt.TK_RISINGEDGE if s.trig_rising else lt.TK_FALLINGEDGE
+            r = ch.range
+            tr.levels[0] = float(np.clip((s.trig_level / r + 1) / 2, 0, 1))   # 0..1 of range
+            # hysteresis is a fraction of the full scale (2 × range); the 0.05
+            # default (0.8 V on ±8 V) misses e.g. a falling edge at 0.5 V on a 1 V sine
+            tr.hystereses[0] = 0.01
+            self.hyst_v = 0.01 * 2 * r
+            self.trig_ch, self.range_v = s.trig_source, r
+            tr.enabled = True
+            scp.trigger.timeout = max(AUTO_TIMEOUT_MIN, 2 * self.n_hw / fs) if s.trig_auto \
+                else lt.TO_INFINITY
+        else:
+            self.pre_ratio = 0.0
+            scp.pre_sample_ratio = 0
+            scp.trigger.timeout = 0                     # no trigger: start immediately
+        self.s = s
+        return dict(fs=fs, n=n, ranges=ranges, resolution=scp.resolution,
+                    sr_max=scp.sample_rate_max, rl_max=rl_max)
+
+    def _window(self, d, timeout):
+        """Pick the n samples to show from the record and the trigger index in them."""
+        n, half, s = self.n, self.n // 2, self.s
+        L = d.shape[1]
+        hw = L - (self.n_hw - int(round(self.pre_ratio * self.n_hw)))   # hw trigger index
+        if hw < half and not timeout and self.double:
+            x = d[self.trig_ch]
+            L_, h = s.trig_level, self.hyst_v
+            k = schmitt_rising(x, L_ - h, L_) if s.trig_rising else schmitt_rising(-x, -L_ - h, -L_)
+            k = k[(k >= half) & (k + n - half <= L)]
+            if len(k):
+                hw = int(k[0])
+        start = max(hw - half, 0)
+        return d[:, start:start + n], hw - start
+
+    def set_generator(self, s):
+        lt, gen = self.lt, self.gen
+        if not s.gen_on:
+            if gen.is_running:
+                gen.stop()
+            gen.output_enable = False
+            return dict(on=False)
+        st = getattr(lt, dict((w, c) for w, c, _ in WAVEFORMS)[s.gen_wave])
+        if gen.signal_type != st:
+            if gen.is_running:
+                gen.stop()                              # type change: stop, set, restart
+            gen.signal_type = st
+        # (noise reports has_frequency but frequency_max = 0 on the HS3: leave it alone)
+        if gen.has_frequency and s.gen_wave not in ("DC", "Noise"):
+            gen.frequency = min(max(s.gen_freq, gen.frequency_min), gen.frequency_max)
+        if gen.has_amplitude:
+            gen.amplitude = min(max(s.gen_amp, gen.amplitude_min), gen.amplitude_max)
+        if gen.has_offset:
+            gen.offset = min(max(s.gen_offset, gen.offset_min), gen.offset_max)
+        gen.output_enable = True
+        if not gen.is_running:
+            gen.start()
+        return dict(on=True, wave=s.gen_wave,
+                    freq=gen.frequency if gen.has_frequency else None,
+                    amp=gen.amplitude if gen.has_amplitude else None,
+                    offset=gen.offset if gen.has_offset else None)
+
+    def capture(self, abort):
+        scp = self.scp
+        scp.start()
+        while not scp.is_data_ready:
+            if abort():
+                scp.stop()
+                return None
+            time.sleep(0.002)
+        timeout = self.trig_on and scp.is_timeout_triggered
+        d = scp.get_data_numpy()
+        if self.trig_on:
+            # get_data drops pre-samples that weren't recorded; the trigger is
+            # always `post` samples before the end of the record
+            d, trig_idx = self._window(d, timeout)
+            mode = "auto" if timeout else "trig"
+        else:
+            trig_idx, mode = self.n // 2, "free"
+        s = self.s
+        return dict(fs=scp.sample_rate, n=self.n, trig_idx=trig_idx, mode=mode,
+                    ys=[d[i] if s.enabled[i] else None for i in range(2)])
+
+    def close(self):
+        try:
+            if self.gen is not None:
+                self.gen.stop()
+                self.gen.output_enable = False
+        except Exception:
+            pass
+        try:
+            if self.scp is not None and self.scp.is_running:
+                self.scp.stop()
+        except Exception:
+            pass
+        self.scp = self.gen = None                      # drop handles -> device closed
+        # libtiepie keeps a USB device claimed in its device list even after it
+        # is closed, which hides it from other programs; remove it from the list
+        # (the next open's device_list.update() finds it again).
+        try:
+            if self.serial is not None:
+                self.lt.device_list.remove_device(self.serial)
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# Acquisition worker
+# --------------------------------------------------------------------------- #
+class ScopeWorker(QThread):
+    info = Signal(object)         # device capabilities after open
+    configured = Signal(object)   # actual fs / record length / ranges
+    gen_state = Signal(object)    # actual generator state
+    frame = Signal(object)        # one capture
+    status = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, settings, single=False):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._settings, self._version = settings, 1
+        self._stop = threading.Event()
+        self._ack = threading.Event()
+        self._ack.set()
+        self.single = single
+
+    def update_settings(self, s):
+        with self._lock:
+            self._settings = s
+            self._version += 1
+
+    def stop(self):
+        self._stop.set()
+
+    def ack(self):
+        """GUI has drawn the last frame; the next one may be sent."""
+        self._ack.set()
+
+    def run(self):
+        dev = None
+        try:
+            with self._lock:
+                s = self._settings
+            self.status.emit("Opening instrument…")
+            dev = SimScope() if s.simulate else HwScope()
+            self.info.emit(dev.open())
+            applied, scope_key, gen_key = 0, None, None
+            last_emit = last_frame = time.monotonic()
+            waiting = False
+            while not self._stop.is_set():
+                with self._lock:
+                    s, ver = self._settings, self._version
+                if ver != applied:
+                    if s.scope_key() != scope_key:
+                        self.configured.emit(dev.configure(s))
+                        scope_key = s.scope_key()
+                    if s.gen_key() != gen_key:
+                        self.gen_state.emit(dev.set_generator(s))
+                        if s.gen_on and gen_key is None:
+                            time.sleep(0.05)            # let the generator start up
+                        gen_key = s.gen_key()
+                    applied = ver
+                    self.status.emit("Running…")
+
+                def abort(ver=ver, s=s):
+                    nonlocal waiting
+                    if not waiting and s.trig_source is not None and not s.trig_auto \
+                            and time.monotonic() - last_frame > 0.5:
+                        waiting = True
+                        self.status.emit("Waiting for trigger…")
+                    return self._stop.is_set() or self._version != ver
+
+                fr = dev.capture(abort)
+                if fr is None:
+                    abort()
+                    continue
+                fs = fr["fs"]
+                cfg_r = s.ranges
+                fr["meas"] = [None if y is None else measure(y, fs, cfg_r[i], s.resolution)
+                              for i, y in enumerate(fr["ys"])]
+                # throttle: wait until the GUI drew the last frame, and cap the rate
+                while not self._ack.wait(0.01):
+                    if self._stop.is_set():
+                        break
+                if self._stop.is_set():
+                    break
+                dt = time.monotonic() - last_emit
+                if dt < 1 / MAX_FPS:
+                    time.sleep(1 / MAX_FPS - dt)
+                self._ack.clear()
+                last_emit = last_frame = time.monotonic()
+                waiting = False
+                self.frame.emit(fr)
+                if self.single:
+                    break
+        except Exception as e:                          # report to GUI instead of dying
+            self.failed.emit(f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                dev.close()
+
+
+# --------------------------------------------------------------------------- #
+# The tab
+# --------------------------------------------------------------------------- #
+def _fmt_range(r):
+    return f"±{r:g} V"
+
+
+class ScopeTab(QWidget):
+    OWNER = "Oscilloscope"
+
+    def __init__(self, guard=None):
+        super().__init__()
+        self.guard = guard if guard is not None else DeviceGuard()
+        self.worker = None
+        self.gen_limits = dict(GEN_DEFAULT_LIMITS)
+        self.ac_supported = True
+        self.last_frame = None
+        self._holding_guard = False
+
+        # ---- channels ----
+        grid = QGridLayout()
+        grid.addWidget(QLabel("Range"), 0, 1)
+        grid.addWidget(QLabel("Coupling"), 0, 2)
+        self.ch_en, self.ch_range, self.ch_coupling = [], [], []
+        for i in range(2):
+            en = QCheckBox(f"CH{i + 1}")
+            en.setChecked(True)
+            en.setStyleSheet(f"QCheckBox {{ color: {CH_COLORS[i]}; font-weight: bold; }}")
+            rng = QComboBox()
+            self._fill_ranges(rng, DEFAULT_RANGES, 8.0)
+            cpl = QComboBox()
+            cpl.addItems(["DC", "AC"])
+            for w, row in ((en, 0), (rng, 1), (cpl, 2)):
+                grid.addWidget(w, i + 1, row)
+            self.ch_en.append(en)
+            self.ch_range.append(rng)
+            self.ch_coupling.append(cpl)
+            en.toggled.connect(lambda on, i=i: self._on_channel_toggled(i, on))
+            rng.currentIndexChanged.connect(self._on_range_changed)
+            cpl.currentIndexChanged.connect(self._push)
+        ch_box = QGroupBox("Channels")
+        ch_box.setLayout(grid)
+
+        # ---- timebase ----
+        self.span = QComboBox()
+        self.span.setEditable(True)
+        self.span.setInsertPolicy(QComboBox.NoInsert)
+        self.span.addItems([fmt_time(t) for t in SPANS])
+        self.span.setCurrentText(fmt_time(5e-3))
+        self.span.setToolTip("Total time on screen. Type e.g. 1m, 200u, 10 ms, 0.5 s.")
+        self.span.lineEdit().editingFinished.connect(self._on_span_edited)
+        self.span.activated.connect(lambda _i: self._on_span_edited())
+        self.record_length = QComboBox()
+        for n in RECORD_LENGTHS:
+            self.record_length.addItem(f"{n:,}".replace(",", " "), n)
+        self.record_length.setCurrentIndex(RECORD_LENGTHS.index(10000))
+        self.record_length.setToolTip("Samples per capture. Sample rate = record length / span,\n"
+                                      "limited to the instrument maximum.")
+        self.record_length.currentIndexChanged.connect(self._push)
+        self.resolution = QComboBox()
+        self.resolution.addItems(["12", "14", "16"])
+        self.resolution.setToolTip("12 bit: up to 10 MSa/s. 14/16 bit: lower noise, "
+                                   "but max 6.25 MSa/s / 390 kSa/s.")
+        self.resolution.currentIndexChanged.connect(self._push)
+        self.rate_label = QLabel("–")
+        self.rate_label.setWordWrap(True)
+        tb = QFormLayout()
+        tb.addRow("Time span", self.span)
+        tb.addRow("Record length", self.record_length)
+        tb.addRow("Resolution (bit)", self.resolution)
+        tb.addRow("Sample rate", self.rate_label)
+        tb_box = QGroupBox("Timebase")
+        tb_box.setLayout(tb)
+
+        # ---- trigger ----
+        self.trig_source = QComboBox()
+        self.trig_source.addItems(["CH1", "CH2", "Free run"])
+        self.trig_edge = QComboBox()
+        self.trig_edge.addItems(["Rising", "Falling"])
+        self.trig_level = QDoubleSpinBox()
+        self.trig_level.setRange(-80, 80)
+        self.trig_level.setDecimals(3)
+        self.trig_level.setSingleStep(0.1)
+        self.trig_level.setSuffix(" V")
+        self.trig_level.setKeyboardTracking(False)
+        self.trig_mode = QComboBox()
+        self.trig_mode.addItems(["Auto", "Normal"])
+        self.trig_mode.setToolTip("Auto: show a capture even without a trigger (after a timeout).\n"
+                                  "Normal: only show triggered captures.")
+        for w in (self.trig_source, self.trig_edge, self.trig_mode):
+            w.currentIndexChanged.connect(self._on_trigger_changed)
+        self.trig_level.valueChanged.connect(self._on_trigger_changed)
+        tr = QGridLayout()
+        tr.addWidget(QLabel("Source"), 0, 0)
+        tr.addWidget(self.trig_source, 0, 1)
+        tr.addWidget(QLabel("Edge"), 0, 2)
+        tr.addWidget(self.trig_edge, 0, 3)
+        tr.addWidget(QLabel("Level"), 1, 0)
+        tr.addWidget(self.trig_level, 1, 1)
+        tr.addWidget(QLabel("Mode"), 1, 2)
+        tr.addWidget(self.trig_mode, 1, 3)
+        tr.setColumnStretch(1, 1)
+        tr.setColumnStretch(3, 1)
+        tr_box = QGroupBox("Trigger")
+        tr_box.setLayout(tr)
+
+        # ---- run controls ----
+        self.run_btn = QPushButton("Run")
+        self.single_btn = QPushButton("Single")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.run_btn.clicked.connect(lambda: self.start_acquisition(single=False))
+        self.single_btn.clicked.connect(lambda: self.start_acquisition(single=True))
+        self.stop_btn.clicked.connect(self.stop_acquisition)
+
+        # ---- generator ----
+        self.gen_btn = QPushButton()
+        self.gen_btn.setCheckable(True)
+        self.gen_btn.setMinimumHeight(30)
+        self.gen_btn.setToolTip("Start/stop the HS3 generator. Starting it also starts the scope\n"
+                                "(the device must be open); stopping the scope stops the generator.")
+        self.gen_btn.toggled.connect(self._on_gen_toggled)
+        self.gen_wave = QComboBox()
+        self.gen_wave.addItems([w[0] for w in WAVEFORMS])
+        self.gen_wave.currentIndexChanged.connect(self._on_gen_wave_changed)
+        self.gen_freq = QLineEdit("1k")
+        self.gen_freq.setToolTip("Hz. Accepts 10, 1k, 2.5M, 1e6 …  (HS3 generator: up to 2 MHz)")
+        self.gen_freq.editingFinished.connect(self._on_gen_freq_edited)
+        self.gen_amp = QDoubleSpinBox()
+        self.gen_amp.setDecimals(3)
+        self.gen_amp.setSingleStep(0.1)
+        self.gen_amp.setSuffix(" V pk")
+        self.gen_amp.setKeyboardTracking(False)
+        self.gen_offset = QDoubleSpinBox()
+        self.gen_offset.setDecimals(3)
+        self.gen_offset.setSingleStep(0.1)
+        self.gen_offset.setSuffix(" V")
+        self.gen_offset.setKeyboardTracking(False)
+        self._apply_gen_limits()
+        self.gen_amp.setValue(1.0)
+        self.gen_offset.setValue(0.0)
+        self.gen_amp.valueChanged.connect(self._push)
+        self.gen_offset.valueChanged.connect(self._push)
+        self.gen_actual = QLabel("")
+        self.gen_actual.setStyleSheet("color: #555;")
+        self.gen_actual.setWordWrap(True)
+        gf = QFormLayout()
+        gf.addRow(self.gen_btn)
+        gf.addRow("Waveform", self.gen_wave)
+        gf.addRow("Frequency", self.gen_freq)
+        gf.addRow("Amplitude", self.gen_amp)
+        gf.addRow("Offset", self.gen_offset)
+        gf.addRow(self.gen_actual)
+        gen_box = QGroupBox("Generator (wired to CH1 + CH2)")
+        gen_box.setLayout(gf)
+        self._set_gen_button(False)
+
+        self.simulate = QCheckBox("Simulate (no hardware)")
+        self.simulate.setToolTip("Synthetic signals: generator → CH1, and via a 10 kHz RC low-pass → CH2.")
+        self.status = QLabel("Stopped")
+        self.status.setWordWrap(True)
+
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.addWidget(ch_box)
+        left.addWidget(tb_box)
+        left.addWidget(tr_box)
+        btns = QHBoxLayout()
+        btns.addWidget(self.run_btn)
+        btns.addWidget(self.single_btn)
+        btns.addWidget(self.stop_btn)
+        left.addLayout(btns)
+        left.addWidget(self.simulate)
+        left.addWidget(self.status)
+        left.addWidget(gen_box)
+        left.addStretch()
+        inner = QWidget()
+        inner.setLayout(left)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(310)
+
+        # ---- plot ----
+        self.plot = pg.PlotWidget()
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        self.plot.setLabel("bottom", "Time", units="s")        # auto SI prefix: ms, µs
+        self.plot.setLabel("left", "Voltage", units="V")
+        self.plot.getAxis("left").enableAutoSIPrefix(False)   # always V, never mV
+        self.plot.getAxis("left").setWidth(70)
+        self.plot.setClipToView(True)
+        self.plot.setDownsampling(auto=True, mode="peak")
+        self.plot.addLegend(offset=(10, 10))
+        self.curves = [self.plot.plot([], [], name=f"CH{i + 1}",
+                                      pen=pg.mkPen(CH_COLORS[i], width=1.5)) for i in range(2)]
+        self.trig_line = pg.InfiniteLine(angle=0, movable=True,
+                                         pen=pg.mkPen(CH_COLORS[0], width=1.5, style=Qt.DashLine))
+        self.trig_line.setToolTip("Trigger level (drag to change)")
+        self.trig_line.sigPositionChangeFinished.connect(
+            lambda line: self.trig_level.setValue(round(line.value(), 3)))
+        self.t0_line = pg.InfiniteLine(pos=0, angle=90,
+                                       pen=pg.mkPen("#888", width=1, style=Qt.DotLine))
+        self.plot.addItem(self.trig_line, ignoreBounds=True)
+        self.plot.addItem(self.t0_line, ignoreBounds=True)
+        self.trig_state = pg.TextItem("", color="#555", anchor=(1, 0))
+        self.plot.addItem(self.trig_state, ignoreBounds=True)
+        self.plot.getViewBox().sigRangeChanged.connect(self._place_trig_state)
+
+        self.meas = QLabel("")
+        self.meas.setTextFormat(Qt.RichText)
+        self.meas.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
+
+        right = QVBoxLayout()
+        right.addWidget(self.plot, 1)
+        right.addWidget(self.meas)
+
+        layout = QHBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addLayout(right, 1)
+
+        self._update_gen_fields()
+        self._update_trigger_line()
+        self._update_x_range(self._span_value())
+        self._update_y_range()
+        self._update_rate_estimate()
+        self._show_meas(None)
+
+    # ---------------------------------------------------------------- helpers
+    @staticmethod
+    def _fill_ranges(combo, ranges, keep):
+        combo.blockSignals(True)
+        combo.clear()
+        for r in ranges:
+            combo.addItem(_fmt_range(r), float(r))
+        best = min(range(len(ranges)), key=lambda k: abs(ranges[k] - keep))
+        combo.setCurrentIndex(best)
+        combo.blockSignals(False)
+
+    def _span_value(self):
+        try:
+            return parse_time(self.span.currentText())
+        except ValueError:
+            return 5e-3
+
+    def _gen_freq_value(self):
+        f = parse_freq(self.gen_freq.text())
+        lo, hi = self.gen_limits["freq_min"], self.gen_limits["freq_max"]
+        if not lo <= f <= hi:
+            raise ValueError(f"Generator frequency must be {fmt_freq(lo)} … {fmt_freq(hi)}.")
+        return f
+
+    def settings(self):
+        """Current control values -> ScopeSettings (raises ValueError if invalid)."""
+        span = parse_time(self.span.currentText())
+        if not 1e-6 <= span <= 10:
+            raise ValueError("Time span must be between 1 µs and 10 s.")
+        src = self.trig_source.currentIndex()
+        return ScopeSettings(
+            simulate=self.simulate.isChecked(),
+            enabled=tuple(c.isChecked() for c in self.ch_en),
+            ranges=tuple(c.currentData() for c in self.ch_range),
+            ac=tuple(c.currentIndex() == 1 for c in self.ch_coupling),
+            span=span, record_length=self.record_length.currentData(),
+            resolution=int(self.resolution.currentText()),
+            trig_source=None if src == 2 else src,
+            trig_rising=self.trig_edge.currentIndex() == 0,
+            trig_level=self.trig_level.value(),
+            trig_auto=self.trig_mode.currentIndex() == 0,
+            gen_on=self.gen_btn.isChecked(),
+            gen_wave=self.gen_wave.currentText(),
+            gen_freq=self._gen_freq_value(),
+            gen_amp=self.gen_amp.value(),
+            gen_offset=self.gen_offset.value(),
+        )
+
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def _push(self, *_):
+        """Send the current settings to the running worker (applied on the next capture)."""
+        self._update_rate_estimate()
+        try:
+            s = self.settings()
+        except ValueError as e:
+            self._set_status(str(e), error=True)
+            return
+        if self.is_running():
+            self.worker.update_settings(s)
+
+    def _set_status(self, text, error=False):
+        self.status.setText(text)
+        self.status.setStyleSheet("color: #c00;" if error else "")
+
+    def _status_is_error(self):
+        return "c00" in self.status.styleSheet()
+
+    # ------------------------------------------------------------- callbacks
+    def _on_channel_toggled(self, i, on):
+        if not any(c.isChecked() for c in self.ch_en):        # keep at least one channel
+            self.ch_en[i].blockSignals(True)
+            self.ch_en[i].setChecked(True)
+            self.ch_en[i].blockSignals(False)
+            return
+        self.curves[i].setVisible(on)
+        if not on:
+            self.curves[i].setData([], [])
+        self._update_y_range()
+        self._show_meas(self.last_frame)
+        self._push()
+
+    def _on_range_changed(self, *_):
+        self._update_y_range()
+        self._push()
+
+    def _on_span_edited(self):
+        try:
+            span = parse_time(self.span.currentText())
+            if not 1e-6 <= span <= 10:
+                raise ValueError("Time span must be between 1 µs and 10 s.")
+        except ValueError as e:
+            self._set_status(str(e), error=True)
+            return
+        self.span.setCurrentText(fmt_time(span))
+        self._update_x_range(span)
+        self._push()
+
+    def _on_trigger_changed(self, *_):
+        self._update_trigger_line()
+        self._push()
+
+    def _on_gen_toggled(self, on):
+        self._set_gen_button(on)
+        if on and not self.is_running():
+            self.start_acquisition(single=False)            # open device + Run
+        else:
+            self._push()
+
+    def _on_gen_wave_changed(self, *_):
+        self._update_gen_fields()
+        self._push()
+
+    def _on_gen_freq_edited(self):
+        try:
+            f = self._gen_freq_value()
+        except ValueError as e:
+            self._set_status(str(e), error=True)
+            return
+        self.gen_freq.setText(fmt_freq(f))
+        self._push()
+
+    def _set_gen_button(self, on):
+        self.gen_btn.blockSignals(True)
+        self.gen_btn.setChecked(on)
+        self.gen_btn.blockSignals(False)
+        self.gen_btn.setText("Generator ON" if on else "Generator OFF")
+        self.gen_btn.setStyleSheet(
+            "QPushButton { background: #2ca02c; color: white; font-weight: bold; "
+            "border: 1px solid #1e7a1e; border-radius: 3px; }" if on else
+            "QPushButton { background: #d9d9d9; color: #333; font-weight: bold; "
+            "border: 1px solid #aaa; border-radius: 3px; }")
+        if not on:
+            self.gen_actual.setText("")
+
+    def _update_gen_fields(self):
+        w = self.gen_wave.currentText()
+        self.gen_freq.setEnabled(w not in ("DC", "Noise"))
+        self.gen_amp.setEnabled(w != "DC")
+
+    def _apply_gen_limits(self):
+        g = self.gen_limits
+        for spin, lo, hi in ((self.gen_amp, g["amp_min"], g["amp_max"]),
+                             (self.gen_offset, g["offset_min"], g["offset_max"])):
+            spin.blockSignals(True)
+            spin.setRange(lo, hi)
+            spin.blockSignals(False)
+        self.gen_amp.setToolTip(f"Peak amplitude, {g['amp_min']:g} … {g['amp_max']:g} V")
+        self.gen_offset.setToolTip(f"DC offset, {g['offset_min']:g} … {g['offset_max']:g} V")
+
+    def _update_trigger_line(self):
+        src = self.trig_source.currentIndex()
+        free = src == 2
+        self.trig_line.setVisible(not free)
+        self.t0_line.setVisible(not free)
+        self.trig_edge.setEnabled(not free)
+        self.trig_level.setEnabled(not free)
+        self.trig_mode.setEnabled(not free)
+        if not free:
+            self.trig_line.setPen(pg.mkPen(CH_COLORS[src], width=1.5, style=Qt.DashLine))
+            self.trig_line.setValue(self.trig_level.value())
+
+    def _update_x_range(self, span):
+        self.plot.setXRange(-span / 2, span / 2, padding=0)
+
+    def _update_y_range(self):
+        r = max((c.currentData() for c, e in zip(self.ch_range, self.ch_en) if e.isChecked()),
+                default=8.0)
+        self.plot.setYRange(-r, r, padding=0.02)
+
+    def _update_rate_estimate(self):
+        if self.is_running():
+            return                                      # actual values come from the worker
+        try:
+            span = parse_time(self.span.currentText())
+        except ValueError:
+            return
+        n = self.record_length.currentData()
+        fs = min(n / span, SIM_SR_MAX.get(int(self.resolution.currentText()), 10e6))
+        self.rate_label.setText(f"≈ {fmt_rate(fs)}  (max at "
+                                f"{self.resolution.currentText()} bit; actual set when running)")
+
+    def _place_trig_state(self, *_):
+        (x0, x1), (y0, y1) = self.plot.getViewBox().viewRange()
+        self.trig_state.setPos(x1, y1)
+
+    # ------------------------------------------------------------ run / stop
+    def start_acquisition(self, single=False):
+        if self.is_running():
+            return
+        try:
+            s = self.settings()
+        except ValueError as e:
+            self._set_gen_button(False)
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        if not s.simulate:
+            if not self.guard.acquire(self.OWNER):
+                self._set_gen_button(False)
+                msg = (f"The HS3 is in use by the {self.guard.owner}. "
+                       f"Stop it before starting the oscilloscope.")
+                self._set_status(msg, error=True)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding_guard = True
+        self.last_frame = None
+        self.worker = ScopeWorker(s, single=single)
+        self.worker.info.connect(self._on_info)
+        self.worker.configured.connect(self._on_configured)
+        self.worker.gen_state.connect(self._on_gen_state)
+        self.worker.frame.connect(self._on_frame)
+        self.worker.status.connect(self._set_status)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_worker_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop_acquisition(self, wait=False):
+        """Stop the scope (and generator) and release the instrument."""
+        if self.worker is None:
+            return
+        self.worker.stop()
+        self._set_status("Stopping…")
+        if wait:
+            self.worker.wait(5000)
+            self._on_worker_finished()
+
+    def shutdown(self):
+        self.stop_acquisition(wait=True)
+
+    def _on_worker_finished(self):
+        if self.worker is None or self.worker.isRunning():
+            return
+        single = self.worker.single
+        self.worker = None
+        if self._holding_guard:
+            self.guard.release(self.OWNER)
+            self._holding_guard = False
+        self._set_running(False)
+        self._set_gen_button(False)                     # device released -> generator off
+        if not self._status_is_error():
+            self._set_status("Single capture done" if single and self.last_frame else "Stopped")
+        self._update_rate_estimate()
+
+    def _set_running(self, running):
+        self.run_btn.setEnabled(not running)
+        self.single_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        self.simulate.setEnabled(not running)
+
+    # ------------------------------------------------------- worker signals
+    def _on_info(self, info):
+        for i in range(2):
+            self._fill_ranges(self.ch_range[i], info["ranges"], self.ch_range[i].currentData())
+        self.ac_supported = info["ac"]
+        for c in self.ch_coupling:
+            c.model().item(1).setEnabled(self.ac_supported)
+        cur = self.gen_wave.currentText()
+        self.gen_wave.blockSignals(True)
+        self.gen_wave.clear()
+        self.gen_wave.addItems(info["waveforms"])
+        self.gen_wave.setCurrentText(cur if cur in info["waveforms"] else info["waveforms"][0])
+        self.gen_wave.blockSignals(False)
+        self.gen_limits = {k: info[k] for k in GEN_DEFAULT_LIMITS}
+        self._apply_gen_limits()
+        self._update_gen_fields()
+        self._update_y_range()
+        self._set_status(f"Opened {info['name']}")
+        self._push()
+
+    def _on_configured(self, cfg):
+        fs, n = cfg["fs"], cfg["n"]
+        note = "  (max rate)" if fs >= cfg["sr_max"] * 0.999 else ""
+        self.rate_label.setText(f"{fmt_rate(fs)}{note}\n{n:,} pts × {fmt_time(1 / fs)} "
+                                f"= {fmt_time(n / fs)}".replace(",", " "))
+        self._update_x_range(n / fs)
+
+    def _on_gen_state(self, g):
+        if not g.get("on"):
+            self.gen_actual.setText("")
+            return
+        parts = [g["wave"]]
+        if g.get("freq") is not None and g["wave"] not in ("DC", "Noise"):
+            parts.append(fmt_freq(g["freq"]))
+        if g.get("amp") is not None and g["wave"] != "DC":
+            parts.append(f"{g['amp']:.3g} V pk")
+        if g.get("offset") is not None:
+            parts.append(f"offset {g['offset']:+.3g} V")
+        self.gen_actual.setText("Output: " + ", ".join(parts))
+
+    def _on_frame(self, fr):
+        worker = self.worker
+        try:
+            self.last_frame = fr
+            fs, k = fr["fs"], fr["trig_idx"]
+            for i, y in enumerate(fr["ys"]):
+                if y is None:
+                    self.curves[i].setData([], [])
+                    continue
+                t = (np.arange(len(y)) - k) / fs
+                self.curves[i].setData(t, y)
+            self.trig_state.setText({"trig": "Trig'd", "auto": "Auto (no trigger)",
+                                     "free": "Free run"}[fr["mode"]])
+            self.trig_state.setColor("#2ca02c" if fr["mode"] == "trig" else "#b8860b")
+            self._place_trig_state()
+            self._show_meas(fr)
+            if not self._status_is_error():
+                self._set_status("Running" if worker and not worker.single else "Captured")
+        finally:
+            if worker is not None:
+                worker.ack()
+
+    def _on_failed(self, msg):
+        self._set_status(f"Error: {msg}", error=True)
+        QMessageBox.critical(self, "Oscilloscope error", msg)
+
+    def _show_meas(self, fr):
+        head = ("<tr><th></th><th align=right>&nbsp;Vpp</th><th align=right>&nbsp;Vrms (AC)</th>"
+                "<th align=right>&nbsp;Mean (DC)</th><th align=right>&nbsp;Frequency</th>"
+                "<th></th></tr>")
+        rows = []
+        for i in range(2):
+            if not self.ch_en[i].isChecked():
+                continue
+            m = fr["meas"][i] if fr and fr["meas"][i] else None
+            name = f"<td style='color:{CH_COLORS[i]}'><b>CH{i + 1}</b></td>"
+            if m is None:
+                cells = "<td align=right>&nbsp;–</td>" * 4 + "<td></td>"
+            else:
+                f = fmt_freq(m["freq"]) if m["freq"] else "–"
+                warn = "<td style='color:#c00'>&nbsp;&nbsp;OVER RANGE</td>" if m["over"] \
+                    else "<td></td>"
+                cells = (f"<td align=right>&nbsp;&nbsp;{m['vpp']:.4f} V</td>"
+                         f"<td align=right>&nbsp;&nbsp;{m['vrms']:.4f} V</td>"
+                         f"<td align=right>&nbsp;&nbsp;{m['mean']:+.4f} V</td>"
+                         f"<td align=right>&nbsp;&nbsp;{f}</td>{warn}")
+            rows.append(f"<tr>{name}{cells}</tr>")
+        self.meas.setText(f"<table cellspacing=4>{head}{''.join(rows)}</table>")

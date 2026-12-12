@@ -1,0 +1,6 @@
+python-libtiepie>=1.5
+numpy
+PySide6
+pyqtgraph
+matplotlib   # bode_hs3.py command-line plots
+pytest       # diana tests

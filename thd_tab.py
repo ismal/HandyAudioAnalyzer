@@ -1,0 +1,1133 @@
+"""
+THD analysis tab for the HS3 analyzer GUI.
+
+    tab = ThdTab(busy=guard)      # guard: try_acquire(owner) -> bool, release(owner)
+    ...
+    tab.shutdown()                # on window close
+
+The instrument is opened only while measuring (or running continuously) and
+released afterwards, with the generator stopped and its output disabled.
+Maths lives in thd_analysis.py (numpy only).
+
+Run standalone for testing:  python thd_tab.py
+"""
+
+import csv
+import math
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
+)
+
+import thd_analysis as ta
+
+try:                                   # shared helpers (no Qt, no circular import)
+    from si_units import fmt_freq, fmt_rate, parse_freq
+except ImportError:                    # pragma: no cover - fallback copies
+    import re
+
+    _SI = {"": 1, "k": 1e3, "K": 1e3, "m": 1e-3, "M": 1e6, "meg": 1e6}
+
+    def parse_freq(text):
+        m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*(meg|[kKmM]?)\s*(?:[hH][zZ])?\s*",
+                         text)
+        if not m:
+            raise ValueError(f"Can't read frequency '{text}'. Use e.g. 10, 1k, 2.5M or 1e6.")
+        return float(m.group(1)) * _SI[m.group(2)]
+
+    def fmt_freq(f):
+        for div, unit in ((1e6, "MHz"), (1e3, "kHz")):
+            if f >= div * 0.999999:
+                return f"{f / div:.4g} {unit}"
+        return f"{f:.4g} Hz"
+
+    def fmt_rate(fs):
+        for div, unit in ((1e6, "MSa/s"), (1e3, "kSa/s")):
+            if fs >= div * 0.999999:
+                return f"{fs / div:.4g} {unit}"
+        return f"{fs:.4g} Sa/s"
+
+OWNER = "THD"
+HS3_RANGES = [0.2, 0.4, 0.8, 2, 4, 8, 20, 40, 80]
+# Nominal HS3 limits, only used for the settings preview and the simulator.
+# The real values are read from the instrument every time it is opened.
+NOMINAL_RATES = {16: (195312.5, 131072), 14: (3.125e6, 131072), 12: (10e6, 131072)}
+GEN_FMAX = 2e6
+WAVEFORMS = ["Sine", "Square", "Triangle"]
+RECORD_LENGTHS = [8192, 16384, 32768, 65536, 131072]
+CLIP_FRACTION = 0.97      # |x| above this fraction of the range counts as clipping
+HEADROOM = 1.15           # auto range: range >= 1.15 x peak
+SIM_EXT_FREQ = 997.0      # simulated "external" source
+
+
+def fmt_freq_precise(f):
+    for div, unit in ((1e6, "MHz"), (1e3, "kHz")):
+        if f >= div * 0.999999:
+            return f"{f / div:.7g} {unit}"
+    return f"{f:.7g} Hz"
+
+
+def fmt_volt(v):
+    if v != v:
+        return "–"
+    a = abs(v)
+    for div, unit in ((1, "V"), (1e-3, "mV"), (1e-6, "µV")):
+        if a >= div * 0.999999:
+            return f"{v / div:.4g} {unit}"
+    return f"{v / 1e-9:.4g} nV"
+
+
+def fmt_pct(p):
+    if p != p:
+        return "–"
+    return f"{p:.4g} %" if p >= 1e-4 else f"{p:.3e} %"
+
+
+def pick_range(ranges, peak, current, clipped):
+    """Auto range: one step up when clipping, else the smallest range with headroom."""
+    if clipped:
+        bigger = [r for r in ranges if r > current * 1.0001]
+        return bigger[0] if bigger else current
+    fitting = [r for r in ranges if r >= peak * HEADROOM]
+    return fitting[0] if fitting else ranges[-1]
+
+
+# --------------------------------------------------------------------------- #
+# Frequency axis: Hz / kHz / MHz labels, linear or log, no SI auto-prefix
+# --------------------------------------------------------------------------- #
+class HzAxis(pg.AxisItem):
+    def __init__(self):
+        super().__init__(orientation="bottom")
+        self.enableAutoSIPrefix(False)
+        self._labelled = []
+
+    def tickValues(self, minVal, maxVal, size):
+        if not self.logMode:
+            return super().tickValues(minVal, maxVal, size)
+        lo, hi = math.floor(minVal), math.ceil(maxVal)
+        majors = [float(d) for d in range(lo, hi + 1) if minVal <= d <= maxVal]
+        minors = [d + math.log10(m) for d in range(lo, hi + 1) for m in range(2, 10)
+                  if minVal <= d + math.log10(m) <= maxVal]
+        labelled = list(majors)
+        span = maxVal - minVal
+        if span > 0 and size / span > 220:
+            labelled += [v for v in minors if round(10 ** (v - math.floor(v))) in (2, 5)]
+        self._labelled = labelled
+        return [(1.0, majors), (0.1, minors)]
+
+    def tickStrings(self, values, scale, spacing):
+        if self.logMode:
+            return [fmt_freq(10 ** v) if any(abs(v - u) < 1e-9 for u in self._labelled)
+                    else "" for v in values]
+        top = max((abs(v) for v in values), default=0)
+        div, unit = (1e6, "MHz") if top >= 1e6 else (1e3, "kHz") if top >= 1e3 else (1, "Hz")
+        dec = max(0, -int(math.floor(math.log10(spacing / div) + 1e-9))) if spacing > 0 else 0
+        return [f"{v / div:.{dec}f} {unit}" if v != 0 else "0" for v in values]
+
+
+# --------------------------------------------------------------------------- #
+# Instrument back-ends
+# --------------------------------------------------------------------------- #
+class Hs3Backend:
+    """HS3 scope + generator, configured for THD capture on one channel."""
+
+    def __init__(self, channel, coupling_ac, timeout=15.0, should_stop=None, status=None):
+        import libtiepie
+        self.lt = lt = libtiepie
+        self.ch = channel
+        self.scp = self.gen = None
+        t0 = time.time()
+        last = "no instrument found"
+        while True:
+            try:
+                lt.device_list.update()
+                for item in lt.device_list:
+                    if item.can_open(lt.DEVICETYPE_OSCILLOSCOPE) and \
+                       item.can_open(lt.DEVICETYPE_GENERATOR):
+                        self.scp = item.open_oscilloscope()
+                        self.gen = item.open_generator()
+                        break
+            except Exception as e:          # e.g. opened by another program
+                last = f"{type(e).__name__}: {e}"
+                self.scp = self.gen = None
+            if self.scp is not None:
+                break
+            if time.time() - t0 > timeout or (should_stop and should_stop()):
+                raise RuntimeError("Could not open a TiePie instrument with scope and "
+                                   f"generator ({last}). Is it plugged in and not in use "
+                                   "by another program?")
+            if status:
+                status(f"Instrument not available, retrying… ({time.time() - t0:.0f} s)")
+            time.sleep(2)
+
+        scp = self.scp
+        scp.measure_mode = lt.MM_BLOCK
+        scp.pre_sample_ratio = 0
+        for i, ch in enumerate(scp.channels):
+            ch.enabled = (i == channel)
+            ch.trigger.enabled = False
+        c = scp.channels[channel]
+        c.coupling = lt.CK_ACV if coupling_ac else lt.CK_DCV
+        scp.trigger.timeout = 0             # no trigger source -> start at once
+        self.ranges = sorted(c.ranges)
+
+    def rates(self):
+        # sample_rate_max / record_length_max overstate what the HS3 accepts
+        # (390.6 kSa/s and 256 k at 16 bit, but it sets 195.3 kSa/s and 128 k),
+        # so set the reported maxima and read back the real ones.
+        scp, out = self.scp, {}
+        for bits in (16, 14, 12):
+            scp.resolution = bits
+            scp.sample_rate = scp.sample_rate_max
+            fs = float(scp.sample_rate)
+            scp.record_length = scp.record_length_max
+            out[bits] = (fs, int(scp.record_length))
+        return out
+
+    def configure(self, bits, fs, n, fs_min=None):
+        scp = self.scp
+        scp.resolution = bits
+        scp.record_length = n               # set before and after: each may limit the other
+        target = fs
+        for _ in range(25):                 # rates are discrete: step up if rounded too low
+            scp.sample_rate = min(target, scp.sample_rate_max)
+            act = scp.sample_rate
+            if fs_min is None or act >= fs_min * 0.999 or act >= scp.sample_rate_max * 0.999:
+                break
+            target = max(target * 1.2, fs_min)
+        scp.record_length = n
+        return float(scp.sample_rate), int(scp.record_length)
+
+    def set_range(self, v):
+        c = self.scp.channels[self.ch]
+        c.range = v
+        return float(c.range)
+
+    def start_gen(self, kind, f, amplitude):
+        lt, gen = self.lt, self.gen
+        gen.signal_type = {"Sine": lt.ST_SINE, "Square": lt.ST_SQUARE,
+                           "Triangle": lt.ST_TRIANGLE}[kind]
+        gen.frequency = f
+        gen.amplitude = amplitude
+        gen.offset = 0
+        if kind != "Sine":
+            try:
+                gen.symmetry = 0.5
+            except Exception:
+                pass
+        gen.output_enable = True
+        gen.start()
+        return float(gen.frequency)
+
+    def capture(self, should_stop=None):
+        scp = self.scp
+        scp.start()
+        deadline = time.time() + scp.record_length / scp.sample_rate + 5
+        while not scp.is_data_ready:
+            if should_stop and should_stop():
+                raise InterruptedError
+            if time.time() > deadline:
+                raise TimeoutError("Capture did not complete.")
+            time.sleep(0.005)
+        return np.asarray(scp.get_data()[self.ch], dtype=float)
+
+    def close(self):
+        try:
+            if self.gen is not None:
+                self.gen.stop()
+                self.gen.output_enable = False
+        except Exception:
+            pass
+        del self.scp
+        del self.gen
+
+
+class SimBackend:
+    """Synthetic signal source with the HS3's ranges, resolutions and rate steps."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.ranges = list(HS3_RANGES)
+        self.rng = np.random.default_rng()
+        self.kind, self.f, self.amp = "Sine", SIM_EXT_FREQ, 1.0   # external default
+        self.range = 8.0
+        self.bits, self.fs, self.n = 16, 1e5, 65536
+
+    def rates(self):
+        return dict(NOMINAL_RATES)
+
+    def configure(self, bits, fs, n, fs_min=None):
+        fmax, rlmax = NOMINAL_RATES[bits]
+        def snap(t):                       # HS3-like: fmax / 2^k, rounded down
+            k = max(0, math.ceil(math.log2(fmax / min(t, fmax)) - 1e-9))
+            return fmax / 2 ** k
+        act = snap(fs)
+        if fs_min and act < fs_min * 0.999:
+            act = min(fmax, fmax / 2 ** max(0, math.floor(math.log2(fmax / fs_min) + 1e-9)))
+        self.bits, self.fs, self.n = bits, act, min(n, rlmax)
+        return self.fs, self.n
+
+    def set_range(self, v):
+        self.range = min(r for r in self.ranges if r >= v * 0.9999)
+        return self.range
+
+    def start_gen(self, kind, f, amplitude):
+        self.kind, self.f, self.amp = kind, f, amplitude
+        return f
+
+    def capture(self, should_stop=None):
+        time.sleep(min(self.n / self.fs, 0.15))
+        c = self.cfg
+        x = ta.synth(self.kind.lower(), self.f, self.amp, self.fs, self.n,
+                     harmonics_pct=c.sim_harm if self.kind == "Sine" else None,
+                     noise_rms=c.sim_noise, phase=self.rng.uniform(0, 2 * np.pi),
+                     rng=self.rng)
+        q = 2 * self.range / 2 ** self.bits
+        return np.clip(np.round(x / q) * q, -self.range, self.range - q)
+
+    def close(self):
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Measurement worker
+# --------------------------------------------------------------------------- #
+class ThdWorker(QThread):
+    result = Signal(object)
+    status = Signal(str)
+    info = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def _stopping(self):
+        return self._stop
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            self.status.emit("Opening instrument…")
+            if c.simulate:
+                dev = SimBackend(c)
+            else:
+                dev = Hs3Backend(c.channel, c.coupling_ac, timeout=c.open_timeout,
+                                 should_stop=self._stopping, status=self.status.emit)
+            rates = dev.rates()
+            self.rates = rates
+
+            # input range: a first guess, refined by auto ranging below
+            if c.range is None:
+                guess = c.amplitude * HEADROOM if c.source == "gen" else 8.0
+                rng = dev.set_range(min([r for r in dev.ranges if r >= guess],
+                                        default=dev.ranges[-1]))
+            else:
+                rng = dev.set_range(c.range)
+
+            f_gen = None
+            if c.source == "gen":
+                f_gen = dev.start_gen(c.waveform, c.freq, c.amplitude)
+                f0 = f_gen
+                time.sleep(0.2)                    # let the generator settle
+            else:
+                f0 = c.hint
+
+            if c.auto_acq:
+                if f0 is None:
+                    self.status.emit("Looking for the fundamental…")
+                    f0, rng = self._probe(dev, rates, rng)
+                bits, fs, ok = ta.choose_acquisition(
+                    f0, c.n_harm, c.record_length, {b: v[0] for b, v in rates.items()})
+                fs_min = 2 * 1.25 * c.n_harm * f0 if ok else None
+                # The reported maximum rate can depend on record length etc.: if the
+                # rate actually set is too low, fall back to the next lower resolution.
+                for b in [b for b in sorted(rates, reverse=True) if b <= bits]:
+                    n = min(c.record_length, rates[b][1])
+                    fs_act, n_act = dev.configure(b, fs if b == bits else max(fs, fs_min or 0),
+                                                  n, fs_min=fs_min)
+                    bits = b
+                    if fs_min is None or fs_act >= fs_min * 0.999:
+                        break
+            else:
+                bits, fs = c.bits, c.fs
+                n = min(c.record_length, rates[bits][1])
+                fs_act, n_act = dev.configure(bits, fs, n)
+            acq = SimpleNamespace(bits=bits, fs=fs_act, n=n_act, f_gen=f_gen)
+            self.info.emit(f"{bits} bit · {fmt_rate(fs_act)} · {n_act} pts "
+                           f"({n_act / fs_act * 1e3:.4g} ms) · bin {fs_act / n_act:.4g} Hz")
+
+            if c.range is None:
+                self.status.emit("Auto ranging…")
+                rng = self._autorange(dev, rng)
+
+            first = True
+            while not self._stop:
+                self.status.emit("Measuring…" if not c.continuous else
+                                 "Measuring continuously…")
+                caps, clipped = [], False
+                while len(caps) < c.n_avg and not self._stop:
+                    x = dev.capture(self._stopping)
+                    clip = np.max(np.abs(x)) >= CLIP_FRACTION * rng
+                    if clip and c.range is None:
+                        new = pick_range(dev.ranges, 0, rng, True)
+                        if new != rng:
+                            rng = dev.set_range(new)
+                            self.status.emit(f"Clipping: range up to {rng:g} V, restarting average")
+                            caps = []
+                            continue
+                    clipped |= bool(clip)
+                    caps.append(x)
+                if self._stop and len(caps) < c.n_avg:     # discard a partial average
+                    break
+                res = ta.analyze(caps, fs_act, f0_hint=f0, n_harmonics=c.n_harm,
+                                 window=c.window, bandwidth=c.bandwidth, full_scale=rng)
+                if c.source == "ext":
+                    f0 = res.f0                       # track a drifting external source
+                self.result.emit(dict(res=res, x=caps[-1], fs=fs_act, bits=bits, range=rng,
+                                      clipped=clipped, f_gen=f_gen, first=first,
+                                      n_avg=len(caps)))
+                first = False
+                if c.range is None:                    # down-range if the signal shrank
+                    peak = max(np.max(np.abs(x)) for x in caps)
+                    new = pick_range(dev.ranges, peak, rng, False)
+                    if new < rng:
+                        rng = dev.set_range(new)
+                if not c.continuous:
+                    break
+            self.status.emit("Stopped" if self._stop else "Done")
+        except InterruptedError:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+
+    def _autorange(self, dev, rng):
+        for _ in range(8):
+            x = dev.capture(self._stopping)
+            peak = float(np.max(np.abs(x)))
+            new = pick_range(dev.ranges, peak, rng, peak >= CLIP_FRACTION * rng)
+            if new == rng:
+                break
+            rng = dev.set_range(new)
+        return rng
+
+    def _probe(self, dev, rates, rng):
+        """Find an unknown external fundamental: fast capture, then slower if it's low."""
+        bits = 14 if 14 in rates else max(rates)
+        fs = rates[bits][0]
+        n = min(65536, rates[bits][1])
+        f0 = None
+        for _ in range(6):
+            fs_act, n_act = dev.configure(bits, fs, n)
+            if self.cfg.range is None:
+                rng = self._autorange(dev, rng)
+            x = dev.capture(self._stopping)
+            try:
+                r = ta.analyze(x, fs_act, n_harmonics=2, window=self.cfg.window)
+                f0 = r.f0
+                if r.f0 / r.df > 200:
+                    return f0, rng
+            except ValueError:
+                pass
+            if fs_act / 10 < 200:
+                break
+            fs = fs_act / 10
+        if f0 is None:
+            raise RuntimeError("Could not find a fundamental in the input signal.")
+        return f0, rng
+
+
+# --------------------------------------------------------------------------- #
+# THD tab
+# --------------------------------------------------------------------------- #
+class ThdTab(QWidget):
+    def __init__(self, busy=None):
+        super().__init__()
+        self.busy = busy
+        self.worker = None
+        self.last = None              # last result dict
+        self.last_cfg = None
+        self._holding = False
+        self.open_timeout = 15.0      # s to keep retrying if the instrument is busy
+        self._rates = dict(NOMINAL_RATES)
+        self._labels = []
+
+        # ---- signal source ----
+        self.source = QComboBox()
+        self.source.addItems(["Internal generator", "External signal"])
+        self.waveform = QComboBox()
+        self.waveform.addItems(WAVEFORMS)
+        self.waveform.setToolTip("Square and triangle are for testing: their ideal THD over "
+                                 "H2–H10 is 42.88 % and 12.05 %.")
+        self.freq = QLineEdit("1k")
+        self.freq.setToolTip("Hz. Accepts 1000, 1k, 2.5M, 1e6 …  (HS3 generator: up to 2 MHz)")
+        self.amplitude = QDoubleSpinBox()
+        self.amplitude.setRange(0.01, 12)
+        self.amplitude.setDecimals(3)
+        self.amplitude.setSingleStep(0.1)
+        self.amplitude.setValue(1.0)
+        self.amplitude.setSuffix(" V pk")
+        self.hint = QLineEdit()
+        self.hint.setPlaceholderText("auto")
+        self.hint.setToolTip("Optional: approximate fundamental frequency of the external "
+                             "signal. Leave empty to find the largest peak.")
+        src_form = QFormLayout()
+        src_form.addRow("Source", self.source)
+        src_form.addRow("Waveform", self.waveform)
+        src_form.addRow("Frequency", self.freq)
+        src_form.addRow("Amplitude", self.amplitude)
+        src_form.addRow("Fundamental hint", self.hint)
+        self.src_form = src_form
+        src_box = QGroupBox("Signal source")
+        src_box.setLayout(src_form)
+
+        # ---- input ----
+        self.channel = QComboBox()
+        self.channel.addItems(["CH1", "CH2"])
+        self.range = QComboBox()
+        self.range.addItem("Auto", None)
+        for r in HS3_RANGES:
+            self.range.addItem(f"±{r:g} V", float(r))
+        self.range.setToolTip("Auto: smallest range that doesn't clip, with ~15 % headroom.\n"
+                              "Re-measures if a capture clips.")
+        self.coupling = QComboBox()
+        self.coupling.addItems(["DC", "AC"])
+        in_form = QFormLayout()
+        in_form.addRow("Channel", self.channel)
+        in_form.addRow("Range", self.range)
+        in_form.addRow("Coupling", self.coupling)
+        in_box = QGroupBox("Input")
+        in_box.setLayout(in_form)
+
+        # ---- analysis ----
+        self.n_harm = QSpinBox()
+        self.n_harm.setRange(2, 50)
+        self.n_harm.setValue(10)
+        self.n_harm.setToolTip("THD includes harmonics 2 … N")
+        self.n_avg = QSpinBox()
+        self.n_avg.setRange(1, 100)
+        self.n_avg.setValue(4)
+        self.n_avg.setToolTip("Captures per result; their power spectra are averaged.")
+        self.record_length = QComboBox()
+        for n in RECORD_LENGTHS:
+            self.record_length.addItem(f"{n // 1024} k ({n})", n)
+        self.record_length.setCurrentIndex(RECORD_LENGTHS.index(65536))
+        self.window = QComboBox()
+        for key in ("bh7", "bh4", "hann"):
+            self.window.addItem(ta.WINDOW_NAMES[key], key)
+        self.window.setToolTip("7-term Blackman-Harris: sidelobes below -180 dB (recommended).")
+        self.bandwidth = QLineEdit()
+        self.bandwidth.setPlaceholderText("Nyquist")
+        self.bandwidth.setToolTip("Upper analysis frequency for THD+N / SNR, e.g. 20k or 80k.\n"
+                                  "Empty = up to half the sample rate.")
+        an_form = QFormLayout()
+        an_form.addRow("Harmonics", self.n_harm)
+        an_form.addRow("Averages", self.n_avg)
+        an_form.addRow("Record length", self.record_length)
+        an_form.addRow("Window", self.window)
+        an_form.addRow("THD+N bandwidth", self.bandwidth)
+        an_box = QGroupBox("Analysis")
+        an_box.setLayout(an_form)
+
+        # ---- sampling ----
+        self.auto_acq = QCheckBox("Automatic")
+        self.auto_acq.setChecked(True)
+        self.auto_acq.setToolTip("Highest resolution whose sample rate keeps the highest "
+                                 "harmonic below 80 % of Nyquist.")
+        self.resolution = QComboBox()
+        self.resolution.addItems(["16", "14", "12"])
+        self.fs_edit = QLineEdit("97.65625k")
+        self.fs_edit.setToolTip("Sample rate, e.g. 100k, 1M. The instrument rounds it; "
+                                "the actual value is shown after measuring.")
+        self.acq_label = QLabel()
+        self.acq_label.setWordWrap(True)
+        self.acq_label.setStyleSheet("color: #444;")
+        sa_form = QFormLayout()
+        sa_form.addRow(self.auto_acq)
+        sa_form.addRow("Resolution (bit)", self.resolution)
+        sa_form.addRow("Sample rate", self.fs_edit)
+        sa_form.addRow(self.acq_label)
+        sa_box = QGroupBox("Sampling")
+        sa_box.setLayout(sa_form)
+
+        # ---- simulation ----
+        self.simulate = QCheckBox("Simulate (no hardware)")
+        self.sim_harm = QLineEdit("1, 0.5")
+        self.sim_harm.setToolTip("Harmonics added to a simulated sine, in % of the "
+                                 "fundamental: H2, H3, …  (1, 0.5 gives THD 1.118 %)")
+        self.sim_noise = QDoubleSpinBox()
+        self.sim_noise.setRange(0, 100000)
+        self.sim_noise.setDecimals(1)
+        self.sim_noise.setValue(50)
+        self.sim_noise.setSuffix(" µV rms")
+        sim_form = QFormLayout()
+        sim_form.addRow(self.simulate)
+        sim_form.addRow("Harmonics (%)", self.sim_harm)
+        sim_form.addRow("Noise", self.sim_noise)
+        self.sim_form = sim_form
+        sim_box = QGroupBox("Simulation")
+        sim_box.setLayout(sim_form)
+        sim_box.setToolTip(f"Simulated external signal: {SIM_EXT_FREQ:g} Hz, 1 V pk sine.")
+
+        # ---- buttons / status ----
+        self.measure_btn = QPushButton("Measure")
+        self.cont_btn = QPushButton("Continuous")
+        self.stop_btn = QPushButton("Stop")
+        self.export_btn = QPushButton("Export CSV…")
+        self.stop_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        self.measure_btn.clicked.connect(lambda: self.start(False))
+        self.cont_btn.clicked.connect(lambda: self.start(True))
+        self.stop_btn.clicked.connect(self.stop)
+        self.export_btn.clicked.connect(self.export_csv)
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+
+        left = QVBoxLayout()
+        for b in (src_box, in_box, an_box, sa_box, sim_box):
+            left.addWidget(b)
+        row1, row2 = QHBoxLayout(), QHBoxLayout()
+        row1.addWidget(self.measure_btn)
+        row1.addWidget(self.cont_btn)
+        row2.addWidget(self.stop_btn)
+        row2.addWidget(self.export_btn)
+        left.addLayout(row1)
+        left.addLayout(row2)
+        left.addStretch()
+        left_inner = QWidget()
+        left_inner.setLayout(left)
+        scroll = QScrollArea()
+        scroll.setWidget(left_inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(300)
+
+        # ---- readout tiles ----
+        tiles = QGridLayout()
+        tiles.setSpacing(6)
+        self.tiles = {}
+        for i, (key, title) in enumerate((("thd", "THD"), ("thdn", "THD+N"),
+                                          ("sinad", "SINAD"), ("snr", "SNR"),
+                                          ("f0", "Fundamental"))):
+            tiles.addWidget(self._make_tile(key, title), 0, i)
+
+        # ---- spectrum ----
+        self.units = QComboBox()
+        self.units.addItems(["dBV", "dBc"])
+        self.units.setToolTip("dBV: V rms of a tone in that bin.  dBc: relative to the "
+                              "fundamental.")
+        self.logx = QCheckBox("Log frequency axis")
+        self.info_label = QLabel("")
+        self.info_label.setStyleSheet("color: #444;")
+        opts = QHBoxLayout()
+        opts.addWidget(QLabel("Spectrum in"))
+        opts.addWidget(self.units)
+        opts.addWidget(self.logx)
+        opts.addStretch()
+        opts.addWidget(self.info_label)
+
+        self.freq_axis = HzAxis()
+        self.spec_plot = pg.PlotWidget(axisItems={"bottom": self.freq_axis})
+        self.spec_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.spec_plot.setLabel("bottom", "Frequency")
+        self.spec_curve = self.spec_plot.plot(pen=pg.mkPen("#1f77b4", width=1))
+        self.spec_curve.setDownsampling(auto=True, method="peak")
+        self.spec_curve.setClipToView(True)
+        self.fund_marker = self.spec_plot.plot(pen=None, symbol="o", symbolSize=9,
+                                               symbolBrush="#2ca02c", symbolPen="k")
+        self.harm_marker = self.spec_plot.plot(pen=None, symbol="o", symbolSize=8,
+                                               symbolBrush="#d62728", symbolPen="k")
+        self.cursor_label = QLabel(" ")
+        self.cursor_label.setStyleSheet("font-family: Consolas, monospace; color: #555;")
+        self.spec_plot.scene().sigMouseMoved.connect(self._on_mouse)
+
+        # ---- harmonics bar chart ----
+        self.bar_plot = pg.PlotWidget()
+        self.bar_plot.showGrid(x=False, y=True, alpha=0.3)
+        self.bar_plot.setLabel("left", "Harmonic", units="dBc")
+        self.bar_plot.setLabel("bottom", "Order")
+        self.bar_plot.setMouseEnabled(x=False, y=True)
+        self.bars = None
+
+        # ---- time view ----
+        self.time_plot = pg.PlotWidget()
+        self.time_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.time_plot.setLabel("left", "Input", units="V")
+        self.time_curve = self.time_plot.plot(pen=pg.mkPen("#1f77b4", width=1.5))
+
+        for p in (self.spec_plot, self.bar_plot, self.time_plot):
+            for side in ("left", "bottom"):
+                p.getAxis(side).enableAutoSIPrefix(False)    # never mdB / mV prefixes
+            p.getAxis("left").setWidth(62)
+
+        # ---- harmonics table ----
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Order", "Frequency", "V rms", "dBc", "%"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Stretch)
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.setMinimumWidth(330)
+
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.bar_plot, 3)
+        bottom.addWidget(self.table, 4)
+        bottom.addWidget(self.time_plot, 3)
+
+        right = QVBoxLayout()
+        right.addLayout(tiles)
+        right.addLayout(opts)
+        right.addWidget(self.spec_plot, 5)
+        st = QHBoxLayout()
+        self.status.setStyleSheet("font-weight: bold;")
+        st.addWidget(self.status, 1)
+        st.addWidget(self.cursor_label)
+        right.addLayout(st)
+        right.addLayout(bottom, 3)
+
+        layout = QHBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addLayout(right, 1)
+
+        # ---- wiring ----
+        self.source.currentIndexChanged.connect(self._update_visibility)
+        self.waveform.currentIndexChanged.connect(self._update_visibility)
+        self.auto_acq.toggled.connect(self._update_visibility)
+        self.simulate.toggled.connect(self._update_visibility)
+        for w in (self.freq, self.hint):
+            w.textChanged.connect(self._update_preview)
+        for w in (self.n_harm,):
+            w.valueChanged.connect(self._update_preview)
+        for w in (self.record_length, self.source, self.resolution, self.window):
+            w.currentIndexChanged.connect(self._update_preview)
+        self.fs_edit.textChanged.connect(self._update_preview)
+        self.units.currentIndexChanged.connect(self._redraw)
+        self.logx.toggled.connect(self._on_logx)
+        self._update_visibility()
+        self._clear_results()
+
+    # ------------------------------------------------------------------ UI bits
+    def _make_tile(self, key, title):
+        f = QFrame()
+        f.setFrameShape(QFrame.StyledPanel)
+        f.setStyleSheet("QFrame { background: #f6f8fa; border: 1px solid #d0d7de; "
+                        "border-radius: 4px; } QLabel { border: none; }")
+        v = QVBoxLayout(f)
+        v.setContentsMargins(8, 4, 8, 4)
+        v.setSpacing(0)
+        t = QLabel(title)
+        t.setStyleSheet("color: #555; font-size: 11px;")
+        val = QLabel("–")
+        font = QFont()
+        font.setPointSize(16)
+        font.setBold(True)
+        val.setFont(font)
+        sub = QLabel(" ")
+        sub.setStyleSheet("color: #333; font-size: 11px;")
+        for w in (t, val, sub):
+            v.addWidget(w)
+        self.tiles[key] = (val, sub)
+        return f
+
+    def _set_tile(self, key, value, sub=" "):
+        val, s = self.tiles[key]
+        val.setText(value)
+        s.setText(sub)
+
+    def _update_visibility(self):
+        gen = self.source.currentIndex() == 0
+        for w in (self.waveform, self.freq, self.amplitude):
+            self.src_form.setRowVisible(w, gen)
+        self.src_form.setRowVisible(self.hint, not gen)
+        auto = self.auto_acq.isChecked()
+        self.resolution.setEnabled(auto is False and not self._running())
+        self.fs_edit.setEnabled(auto is False and not self._running())
+        sim = self.simulate.isChecked()
+        self.sim_form.setRowVisible(self.sim_harm, sim)
+        self.sim_form.setRowVisible(self.sim_noise, sim)
+        self._update_preview()
+
+    def _running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def _preview_f0(self):
+        try:
+            if self.source.currentIndex() == 0:
+                return parse_freq(self.freq.text())
+            if self.hint.text().strip():
+                return parse_freq(self.hint.text())
+        except ValueError:
+            return None
+        return None
+
+    def _update_preview(self):
+        if self.auto_acq.isChecked():
+            f0 = self._preview_f0()
+            if f0 is None:
+                if self.source.currentIndex() == 1:
+                    self.acq_label.setText("Chosen after locating the fundamental.")
+                else:
+                    self.acq_label.setText("–")
+                return
+            bits, fs, ok = ta.choose_acquisition(
+                f0, self.n_harm.value(), self.record_length.currentData(),
+                {b: v[0] for b, v in self._rates.items()})
+            txt = f"Planned: {bits} bit, ≈{fmt_rate(fs)}"
+            if not ok:
+                txt += f"\nH{self.n_harm.value()} is above what the instrument can sample; " \
+                       "higher harmonics will be skipped."
+            self.acq_label.setText(txt)
+        else:
+            try:
+                fs = parse_freq(self.fs_edit.text())
+                bits = int(self.resolution.currentText())
+                fmax = self._rates[bits][0]
+                f0 = self._preview_f0()
+                txt = f"Max at {bits} bit: {fmt_rate(fmax)}"
+                if f0:
+                    hmax = int((fs / 2) / f0)
+                    txt += f"\nHarmonics below Nyquist: up to H{max(hmax, 1)}"
+                    bins = f0 * self.record_length.currentData() / min(fs, fmax)
+                    need = 2 * (ta.lobe_halfwidth(self.window.currentData()) + 1) + 2
+                    if bins < need:
+                        txt += (f"\n⚠ Fundamental only {bins:.0f} bins from DC (need "
+                                f"{need}): use a longer record or a lower rate.")
+                self.acq_label.setText(txt)
+            except ValueError:
+                self.acq_label.setText("Invalid sample rate")
+
+    # ------------------------------------------------------------------ actions
+    def _read_settings(self, continuous):
+        gen = self.source.currentIndex() == 0
+        freq = parse_freq(self.freq.text()) if gen else None
+        if gen and not 0.1 <= freq <= GEN_FMAX:
+            raise ValueError(f"Generator frequency must be between 0.1 Hz and {fmt_freq(GEN_FMAX)}.")
+        hint = None
+        if not gen and self.hint.text().strip():
+            hint = parse_freq(self.hint.text())
+        bw = parse_freq(self.bandwidth.text()) if self.bandwidth.text().strip() else None
+        fs = parse_freq(self.fs_edit.text()) if not self.auto_acq.isChecked() else None
+        sim_harm = []
+        if self.sim_harm.text().strip():
+            try:
+                sim_harm = [float(s) for s in self.sim_harm.text().replace(";", ",").split(",")
+                            if s.strip()]
+            except ValueError:
+                raise ValueError("Simulated harmonics: comma-separated percentages, e.g. 1, 0.5")
+        return SimpleNamespace(
+            source="gen" if gen else "ext", waveform=self.waveform.currentText(),
+            freq=freq, amplitude=self.amplitude.value(), hint=hint,
+            channel=self.channel.currentIndex(), range=self.range.currentData(),
+            coupling_ac=self.coupling.currentIndex() == 1,
+            n_harm=self.n_harm.value(), n_avg=self.n_avg.value(),
+            record_length=self.record_length.currentData(), window=self.window.currentData(),
+            bandwidth=bw, auto_acq=self.auto_acq.isChecked(),
+            bits=int(self.resolution.currentText()), fs=fs,
+            simulate=self.simulate.isChecked(), sim_harm=sim_harm,
+            sim_noise=self.sim_noise.value() * 1e-6,
+            continuous=continuous, open_timeout=self.open_timeout,
+        )
+
+    def start(self, continuous=False):
+        if self._running():
+            return
+        try:
+            cfg = self._read_settings(continuous)
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        if not cfg.simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                self.status.setText("Instrument in use by another tab")
+                QMessageBox.information(self, "Instrument busy",
+                                        "Instrument in use by another tab. Stop it there first.")
+                return
+            self._holding = True
+        self.last_cfg = cfg
+        self.worker = ThdWorker(cfg)
+        self.worker.result.connect(self._on_result)
+        self.worker.status.connect(self.status.setText)
+        self.worker.info.connect(self._on_info)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop(self):
+        """Stop a running measurement (safe to call at any time)."""
+        if self._running():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    def is_running(self):
+        return self._running()
+
+    def shutdown(self):
+        """Call on window close: stops the worker and releases the instrument."""
+        if self._running():
+            self.worker.stop()
+            self.worker.wait(15000)
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _set_running(self, running):
+        self.measure_btn.setEnabled(not running)
+        self.cont_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        for w in (self.source, self.waveform, self.freq, self.amplitude, self.hint,
+                  self.channel, self.range, self.coupling, self.n_harm, self.n_avg,
+                  self.record_length, self.window, self.bandwidth, self.auto_acq,
+                  self.simulate, self.sim_harm, self.sim_noise):
+            w.setEnabled(not running)
+        auto = self.auto_acq.isChecked()
+        self.resolution.setEnabled(not running and not auto)
+        self.fs_edit.setEnabled(not running and not auto)
+
+    # ------------------------------------------------------------------ worker callbacks
+    def _on_info(self, text):
+        self.info_label.setText(text)
+        if self.worker is not None and hasattr(self.worker, "rates"):
+            self._rates = dict(self.worker.rates)
+
+    def _on_failed(self, msg):
+        self.status.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "THD measurement failed", msg)
+
+    def _on_finished(self):
+        self._release()
+        self._set_running(False)
+        self.export_btn.setEnabled(self.last is not None)
+
+    def _on_result(self, d):
+        self.last = d
+        res = d["res"]
+        cfg = self.last_cfg
+        self.acq_label.setText(f"Used: {d['bits']} bit, {fmt_rate(d['fs'])}, "
+                               f"range ±{d['range']:g} V")
+        self.export_btn.setEnabled(True)
+
+        # tiles
+        self._set_tile("thd", fmt_pct(res.thd_pct),
+                       f"{res.thd_db:.2f} dB   (floor {fmt_pct(res.thd_floor_pct)})")
+        self._set_tile("thdn", fmt_pct(res.thdn_pct),
+                       f"{res.thdn_db:.2f} dB   BW {fmt_freq(res.f_high)}")
+        enob_fs = "" if res.enob_fs != res.enob_fs else f" ({res.enob_fs:.2f} FS)"
+        self._set_tile("sinad", f"{res.sinad_db:.2f} dB", f"ENOB {res.enob:.2f} bit{enob_fs}")
+        self._set_tile("snr", f"{res.snr_db:.2f} dB", f"noise {fmt_volt(res.noise_rms)} rms")
+        self._set_tile("f0", fmt_freq_precise(res.f0),
+                       f"{fmt_volt(res.v1_rms)} rms   ({res.v1_dbv:.2f} dBV)")
+
+        # table
+        rows = [ta.Harmonic(1, res.f0, True, res.v1_rms, 0.0, 100.0)] + res.harmonics
+        self.table.setRowCount(len(rows))
+        grey = QColor("#888")
+        for i, h in enumerate(rows):
+            if h.available:
+                cells = [str(h.order) if h.order > 1 else "1 (fund.)", fmt_freq(h.freq),
+                         fmt_volt(h.vrms), f"{h.dbc:.2f}", fmt_pct(h.pct)]
+            else:
+                cells = [str(h.order), fmt_freq(h.freq), h.note, "–", "–"]
+            for j, text in enumerate(cells):
+                it = QTableWidgetItem(text)
+                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter if j else Qt.AlignCenter)
+                if not h.available or h.near_noise:
+                    it.setForeground(grey)
+                    it.setToolTip("Not measured: " + h.note if not h.available else
+                                  "Close to the noise floor: value is mostly noise.")
+                self.table.setItem(i, j, it)
+
+        # status line
+        msg = (f"{'Continuous' if cfg and cfg.continuous else 'Done'}: "
+               f"{d['n_avg']} average{'s' if d['n_avg'] > 1 else ''}")
+        if d["clipped"]:
+            msg += "  ⚠ input clipped – choose a larger range"
+        if d["f_gen"] is not None:
+            msg += f"  · generator {fmt_freq(d['f_gen'])}"
+        self.status.setText(msg)
+        self._redraw(first=d["first"])
+
+    # ------------------------------------------------------------------ plotting
+    def _clear_results(self):
+        for k in self.tiles:
+            self._set_tile(k, "–")
+        self.spec_plot.setLabel("left", "Level", units=self.units.currentText())
+
+    def _on_logx(self, on):
+        self.spec_plot.setLogMode(x=on, y=False)
+        self._redraw(first=True)
+
+    def _redraw(self, *_, first=False):
+        d = self.last
+        units = self.units.currentText()
+        self.spec_plot.setLabel("left", "Level", units=units)
+        if d is None:
+            return
+        res = d["res"]
+        ref = res.v1_dbv if units == "dBc" else 0.0
+        f = res.freqs[1:]
+        with np.errstate(divide="ignore"):
+            db = 20 * np.log10(np.maximum(res.spectrum_vrms[1:], 1e-15)) - ref
+        floor = np.percentile(db, 0.5) - 10       # keep empty bins from stretching the axis
+        self.spec_curve.setData(f, np.maximum(db, floor))
+
+        hs = [h for h in res.harmonics if h.available]
+        self.fund_marker.setData([res.f0], [res.v1_dbv - ref])
+        self.harm_marker.setData([h.freq for h in hs], [_db(h.vrms) - ref for h in hs])
+        for t in self._labels:
+            self.spec_plot.removeItem(t)
+        self._labels = []
+        logx = self.logx.isChecked()
+        for h in [ta.Harmonic(1, res.f0, True, res.v1_rms)] + hs:
+            t = pg.TextItem("F" if h.order == 1 else str(h.order), anchor=(0.5, 1.15),
+                            color="#2ca02c" if h.order == 1 else "#d62728")
+            t.setPos(math.log10(h.freq) if logx else h.freq, _db(h.vrms) - ref)
+            self.spec_plot.addItem(t)
+            self._labels.append(t)
+        if first:
+            fmax = min(res.f_high, (len(res.harmonics) + 1.5) * res.f0)
+            if logx:
+                self.spec_plot.setXRange(math.log10(max(res.df, res.f0 / 20)),
+                                         math.log10(res.fs / 2), padding=0.02)
+            else:
+                self.spec_plot.setXRange(0, fmax, padding=0.02)
+            self.spec_plot.enableAutoRange(axis="y")
+
+        # bars
+        if self.bars is not None:
+            self.bar_plot.removeItem(self.bars)
+            self.bars = None
+        if hs:
+            orders = np.array([h.order for h in hs], float)
+            vals = np.array([h.dbc for h in hs])
+            base = 10 * math.floor((min(vals.min(), -40) - 10) / 10)
+            brushes = [pg.mkBrush("#bbbbbb" if h.near_noise else "#d62728") for h in hs]
+            self.bars = pg.BarGraphItem(x=orders, height=vals - base, y0=base, width=0.6,
+                                        brushes=brushes, pen=pg.mkPen("k", width=0.5))
+            self.bar_plot.addItem(self.bars)
+            self.bar_plot.setYRange(base, max(0, vals.max() + 5), padding=0)
+        nmax = len(res.harmonics) + 1
+        self.bar_plot.setXRange(1.4, nmax + 0.6, padding=0)
+        step = 1 if nmax <= 16 else 2 if nmax <= 30 else 5
+        self.bar_plot.getAxis("bottom").setTicks(
+            [[(n, str(n)) for n in range(2, nmax + 1, step)]])
+
+        # time view: a few periods
+        x, fs = d["x"], d["fs"]
+        n = int(min(len(x), max(64, round(4 * fs / res.f0))))
+        t = np.arange(n) / fs
+        span = t[-1] if n > 1 else 1
+        div, tu = (1e-6, "µs") if span < 1e-3 else (1e-3, "ms") if span < 1 else (1, "s")
+        self.time_curve.setData(t / div, x[:n])
+        self.time_plot.setLabel("bottom", "Time", units=tu)
+        self.time_plot.setLabel("left", "Input", units="V")
+        self.time_plot.enableAutoRange()
+
+    def _on_mouse(self, pos):
+        if self.last is None or not self.spec_plot.sceneBoundingRect().contains(pos):
+            return
+        res = self.last["res"]
+        xv = self.spec_plot.getPlotItem().vb.mapSceneToView(pos).x()
+        fq = 10 ** xv if self.logx.isChecked() else xv
+        k = int(round(fq / res.df))
+        if not 1 <= k < len(res.freqs):
+            return
+        units = self.units.currentText()
+        ref = res.v1_dbv if units == "dBc" else 0.0
+        lvl = _db(res.spectrum_vrms[k]) - ref
+        self.cursor_label.setText(f"Cursor:  {fmt_freq(res.freqs[k])}   {lvl:.2f} {units}"
+                                  f"   (bin {res.df:.4g} Hz)")
+
+    # ------------------------------------------------------------------ export
+    def export_csv(self):
+        if self.last is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export THD result", "thd.csv",
+                                              "CSV (*.csv)")
+        if path:
+            try:
+                self.write_csv(path)
+                self.status.setText(f"Saved {path}")
+            except OSError as e:
+                QMessageBox.critical(self, "Export failed", str(e))
+
+    def write_csv(self, path):
+        d, c = self.last, self.last_cfg
+        res = d["res"]
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["# THD analysis", time.strftime("%Y-%m-%d %H:%M:%S")])
+            w.writerow(["parameter", "value", "unit"])
+            if c is not None:
+                if c.source == "gen":
+                    w.writerow(["Source", f"internal generator, {c.waveform.lower()}", ""])
+                    w.writerow(["Generator frequency", d["f_gen"], "Hz"])
+                    w.writerow(["Generator amplitude", c.amplitude, "V pk"])
+                else:
+                    w.writerow(["Source", "external", ""])
+                w.writerow(["Channel", f"CH{c.channel + 1}", ""])
+                w.writerow(["Coupling", "AC" if c.coupling_ac else "DC", ""])
+                w.writerow(["Simulated", "yes" if c.simulate else "no", ""])
+            w.writerow(["Range", d["range"], "V"])
+            w.writerow(["Resolution", d["bits"], "bit"])
+            w.writerow(["Input clipped", "yes" if d["clipped"] else "no", ""])
+            for name, val, unit in res.summary():
+                w.writerow([name, f"{val:.10g}" if isinstance(val, float) else val, unit])
+            w.writerow([])
+            w.writerow(["order", "frequency_hz", "vrms_v", "dbc", "percent", "status"])
+            w.writerow([1, f"{res.f0:.10g}", f"{res.v1_rms:.10g}", "0", "100", "fundamental"])
+            for h in res.harmonics:
+                if h.available:
+                    w.writerow([h.order, f"{h.freq:.10g}", f"{h.vrms:.10g}", f"{h.dbc:.4f}",
+                                f"{h.pct:.6g}", "near noise floor" if h.near_noise else "ok"])
+                else:
+                    w.writerow([h.order, f"{h.freq:.10g}", "", "", "", h.note])
+
+
+def _db(v):
+    return 20 * math.log10(v) if v > 0 else -300.0
+
+
+def main():
+    import sys
+    from PySide6.QtWidgets import QApplication, QMainWindow
+    pg.setConfigOptions(antialias=True, background="w", foreground="k")
+    app = QApplication(sys.argv)
+    win = QMainWindow()
+    win.setWindowTitle("HS3 THD analysis")
+    tab = ThdTab()
+    win.setCentralWidget(tab)
+    win.resize(1250, 780)
+    win.closeEvent = lambda e: (tab.shutdown(), e.accept())
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

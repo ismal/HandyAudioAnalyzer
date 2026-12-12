@@ -1,0 +1,435 @@
+"""
+TiePie Handyscope HS3 analyzer GUI.
+
+Tabs: Oscilloscope (scope_tab.py), Bode plot, THD (placeholder for now).
+Bode measurement code lives in bode_hs3.py.
+
+    pip install python-libtiepie numpy PySide6 pyqtgraph
+    python tiepie_gui.py
+"""
+
+import math
+import re
+import sys
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QProgressBar, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+)
+
+import bode_hs3
+from scope_tab import DeviceGuard, ScopeTab
+from si_units import fmt_freq, parse_freq   # shared with the scope tab
+
+GEN_FMIN = 0.1      # Hz
+GEN_FMAX = 2e6      # HS3 AWG limit
+
+
+SPACING_ROUND = "Round: 1, 2, 3 … 9 × 10ⁿ"
+SPACING_LOG = "Even on log axis"
+
+
+def freq_grid(fstart, fstop, per_decade, spacing):
+    """Frequencies from fstart to fstop with `per_decade` points in every decade.
+
+    Round spacing: mantissas 1, 1+9/N, 1+18/N … within each decade
+                   (N=9 gives 10, 20, 30 … 90, 100, 200 …).
+    Log spacing:   10**(k/N), evenly spaced on a log axis.
+    The grid is anchored to whole decades; fstart and fstop are always included.
+    """
+    grid = []
+    for d in range(math.floor(math.log10(fstart)), math.ceil(math.log10(fstop)) + 1):
+        for k in range(per_decade):
+            m = 1 + 9 * k / per_decade if spacing == SPACING_ROUND else 10 ** (k / per_decade)
+            grid.append(float(f"{m * 10 ** d:.6g}"))
+    inside = [f for f in grid if fstart * (1 + 1e-9) < f < fstop * (1 - 1e-9)]
+    return [fstart] + inside + [fstop]
+
+
+class FreqAxis(pg.AxisItem):
+    """Log-frequency axis labelled 10 Hz, 1 kHz, 2 MHz … instead of 10^n."""
+
+    def __init__(self):
+        super().__init__(orientation="bottom")
+        self.enableAutoSIPrefix(False)
+        self.extra = []          # extra labelled frequencies, e.g. sweep start/stop
+        self._labelled = []
+
+    def tickValues(self, minVal, maxVal, size):
+        if not self.logMode:
+            return super().tickValues(minVal, maxVal, size)
+        lo, hi = math.floor(minVal), math.ceil(maxVal)
+        majors = [float(d) for d in range(lo, hi + 1) if minVal <= d <= maxVal]
+        minors = [d + math.log10(m) for d in range(lo, hi + 1) for m in range(2, 10)
+                  if minVal <= d + math.log10(m) <= maxVal]
+        labelled = list(majors)
+        span = maxVal - minVal
+        if span > 0 and size / span > 220:            # room for 2× and 5× labels
+            labelled += [v for v in minors
+                         if round(10 ** (v - math.floor(v))) in (2, 5)]
+        for f in self.extra:                           # e.g. "2 MHz" at the sweep end
+            v = math.log10(f)
+            if minVal <= v <= maxVal and all(abs(v - u) > 0.15 for u in labelled):
+                labelled.append(v)
+                if all(abs(v - u) > 1e-9 for u in minors + majors):
+                    minors.append(v)
+        self._labelled = labelled
+        return [(1.0, majors), (0.1, sorted(minors))]
+
+    def tickStrings(self, values, scale, spacing):
+        if not self.logMode:
+            return super().tickStrings(values, scale, spacing)
+        return [fmt_freq(10 ** v) if any(abs(v - u) < 1e-9 for u in self._labelled) else ""
+                for v in values]
+
+
+# --------------------------------------------------------------------------- #
+# Sweep worker (runs in its own thread so the GUI stays responsive)
+# --------------------------------------------------------------------------- #
+class SweepWorker(QThread):
+    point = Signal(dict)
+    progress = Signal(int, int)
+    status = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            self.status.emit("Opening instrument…")
+            dev = bode_hs3.Simulated() if c.simulate else bode_hs3.HS3(c.resolution)
+            freqs = c.freqs
+            rng_state = [dev.set_range(0, 8), dev.set_range(1, 8)]
+            dev.start_generator(freqs[0], c.amplitude)
+            self.status.emit("Sweeping…")
+            for i, f in enumerate(freqs):
+                if self._stop:
+                    self.status.emit("Stopped")
+                    break
+                f_act = dev.set_frequency(f)
+                if c.simulate:
+                    time.sleep(0.03)               # just so the live update is visible
+                else:
+                    time.sleep(c.settle + c.settle_periods / f_act)
+                r = bode_hs3.measure_point(dev, f_act, c, rng_state)
+                self.point.emit(r)
+                self.progress.emit(i + 1, len(freqs))
+            else:
+                self.status.emit("Done")
+        except Exception as e:                      # report to GUI instead of dying silently
+            self.failed.emit(f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                dev.close()
+
+
+# --------------------------------------------------------------------------- #
+# Bode tab
+# --------------------------------------------------------------------------- #
+class BodeTab(QWidget):
+    OWNER = "Bode sweep"
+
+    def __init__(self, guard=None):
+        super().__init__()
+        self.guard = guard if guard is not None else DeviceGuard()   # shared HS3 lock
+        self._holding_guard = False
+        self.results = []
+        self.worker = None
+        self._prev_phase = None
+
+        # ---- settings panel ----
+        self.fstart = QLineEdit("10")
+        self.fstop = QLineEdit("1M")
+        for w in (self.fstart, self.fstop):
+            w.setToolTip("Hz. Accepts 10, 1k, 2.5M, 1e6 …  (HS3 generator: up to 2 MHz)")
+
+        self.points = QSpinBox()
+        self.points.setRange(1, 100)
+        self.points.setValue(9)
+        self.points.setToolTip("Points per decade. 9 with round spacing gives 10, 20 … 90, 100, 200 …")
+
+        self.spacing = QComboBox()
+        self.spacing.addItems([SPACING_ROUND, SPACING_LOG])
+        self.spacing.setToolTip("Round: 1, 2, 3 … 9 × 10ⁿ (with 9 points/decade).\n"
+                                "Even on log axis: 10^(k/N), equal gaps on the plot.")
+
+        self.npoints = QLabel()
+        for w in (self.fstart, self.fstop):
+            w.textChanged.connect(self._update_count)
+        self.points.valueChanged.connect(self._update_count)
+        self.spacing.currentIndexChanged.connect(self._update_count)
+
+        self.amplitude = QDoubleSpinBox()
+        self.amplitude.setRange(0.01, 12)
+        self.amplitude.setDecimals(3)
+        self.amplitude.setSingleStep(0.1)
+        self.amplitude.setValue(1.0)
+        self.amplitude.setSuffix(" V pk")
+
+        self.resolution = QComboBox()
+        self.resolution.addItems(["12", "14", "16"])
+        self.resolution.setToolTip("12 bit: up to 10 MSa/s (needed for high frequencies).\n"
+                                   "14/16 bit: lower noise, but max 3.1 MSa/s / 195 kSa/s.")
+
+        self.simulate = QCheckBox("Simulate (10 kHz RC, no hardware)")
+
+        form = QFormLayout()
+        form.addRow("Start frequency", self.fstart)
+        form.addRow("Stop frequency", self.fstop)
+        form.addRow("Points / decade", self.points)
+        form.addRow("Spacing", self.spacing)
+        form.addRow("Total points", self.npoints)
+        form.addRow("Amplitude", self.amplitude)
+        form.addRow("Resolution (bit)", self.resolution)
+        form.addRow(self.simulate)
+        box = QGroupBox("Sweep settings")
+        box.setLayout(form)
+
+        self.start_btn = QPushButton("Start sweep")
+        self.stop_btn = QPushButton("Stop")
+        self.save_btn = QPushButton("Save CSV…")
+        self.stop_btn.setEnabled(False)
+        self.save_btn.setEnabled(False)
+        self.start_btn.clicked.connect(self.start_sweep)
+        self.stop_btn.clicked.connect(self.stop_sweep)
+        self.save_btn.clicked.connect(self.save_csv)
+
+        self.progress = QProgressBar()
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.readout = QLabel("")
+        self.readout.setWordWrap(True)
+        self.readout.setStyleSheet("font-family: Consolas, monospace;")
+
+        left = QVBoxLayout()
+        left.addWidget(box)
+        btns = QHBoxLayout()
+        btns.addWidget(self.start_btn)
+        btns.addWidget(self.stop_btn)
+        left.addLayout(btns)
+        left.addWidget(self.save_btn)
+        left.addWidget(self.progress)
+        left.addWidget(self.status)
+        left.addWidget(self.readout)
+        left.addStretch()
+        left_w = QWidget()
+        left_w.setLayout(left)
+        left_w.setFixedWidth(290)
+
+        # ---- plots ----
+        self.gain_axis, self.phase_axis = FreqAxis(), FreqAxis()
+        self.gain_plot = pg.PlotWidget(axisItems={"bottom": self.gain_axis})
+        self.phase_plot = pg.PlotWidget(axisItems={"bottom": self.phase_axis})
+        for p, label, unit in ((self.gain_plot, "Gain", "dB"),
+                               (self.phase_plot, "Phase", "°")):
+            p.setLogMode(x=True, y=False)
+            p.showGrid(x=True, y=True, alpha=0.3)
+            p.getAxis("left").enableAutoSIPrefix(False)   # always dB / °, never mdB
+            p.getAxis("left").setWidth(70)                # same width -> plots line up
+            p.getAxis("bottom").setStyle(hideOverlappingLabels=False)  # keep edge labels
+            p.setLabel("left", label, units=unit)
+        self.phase_plot.setLabel("bottom", "Frequency")
+        self.phase_plot.setXLink(self.gain_plot)
+        pen = dict(width=2)
+        self.gain_curve = self.gain_plot.plot(pen=pg.mkPen("#1f77b4", **pen), symbol="o",
+                                              symbolSize=5, symbolBrush="#1f77b4")
+        self.phase_curve = self.phase_plot.plot(pen=pg.mkPen("#d62728", **pen), symbol="o",
+                                                symbolSize=5, symbolBrush="#d62728")
+
+        # hover readout
+        self.cursor_label = QLabel(" ")
+        self.cursor_label.setStyleSheet("font-family: Consolas, monospace; color: #555;")
+        for p in (self.gain_plot, self.phase_plot):
+            p.scene().sigMouseMoved.connect(lambda pos, p=p: self._on_mouse(p, pos))
+
+        right = QVBoxLayout()
+        right.addWidget(self.gain_plot, 1)
+        right.addWidget(self.phase_plot, 1)
+        right.addWidget(self.cursor_label)
+
+        layout = QHBoxLayout(self)
+        layout.addWidget(left_w)
+        layout.addLayout(right, 1)
+        self._update_count()
+
+    # ---- actions ----
+    def _freqs(self):
+        fstart = parse_freq(self.fstart.text())
+        fstop = parse_freq(self.fstop.text())
+        if not GEN_FMIN <= fstart < fstop <= GEN_FMAX:
+            raise ValueError(f"Need {fmt_freq(GEN_FMIN)} ≤ start < stop ≤ {fmt_freq(GEN_FMAX)}.")
+        return fstart, fstop, freq_grid(fstart, fstop, self.points.value(),
+                                         self.spacing.currentText())
+
+    def _update_count(self):
+        try:
+            self.npoints.setText(str(len(self._freqs()[2])))
+        except ValueError:
+            self.npoints.setText("–")
+
+    def _read_settings(self):
+        fstart, fstop, freqs = self._freqs()
+        return SimpleNamespace(
+            fstart=fstart, fstop=fstop, freqs=freqs,
+            amplitude=self.amplitude.value(), resolution=int(self.resolution.currentText()),
+            simulate=self.simulate.isChecked(),
+            record_length=10000, periods=20, settle=0.02, settle_periods=5,
+        )
+
+    def start_sweep(self):
+        try:
+            cfg = self._read_settings()
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        if not cfg.simulate:
+            if not self.guard.acquire(self.OWNER):
+                msg = (f"The HS3 is in use by the {self.guard.owner}. "
+                       f"Stop it before starting a sweep.")
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding_guard = True
+        self.results.clear()
+        self._prev_phase = None
+        self.gain_curve.setData([], [])
+        self.phase_curve.setData([], [])
+        for ax in (self.gain_axis, self.phase_axis):
+            ax.extra = [cfg.fstart, cfg.fstop]
+        self.gain_plot.setXRange(np.log10(cfg.fstart), np.log10(cfg.fstop), padding=0.02)
+        self.progress.setRange(0, len(cfg.freqs))
+        self.progress.setValue(0)
+        self.readout.setText("")
+
+        self.worker = SweepWorker(cfg)
+        self.worker.point.connect(self._on_point)
+        self.worker.progress.connect(lambda i, n: self.progress.setValue(i))
+        self.worker.status.connect(self.status.setText)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop_sweep(self):
+        if self.worker:
+            self.worker.stop()
+            self.status.setText("Stopping after this point…")
+
+    def save_csv(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save Bode data", "bode.csv", "CSV (*.csv)")
+        if path:
+            bode_hs3.save_csv(self.results, path)
+            self.status.setText(f"Saved {path}")
+
+    # ---- worker callbacks ----
+    def _on_point(self, r):
+        # unwrap phase on the fly so it doesn't jump at ±180°
+        p = r["phase_deg"]
+        if self._prev_phase is not None:
+            p -= 360 * round((p - self._prev_phase) / 360)
+        r["phase_deg"] = self._prev_phase = p
+        self.results.append(r)
+        f = [x["freq_hz"] for x in self.results]
+        self.gain_curve.setData(f, [x["gain_db"] for x in self.results])
+        self.phase_curve.setData(f, [x["phase_deg"] for x in self.results])
+        self.readout.setText(
+            f"f     {fmt_freq(r['freq_hz'])}\n"
+            f"gain  {r['gain_db']:+.3f} dB\n"
+            f"phase {r['phase_deg']:+.2f}°\n"
+            f"Vin   {r['vin_pk']:.3f} V pk\n"
+            f"Vout  {r['vout_pk']:.4f} V pk\n"
+            f"range {r['range_ch1']:g} / {r['range_ch2']:g} V")
+
+    def _on_failed(self, msg):
+        self.status.setText("Error")
+        QMessageBox.critical(self, "Sweep failed", msg)
+
+    def _on_finished(self):
+        if self._holding_guard:                 # device is closed by now
+            self.guard.release(self.OWNER)
+            self._holding_guard = False
+        self._set_running(False)
+        self.save_btn.setEnabled(bool(self.results))
+
+    def _set_running(self, running):
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        for w in (self.fstart, self.fstop, self.points, self.spacing, self.amplitude,
+                  self.resolution, self.simulate):
+            w.setEnabled(not running)
+
+    def _on_mouse(self, plot, pos):
+        vb = plot.getPlotItem().vb
+        if not plot.sceneBoundingRect().contains(pos) or not self.results:
+            return
+        x = 10 ** vb.mapSceneToView(pos).x()
+        r = min(self.results, key=lambda r: abs(np.log10(r["freq_hz"]) - np.log10(x)))
+        self.cursor_label.setText(
+            f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
+            f"{r['gain_db']:+.3f} dB   {r['phase_deg']:+.2f}°")
+
+    def shutdown(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            self.worker.wait(10000)
+
+
+# --------------------------------------------------------------------------- #
+class PlaceholderTab(QWidget):
+    def __init__(self, text):
+        super().__init__()
+        lbl = QLabel(text)
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setStyleSheet("color: #888; font-size: 16px;")
+        QVBoxLayout(self).addWidget(lbl)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("HS3 Analyzer")
+        self.resize(1150, 720)
+        tabs = QTabWidget()
+        self.guard = DeviceGuard()          # only one tab may hold the HS3 at a time
+        self.scope = ScopeTab(self.guard)
+        self.bode = BodeTab(self.guard)
+        tabs.addTab(self.scope, "Oscilloscope")
+        tabs.addTab(self.bode, "Bode plot")
+        tabs.addTab(PlaceholderTab("THD analysis — coming soon"), "THD")
+        tabs.setCurrentWidget(self.bode)
+        # leaving the scope tab stops it and releases the device
+        tabs.currentChanged.connect(
+            lambda i: tabs.widget(i) is not self.scope and self.scope.stop_acquisition(wait=True))
+        self.tabs = tabs
+        self.setCentralWidget(tabs)
+
+    def closeEvent(self, e):
+        self.scope.shutdown()
+        self.bode.shutdown()
+        super().closeEvent(e)
+
+
+def main():
+    pg.setConfigOptions(antialias=True, background="w", foreground="k")
+    app = QApplication(sys.argv)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,47 @@
+"""Small helpers for reading and writing frequencies, times and sample rates
+with SI prefixes. Shared by the Bode and oscilloscope tabs."""
+
+import re
+
+_SI = {"": 1, "k": 1e3, "K": 1e3, "m": 1e-3, "M": 1e6, "meg": 1e6}
+
+
+def parse_freq(text):
+    """'10', '1k', '1.5 kHz', '2M', '2e6', '250 Hz' -> float Hz."""
+    m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*(meg|[kKmM]?)\s*(?:[hH][zZ])?\s*", text)
+    if not m:
+        raise ValueError(f"Can't read frequency '{text}'. Use e.g. 10, 1k, 2.5M or 1e6.")
+    return float(m.group(1)) * _SI[m.group(2)]
+
+
+def fmt_freq(f):
+    for div, unit in ((1e6, "MHz"), (1e3, "kHz")):
+        if f >= div * 0.999999:
+            return f"{f / div:.4g} {unit}"
+    return f"{f:.4g} Hz"
+
+
+_T_PREFIX = {"": 1, "m": 1e-3, "u": 1e-6, "µ": 1e-6, "μ": 1e-6, "n": 1e-9}
+
+
+def parse_time(text):
+    """'1m', '200u', '10 ms', '2.5 µs', '1e-3', '0.5 s' -> float seconds.
+    A bare number is seconds."""
+    m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*([muµμn]?)\s*(?:s|sec)?\s*", text)
+    if not m:
+        raise ValueError(f"Can't read time '{text}'. Use e.g. 1m, 200u, 10 ms or 0.5 s.")
+    return float(m.group(1)) * _T_PREFIX[m.group(2)]
+
+
+def fmt_time(t):
+    for div, unit in ((1, "s"), (1e-3, "ms"), (1e-6, "µs")):
+        if abs(t) >= div * 0.999999:
+            return f"{t / div:.4g} {unit}"
+    return f"{t / 1e-9:.4g} ns"
+
+
+def fmt_rate(fs):
+    for div, unit in ((1e6, "MSa/s"), (1e3, "kSa/s")):
+        if fs >= div * 0.999999:
+            return f"{fs / div:.4g} {unit}"
+    return f"{fs:.4g} Sa/s"
