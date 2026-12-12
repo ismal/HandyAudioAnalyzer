@@ -31,6 +31,7 @@ import bode_hs3
 from bode_refs import RefPanel
 from scope_tab import DeviceGuard, ScopeTab
 from thd_tab import ThdTab
+from diana.distortion_tab import DistortionTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
 
 GEN_FMIN = 0.1      # Hz
@@ -420,10 +421,11 @@ class MainWindow(QMainWindow):
         self.scope = ScopeTab(self.guard)
         self.bode = BodeTab(self.guard)
         self.thd = ThdTab(self.guard)
+        self.dist = DistortionTab(self.guard)
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
         tabs.addTab(self.thd, "THD")
-        tabs.addTab(PlaceholderTab("Distortion analyzer — being built"), "Distortion")
+        tabs.addTab(self.dist, "Distortion")
         tabs.setCurrentWidget(self.bode)
         # leaving a tab that streams continuously stops it and releases the device
         tabs.currentChanged.connect(self._on_tab_changed)
@@ -436,11 +438,14 @@ class MainWindow(QMainWindow):
             self.scope.stop_acquisition(wait=True)
         if w is not self.thd and self.thd.is_running():
             self.thd.stop()
+        if w is not self.dist and self.dist.is_running():
+            self.dist.stop_measurement()
 
     def closeEvent(self, e):
         self.scope.shutdown()
         self.bode.shutdown()
         self.thd.shutdown()
+        self.dist.shutdown()
         super().closeEvent(e)
 
 

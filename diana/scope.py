@@ -113,6 +113,7 @@ class HS3Scope(_Base):
                 self.scp = item.open_oscilloscope()
                 self.gen = item.open_generator()
                 self.name = f"{item.name} (serial {item.serial_number})"
+                self.serial = item.serial_number
                 break
         if self.scp is None:
             raise RuntimeError("No HS3 found (unplugged, driver missing, or in use by another program).")
@@ -210,6 +211,14 @@ class HS3Scope(_Base):
             pass
         self.scp = None
         self.gen = None
+        # release the HS3 to other programs (otherwise this process keeps it claimed)
+        try:
+            if getattr(self, "serial", None) is not None:
+                import libtiepie
+                libtiepie.device_list.remove_device(self.serial)
+                self.serial = None
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- #

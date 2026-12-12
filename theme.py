@@ -60,6 +60,11 @@ DARK_MAP = {
     "#d9d9d9": "#3a4350",   # generator OFF button
     "#d0d7de": "#38404b",   # tile border
     "#f6f8fa": "#2a3039",   # tile background
+    "#b35900": "#ff9f43",   # warnings / hints (Distortion tab)
+    "#666666": "#9aa4b1",
+    "#999999": "#6b7684",
+    "#aab4c0": "#4f5966",   # pale "not found" bars
+    "#d5dde6": "#2f3743",
     "#ffffff": "#12161b",   # white -> plot background
     "#000000": "#d8dee6",   # black -> text
 }

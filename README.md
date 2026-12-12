@@ -8,7 +8,7 @@ TiePie's `libtiepie-hw` SDK (`python-libtiepie`).
 | Oscilloscope (with generator control) | `scope_tab.py` | working |
 | Bode plot (stepped sine, 4 reference slots) | `tiepie_gui.py`, `bode_hs3.py`, `bode_refs.py` | working |
 | THD / THD+N / SINAD | `thd_tab.py`, `thd_analysis.py` | working |
-| Distortion analyzer (DiAna-style averaging) | `diana/` | in progress |
+| Distortion analyzer (DiAna-style averaging, two-channel reference mode) | `diana/` (see `diana/README.md`, `diana/HARDWARE.md`) | working |
 | Light / dark theme (View → Theme) | `theme.py` | working |
 
 Only one tab (or program) can use the HS3 at a time; the tabs share a lock and release
