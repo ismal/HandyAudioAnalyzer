@@ -65,11 +65,21 @@ def clip_limits(bits):
     return -(2 ** (bits - 1)), 2047 * 2 ** (bits - 12), 2 ** (bits - 12)
 
 
-def choose_rate(f, K, N, fs_max=None):
+def choose_rate(f, K, N, fs_max=None, res=None):
     """Slowest (resolution, fs) whose band (Nyquist minus 2 bins) covers K harmonics of f
-    with >= 10 periods per record. Returns (resolution, fs_request)."""
+    with >= 10 periods per record. Returns (resolution, fs_request).
+    res: force this resolution (12/14/16); the rate is then the slowest one at that
+    resolution that covers the harmonics, or its maximum if none does (the analysis then
+    reports the harmonics above Nyquist as unavailable)."""
     fs_max = fs_max or config.SAMPLE_RATE_MAX
     need = 2.0 * K * f / (1 - 4.0 / N) * 1.02
+    if res in (12, 14, 16):
+        # max rate / 2^k keeps the rate on the clock's binary grid, so a coherent
+        # generator frequency (path A) can be found; other dividers rarely allow one
+        fs = fs_max[res]
+        while fs / 2 >= need:
+            fs /= 2
+        return res, fs
     if need <= fs_max[16]:
         fs = fs_max[16]
         while fs / 2 >= need:

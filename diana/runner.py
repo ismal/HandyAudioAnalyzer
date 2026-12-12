@@ -35,6 +35,7 @@ class AnaSettings:
     auto_range: bool = True
     range_v: float = 2.0
     auto_rate: bool = True
+    res_choice: int = 0          # with auto_rate: 0 = automatic, or force 12 / 14 / 16 bit
     resolution: int = 16
     fs: float = 97656.25
     N: int = config.DEFAULT_RECORD_LENGTH
@@ -44,7 +45,8 @@ class AnaSettings:
     coherent: bool = True
 
     def hw_part(self):
-        return (self.auto_range, self.range_v, self.auto_rate, self.resolution, self.fs,
+        return (self.auto_range, self.range_v, self.auto_rate, self.res_choice,
+                self.resolution, self.fs,
                 self.N, self.gen_on, self.gen_freq, self.gen_amp, self.coherent,
                 self.K if self.auto_rate else None)
 
@@ -78,7 +80,8 @@ class Runner:
     def hw_settings(self, s, ranges=None):
         f = s.gen_freq
         if s.auto_rate:
-            res, fs = choose_rate(f, s.K, s.N, {r: self.scope.fs_max(r) for r in (12, 14, 16)})
+            res, fs = choose_rate(f, s.K, s.N, {r: self.scope.fs_max(r) for r in (12, 14, 16)},
+                                  res=s.res_choice or None)
         else:
             res, fs = s.resolution, s.fs
         if ranges is None:

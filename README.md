@@ -1,6 +1,6 @@
 # HandyAudioAnalyzer
 
-A Python measurement suite that turns a **TiePie Handyscope HS3** USB oscilloscope with its
+A Python measurement suite that turns a **[TiePie Handyscope HS3](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3)** USB oscilloscope with its
 built-in generator into an audio and analog test lab: oscilloscope, Bode plotter (network
 analyzer), THD meter and a high-resolution averaging distortion analyzer — in one window, with
 light and dark themes.
@@ -16,13 +16,16 @@ light and dark themes.
 - **Bode plot** — stepped-sine gain/phase from 0.1 Hz to 2 MHz with automatic ranging, points
   per decade (round 1-2-3…9 × 10ⁿ or log-even), CH2/CH1 measurement that cancels generator and
   cable effects, and **4 reference traces** (store, show/hide, recolour, CSV import/export).
-- **THD** — THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
+- **THD** — one or both channels (two independent level axes, a reference spectrum per
+  channel); THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
   averaging, automatic resolution/sample-rate choice, spectrum, harmonics table and bar chart.
 - **Distortion analyzer** — the DiAna method: harmonics averaged as complex numbers over many
   captures, so noise falls by √N while distortion stays; coherent sampling (the HS3's generator
   and sampling share one clock); a statistical test so noise is never reported as distortion;
   residual waveform; **two-channel reference mode** that cancels the generator's own distortion.
 - **Light / dark theme** (View → Theme, follows Windows by default).
+- **Settings files** (File menu): every parameter saved as XML; the last settings are restored
+  at start, and the program offers to save changes on close.
 - Every tab has a **Simulate** mode, so the program runs without hardware.
 
 ## Screenshots
@@ -34,11 +37,14 @@ light and dark themes.
 | ![THD](docs/screenshots/thd.png) | ![Distortion](docs/screenshots/distortion.png) |
 
 Oscilloscope, THD and Distortion: real HS3-10 measurements (generator connected straight to the
-inputs). Bode: Simulate mode (10 kHz RC low-pass) with two reference traces.
+inputs). THD shows both channels on their own level axes, with a reference spectrum per channel
+from an earlier 1 V measurement. Bode: Simulate mode (10 kHz RC low-pass) with two reference
+traces.
 
 ## Quick start (Windows)
 
-1. Install the TiePie **WinUSB driver** (v10 or newer) for the HS3.
+1. Install the TiePie **WinUSB driver** (v10 or newer) for the HS3 from
+   [TiePie's download page](https://www.tiepie.com/en/download).
 2. ```powershell
    pip install -r requirements.txt
    python tiepie_gui.py
@@ -80,5 +86,12 @@ Tests: `python -m pytest diana/tests -q`.
 
 - Distortion method after **DiAna**, a software distortion analyzer presented on the
   diyAudio forum ("DiAna, a software distortion analyzer").
-- Uses TiePie engineering's **libtiepie-hw** SDK via `python-libtiepie`. TiePie and Handyscope
-  are trademarks of TiePie engineering; this project is not affiliated with them.
+- Uses [TiePie engineering](https://www.tiepie.com/en)'s **[libtiepie-hw SDK](https://www.tiepie.com/en/libtiepie-hw-sdk)** via `python-libtiepie`.
+  Instrument: [Handyscope HS3](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3) (product page with datasheet and manual).
+  TiePie and Handyscope are trademarks of TiePie engineering; this project is not affiliated
+  with them.
+
+## License
+
+[MIT](LICENSE). The TiePie libtiepie-hw library that `python-libtiepie` installs is TiePie
+engineering's software under its own terms.

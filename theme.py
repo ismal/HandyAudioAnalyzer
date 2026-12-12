@@ -87,6 +87,13 @@ def _norm(hexstr):
     return h
 
 
+def map_color(hexstr):
+    """'#rrggbb' as the active theme shows it."""
+    if _active is LIGHT:
+        return hexstr
+    return DARK_MAP.get(_norm(hexstr), hexstr)
+
+
 def map_qcolor(c):
     if _active is LIGHT or c is None:
         return c

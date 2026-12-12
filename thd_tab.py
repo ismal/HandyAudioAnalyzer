@@ -19,10 +19,11 @@ from types import SimpleNamespace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
@@ -67,6 +68,86 @@ RECORD_LENGTHS = [8192, 16384, 32768, 65536, 131072]
 CLIP_FRACTION = 0.97      # |x| above this fraction of the range counts as clipping
 HEADROOM = 1.15           # auto range: range >= 1.15 x peak
 SIM_EXT_FREQ = 997.0      # simulated "external" source
+CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: yellow / cyan)
+REF_COLORS = ("#9467bd", "#ff7f0e")       # default reference colours per channel
+CHANNEL_CHOICES = [("CH1", [0]), ("CH2", [1]), ("CH1 + CH2", [0, 1])]
+
+
+class _SpectrumViewBox(pg.ViewBox):
+    """With two Y axes, the mouse inside the plot moves/zooms only the frequency axis;
+    each channel's level axis is moved/zoomed by the mouse on that axis."""
+    area_x_only = False
+
+    def wheelEvent(self, ev, axis=None):
+        if axis is None and self.area_x_only:
+            axis = 0
+        super().wheelEvent(ev, axis)
+
+    def mouseDragEvent(self, ev, axis=None):
+        if axis is None and self.area_x_only:
+            axis = 0
+        super().mouseDragEvent(ev, axis)
+
+
+class SpectrumRefSlot(QFrame):
+    """One reference spectrum for one channel: colour swatch, show box, Store, Clear."""
+
+    def __init__(self, ch, on_store, on_change):
+        super().__init__()
+        self.ch = ch
+        self.data = None                  # dict(f, dbv, v1_dbv, f0, name)
+        self.color = REF_COLORS[ch]
+        self._on_store, self._on_change = on_store, on_change
+        self.setFrameShape(QFrame.StyledPanel)
+        self.swatch = QPushButton()
+        self.swatch.setFixedSize(22, 22)
+        self.swatch.setToolTip("Change colour")
+        self.swatch.clicked.connect(self.pick_color)
+        self.show_box = QCheckBox()
+        self.show_box.setChecked(True)
+        self.show_box.toggled.connect(lambda _: self._on_change())
+        self.store_btn = QPushButton("Store")
+        self.store_btn.setToolTip(f"Keep the current CH{ch + 1} spectrum as its reference")
+        self.store_btn.clicked.connect(lambda: self._on_store(self.ch))
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.clicked.connect(self.clear)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 3, 6, 3)
+        lay.addWidget(self.swatch)
+        lay.addWidget(self.show_box, 1)
+        lay.addWidget(self.store_btn)
+        lay.addWidget(self.clear_btn)
+        self._refresh()
+
+    def set_data(self, data):
+        self.data = data
+        self.show_box.setChecked(True)
+        self._refresh()
+        self._on_change()
+
+    def clear(self):
+        self.data = None
+        self._refresh()
+        self._on_change()
+
+    def pick_color(self):
+        c = QColorDialog.getColor(QColor(self.color), self, f"Reference CH{self.ch + 1} colour")
+        if c.isValid():
+            self.color = c.name()
+            self._refresh()
+            self._on_change()
+
+    def visible(self):
+        return self.data is not None and self.show_box.isChecked()
+
+    def _refresh(self):
+        self.swatch.setStyleSheet(f"QPushButton {{ background: {self.color}; "
+                                  "border: 1px solid #888888; border-radius: 3px; }")
+        name = self.data["name"] if self.data else "(empty)"
+        self.show_box.setText(f"Ref CH{self.ch + 1} · {name}" if self.data
+                              else f"Ref CH{self.ch + 1} {name}")
+        self.show_box.setEnabled(self.data is not None)
+        self.clear_btn.setEnabled(self.data is not None)
 
 
 def fmt_freq_precise(f):
@@ -138,12 +219,12 @@ class HzAxis(pg.AxisItem):
 # Instrument back-ends
 # --------------------------------------------------------------------------- #
 class Hs3Backend:
-    """HS3 scope + generator, configured for THD capture on one channel."""
+    """HS3 scope + generator, configured for THD capture on one or both channels."""
 
-    def __init__(self, channel, coupling_ac, timeout=15.0, should_stop=None, status=None):
+    def __init__(self, channels, coupling_ac, timeout=15.0, should_stop=None, status=None):
         import libtiepie
         self.lt = lt = libtiepie
-        self.ch = channel
+        self.chs = list(channels)
         self.scp = self.gen = None
         t0 = time.time()
         last = "no instrument found"
@@ -174,12 +255,12 @@ class Hs3Backend:
         scp.measure_mode = lt.MM_BLOCK
         scp.pre_sample_ratio = 0
         for i, ch in enumerate(scp.channels):
-            ch.enabled = (i == channel)
+            ch.enabled = i in self.chs
             ch.trigger.enabled = False
-        c = scp.channels[channel]
-        c.coupling = lt.CK_ACV if coupling_ac else lt.CK_DCV
+            if i in self.chs:
+                ch.coupling = lt.CK_ACV if coupling_ac else lt.CK_DCV
         scp.trigger.timeout = 0             # no trigger source -> start at once
-        self.ranges = sorted(c.ranges)
+        self.ranges = sorted(scp.channels[self.chs[0]].ranges)
 
     def rates(self):
         # sample_rate_max / record_length_max overstate what the HS3 accepts
@@ -208,8 +289,8 @@ class Hs3Backend:
         scp.record_length = n
         return float(scp.sample_rate), int(scp.record_length)
 
-    def set_range(self, v):
-        c = self.scp.channels[self.ch]
+    def set_range(self, v, ch):
+        c = self.scp.channels[ch]
         c.range = v
         return float(c.range)
 
@@ -239,7 +320,8 @@ class Hs3Backend:
             if time.time() > deadline:
                 raise TimeoutError("Capture did not complete.")
             time.sleep(0.005)
-        return np.asarray(scp.get_data()[self.ch], dtype=float)
+        data = scp.get_data()
+        return [np.asarray(data[ch], dtype=float) for ch in self.chs]
 
     def close(self):
         try:
@@ -260,14 +342,17 @@ class Hs3Backend:
 
 
 class SimBackend:
-    """Synthetic signal source with the HS3's ranges, resolutions and rate steps."""
+    """Synthetic signal source with the HS3's ranges, resolutions and rate steps.
+    CH1 gets the source; CH2 the source through a simulated device (gain 0.8,
+    extra 0.3 % H3), so the two channels differ visibly."""
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.chs = list(cfg.channels)
         self.ranges = list(HS3_RANGES)
         self.rng = np.random.default_rng()
         self.kind, self.f, self.amp = "Sine", SIM_EXT_FREQ, 1.0   # external default
-        self.range = 8.0
+        self.range = {0: 8.0, 1: 8.0}
         self.bits, self.fs, self.n = 16, 1e5, 65536
 
     def rates(self):
@@ -284,9 +369,9 @@ class SimBackend:
         self.bits, self.fs, self.n = bits, act, min(n, rlmax)
         return self.fs, self.n
 
-    def set_range(self, v):
-        self.range = min(r for r in self.ranges if r >= v * 0.9999)
-        return self.range
+    def set_range(self, v, ch):
+        self.range[ch] = min(r for r in self.ranges if r >= v * 0.9999)
+        return self.range[ch]
 
     def start_gen(self, kind, f, amplitude):
         self.kind, self.f, self.amp = kind, f, amplitude
@@ -295,12 +380,22 @@ class SimBackend:
     def capture(self, should_stop=None):
         time.sleep(min(self.n / self.fs, 0.15))
         c = self.cfg
-        x = ta.synth(self.kind.lower(), self.f, self.amp, self.fs, self.n,
-                     harmonics_pct=c.sim_harm if self.kind == "Sine" else None,
-                     noise_rms=c.sim_noise, phase=self.rng.uniform(0, 2 * np.pi),
-                     rng=self.rng)
-        q = 2 * self.range / 2 ** self.bits
-        return np.clip(np.round(x / q) * q, -self.range, self.range - q)
+        phase = self.rng.uniform(0, 2 * np.pi)
+        out = []
+        for ch in self.chs:
+            harm = list(c.sim_harm) if self.kind == "Sine" else None
+            amp = self.amp
+            if ch == 1:                       # simulated device between CH1 and CH2
+                amp *= 0.8
+                if harm is not None:
+                    harm = (harm + [0.0, 0.0])[:max(2, len(harm))]
+                    harm[1] += 0.3
+            x = ta.synth(self.kind.lower(), self.f, amp, self.fs, self.n,
+                         harmonics_pct=harm, noise_rms=c.sim_noise, phase=phase, rng=self.rng)
+            r = self.range[ch]
+            q = 2 * r / 2 ** self.bits
+            out.append(np.clip(np.round(x / q) * q, -r, r - q))
+        return out
 
     def close(self):
         pass
@@ -334,18 +429,19 @@ class ThdWorker(QThread):
             if c.simulate:
                 dev = SimBackend(c)
             else:
-                dev = Hs3Backend(c.channel, c.coupling_ac, timeout=c.open_timeout,
+                dev = Hs3Backend(c.channels, c.coupling_ac, timeout=c.open_timeout,
                                  should_stop=self._stopping, status=self.status.emit)
             rates = dev.rates()
             self.rates = rates
 
-            # input range: a first guess, refined by auto ranging below
+            chs = list(c.channels)
+            # input ranges (one per channel): a first guess, refined by auto ranging below
             if c.range is None:
                 guess = c.amplitude * HEADROOM if c.source == "gen" else 8.0
-                rng = dev.set_range(min([r for r in dev.ranges if r >= guess],
-                                        default=dev.ranges[-1]))
+                first = min([r for r in dev.ranges if r >= guess], default=dev.ranges[-1])
+                rng = [dev.set_range(first, ch) for ch in chs]
             else:
-                rng = dev.set_range(c.range)
+                rng = [dev.set_range(c.range, ch) for ch in chs]
 
             f_gen = None
             if c.source == "gen":
@@ -387,34 +483,46 @@ class ThdWorker(QThread):
             while not self._stop:
                 self.status.emit("Measuring…" if not c.continuous else
                                  "Measuring continuously…")
-                caps, clipped = [], False
+                caps, clipped = [], [False] * len(chs)     # caps: list of [x per channel]
                 while len(caps) < c.n_avg and not self._stop:
-                    x = dev.capture(self._stopping)
-                    clip = np.max(np.abs(x)) >= CLIP_FRACTION * rng
-                    if clip and c.range is None:
-                        new = pick_range(dev.ranges, 0, rng, True)
-                        if new != rng:
-                            rng = dev.set_range(new)
-                            self.status.emit(f"Clipping: range up to {rng:g} V, restarting average")
+                    xs = dev.capture(self._stopping)
+                    clip = [bool(np.max(np.abs(x)) >= CLIP_FRACTION * r)
+                            for x, r in zip(xs, rng)]
+                    if any(clip) and c.range is None:
+                        changed = []
+                        for i, ch in enumerate(chs):
+                            if clip[i]:
+                                new = pick_range(dev.ranges, 0, rng[i], True)
+                                if new != rng[i]:
+                                    rng[i] = dev.set_range(new, ch)
+                                    changed.append(f"CH{ch + 1} {rng[i]:g} V")
+                        if changed:
+                            self.status.emit(f"Clipping: range up to {', '.join(changed)}, "
+                                             "restarting average")
                             caps = []
                             continue
-                    clipped |= bool(clip)
-                    caps.append(x)
+                    clipped = [a or b for a, b in zip(clipped, clip)]
+                    caps.append(xs)
                 if self._stop and len(caps) < c.n_avg:     # discard a partial average
                     break
-                res = ta.analyze(caps, fs_act, f0_hint=f0, n_harmonics=c.n_harm,
-                                 window=c.window, bandwidth=c.bandwidth, full_scale=rng)
+                per = []
+                for i, ch in enumerate(chs):
+                    xi = [xs[i] for xs in caps]
+                    res = ta.analyze(xi, fs_act, f0_hint=f0, n_harmonics=c.n_harm,
+                                     window=c.window, bandwidth=c.bandwidth, full_scale=rng[i])
+                    per.append(dict(ch=ch, res=res, x=xi[-1], range=rng[i],
+                                    clipped=clipped[i]))
                 if c.source == "ext":
-                    f0 = res.f0                       # track a drifting external source
-                self.result.emit(dict(res=res, x=caps[-1], fs=fs_act, bits=bits, range=rng,
-                                      clipped=clipped, f_gen=f_gen, first=first,
-                                      n_avg=len(caps)))
+                    f0 = per[0]["res"].f0             # track a drifting external source
+                self.result.emit(dict(chans=per, fs=fs_act, bits=bits, f_gen=f_gen,
+                                      first=first, n_avg=len(caps)))
                 first = False
                 if c.range is None:                    # down-range if the signal shrank
-                    peak = max(np.max(np.abs(x)) for x in caps)
-                    new = pick_range(dev.ranges, peak, rng, False)
-                    if new < rng:
-                        rng = dev.set_range(new)
+                    for i, ch in enumerate(chs):
+                        peak = max(np.max(np.abs(xs[i])) for xs in caps)
+                        new = pick_range(dev.ranges, peak, rng[i], False)
+                        if new < rng[i]:
+                            rng[i] = dev.set_range(new, ch)
                 if not c.continuous:
                     break
             self.status.emit("Stopped" if self._stop else "Done")
@@ -430,13 +538,19 @@ class ThdWorker(QThread):
                     pass
 
     def _autorange(self, dev, rng):
+        """rng: list of ranges, one per measured channel (changed in place and returned)."""
+        chs = list(self.cfg.channels)
         for _ in range(8):
-            x = dev.capture(self._stopping)
-            peak = float(np.max(np.abs(x)))
-            new = pick_range(dev.ranges, peak, rng, peak >= CLIP_FRACTION * rng)
-            if new == rng:
+            xs = dev.capture(self._stopping)
+            done = True
+            for i, (x, ch) in enumerate(zip(xs, chs)):
+                peak = float(np.max(np.abs(x)))
+                new = pick_range(dev.ranges, peak, rng[i], peak >= CLIP_FRACTION * rng[i])
+                if new != rng[i]:
+                    rng[i] = dev.set_range(new, ch)
+                    done = False
+            if done:
                 break
-            rng = dev.set_range(new)
         return rng
 
     def _probe(self, dev, rates, rng):
@@ -449,7 +563,7 @@ class ThdWorker(QThread):
             fs_act, n_act = dev.configure(bits, fs, n)
             if self.cfg.range is None:
                 rng = self._autorange(dev, rng)
-            x = dev.capture(self._stopping)
+            x = dev.capture(self._stopping)[0]        # first measured channel
             try:
                 r = ta.analyze(x, fs_act, n_harmonics=2, window=self.cfg.window)
                 f0 = r.f0
@@ -511,7 +625,10 @@ class ThdTab(QWidget):
 
         # ---- input ----
         self.channel = QComboBox()
-        self.channel.addItems(["CH1", "CH2"])
+        for name, chs in CHANNEL_CHOICES:
+            self.channel.addItem(name, chs)
+        self.channel.setToolTip("CH1 + CH2: both channels are captured together and analysed\n"
+                                "separately (each with its own auto range).")
         self.range = QComboBox()
         self.range.addItem("Auto", None)
         for r in HS3_RANGES:
@@ -656,19 +773,53 @@ class ThdTab(QWidget):
         opts.addWidget(self.info_label)
 
         self.freq_axis = HzAxis()
-        self.spec_plot = pg.PlotWidget(axisItems={"bottom": self.freq_axis})
+        self.spec_vb = _SpectrumViewBox()
+        self.spec_plot = pg.PlotWidget(viewBox=self.spec_vb, axisItems={"bottom": self.freq_axis})
         self.spec_plot.showGrid(x=True, y=True, alpha=0.3)
         self.spec_plot.setLabel("bottom", "Frequency")
-        self.spec_curve = self.spec_plot.plot(pen=pg.mkPen("#1f77b4", width=1))
-        self.spec_curve.setDownsampling(auto=True, method="peak")
-        self.spec_curve.setClipToView(True)
-        self.fund_marker = self.spec_plot.plot(pen=None, symbol="o", symbolSize=9,
-                                               symbolBrush="#2ca02c", symbolPen="k")
-        self.harm_marker = self.spec_plot.plot(pen=None, symbol="o", symbolSize=8,
-                                               symbolBrush="#d62728", symbolPen="k")
+        # second level axis (right) for CH2 in two-channel mode: own ViewBox, X linked
+        pi = self.spec_plot.getPlotItem()
+        self.spec_vb2 = pg.ViewBox()
+        self.spec_vb2.setZValue(-1)          # below the main view: it gets the plot-area mouse
+        pi.scene().addItem(self.spec_vb2)
+        pi.getAxis("right").linkToView(self.spec_vb2)
+        self.spec_vb2.setXLink(self.spec_vb)
+        self.spec_vb.sigResized.connect(self._sync_vb2)
+        pi.hideAxis("right")
+        # Items per (kind, channel, axis). CH2 has a set on each axis (left when it is the
+        # only channel, right with two channels); items are never moved between views.
+        self._items = {}
+        for ch, loc in ((0, "left"), (1, "left"), (1, "right")):
+            add = self.spec_plot.addItem if loc == "left" else self.spec_vb2.addItem
+            c = pg.PlotDataItem(pen=pg.mkPen(CH_COLORS[ch], width=1))
+            c.setDownsampling(auto=True, method="peak")
+            c.setClipToView(True)
+            fund = pg.PlotDataItem(pen=None, symbol="o", symbolSize=9,
+                                   symbolBrush="#2ca02c", symbolPen="k")
+            harm = pg.PlotDataItem(pen=None, symbol="o", symbolSize=8,
+                                   symbolBrush=CH_COLORS[ch], symbolPen="k")
+            r = pg.PlotDataItem(pen=pg.mkPen(REF_COLORS[ch], width=1, style=Qt.DashLine))
+            r.setDownsampling(auto=True, method="peak")
+            r.setClipToView(True)
+            r.setZValue(-10)
+            for kind, item in (("spec", c), ("fund", fund), ("harm", harm), ("ref", r)):
+                add(item)
+                self._items[(kind, ch, loc)] = item
         self.cursor_label = QLabel(" ")
         self.cursor_label.setStyleSheet("font-family: Consolas, monospace; color: #555;")
         self.spec_plot.scene().sigMouseMoved.connect(self._on_mouse)
+
+        # reference slots (one per channel)
+        self.ref_slots = [SpectrumRefSlot(ch, self._store_ref, self._redraw_refs)
+                          for ch in (0, 1)]
+        self.fit_y_btn = QPushButton("Fit Y")
+        self.fit_y_btn.setToolTip("Auto-scale the level axes.\nTwo channels: scroll or drag "
+                                  "on the left / right axis to move or zoom CH1 / CH2 only.")
+        self.fit_y_btn.clicked.connect(self._fit_y)
+        refs = QHBoxLayout()
+        for slot in self.ref_slots:
+            refs.addWidget(slot, 1)
+        refs.addWidget(self.fit_y_btn)
 
         # ---- harmonics bar chart ----
         self.bar_plot = pg.PlotWidget()
@@ -676,28 +827,32 @@ class ThdTab(QWidget):
         self.bar_plot.setLabel("left", "Harmonic", units="dBc")
         self.bar_plot.setLabel("bottom", "Order")
         self.bar_plot.setMouseEnabled(x=False, y=True)
-        self.bars = None
+        self.bars = []
 
         # ---- time view ----
         self.time_plot = pg.PlotWidget()
         self.time_plot.showGrid(x=True, y=True, alpha=0.3)
         self.time_plot.setLabel("left", "Input", units="V")
-        self.time_curve = self.time_plot.plot(pen=pg.mkPen("#1f77b4", width=1.5))
+        self.time_curves = {ch: self.time_plot.plot(pen=pg.mkPen(CH_COLORS[ch], width=1.5))
+                            for ch in (0, 1)}
 
         for p in (self.spec_plot, self.bar_plot, self.time_plot):
             for side in ("left", "bottom"):
                 p.getAxis(side).enableAutoSIPrefix(False)    # never mdB / mV prefixes
             p.getAxis("left").setWidth(62)
+        self.spec_plot.getAxis("right").enableAutoSIPrefix(False)
+        self.spec_plot.getAxis("right").setWidth(62)
 
         # ---- harmonics table ----
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Order", "Frequency", "V rms", "dBc", "%"])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["Ch", "Order", "Frequency", "V rms", "dBc", "%"])
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.Stretch)
         hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table.setMinimumWidth(330)
 
         bottom = QHBoxLayout()
@@ -708,6 +863,7 @@ class ThdTab(QWidget):
         right = QVBoxLayout()
         right.addLayout(tiles)
         right.addLayout(opts)
+        right.addLayout(refs)
         right.addWidget(self.spec_plot, 5)
         st = QHBoxLayout()
         self.status.setStyleSheet("font-weight: bold;")
@@ -732,7 +888,7 @@ class ThdTab(QWidget):
         for w in (self.record_length, self.source, self.resolution, self.window):
             w.currentIndexChanged.connect(self._update_preview)
         self.fs_edit.textChanged.connect(self._update_preview)
-        self.units.currentIndexChanged.connect(self._redraw)
+        self.units.currentIndexChanged.connect(lambda _: self._redraw())
         self.logx.toggled.connect(self._on_logx)
         self._update_visibility()
         self._clear_results()
@@ -761,7 +917,24 @@ class ThdTab(QWidget):
         return f
 
     def _set_tile(self, key, value, sub=" "):
+        """value / sub: a string, or a list of (channel, text) for one line per channel."""
         val, s = self.tiles[key]
+        if isinstance(value, list):
+            f = val.font()
+            f.setPointSize(16 if len(value) == 1 else 12)
+            val.setFont(f)
+            if len(value) == 1:
+                val.setText(value[0][1])
+                s.setText(sub[0][1])
+                return
+            val.setText("<br>".join(f'<span style="color:{CH_COLORS[ch]}">{t}</span>'
+                                    for ch, t in value))
+            s.setText("<br>".join(f'<span style="color:{CH_COLORS[ch]}">{t}</span>'
+                                  for ch, t in sub))
+            return
+        f = val.font()
+        f.setPointSize(16)
+        val.setFont(f)
         val.setText(value)
         s.setText(sub)
 
@@ -848,7 +1021,7 @@ class ThdTab(QWidget):
         return SimpleNamespace(
             source="gen" if gen else "ext", waveform=self.waveform.currentText(),
             freq=freq, amplitude=self.amplitude.value(), hint=hint,
-            channel=self.channel.currentIndex(), range=self.range.currentData(),
+            channels=list(self.channel.currentData()), range=self.range.currentData(),
             coupling_ac=self.coupling.currentIndex() == 1,
             n_harm=self.n_harm.value(), n_avg=self.n_avg.value(),
             record_length=self.record_length.currentData(), window=self.window.currentData(),
@@ -935,37 +1108,54 @@ class ThdTab(QWidget):
 
     def _on_result(self, d):
         self.last = d
-        res = d["res"]
         cfg = self.last_cfg
+        chans = d["chans"]
+        rngs = ", ".join(f"CH{c['ch'] + 1} ±{c['range']:g} V" for c in chans) \
+            if len(chans) > 1 else f"±{chans[0]['range']:g} V"
         self.acq_label.setText(f"Used: {d['bits']} bit, {fmt_rate(d['fs'])}, "
-                               f"range ±{d['range']:g} V")
+                               f"range {rngs}")
         self.export_btn.setEnabled(True)
+        for slot in self.ref_slots:
+            slot.store_btn.setEnabled(any(c["ch"] == slot.ch for c in chans))
 
-        # tiles
-        self._set_tile("thd", fmt_pct(res.thd_pct),
-                       f"{res.thd_db:.2f} dB   (floor {fmt_pct(res.thd_floor_pct)})")
-        self._set_tile("thdn", fmt_pct(res.thdn_pct),
-                       f"{res.thdn_db:.2f} dB   BW {fmt_freq(res.f_high)}")
-        enob_fs = "" if res.enob_fs != res.enob_fs else f" ({res.enob_fs:.2f} FS)"
-        self._set_tile("sinad", f"{res.sinad_db:.2f} dB", f"ENOB {res.enob:.2f} bit{enob_fs}")
-        self._set_tile("snr", f"{res.snr_db:.2f} dB", f"noise {fmt_volt(res.noise_rms)} rms")
-        self._set_tile("f0", fmt_freq_precise(res.f0),
-                       f"{fmt_volt(res.v1_rms)} rms   ({res.v1_dbv:.2f} dBV)")
+        # tiles: one line per channel
+        tile = {k: ([], []) for k in self.tiles}
+        for c in chans:
+            res, ch = c["res"], c["ch"]
+            enob_fs = "" if res.enob_fs != res.enob_fs else f" ({res.enob_fs:.2f} FS)"
+            for key, v, sb in (
+                    ("thd", fmt_pct(res.thd_pct),
+                     f"{res.thd_db:.2f} dB   (floor {fmt_pct(res.thd_floor_pct)})"),
+                    ("thdn", fmt_pct(res.thdn_pct), f"{res.thdn_db:.2f} dB   BW {fmt_freq(res.f_high)}"),
+                    ("sinad", f"{res.sinad_db:.2f} dB", f"ENOB {res.enob:.2f} bit{enob_fs}"),
+                    ("snr", f"{res.snr_db:.2f} dB", f"noise {fmt_volt(res.noise_rms)} rms"),
+                    ("f0", fmt_freq_precise(res.f0), f"{fmt_volt(res.v1_rms)} rms   ({res.v1_dbv:.2f} dBV)")):
+                tile[key][0].append((ch, v))
+                tile[key][1].append((ch, sb))
+        for key, (v, sb) in tile.items():
+            self._set_tile(key, v, sb)
 
-        # table
-        rows = [ta.Harmonic(1, res.f0, True, res.v1_rms, 0.0, 100.0)] + res.harmonics
+        # table: rows per channel
+        rows = []
+        for c in chans:
+            res = c["res"]
+            rows += [(c["ch"], h) for h in
+                     [ta.Harmonic(1, res.f0, True, res.v1_rms, 0.0, 100.0)] + res.harmonics]
         self.table.setRowCount(len(rows))
         grey = QColor("#888")
-        for i, h in enumerate(rows):
+        for i, (ch, h) in enumerate(rows):
             if h.available:
                 cells = [str(h.order) if h.order > 1 else "1 (fund.)", fmt_freq(h.freq),
                          fmt_volt(h.vrms), f"{h.dbc:.2f}", fmt_pct(h.pct)]
             else:
                 cells = [str(h.order), fmt_freq(h.freq), h.note, "–", "–"]
-            for j, text in enumerate(cells):
+            for j, text in enumerate([f"CH{ch + 1}"] + cells):
                 it = QTableWidgetItem(text)
-                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter if j else Qt.AlignCenter)
-                if not h.available or h.near_noise:
+                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter if j > 1 else Qt.AlignCenter)
+                if j == 0:
+                    it.setData(Qt.UserRole, ch)
+                    it.setForeground(QColor(theme_color(CH_COLORS[ch])))
+                elif not h.available or h.near_noise:
                     it.setForeground(grey)
                     it.setToolTip("Not measured: " + h.note if not h.available else
                                   "Close to the noise floor: value is mostly noise.")
@@ -974,103 +1164,218 @@ class ThdTab(QWidget):
         # status line
         msg = (f"{'Continuous' if cfg and cfg.continuous else 'Done'}: "
                f"{d['n_avg']} average{'s' if d['n_avg'] > 1 else ''}")
-        if d["clipped"]:
-            msg += "  ⚠ input clipped – choose a larger range"
+        clipped = [f"CH{c['ch'] + 1}" for c in chans if c["clipped"]]
+        if clipped:
+            msg += f"  ⚠ {' and '.join(clipped)} clipped – choose a larger range"
         if d["f_gen"] is not None:
             msg += f"  · generator {fmt_freq(d['f_gen'])}"
         self.status.setText(msg)
         self._redraw(first=d["first"])
+
+    def changeEvent(self, e):
+        # theme switch: recolour the channel names in the table
+        if e.type() == QEvent.PaletteChange:
+            for i in range(self.table.rowCount()):
+                it = self.table.item(i, 0)
+                if it is not None and it.data(Qt.UserRole) is not None:
+                    it.setForeground(QColor(theme_color(CH_COLORS[it.data(Qt.UserRole)])))
+        super().changeEvent(e)
 
     # ------------------------------------------------------------------ plotting
     def _clear_results(self):
         for k in self.tiles:
             self._set_tile(k, "–")
         self.spec_plot.setLabel("left", "Level", units=self.units.currentText())
+        for slot in self.ref_slots:
+            slot.store_btn.setEnabled(False)
+
+    def _sync_vb2(self):
+        self.spec_vb2.setGeometry(self.spec_vb.sceneBoundingRect())
+        self.spec_vb2.linkedViewChanged(self.spec_vb, self.spec_vb2.XAxis)
+
+    def _dual(self):
+        return self.last is not None and len(self.last["chans"]) > 1
+
+    def _vb_for(self, ch):
+        return self.spec_vb2 if (self._dual() and ch == 1) else self.spec_vb
+
+    def _item(self, kind, ch):
+        """The item of this kind for the channel's current axis; the same item on the
+        other axis (CH2 only) is emptied."""
+        loc = "right" if (self._dual() and ch == 1) else "left"
+        if ch == 1:
+            other = self._items[(kind, 1, "left" if loc == "right" else "right")]
+            other.setData([], [])
+        return self._items[(kind, ch, loc)]
+
+    def _fit_y(self):
+        self.spec_vb.enableAutoRange(axis="y")
+        self.spec_vb2.enableAutoRange(axis="y")
 
     def _on_logx(self, on):
         self.spec_plot.setLogMode(x=on, y=False)
         self._redraw(first=True)
 
+    def _ref_level(self, res):
+        return res.v1_dbv if self.units.currentText() == "dBc" else 0.0
+
+    def _store_ref(self, ch):
+        c = next((c for c in (self.last or {}).get("chans", []) if c["ch"] == ch), None)
+        if c is None:
+            QMessageBox.information(self, "Nothing to store",
+                                    f"Measure CH{ch + 1} first, then store it as its reference.")
+            return
+        res = c["res"]
+        with np.errstate(divide="ignore"):
+            dbv = 20 * np.log10(np.maximum(res.spectrum_vrms[1:], 1e-15))
+        self.ref_slots[ch].set_data(dict(f=np.array(res.freqs[1:]), dbv=dbv,
+                                         v1_dbv=res.v1_dbv, f0=res.f0,
+                                         name=time.strftime("%H:%M:%S")))
+
+    def _redraw_refs(self):
+        logx = self.logx.isChecked()
+        units = self.units.currentText()
+        for slot in self.ref_slots:
+            ch = slot.ch
+            curve = self._item("ref", ch)
+            curve.setLogMode(logx, False)
+            curve.setPen(pg.mkPen(slot.color, width=1, style=Qt.DashLine))
+            if not slot.visible():
+                curve.setData([], [])
+                continue
+            r = slot.data
+            db = r["dbv"] - (r["v1_dbv"] if units == "dBc" else 0.0)
+            floor = np.percentile(db, 0.5) - 10
+            curve.setData(r["f"], np.maximum(db, floor))
+
     def _redraw(self, *_, first=False):
         d = self.last
         units = self.units.currentText()
-        self.spec_plot.setLabel("left", "Level", units=units)
+        dual = self._dual()
+        pi = self.spec_plot.getPlotItem()
+        self.spec_vb.area_x_only = dual
+        if dual:
+            pi.showAxis("right")
+            self.spec_plot.setLabel("left", "CH1 level", units=units)
+            self.spec_plot.setLabel("right", "CH2 level", units=units)
+            self._sync_vb2()
+        else:
+            pi.hideAxis("right")
+            name = f"CH{d['chans'][0]['ch'] + 1} level" if d else "Level"
+            self.spec_plot.setLabel("left", name, units=units)
+        self._redraw_refs()
+        logx = self.logx.isChecked()
+        for vb, t in self._labels:
+            vb.removeItem(t)
+        self._labels = []
+        present = {c["ch"]: c for c in d["chans"]} if d else {}
+        for ch in (0, 1):
+            for kind in ("spec", "fund", "harm"):
+                item = self._item(kind, ch)
+                item.setLogMode(logx, False)
+                if ch not in present:
+                    item.setData([], [])
+        for slot in self.ref_slots:
+            slot.store_btn.setEnabled(slot.ch in present)
         if d is None:
             return
-        res = d["res"]
-        ref = res.v1_dbv if units == "dBc" else 0.0
-        f = res.freqs[1:]
-        with np.errstate(divide="ignore"):
-            db = 20 * np.log10(np.maximum(res.spectrum_vrms[1:], 1e-15)) - ref
-        floor = np.percentile(db, 0.5) - 10       # keep empty bins from stretching the axis
-        self.spec_curve.setData(f, np.maximum(db, floor))
 
-        hs = [h for h in res.harmonics if h.available]
-        self.fund_marker.setData([res.f0], [res.v1_dbv - ref])
-        self.harm_marker.setData([h.freq for h in hs], [_db(h.vrms) - ref for h in hs])
-        for t in self._labels:
-            self.spec_plot.removeItem(t)
-        self._labels = []
-        logx = self.logx.isChecked()
-        for h in [ta.Harmonic(1, res.f0, True, res.v1_rms)] + hs:
-            t = pg.TextItem("F" if h.order == 1 else str(h.order), anchor=(0.5, 1.15),
-                            color="#2ca02c" if h.order == 1 else "#d62728")
-            t.setPos(math.log10(h.freq) if logx else h.freq, _db(h.vrms) - ref)
-            self.spec_plot.addItem(t)
-            self._labels.append(t)
+        for ch, c in present.items():
+            res = c["res"]
+            ref = self._ref_level(res)
+            f = res.freqs[1:]
+            with np.errstate(divide="ignore"):
+                db = 20 * np.log10(np.maximum(res.spectrum_vrms[1:], 1e-15)) - ref
+            floor = np.percentile(db, 0.5) - 10       # keep empty bins from stretching the axis
+            self._item("spec", ch).setData(f, np.maximum(db, floor))
+            hs = [h for h in res.harmonics if h.available]
+            self._item("fund", ch).setData([res.f0], [res.v1_dbv - ref])
+            self._item("harm", ch).setData([h.freq for h in hs],
+                                           [_db(h.vrms) - ref for h in hs])
+            vb = self._vb_for(ch)
+            for h in [ta.Harmonic(1, res.f0, True, res.v1_rms)] + hs:
+                t = pg.TextItem("F" if h.order == 1 else str(h.order), anchor=(0.5, 1.15),
+                                color="#2ca02c" if h.order == 1 else CH_COLORS[ch])
+                t.setPos(math.log10(h.freq) if logx else h.freq, _db(h.vrms) - ref)
+                vb.addItem(t)
+                self._labels.append((vb, t))
+
+        res0 = d["chans"][0]["res"]
         if first:
-            fmax = min(res.f_high, (len(res.harmonics) + 1.5) * res.f0)
+            fmax = min(res0.f_high, (len(res0.harmonics) + 1.5) * res0.f0)
             if logx:
-                self.spec_plot.setXRange(math.log10(max(res.df, res.f0 / 20)),
-                                         math.log10(res.fs / 2), padding=0.02)
+                self.spec_plot.setXRange(math.log10(max(res0.df, res0.f0 / 20)),
+                                         math.log10(res0.fs / 2), padding=0.02)
             else:
                 self.spec_plot.setXRange(0, fmax, padding=0.02)
-            self.spec_plot.enableAutoRange(axis="y")
+            self._fit_y()
 
-        # bars
-        if self.bars is not None:
-            self.bar_plot.removeItem(self.bars)
-            self.bars = None
-        if hs:
-            orders = np.array([h.order for h in hs], float)
+        # bars: grouped per channel
+        for b in self.bars:
+            self.bar_plot.removeItem(b)
+        self.bars = []
+        n_ch = len(d["chans"])
+        width = 0.6 if n_ch == 1 else 0.38
+        allv = []
+        for k, c in enumerate(d["chans"]):
+            hs = [h for h in c["res"].harmonics if h.available]
+            if hs:
+                allv += [h.dbc for h in hs]
+        base = 10 * math.floor((min(min(allv, default=-40), -40) - 10) / 10)
+        for k, c in enumerate(d["chans"]):
+            hs = [h for h in c["res"].harmonics if h.available]
+            if not hs:
+                continue
+            off = 0 if n_ch == 1 else (k - 0.5) * width
+            orders = np.array([h.order for h in hs], float) + off
             vals = np.array([h.dbc for h in hs])
-            base = 10 * math.floor((min(vals.min(), -40) - 10) / 10)
-            brushes = [pg.mkBrush("#bbbbbb" if h.near_noise else "#d62728") for h in hs]
-            self.bars = pg.BarGraphItem(x=orders, height=vals - base, y0=base, width=0.6,
-                                        brushes=brushes, pen=pg.mkPen("k", width=0.5))
-            self.bar_plot.addItem(self.bars)
-            self.bar_plot.setYRange(base, max(0, vals.max() + 5), padding=0)
-        nmax = len(res.harmonics) + 1
+            brushes = [pg.mkBrush("#bbbbbb" if h.near_noise else CH_COLORS[c["ch"]]) for h in hs]
+            bar = pg.BarGraphItem(x=orders, height=vals - base, y0=base, width=width,
+                                  brushes=brushes, pen=pg.mkPen("k", width=0.5))
+            self.bar_plot.addItem(bar)
+            self.bars.append(bar)
+        if allv:
+            self.bar_plot.setYRange(base, max(0, max(allv) + 5), padding=0)
+        nmax = len(res0.harmonics) + 1
         self.bar_plot.setXRange(1.4, nmax + 0.6, padding=0)
         step = 1 if nmax <= 16 else 2 if nmax <= 30 else 5
         self.bar_plot.getAxis("bottom").setTicks(
             [[(n, str(n)) for n in range(2, nmax + 1, step)]])
 
-        # time view: a few periods
-        x, fs = d["x"], d["fs"]
-        n = int(min(len(x), max(64, round(4 * fs / res.f0))))
-        t = np.arange(n) / fs
-        span = t[-1] if n > 1 else 1
-        div, tu = (1e-6, "µs") if span < 1e-3 else (1e-3, "ms") if span < 1 else (1, "s")
-        self.time_curve.setData(t / div, x[:n])
-        self.time_plot.setLabel("bottom", "Time", units=tu)
+        # time view: a few periods of each channel
+        fs = d["fs"]
+        for ch in (0, 1):
+            if ch not in present:
+                self.time_curves[ch].setData([], [])
+                continue
+            x = present[ch]["x"]
+            n = int(min(len(x), max(64, round(4 * fs / res0.f0))))
+            t = np.arange(n) / fs
+            span = t[-1] if n > 1 else 1
+            div, tu = (1e-6, "µs") if span < 1e-3 else (1e-3, "ms") if span < 1 else (1, "s")
+            self.time_curves[ch].setData(t / div, x[:n])
+            self.time_plot.setLabel("bottom", "Time", units=tu)
         self.time_plot.setLabel("left", "Input", units="V")
         self.time_plot.enableAutoRange()
 
     def _on_mouse(self, pos):
         if self.last is None or not self.spec_plot.sceneBoundingRect().contains(pos):
             return
-        res = self.last["res"]
-        xv = self.spec_plot.getPlotItem().vb.mapSceneToView(pos).x()
+        xv = self.spec_vb.mapSceneToView(pos).x()
         fq = 10 ** xv if self.logx.isChecked() else xv
-        k = int(round(fq / res.df))
-        if not 1 <= k < len(res.freqs):
-            return
         units = self.units.currentText()
-        ref = res.v1_dbv if units == "dBc" else 0.0
-        lvl = _db(res.spectrum_vrms[k]) - ref
-        self.cursor_label.setText(f"Cursor:  {fmt_freq(res.freqs[k])}   {lvl:.2f} {units}"
-                                  f"   (bin {res.df:.4g} Hz)")
+        parts = []
+        for c in self.last["chans"]:
+            res = c["res"]
+            k = int(round(fq / res.df))
+            if not 1 <= k < len(res.freqs):
+                return
+            lvl = _db(res.spectrum_vrms[k]) - self._ref_level(res)
+            parts.append(f"CH{c['ch'] + 1} {lvl:.2f} {units}" if len(self.last["chans"]) > 1
+                         else f"{lvl:.2f} {units}")
+            fk, df = res.freqs[k], res.df
+        self.cursor_label.setText(f"Cursor:  {fmt_freq(fk)}   {'   '.join(parts)}"
+                                  f"   (bin {df:.4g} Hz)")
 
     # ------------------------------------------------------------------ export
     def export_csv(self):
@@ -1087,7 +1392,6 @@ class ThdTab(QWidget):
 
     def write_csv(self, path):
         d, c = self.last, self.last_cfg
-        res = d["res"]
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(["# THD analysis", time.strftime("%Y-%m-%d %H:%M:%S")])
@@ -1099,27 +1403,42 @@ class ThdTab(QWidget):
                     w.writerow(["Generator amplitude", c.amplitude, "V pk"])
                 else:
                     w.writerow(["Source", "external", ""])
-                w.writerow(["Channel", f"CH{c.channel + 1}", ""])
                 w.writerow(["Coupling", "AC" if c.coupling_ac else "DC", ""])
                 w.writerow(["Simulated", "yes" if c.simulate else "no", ""])
-            w.writerow(["Range", d["range"], "V"])
             w.writerow(["Resolution", d["bits"], "bit"])
-            w.writerow(["Input clipped", "yes" if d["clipped"] else "no", ""])
-            for name, val, unit in res.summary():
-                w.writerow([name, f"{val:.10g}" if isinstance(val, float) else val, unit])
-            w.writerow([])
-            w.writerow(["order", "frequency_hz", "vrms_v", "dbc", "percent", "status"])
-            w.writerow([1, f"{res.f0:.10g}", f"{res.v1_rms:.10g}", "0", "100", "fundamental"])
-            for h in res.harmonics:
-                if h.available:
-                    w.writerow([h.order, f"{h.freq:.10g}", f"{h.vrms:.10g}", f"{h.dbc:.4f}",
-                                f"{h.pct:.6g}", "near noise floor" if h.near_noise else "ok"])
-                else:
-                    w.writerow([h.order, f"{h.freq:.10g}", "", "", "", h.note])
+            w.writerow(["Sample rate", d["fs"], "Sa/s"])
+            for ch in d["chans"]:
+                res, name = ch["res"], f"CH{ch['ch'] + 1}"
+                w.writerow([])
+                w.writerow(["# Channel", name])
+                w.writerow(["Range", ch["range"], "V"])
+                w.writerow(["Input clipped", "yes" if ch["clipped"] else "no", ""])
+                for pname, val, unit in res.summary():
+                    w.writerow([pname, f"{val:.10g}" if isinstance(val, float) else val, unit])
+                w.writerow(["channel", "order", "frequency_hz", "vrms_v", "dbc", "percent",
+                            "status"])
+                w.writerow([name, 1, f"{res.f0:.10g}", f"{res.v1_rms:.10g}", "0", "100",
+                            "fundamental"])
+                for h in res.harmonics:
+                    if h.available:
+                        w.writerow([name, h.order, f"{h.freq:.10g}", f"{h.vrms:.10g}",
+                                    f"{h.dbc:.4f}", f"{h.pct:.6g}",
+                                    "near noise floor" if h.near_noise else "ok"])
+                    else:
+                        w.writerow([name, h.order, f"{h.freq:.10g}", "", "", "", h.note])
 
 
 def _db(v):
     return 20 * math.log10(v) if v > 0 else -300.0
+
+
+def theme_color(c):
+    """The colour as the current theme shows it (dark theme maps the light palette)."""
+    try:
+        import theme
+        return theme.map_color(c)
+    except Exception:
+        return c
 
 
 def main():

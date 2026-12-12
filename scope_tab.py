@@ -21,7 +21,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QScrollArea, QVBoxLayout, QWidget,
+    QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
@@ -559,6 +559,59 @@ def _fmt_range(r):
     return f"±{r:g} V"
 
 
+class OffsetSlider(QWidget):
+    """Generator offset: a slider from -12 to +12 V in 10 mV steps with a readout.
+    Same interface as a QDoubleSpinBox (value, setValue, setRange, valueChanged).
+    Arrow keys: 10 mV; Page Up/Down: 1 V; double-click the readout: back to 0 V."""
+    valueChanged = Signal(float)
+    STEP = 0.01
+
+    def __init__(self, lo=-12.0, hi=12.0):
+        super().__init__()
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setSingleStep(1)
+        self.slider.setPageStep(100)
+        self.slider.setTickPosition(QSlider.TicksBelow)
+        self.slider.setTickInterval(400)                 # a tick every 4 V
+        self.readout = QLabel()
+        self.readout.setMinimumWidth(58)
+        self.readout.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.readout.setToolTip("Double-click: 0 V")
+        self.readout.mouseDoubleClickEvent = lambda e: self.setValue(0.0)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.slider, 1)
+        lay.addWidget(self.readout)
+        self.setRange(lo, hi)
+        self.slider.valueChanged.connect(self._moved)
+        self._show()
+
+    def _moved(self, _):
+        self._show()
+        self.valueChanged.emit(self.value())
+
+    def _show(self):
+        self.readout.setText(f"{self.value():+.2f} V")
+
+    def value(self):
+        return round(self.slider.value() * self.STEP, 3)
+
+    def setValue(self, v):
+        self.slider.setValue(int(round(v / self.STEP)))
+        self._show()
+
+    def setRange(self, lo, hi):
+        self.slider.setRange(int(round(lo / self.STEP)), int(round(hi / self.STEP)))
+        self._show()
+
+    def setToolTip(self, text):
+        super().setToolTip(text)
+        self.slider.setToolTip(text)
+
+    def setKeyboardTracking(self, _):
+        pass
+
+
 class ScopeTab(QWidget):
     OWNER = "Oscilloscope"
 
@@ -685,11 +738,7 @@ class ScopeTab(QWidget):
         self.gen_amp.setSingleStep(0.1)
         self.gen_amp.setSuffix(" V pk")
         self.gen_amp.setKeyboardTracking(False)
-        self.gen_offset = QDoubleSpinBox()
-        self.gen_offset.setDecimals(3)
-        self.gen_offset.setSingleStep(0.1)
-        self.gen_offset.setSuffix(" V")
-        self.gen_offset.setKeyboardTracking(False)
+        self.gen_offset = OffsetSlider(-12.0, 12.0)
         self._apply_gen_limits()
         self.gen_amp.setValue(1.0)
         self.gen_offset.setValue(0.0)
@@ -925,13 +974,15 @@ class ScopeTab(QWidget):
 
     def _apply_gen_limits(self):
         g = self.gen_limits
-        for spin, lo, hi in ((self.gen_amp, g["amp_min"], g["amp_max"]),
-                             (self.gen_offset, g["offset_min"], g["offset_max"])):
-            spin.blockSignals(True)
-            spin.setRange(lo, hi)
-            spin.blockSignals(False)
+        self.gen_amp.blockSignals(True)
+        self.gen_amp.setRange(g["amp_min"], g["amp_max"])
+        self.gen_amp.blockSignals(False)
         self.gen_amp.setToolTip(f"Peak amplitude, {g['amp_min']:g} … {g['amp_max']:g} V")
-        self.gen_offset.setToolTip(f"DC offset, {g['offset_min']:g} … {g['offset_max']:g} V")
+        # the offset slider always spans -12 … +12 V; the instrument limits what it outputs
+        self.gen_offset.setToolTip(
+            "DC offset, -12 … +12 V (arrow keys 10 mV, Page Up/Down 1 V; double-click the "
+            "value for 0 V).\nWith a waveform the HS3 accepts up to ±11.5 V, and amplitude + "
+            "offset should stay within 12 V or the output clips.")
 
     def _update_trigger_line(self):
         src = self.trig_source.currentIndex()

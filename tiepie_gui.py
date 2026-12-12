@@ -17,13 +17,17 @@ from types import SimpleNamespace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QSettings, Qt, QThread, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QProgressBar, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
+import app_info
+import os
+import settings_store
 import theme
 theme.install()                              # before any plot or widget is created
 
@@ -414,7 +418,7 @@ class PlaceholderTab(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("HandyAudioAnalyzer")
+        self.setWindowTitle(f"{app_info.NAME} {app_info.VERSION}")
         self.resize(1250, 800)
         tabs = QTabWidget()
         self.guard = DeviceGuard()          # only one tab may hold the HS3 at a time
@@ -432,6 +436,141 @@ class MainWindow(QMainWindow):
         self.tabs = tabs
         self.setCentralWidget(tabs)
 
+        # settings files: defaults are what the tabs start with
+        self.qsettings = QSettings("HandyAudioAnalyzer", "HS3Analyzer")
+        self.settings_file = None
+        self._defaults = settings_store.snapshot(self)
+        self._saved = self._defaults
+        self._add_file_menu()
+        self._update_title()
+
+    # ------------------------------------------------------------------ settings files
+    def _add_file_menu(self):
+        m = self.menuBar().addMenu("&File")
+        m.addAction("&Open settings…", QKeySequence.Open, self.open_settings)
+        m.addAction("&Save settings", QKeySequence.Save, self.save_settings)
+        m.addAction("Save settings &as…", QKeySequence.SaveAs, self.save_settings_as)
+        m.addSeparator()
+        m.addAction("&Reset all settings to defaults", self.reset_settings)
+        m.addSeparator()
+        m.addAction("E&xit", QKeySequence.Quit, self.close)
+
+    def _update_title(self):
+        name = os.path.basename(self.settings_file) if self.settings_file else "default settings"
+        self.setWindowTitle(f"{app_info.NAME} {app_info.VERSION} — {name}")
+
+    @staticmethod
+    def _values(snap):
+        return {k: v for k, v in snap.items() if k != "_window"}   # the open tab isn't a change
+
+    def settings_changed(self):
+        return self._values(settings_store.snapshot(self)) != self._values(self._saved)
+
+    def _busy(self):
+        return (self.scope.is_running() or self.thd.is_running() or self.dist.is_running()
+                or (self.bode.worker is not None and self.bode.worker.isRunning()))
+
+    def _refuse_if_busy(self):
+        if self._busy():
+            QMessageBox.information(self, "Measurement running",
+                                    "Stop the running measurement first, then try again.")
+            return True
+        return False
+
+    def _remember(self, path):
+        self.settings_file = path
+        self._saved = settings_store.snapshot(self)
+        self.qsettings.setValue("settings_file", path)
+        self._update_title()
+
+    def load_settings_file(self, path, quiet=False):
+        try:
+            problems = settings_store.load(self, path)
+        except Exception as e:
+            if not quiet:
+                QMessageBox.warning(self, "Can't open settings",
+                                    f"{os.path.basename(path)}:\n{e}")
+            return False
+        self._remember(path)
+        if problems and not quiet:
+            QMessageBox.information(self, "Some settings not applied",
+                                    "These values could not be applied:\n" + "\n".join(problems))
+        return True
+
+    def restore_last_settings(self):
+        """At start: reopen the settings file used last, if it still exists."""
+        path = self.qsettings.value("settings_file", "", type=str)
+        if path and os.path.isfile(path):
+            self.load_settings_file(path, quiet=True)
+
+    def open_settings(self):
+        if self._refuse_if_busy() or not self._offer_save("Open other settings"):
+            return
+        start = os.path.dirname(self.settings_file) if self.settings_file else \
+            settings_store.default_folder()
+        path, _ = QFileDialog.getOpenFileName(self, "Open settings", start,
+                                              "Settings (*.xml);;All files (*)")
+        if path:
+            self.load_settings_file(path)
+
+    def save_settings(self):
+        if self.settings_file is None:
+            return self.save_settings_as()
+        return self._write(self.settings_file)
+
+    def save_settings_as(self):
+        os.makedirs(settings_store.default_folder(), exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(self, "Save settings as",
+                                              settings_store.suggested_name(),
+                                              "Settings (*.xml)")
+        if not path:
+            return False
+        if not path.lower().endswith(".xml"):
+            path += ".xml"
+        return self._write(path)
+
+    def _write(self, path):
+        try:
+            settings_store.save(self, path)
+        except OSError as e:
+            QMessageBox.critical(self, "Can't save settings", str(e))
+            return False
+        self._remember(path)
+        return True
+
+    def reset_settings(self):
+        if self._refuse_if_busy():
+            return
+        if QMessageBox.question(self, "Reset settings",
+                                "Set every parameter on all tabs back to its default value?") \
+                != QMessageBox.Yes:
+            return
+        settings_store.apply_snapshot(self, self._defaults)
+
+    def _offer_save(self, action):
+        """Ask to save changed settings. Returns False if the user cancels."""
+        if not self.settings_changed():
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle(action)
+        box.setIcon(QMessageBox.Question)
+        box.setText("The settings have changed. Save them?")
+        where = os.path.basename(self.settings_file) if self.settings_file else None
+        box.setInformativeText("“Save as new…” proposes a new file name"
+                               + (f"; “Save” overwrites {where}." if where else "."))
+        as_new = box.addButton("Save as new…", QMessageBox.AcceptRole)
+        save = box.addButton("Save", QMessageBox.AcceptRole) if where else None
+        discard = box.addButton("Don't save", QMessageBox.DestructiveRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(as_new)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is as_new:
+            return self.save_settings_as()
+        if save is not None and clicked is save:
+            return self._write(self.settings_file)
+        return clicked is discard
+
     def _on_tab_changed(self, i):
         w = self.tabs.widget(i)
         if w is not self.scope:
@@ -441,7 +580,28 @@ class MainWindow(QMainWindow):
         if w is not self.dist and self.dist.is_running():
             self.dist.stop_measurement()
 
+    def add_help_menu(self):
+        m = self.menuBar().addMenu("&Help")
+        m.addAction(f"&About {app_info.NAME}…", self.show_about)
+
+    def show_about(self):
+        box = QMessageBox(self)
+        box.setWindowTitle(f"About {app_info.NAME}")
+        box.setTextFormat(Qt.RichText)
+        box.setText(f"<h3>{app_info.NAME}</h3><p>Version {app_info.VERSION}<br>"
+                    f"{app_info.COPYRIGHT}</p>")
+        box.setInformativeText(
+            f"{app_info.DESCRIPTION}<br><br>"
+            f'<a href="{app_info.URL}">{app_info.URL}</a><br><br>'
+            "MIT License. Uses TiePie engineering's libtiepie-hw SDK. "
+            "Not affiliated with TiePie engineering.")
+        box.setIcon(QMessageBox.Information)
+        box.exec()
+
     def closeEvent(self, e):
+        if not self._offer_save("Close " + app_info.NAME):
+            e.ignore()
+            return
         self.scope.shutdown()
         self.bode.shutdown()
         self.thd.shutdown()
@@ -452,10 +612,13 @@ class MainWindow(QMainWindow):
 def main():
     pg.setConfigOptions(antialias=True)
     app = QApplication(sys.argv)
-    app.setApplicationName("HandyAudioAnalyzer")
+    app.setApplicationName(app_info.NAME)
+    app.setApplicationVersion(app_info.VERSION)
     themes = theme.ThemeManager(app)        # applies the saved theme (default: follow Windows)
     w = MainWindow()
     themes.add_menu(w.menuBar())
+    w.add_help_menu()
+    w.restore_last_settings()
     w.show()
     sys.exit(app.exec())
 

@@ -1,6 +1,6 @@
 # HandyAudioAnalyzer — User Manual
 
-HandyAudioAnalyzer turns a **TiePie Handyscope HS3** USB oscilloscope with its built-in
+HandyAudioAnalyzer turns a **[TiePie Handyscope HS3](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3)** USB oscilloscope with its built-in
 arbitrary waveform generator (AWG) into a small audio and analog measurement lab:
 
 | Tab | What it does |
@@ -25,23 +25,26 @@ otherwise.
 6. [Bode plot tab](#6-bode-plot-tab)
 7. [THD tab](#7-thd-tab)
 8. [Distortion tab](#8-distortion-tab)
-9. [Light and dark theme](#9-light-and-dark-theme)
-10. [Command-line Bode sweep](#10-command-line-bode-sweep)
-11. [Measured performance of the HS3](#11-measured-performance-of-the-hs3)
-12. [Troubleshooting](#12-troubleshooting)
-13. [Project structure](#13-project-structure)
-14. [Running the tests](#14-running-the-tests)
+9. [Settings files (File menu)](#9-settings-files-file-menu)
+10. [Light and dark theme](#10-light-and-dark-theme)
+11. [Command-line Bode sweep](#11-command-line-bode-sweep)
+12. [Measured performance of the HS3](#12-measured-performance-of-the-hs3)
+13. [Troubleshooting](#13-troubleshooting)
+14. [Project structure](#14-project-structure)
+15. [Running the tests](#15-running-the-tests)
 
 ---
 
 ## 1. Requirements and installation
 
 **Hardware**
-- TiePie Handyscope HS3 (any speed variant: HS3-10/25/50/100) with the built-in AWG.
+- [TiePie Handyscope HS3](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3) (any speed variant: HS3-10/25/50/100) with the built-in
+  AWG. Its product page has the datasheet and the instrument manual.
 - Windows 10/11, 64 bit (Linux should work with libtiepie-hw for Linux, but was not tested).
 
 **Software**
-1. Install the TiePie **WinUSB driver** (version 10 or newer) from TiePie's HS3 download page.
+1. Install the TiePie **WinUSB driver** (version 10 or newer) from
+   [TiePie's download page](https://www.tiepie.com/en/download).
 2. Install Python 3.10 or newer.
 3. In the project folder:
 
@@ -51,7 +54,7 @@ otherwise.
    pip install -r requirements.txt
    ```
 
-   This installs `python-libtiepie` (TiePie's official bindings for libtiepie-hw, which bring
+   This installs `python-libtiepie` (TiePie's official bindings for the [libtiepie-hw SDK](https://www.tiepie.com/en/libtiepie-hw-sdk), which bring
    the DLLs with them), `numpy`, `PySide6`, `pyqtgraph`, `matplotlib` (command-line plots) and
    `pytest` (tests).
 
@@ -97,10 +100,13 @@ DUT into the selected input channel.
   THD / Distortion measurement, stops the measurement and frees the instrument.
 - **The HS3 is released after each measurement**, so other programs (including TiePie's own
   software or a second copy of this program) can use it when this one is idle. While a program
-  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#12-troubleshooting).
+  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#13-troubleshooting).
 - **Frequency fields** accept engineering notation: `10`, `1k`, `2.5M`, `1e6`, `250 Hz`,
   `1.5 kHz`.
-- **Closing the window** stops everything and switches the generator output off.
+- **Closing the window** stops everything and switches the generator output off. If you
+  changed any setting, the program first offers to save the settings (see
+  [Settings files](#9-settings-files-file-menu)).
+- **Help → About** shows the program name and version (currently 0.1).
 
 ## 5. Oscilloscope tab
 
@@ -132,7 +138,11 @@ running apply to the next capture.
 - **Start Generator / Stop Generator** button (green while the generator runs). Starting the generator while the scope is
   stopped also starts the scope, so you see the signal at once.
 - **Waveform**: Sine, Square, Triangle, DC, Noise. **Frequency** (up to 2 MHz),
-  **Amplitude** (V peak, up to 12 V), **Offset**.
+  **Amplitude** (V peak, up to 12 V).
+- **Offset**: a slider from −12 V to +12 V in 10 mV steps, with the value shown next to it.
+  Arrow keys move it by 10 mV, Page Up / Page Down by 1 V; double-click the value to return to
+  0 V. With a waveform the HS3 outputs at most ±11.5 V of offset (±12 V for DC), and the
+  output cannot swing beyond ±12 V: keep amplitude + offset within 12 V, or the signal clips.
 - Changes apply **live** while the generator runs.
 
 **Measurements** (below the plot, per enabled channel): Vpp, Vrms (AC), mean (DC) and
@@ -205,8 +215,9 @@ loop-back sweep and use it as a reference (or subtract it).
 ### Settings
 - **Signal source**: *Internal generator* (waveform sine/square/triangle, frequency, amplitude)
   or *External signal* (generator off; fundamental found automatically, optional hint).
-- **Input**: channel, range (*Auto* picks the smallest range that does not clip, or a fixed
-  value), coupling.
+- **Input**: channel — **CH1**, **CH2** or **CH1 + CH2** (both captured together and analysed
+  separately) — range (*Auto* picks, per channel, the smallest range that does not clip, or a
+  fixed value), coupling.
 - **Analysis**: number of harmonics (default 10), averages (power spectra averaged, default 4),
   record length, window (Blackman-Harris 7-term by default; 4-term and Hann available),
   optional THD+N bandwidth (e.g. `20k`).
@@ -220,10 +231,36 @@ loop-back sweep and use it as a reference (or subtract it).
 
 ### Results
 - Tiles: **THD** (% and dB, with the estimated noise floor), **THD+N** (with its bandwidth),
-  **SINAD** (with ENOB), **SNR**, **fundamental** (frequency and V rms).
+  **SINAD** (with ENOB), **SNR**, **fundamental** (frequency and V rms). With two channels each
+  tile shows one line per channel, in the channel's colour.
 - Spectrum in dBV or dBc, linear or log frequency axis, harmonics marked and numbered.
-- Harmonics bar chart (dBc), table (order, frequency, V rms, dBc, %) and a time view of four
-  periods. Harmonics close to the noise floor are shown grey.
+- Harmonics bar chart (dBc; two channels side by side per order), table (channel, order,
+  frequency, V rms, dBc, %) and a time view of four periods. Harmonics close to the noise floor
+  are shown grey.
+
+### Two channels: two level axes
+With **CH1 + CH2**, CH1 uses the **left** level axis and CH2 the **right** one, each in its
+channel's colour (dark theme: CH1 yellow, CH2 cyan; light theme: blue and red). The two axes are
+independent:
+- **Scroll or drag on the left axis** to zoom or shift CH1 only; on the **right axis** for CH2
+  only.
+- Inside the plot the mouse zooms and pans the **frequency** axis (both channels together).
+- **Fit Y** auto-scales both level axes again.
+- The cursor read-out below the plot shows both channels' levels at the mouse position.
+
+### Reference spectra
+Above the spectrum there is one reference slot per channel:
+
+| Control | Function |
+|---|---|
+| Colour swatch | Click to choose the reference colour |
+| Checkbox | Show / hide the reference (labelled with the time it was stored) |
+| **Store** | Keep the channel's current spectrum as its reference |
+| **Clear** | Remove the reference |
+
+References are drawn dashed, behind the live spectrum, on their channel's axis. They follow the
+dBV / dBc and log-axis settings (dBc is relative to the reference's own fundamental), so you
+can compare a new measurement with an earlier one directly.
 - Harmonics above Nyquist (or the THD+N band) are reported as unavailable, never aliased.
 
 Definitions: THD = √(V₂² + … + V_N²) / V₁. THD+N includes everything except the fundamental and
@@ -262,6 +299,11 @@ by 18 dB.
   scale).
 - **Analysis**: number of harmonics K (default 23), number of captures (0 = until Stop), record
   length, optional THD+N band.
+- **Resolution**: *Auto* uses 16 bit when its sample rate (max 390.6 kSa/s) covers all K
+  harmonics, otherwise 14 bit, then 12 bit. Or fix 16, 14 or 12 bit: the slowest rate of that
+  resolution that covers the harmonics is used (harmonics above half its maximum rate are
+  reported as unavailable). Rates are always the maximum ÷ 2ⁿ, so the generator can stay locked
+  to the sample clock. The line below shows the resolution and rate actually used.
 
 **Start / Stop / Reset / Export CSV…** — settings changed while running restart the average.
 
@@ -298,13 +340,37 @@ The floor of this mode is the mismatch between the two inputs: **about −80 dB 
 - The HS3 has no steep anti-alias filter at the slow 16-bit rates. Out-of-band content folding
   back raises THD+N, not THD. A 30–50 kHz RC low-pass on the generator output helps.
 
-## 9. Light and dark theme
+## 9. Settings files (File menu)
+
+All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options,
+simulate boxes…) plus the open tab and window size can be stored in an **XML settings file**.
+
+| File menu | Function |
+|---|---|
+| **Open settings…** (Ctrl+O) | Load a settings file. Entries that do not exist (e.g. from an older version) are ignored |
+| **Save settings** (Ctrl+S) | Save to the current file (asks for a name the first time) |
+| **Save settings as…** (Ctrl+Shift+S) | Save under a new name; a dated name such as `settings_2026-12-13_1530.xml` is proposed |
+| **Reset all settings to defaults** | Every parameter back to its starting value (asks first) |
+| **Exit** | Close the program |
+
+- The window title shows the current settings file.
+- **On start** the program reopens the settings file used last, so it starts as you left it
+  (when you saved).
+- **On close**, and before opening another file, the program asks whether to save changed
+  settings: *Save as new…* (proposes a new file name), *Save* (overwrites the current file),
+  *Don't save*, or *Cancel*. Switching tabs alone does not count as a change.
+- Files are kept in *Documents\HandyAudioAnalyzer* by default. They are plain XML and can be
+  read or edited in any text editor.
+- Not stored: measurement results and reference traces (save those with *Export CSV…*), and
+  the theme, which the View menu remembers on its own.
+
+## 10. Light and dark theme
 
 **View → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
 choice is remembered. In the dark theme CH1 / gain traces are yellow and CH2 / phase traces
 cyan, as on most bench oscilloscopes; panels are blue-grey, plot areas a shade darker.
 
-## 10. Command-line Bode sweep
+## 11. Command-line Bode sweep
 
 ```powershell
 python bode_hs3.py --fstart 10 --fstop 1e6 --points 60 --amplitude 1
@@ -314,7 +380,7 @@ python bode_hs3.py --help
 
 Writes `bode.csv` and `bode.png` (matplotlib). Points are spaced evenly on a log axis.
 
-## 11. Measured performance of the HS3
+## 12. Measured performance of the HS3
 
 Measured on an HS3-10 with python-libtiepie 1.5.7.
 
@@ -334,7 +400,7 @@ Measured on an HS3-10 with python-libtiepie 1.5.7.
 Some limits differ from the datasheet (16 bit: 390.6 kSa/s instead of 195 kSa/s). The
 instrument also rounds requested sample rates *down*; the program compensates for that.
 
-## 12. Troubleshooting
+## 13. Troubleshooting
 
 | Problem | Cause and remedy |
 |---|---|
@@ -345,7 +411,7 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 | Distortion tab: high THD+N, normal THD | Aliased out-of-band content (generator images) or too large an input range; use a smaller range and/or an RC low-pass on the generator. |
 | Distortion tab: "upper limit" instead of a value | The harmonics are below the noise of the average. Increase the number of captures. |
 
-## 13. Project structure
+## 14. Project structure
 
 | File | Contents |
 |---|---|
@@ -356,10 +422,12 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 | `thd_tab.py`, `thd_analysis.py` | THD tab and its pure-numpy analysis |
 | `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |
 | `theme.py` | Light/dark themes and the View → Theme menu |
+| `settings_store.py` | Settings files (XML) for the File menu |
+| `app_info.py` | Program name and version |
 | `si_units.py` | Frequency/time parsing and formatting |
 | `hs3_*.csv/png` | Example loop-back measurements of an HS3-10 |
 
-## 14. Running the tests
+## 15. Running the tests
 
 ```powershell
 python -m pytest diana/tests -q

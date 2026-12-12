@@ -188,11 +188,22 @@ class DistortionTab(QWidget):
         self.N.setCurrentText(str(config.DEFAULT_RECORD_LENGTH))
         self.band = QLineEdit("")
         self.band.setPlaceholderText("none (e.g. 20k)")
+        self.res = QComboBox()
+        self.res.addItems(["Auto", "16 bit", "14 bit", "12 bit"])
+        self.res.setToolTip(
+            "Auto: 16 bit when its sample rate (max 390.6 kSa/s) covers all K harmonics,\n"
+            "otherwise 14 bit, then 12 bit. 16 bit has the lowest noise; 12 bit the highest\n"
+            "sample rate. A fixed resolution uses the slowest rate that covers the\n"
+            "harmonics; harmonics above half its maximum rate are reported as unavailable.")
+        self.res_used = QLabel("")
+        self.res_used.setStyleSheet("color: #666666;")
         self.simulate = QCheckBox("Simulate (no hardware)")
         ana = QFormLayout()
         ana.addRow("Harmonics K", self.K)
         ana.addRow("Captures", self.captures)
         ana.addRow("Record length", self.N)
+        ana.addRow("Resolution", self.res)
+        ana.addRow("", self.res_used)
         ana.addRow("THD+N band", self.band)
         ana.addRow(self.simulate)
         ana_box = QGroupBox("Analysis")
@@ -289,7 +300,7 @@ class DistortionTab(QWidget):
             w.editingFinished.connect(self._settings_changed)
         for w in (self.amp, self.K, self.captures):
             w.valueChanged.connect(self._settings_changed)
-        for w in (self.channel, self.polarity, self.range, self.N):
+        for w in (self.channel, self.polarity, self.range, self.N, self.res):
             w.currentIndexChanged.connect(self._settings_changed)
         for w in (self.gen_on, self.coherent, self.reference):
             w.toggled.connect(self._settings_changed)
@@ -311,7 +322,9 @@ class DistortionTab(QWidget):
             polarity=self.polarity.currentText(), K=self.K.value(),
             captures=self.captures.value(), band=band, auto_range=(rng == "Auto"),
             range_v=2.0 if rng == "Auto" else float(rng.split()[0]),
-            N=int(self.N.currentText()), gen_on=self.gen_on.isChecked(), gen_freq=f,
+            N=int(self.N.currentText()),
+            res_choice=0 if self.res.currentIndex() == 0 else int(self.res.currentText().split()[0]),
+            gen_on=self.gen_on.isChecked(), gen_freq=f,
             gen_amp=self.amp.value(), coherent=self.coherent.isChecked())
 
     def _settings_changed(self, *_):
@@ -443,6 +456,7 @@ class DistortionTab(QWidget):
         self.cos_curve.setData(ph, pk * np.cos(np.radians(ph)))
 
         hw = r["hw"]
+        self.res_used.setText(f"Used: {hw['res']} bit, {hw['fs'] / 1e3:.4g} kSa/s")
         thd = E.fmt_db(r["thd_db"], r["thd_is_limit"])
         thd_pct = f"{'< ' if r['thd_is_limit'] else ''}{100 * r['thd']:.4g} %"
         lines = [
