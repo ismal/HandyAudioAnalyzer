@@ -1,0 +1,315 @@
+"""
+Scope drivers for the distortion analyzer: the real HS3 (libtiepie) and a FakeScope.
+
+Both yield Frame objects: volts and A/D codes per channel plus a snapshot of the
+settings the capture was taken with (sample rate, ranges, volts-per-code, key).
+
+A/D codes: the libtiepie raw-data attributes read 0 on the HS3 through the Python
+bindings, but get_data() returns volts that are exact multiples of range / 2^(bits-1)
+(verified at 12, 14, 16 bit), so codes = round(volts / lsb) is exact. Clip limits
+seen on the device: -2^(bits-1) .. 2047 * 2^(bits-12)  (16 bit: -32768 .. 32752).
+"""
+
+import math
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+try:
+    from . import config
+except ImportError:
+    import config  # type: ignore
+
+
+@dataclass
+class HwSettings:
+    resolution: int = 16
+    fs: float = 97656.25
+    N: int = config.DEFAULT_RECORD_LENGTH
+    ranges: tuple = (2.0, 2.0)
+    gen_on: bool = True
+    gen_freq: float = 1000.0
+    gen_amp: float = 1.0
+    coherent: bool = True          # pick a generator frequency of exactly M periods
+
+    def key(self):
+        return (self.resolution, self.fs, self.N, tuple(self.ranges),
+                self.gen_on, self.gen_freq, self.gen_amp, self.coherent)
+
+
+@dataclass
+class Frame:
+    volts: list                    # [ch1, ch2] float arrays
+    codes: list                    # [ch1, ch2] int arrays
+    fs: float
+    N: int
+    lsb: tuple                     # volts per code per channel
+    clip_lo: int
+    clip_hi: int
+    clip_margin: int
+    ranges: tuple
+    resolution: int
+    gen_freq: float                # actual generator frequency (None if off)
+    M: int = None                  # coherent periods in the record, or None
+    key: tuple = ()
+    t: float = field(default_factory=time.time)
+
+    def clipped(self, ch):
+        c = self.codes[ch]
+        return bool(np.any(c <= self.clip_lo + self.clip_margin) or
+                    np.any(c >= self.clip_hi - self.clip_margin))
+
+
+def clip_limits(bits):
+    return -(2 ** (bits - 1)), 2047 * 2 ** (bits - 12), 2 ** (bits - 12)
+
+
+def choose_rate(f, K, N, fs_max=None):
+    """Slowest (resolution, fs) whose band (Nyquist minus 2 bins) covers K harmonics of f
+    with >= 10 periods per record. Returns (resolution, fs_request)."""
+    fs_max = fs_max or config.SAMPLE_RATE_MAX
+    need = 2.0 * K * f / (1 - 4.0 / N) * 1.02
+    if need <= fs_max[16]:
+        fs = fs_max[16]
+        while fs / 2 >= need:
+            fs /= 2
+        res = 16
+    elif need <= fs_max[14]:
+        res, fs = 14, need
+    else:
+        res, fs = 12, min(need, fs_max[12])
+    return res, fs
+
+
+def coherent_candidates(f, fs, N, n_try=60):
+    """Odd M near f*N/fs (closest first)."""
+    M0 = int(round(f * N / fs))
+    out = []
+    for d in range(0, n_try):
+        for M in (M0 - d, M0 + d):
+            if M >= 5 and M % 2 == 1 and M not in out and 2 * M < N:
+                out.append(M)
+    return out
+
+
+class _Base:
+    def configure(self, s: HwSettings):
+        raise NotImplementedError
+
+
+# --------------------------------------------------------------------------- #
+class HS3Scope(_Base):
+    def __init__(self):
+        import libtiepie as lt
+        self.lt = lt
+        self.scp = self.gen = None
+
+    def open(self):
+        lt = self.lt
+        lt.device_list.update()
+        for item in lt.device_list:
+            if item.can_open(lt.DEVICETYPE_OSCILLOSCOPE) and item.can_open(lt.DEVICETYPE_GENERATOR):
+                self.scp = item.open_oscilloscope()
+                self.gen = item.open_generator()
+                self.name = f"{item.name} (serial {item.serial_number})"
+                break
+        if self.scp is None:
+            raise RuntimeError("No HS3 found (unplugged, driver missing, or in use by another program).")
+        scp = self.scp
+        scp.measure_mode = lt.MM_BLOCK
+        scp.pre_sample_ratio = 0
+        for ch in scp.channels:
+            ch.enabled = True
+            ch.coupling = lt.CK_DCV
+            ch.trigger.enabled = False
+        scp.trigger.timeout = 0                 # no trigger: capture starts at once
+        self.gen.signal_type = lt.ST_SINE
+        self.gen.offset = 0
+        return self.name
+
+    def fs_max(self, res):
+        self.scp.resolution = res
+        return self.scp.sample_rate_max
+
+    def configure(self, s: HwSettings):
+        scp, gen = self.scp, self.gen
+        scp.resolution = s.resolution
+        # the HS3 rounds a requested rate down to its grid: step up until it covers s.fs
+        fmax = scp.sample_rate_max
+        req = min(s.fs, fmax)
+        scp.sample_rate = req
+        for _ in range(40):
+            if scp.sample_rate >= min(s.fs, fmax) * 0.999 or req >= fmax:
+                break
+            req = min(req * 1.05, fmax)
+            scp.sample_rate = req
+        scp.record_length = s.N
+        for ch, r in zip(scp.channels, s.ranges):
+            ch.range = r
+        fs, N = scp.sample_rate, scp.record_length
+        ranges = tuple(ch.range for ch in scp.channels)
+        M = None
+        gf = None
+        if s.gen_on:
+            gen.amplitude = s.gen_amp
+            gf = self._set_freq(s.gen_freq)
+            if s.coherent:
+                for Mc in coherent_candidates(s.gen_freq, fs, N):
+                    want = Mc * fs / N
+                    got = self._set_freq(want)
+                    if abs(got - want) <= 1e-9 * want:
+                        M, gf = Mc, got
+                        break
+                if M is None:
+                    gf = self._set_freq(s.gen_freq)
+            gen.output_enable = True
+            if not gen.is_running:
+                gen.start()
+        else:
+            try:
+                gen.stop()
+            except Exception:
+                pass
+            gen.output_enable = False
+        self.cur = dict(fs=fs, N=N, ranges=ranges, res=s.resolution, gf=gf, M=M, key=s.key())
+        return self.cur
+
+    def _set_freq(self, f):
+        self.gen.frequency = f
+        return self.gen.frequency
+
+    def start(self):
+        self.scp.start()
+
+    def fetch(self, stop_flag=lambda: False):
+        scp = self.scp
+        while not scp.is_data_ready:
+            if stop_flag():
+                return None
+            time.sleep(0.001)
+        d = scp.get_data()
+        return self._frame([np.asarray(d[0], float), np.asarray(d[1], float)])
+
+    def _frame(self, volts):
+        c = self.cur
+        bits = c["res"]
+        lsb = tuple(r / 2 ** (bits - 1) for r in c["ranges"])
+        codes = [np.round(v / l).astype(np.int64) for v, l in zip(volts, lsb)]
+        lo, hi, m = clip_limits(bits)
+        return Frame(volts=volts, codes=codes, fs=c["fs"], N=c["N"], lsb=lsb, clip_lo=lo,
+                     clip_hi=hi, clip_margin=m, ranges=c["ranges"], resolution=bits,
+                     gen_freq=c["gf"], M=c["M"], key=c["key"])
+
+    def close(self):
+        try:
+            if self.gen is not None:
+                self.gen.stop()
+                self.gen.output_enable = False
+        except Exception:
+            pass
+        self.scp = None
+        self.gen = None
+
+
+# --------------------------------------------------------------------------- #
+class FakeScope(_Base):
+    """Synthesises HS3-like captures: generator distortion, separate front-end noise
+    per range path, quantisation to codes, CH2 = CH1 through a slightly different
+    input (loop-back) or through a simulated device."""
+
+    GEN_STEP_REL = 1 / 1678          # generator frequency grid (~0.6 Hz at 1 kHz)
+    SRC_HARM = {2: (-72.0, 0.4), 3: (-82.0, 1.3), 5: (-95.0, -0.6)}
+
+    def __init__(self, device=None, seed=None):
+        self.rng = np.random.default_rng(seed)
+        self.device = device           # None (loop-back) or dict(G=, lag_deg=, sign=, harm={k:(db,psi)})
+        self.name = "FakeScope (simulated HS3)"
+        self.cur = None
+        self._t0 = 0.0
+        self._pending = False
+
+    def open(self):
+        return self.name
+
+    def fs_max(self, res):
+        return config.SAMPLE_RATE_MAX[res]
+
+    def _grid(self, f):
+        # mimic the HS3: frequencies are multiples of 10 MHz / 2^24 near 1 kHz, finer below
+        step = 10e6 / 2 ** 24 * max(1, 2 ** round(math.log2(max(f, 1) / 1000)))
+        return round(f / step) * step
+
+    def configure(self, s: HwSettings):
+        fs = s.fs
+        if s.resolution == 16:
+            fs = config.SAMPLE_RATE_MAX[16] / 2 ** max(0, math.ceil(
+                math.log2(config.SAMPLE_RATE_MAX[16] / s.fs) - 1e-9))
+        ranges = tuple(min(r for r in config.RANGES_V if r >= x * 0.999) for x in s.ranges)
+        M, gf = None, None
+        if s.gen_on:
+            gf = self._grid(s.gen_freq)
+            if s.coherent:
+                for Mc in coherent_candidates(s.gen_freq, fs, s.N):
+                    want = Mc * fs / s.N
+                    if abs(self._grid(want) - want) <= 1e-9 * want:
+                        M, gf = Mc, want
+                        break
+        self.cur = dict(fs=fs, N=s.N, ranges=ranges, res=s.resolution, gf=gf, M=M,
+                        key=s.key(), amp=s.gen_amp, on=s.gen_on)
+        return self.cur
+
+    def start(self):
+        self._pending = True
+        self._t_ready = time.time() + self.cur["N"] / self.cur["fs"] * 0.25 + 0.01
+
+    def fetch(self, stop_flag=lambda: False):
+        while time.time() < self._t_ready:
+            if stop_flag():
+                return None
+            time.sleep(0.002)
+        c = self.cur
+        N, fs = c["N"], c["fs"]
+        t = np.arange(N) / fs
+        th = self.rng.uniform(0, 2 * math.pi)
+        f = c["gf"] or 1000.0
+        amp = c["amp"] if c["on"] else 0.0
+        w = 2 * math.pi * f
+
+        def src(tt):
+            ph = w * tt + th
+            x = np.cos(ph)
+            for k, (d, p) in self.SRC_HARM.items():
+                x = x + 10 ** (d / 20) * np.cos(k * ph + p)
+            return amp * x
+        a = src(t)
+        if self.device:
+            dv = self.device
+            tau = math.radians(dv.get("lag_deg", 0.0)) / w
+            b = dv.get("sign", 1) * dv.get("G", 1.0) * src(t - tau)
+            for k, (d, p) in dv.get("harm", {}).items():
+                b = b + dv.get("G", 1.0) * amp * 10 ** (d / 20) * np.cos(k * (w * (t - tau) + th) + p)
+        else:
+            b = 0.9995 * a + amp * 10 ** (-88 / 20) * np.cos(2 * (w * t + th) + 2.0)
+        bits = c["res"]
+        volts, codes = [], []
+        for x, r in zip((a, b), c["ranges"]):
+            # input front end: 2nd-order term grows with level/range; attenuated path noisier
+            u = x / r
+            x = x + r * 3e-4 * u * u
+            sig_n = (0.33e-3 if r >= 2.0 else 0.08e-3) * (r / 2.0 if r >= 2.0 else 1.0)
+            x = x + self.rng.normal(0, sig_n, N)
+            lsb = r / 2 ** (bits - 1)
+            lo, hi, _ = clip_limits(bits)
+            cd = np.clip(np.round(x / lsb), lo, hi).astype(np.int64)
+            codes.append(cd)
+            volts.append(cd * lsb)
+        lo, hi, m = clip_limits(bits)
+        self._pending = False
+        return Frame(volts=volts, codes=codes, fs=fs, N=N,
+                     lsb=tuple(r / 2 ** (bits - 1) for r in c["ranges"]), clip_lo=lo, clip_hi=hi,
+                     clip_margin=m, ranges=c["ranges"], resolution=bits, gen_freq=c["gf"],
+                     M=c["M"], key=c["key"])
+
+    def close(self):
+        pass

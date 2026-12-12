@@ -5,11 +5,14 @@ TiePie's `libtiepie-hw` SDK (`python-libtiepie`).
 
 | Tab | File(s) | Status |
 |---|---|---|
-| Oscilloscope (with generator control) | `scope_tab.py` | in progress |
-| Bode plot (stepped sine) | `tiepie_gui.py`, `bode_hs3.py` | working |
-| Bode reference traces (4 slots) | `bode_refs.py` | built, not yet wired into the tab |
-| THD | `thd_tab.py`, `thd_analysis.py` | in progress |
+| Oscilloscope (with generator control) | `scope_tab.py` | working |
+| Bode plot (stepped sine, 4 reference slots) | `tiepie_gui.py`, `bode_hs3.py`, `bode_refs.py` | working |
+| THD / THD+N / SINAD | `thd_tab.py`, `thd_analysis.py` | working |
 | Distortion analyzer (DiAna-style averaging) | `diana/` | in progress |
+| Light / dark theme (View → Theme) | `theme.py` | working |
+
+Only one tab (or program) can use the HS3 at a time; the tabs share a lock and release
+the device when they stop.
 
 ## Setup (Windows)
 

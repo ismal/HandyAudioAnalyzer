@@ -12,6 +12,7 @@ DeviceGuard is shared with the Bode tab so only one of them opens the HS3.
 
 import threading
 import time
+import traceback
 from dataclasses import dataclass, fields
 
 import numpy as np
@@ -62,6 +63,8 @@ class DeviceGuard:
                 self._owner = owner
                 return True
             return False
+
+    try_acquire = acquire        # name used by the THD and Distortion tabs
 
     def release(self, owner):
         with self._lock:
@@ -393,12 +396,27 @@ class HwScope:
                     amp=gen.amplitude if gen.has_amplitude else None,
                     offset=gen.offset if gen.has_offset else None)
 
+    def _halt(self):
+        """Stop a running measurement. stop() right after start() can fail on the
+        HS3 (UnsuccessfulError) while the measurement keeps running, so retry."""
+        scp = self.scp
+        for _ in range(100):
+            try:
+                if not scp.is_running:
+                    return
+                scp.stop()
+            except Exception:
+                pass
+            time.sleep(0.005)
+
     def capture(self, abort):
         scp = self.scp
+        if scp.is_running:
+            self._halt()
         scp.start()
         while not scp.is_data_ready:
             if abort():
-                scp.stop()
+                self._halt()
                 return None
             time.sleep(0.002)
         timeout = self.trig_on and scp.is_timeout_triggered
@@ -422,8 +440,8 @@ class HwScope:
         except Exception:
             pass
         try:
-            if self.scp is not None and self.scp.is_running:
-                self.scp.stop()
+            if self.scp is not None:
+                self._halt()
         except Exception:
             pass
         self.scp = self.gen = None                      # drop handles -> device closed
@@ -527,6 +545,7 @@ class ScopeWorker(QThread):
                 if self.single:
                     break
         except Exception as e:                          # report to GUI instead of dying
+            traceback.print_exc()                       # full trace on the console
             self.failed.emit(f"{type(e).__name__}: {e}")
         finally:
             if dev is not None:

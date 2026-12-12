@@ -1,0 +1,349 @@
+"""
+Light / dark themes for the HS3 analyzer.
+
+Tabs are written with light-theme colours (white plots, #1f77b4 CH1, #d62728 CH2 …).
+Instead of every tab knowing about themes, this module translates colours centrally:
+
+* it hooks the few pyqtgraph calls that set colours (PlotDataItem.setData / setPen /
+  setSymbolPen / setSymbolBrush / setFillBrush, InfiniteLine.setPen, TextItem.setColor,
+  BarGraphItem.setOpts) and QWidget.setStyleSheet;
+* each hooked call remembers the colour the tab asked for and applies its counterpart in
+  the active theme (DARK_MAP), so items created or recoloured later follow the theme too;
+* switching theme re-applies every remembered colour, so going back to light restores
+  the original colours exactly.
+
+Call `install()` once before any tab is created, then `ThemeManager(app)` and
+`manager.add_menu(menubar)`.
+
+Dark theme = variant C "lab instrument": blue-grey, darker plot area, yellow CH1 /
+gain, cyan CH2 / phase, as on most bench oscilloscopes.
+"""
+
+import re
+
+import pyqtgraph as pg
+from PySide6.QtCore import QObject, QSettings, Qt, Signal
+from PySide6.QtGui import QActionGroup, QBrush, QColor, QPalette, QPen
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
+
+LIGHT = dict(
+    name="light",
+    window="#F3F4F6", panel="#FFFFFF", base="#FFFFFF", plot="#FFFFFF",
+    border="#D0D7DE", text="#1F2328", muted="#57606A", accent="#2F81F7",
+    axis="#000000", highlight_text="#FFFFFF",
+)
+DARK = dict(
+    name="dark",
+    window="#232830", panel="#2A3039", base="#171B21", plot="#12161B",
+    border="#38404B", text="#D8DEE6", muted="#8C96A3", accent="#3FB6C9",
+    axis="#AEB7C2", highlight_text="#0E1116",
+)
+THEMES = {"light": LIGHT, "dark": DARK}
+
+# light-theme colour used in the tabs -> dark-theme counterpart
+DARK_MAP = {
+    "#1f77b4": "#f2c94c",   # CH1 / gain / spectrum: yellow
+    "#d62728": "#56ccf2",   # CH2 / phase / harmonics: cyan
+    "#2ca02c": "#6fcf97",   # green (ref 1, fundamental marker, generator ON, triggered)
+    "#1e7a1e": "#2f9e5a",   # generator ON border
+    "#ff7f0e": "#f2994a",   # ref 2
+    "#9467bd": "#c792ea",   # ref 3
+    "#8c564b": "#e0a47a",   # ref 4
+    "#b8860b": "#ff9f43",   # trigger level / waiting state
+    "#cc0000": "#ff6b6b",   # error text
+    "#333333": "#d8dee6",   # dark text -> light text
+    "#444444": "#b5bfcc",
+    "#555555": "#8c96a3",   # secondary text
+    "#888888": "#6b7684",
+    "#aaaaaa": "#4f5966",
+    "#bbbbbb": "#4a5462",   # near-noise bars
+    "#d9d9d9": "#3a4350",   # generator OFF button
+    "#d0d7de": "#38404b",   # tile border
+    "#f6f8fa": "#2a3039",   # tile background
+    "#ffffff": "#12161b",   # white -> plot background
+    "#000000": "#d8dee6",   # black -> text
+}
+_NAMED = {"w": "#ffffff", "white": "#ffffff", "k": "#000000", "black": "#000000"}
+
+_active = LIGHT
+
+
+def current():
+    return _active
+
+
+# --------------------------------------------------------------------------- #
+# colour translation
+# --------------------------------------------------------------------------- #
+def _norm(hexstr):
+    h = hexstr.lower()
+    if len(h) == 4:                                    # #abc -> #aabbcc
+        h = "#" + "".join(ch * 2 for ch in h[1:])
+    return h
+
+
+def map_qcolor(c):
+    if _active is LIGHT or c is None:
+        return c
+    new = DARK_MAP.get(c.name().lower())
+    if new is None:
+        return c
+    out = QColor(new)
+    out.setAlpha(c.alpha())
+    return out
+
+
+def map_pen(v):
+    if v is None:
+        return None
+    p = QPen(pg.mkPen(v))
+    p.setColor(map_qcolor(p.color()))
+    return p
+
+
+def map_brush(v):
+    if v is None:
+        return None
+    b = QBrush(pg.mkBrush(v))
+    b.setColor(map_qcolor(b.color()))
+    return b
+
+
+_HEX_RE = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])|#[0-9a-fA-F]{3}(?![0-9a-fA-F])")
+_NAME_RE = re.compile(r"(?<=:)\s*(white|black)\b", re.I)
+
+
+def map_css(css):
+    if _active is LIGHT or not css:
+        return css
+    css = _NAME_RE.sub(lambda m: " " + _NAMED[m.group(1).lower()], css)
+    return _HEX_RE.sub(lambda m: DARK_MAP.get(_norm(m.group(0)), m.group(0)), css)
+
+
+# --------------------------------------------------------------------------- #
+# hooks
+# --------------------------------------------------------------------------- #
+_PEN_KEYS = ("pen", "shadowPen", "symbolPen")
+_BRUSH_KEYS = ("symbolBrush", "fillBrush", "brush")
+_orig = {}
+_installed = False
+
+
+def _remember(item, key, value):
+    if not hasattr(item, "_theme_orig"):
+        item._theme_orig = {}
+    item._theme_orig[key] = value
+
+
+def _mapped(key, value):
+    if key in _PEN_KEYS or key == "pens":
+        return [map_pen(v) for v in value] if key == "pens" else map_pen(value)
+    if key == "brushes":
+        return [map_brush(v) for v in value]
+    return map_brush(value)
+
+
+def install():
+    """Patch the colour-setting calls. Call once, before tabs are built."""
+    global _installed
+    if _installed:
+        return
+    _installed = True
+    PDI, IL, TI, BGI = pg.PlotDataItem, pg.InfiniteLine, pg.TextItem, pg.BarGraphItem
+    _orig.update(setData=PDI.setData, setPen=PDI.setPen, setSymbolPen=PDI.setSymbolPen,
+                 setSymbolBrush=PDI.setSymbolBrush, setFillBrush=PDI.setFillBrush,
+                 il_setPen=IL.setPen, ti_setColor=TI.setColor, bgi_setOpts=BGI.setOpts,
+                 setStyleSheet=QWidget.setStyleSheet)
+
+    def setData(self, *args, **kw):
+        for k in _PEN_KEYS + _BRUSH_KEYS:
+            if k in kw and kw[k] is not None:
+                _remember(self, k, kw[k])
+                kw[k] = _mapped(k, kw[k])
+        return _orig["setData"](self, *args, **kw)
+
+    def single(name, key):
+        def f(self, *args, **kw):
+            v = args[0] if len(args) == 1 and not kw else (pg.mkPen(*args, **kw) if key in _PEN_KEYS
+                                                           else pg.mkBrush(*args, **kw))
+            if v is not None:
+                _remember(self, key, v)
+                v = _mapped(key, v)
+            return _orig[name](self, v)
+        return f
+
+    def il_setPen(self, *args, **kw):
+        v = pg.mkPen(*args, **kw)
+        _remember(self, "il_pen", v)
+        return _orig["il_setPen"](self, map_pen(v))
+
+    def ti_setColor(self, color):
+        _remember(self, "color", color)
+        return _orig["ti_setColor"](self, map_qcolor(pg.mkColor(color)))
+
+    def bgi_setOpts(self, **opts):
+        for k in ("pen", "pens", "brush", "brushes"):
+            if opts.get(k) is not None:
+                _remember(self, k, opts[k])
+                opts[k] = _mapped(k, opts[k])
+        return _orig["bgi_setOpts"](self, **opts)
+
+    def setStyleSheet(self, css):
+        self.setProperty("_themeCss", css)
+        return _orig["setStyleSheet"](self, map_css(css))
+
+    def label_setText(self, text):
+        # rich text with inline colours, e.g. "<td style='color:#1f77b4'>CH1</td>"
+        if "<" in text and "#" in text:
+            self.setProperty("_themeText", text)
+            text = map_css(text)
+        elif self.property("_themeText") is not None:
+            self.setProperty("_themeText", None)
+        return _orig["label_setText"](self, text)
+
+    PDI.setData = setData
+    PDI.setPen = single("setPen", "pen")
+    PDI.setSymbolPen = single("setSymbolPen", "symbolPen")
+    PDI.setSymbolBrush = single("setSymbolBrush", "symbolBrush")
+    PDI.setFillBrush = single("setFillBrush", "fillBrush")
+    IL.setPen = il_setPen
+    TI.setColor = ti_setColor
+    BGI.setOpts = bgi_setOpts
+    QWidget.setStyleSheet = setStyleSheet
+    _orig["label_setText"] = QLabel.setText
+    QLabel.setText = label_setText
+
+
+def _restyle_item(item):
+    o = getattr(item, "_theme_orig", None)
+    if not o:
+        return
+    if isinstance(item, pg.PlotDataItem):
+        for k, v in o.items():
+            if k in item.opts:
+                item.opts[k] = _mapped(k, v)
+        item.updateItems(styleUpdate=True)
+    elif isinstance(item, pg.InfiniteLine) and "il_pen" in o:
+        _orig["il_setPen"](item, map_pen(o["il_pen"]))
+    elif isinstance(item, pg.TextItem) and "color" in o:
+        _orig["ti_setColor"](item, map_qcolor(pg.mkColor(o["color"])))
+    elif isinstance(item, pg.BarGraphItem):
+        _orig["bgi_setOpts"](item, **{k: _mapped(k, v) for k, v in o.items()})
+
+
+# --------------------------------------------------------------------------- #
+# application-level styling
+# --------------------------------------------------------------------------- #
+def _app_css(t):
+    return f"""
+    QGroupBox {{ background:{t['panel']}; border:1px solid {t['border']}; border-radius:8px;
+                 margin-top:14px; padding-top:6px; }}
+    QGroupBox::title {{ subcontrol-origin:margin; left:10px; padding:0 4px; color:{t['muted']}; }}
+    QTabWidget::pane {{ border:1px solid {t['border']}; border-radius:6px; top:-1px; }}
+    QTabBar::tab {{ background:{t['window']}; color:{t['muted']}; padding:7px 16px;
+                    border:1px solid transparent; border-top-left-radius:6px;
+                    border-top-right-radius:6px; }}
+    QTabBar::tab:selected {{ background:{t['panel']}; color:{t['text']};
+                             border-color:{t['border']}; border-bottom-color:{t['panel']}; }}
+    QProgressBar {{ background:{t['base']}; border:1px solid {t['border']}; border-radius:5px;
+                    text-align:center; }}
+    QProgressBar::chunk {{ background:{t['accent']}; border-radius:4px; }}
+    """
+
+
+def _palette(t):
+    p = QPalette()
+    c = QColor
+    for role, col in [(QPalette.Window, t["window"]), (QPalette.WindowText, t["text"]),
+                      (QPalette.Base, t["base"]), (QPalette.AlternateBase, t["panel"]),
+                      (QPalette.Text, t["text"]), (QPalette.Button, t["panel"]),
+                      (QPalette.ButtonText, t["text"]), (QPalette.Highlight, t["accent"]),
+                      (QPalette.HighlightedText, t["highlight_text"]),
+                      (QPalette.ToolTipBase, t["panel"]), (QPalette.ToolTipText, t["text"]),
+                      (QPalette.PlaceholderText, t["muted"]), (QPalette.Link, t["accent"]),
+                      (QPalette.Light, t["panel"]), (QPalette.Midlight, t["border"]),
+                      (QPalette.Mid, t["border"]), (QPalette.Dark, t["border"]),
+                      (QPalette.Shadow, "#000000")]:
+        p.setColor(role, c(col))
+    for role in (QPalette.Text, QPalette.ButtonText, QPalette.WindowText):
+        p.setColor(QPalette.Disabled, role, c(t["muted"]))
+    return p
+
+
+def apply(name):
+    """Switch the whole application to theme `name` ('light' or 'dark')."""
+    global _active
+    install()
+    t = THEMES[name]
+    _active = t
+    app = QApplication.instance()
+    app.setStyle("Fusion")
+    app.setPalette(_palette(t))
+    _orig["app_css"] = _app_css(t)
+    app.setStyleSheet(_orig["app_css"])
+    pg.setConfigOptions(background=t["plot"], foreground=t["axis"])
+
+    for w in app.allWidgets():
+        css = w.property("_themeCss")
+        if css is not None:
+            _orig["setStyleSheet"](w, map_css(css))
+        txt = w.property("_themeText") if isinstance(w, QLabel) else None
+        if txt is not None:
+            _orig["label_setText"](w, map_css(txt))
+        if isinstance(w, pg.GraphicsView):
+            w.setBackground(t["plot"])
+            for item in w.scene().items():
+                if isinstance(item, pg.AxisItem):
+                    item.setPen(t["axis"])
+                    item.setTextPen(t["axis"])
+                elif isinstance(item, pg.LegendItem):
+                    item.setLabelTextColor(t["text"])
+                    item.setBrush(pg.mkBrush(QColor(t["panel"]).darker(105 if name == "dark" else 100)))
+                    item.setPen(pg.mkPen(t["border"]))
+                else:
+                    _restyle_item(item)
+
+
+# --------------------------------------------------------------------------- #
+# settings + menu
+# --------------------------------------------------------------------------- #
+class ThemeManager(QObject):
+    changed = Signal(str)            # 'light' or 'dark'
+    CHOICES = (("Light", "light"), ("Dark", "dark"), ("Follow Windows", "system"))
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.settings = QSettings("HandyAudioAnalyzer", "HS3Analyzer")
+        self.choice = self.settings.value("theme", "system")
+        if self.choice not in ("light", "dark", "system"):
+            self.choice = "system"
+        app.styleHints().colorSchemeChanged.connect(lambda *_: self._apply())
+        self._apply()
+
+    def effective(self):
+        if self.choice != "system":
+            return self.choice
+        return "dark" if self.app.styleHints().colorScheme() == Qt.ColorScheme.Dark else "light"
+
+    def set_choice(self, choice):
+        self.choice = choice
+        self.settings.setValue("theme", choice)
+        self._apply()
+
+    def _apply(self):
+        name = self.effective()
+        apply(name)
+        self.changed.emit(name)
+
+    def add_menu(self, menubar):
+        view = menubar.addMenu("&View")
+        sub = view.addMenu("&Theme")
+        group = QActionGroup(sub)
+        for label, key in self.CHOICES:
+            a = sub.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(key == self.choice)
+            a.triggered.connect(lambda _=False, k=key: self.set_choice(k))
+            group.addAction(a)
+        return view

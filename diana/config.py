@@ -5,7 +5,7 @@ RANGES_V = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]   # full-scale, +- v
 RESOLUTIONS = [12, 14, 16]                                      # bits (14/16 = enhanced)
 # max sample rate per resolution is read from the device (scp.sample_rate_max)
 # after setting the resolution; these are the values seen on the HS3-10:
-SAMPLE_RATE_MAX = {12: 10e6, 14: 3.125e6, 16: 195312.5}
+SAMPLE_RATE_MAX = {12: 10e6, 14: 6.25e6, 16: 390625.0}   # measured (datasheet: 3.125 M / 195 k)
 RECORD_LENGTHS = [4096, 8192, 16384, 32768, 65536]
 DEFAULT_RECORD_LENGTH = 16384
 
@@ -14,10 +14,10 @@ GEN_AMPLITUDE_MAX = 12.0
 
 # A capture counts as clipped when any raw code is within this many codes of
 # the converter's limits (checked on raw codes, before conversion to volts).
-CLIP_MARGIN_CODES = 1
+CLIP_MARGIN_CODES = 1   # unused for the HS3: scope.clip_limits() gives one native 12-bit step
 
 # After a hardware settings change, drop this many captures (brief 6.2).
-DROP_AFTER_CHANGE = 2
+DROP_AFTER_CHANGE = 1   # HS3: the 1st capture after a change is already right (measured); 1 for safety
 
 # --- analysis ---
 DEFAULT_HARMONICS = 23

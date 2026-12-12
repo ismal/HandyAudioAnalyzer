@@ -1,0 +1,480 @@
+"""
+DistortionTab: DiAna-style averaging harmonic distortion analyzer for the HS3.
+
+    DistortionTab(busy=None)   busy: object with try_acquire(owner) -> bool, release(owner)
+    .shutdown()                stop and release the device (call on window close)
+    .stop_measurement()        stop a running measurement (e.g. on tab switch)
+    .is_running()
+"""
+
+import math
+import re
+import threading
+import time
+from dataclasses import replace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+)
+
+from . import config
+from . import engine as E
+from .runner import AnaSettings, Runner, export_csv
+from .scope import FakeScope, HS3Scope
+
+OWNER = "Distortion"
+_SI = {"": 1, "k": 1e3, "K": 1e3, "M": 1e6}
+
+
+def parse_freq(text):
+    m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*([kKM]?)\s*(?:[hH][zZ])?\s*", text)
+    if not m:
+        raise ValueError(f"Can't read frequency '{text}'. Use e.g. 1000, 1k, 20k.")
+    return float(m.group(1)) * _SI[m.group(2)]
+
+
+def fmt_hz(f):
+    if f is None or not math.isfinite(f):
+        return "–"
+    if f >= 1e6:
+        return f"{f / 1e6:.6g} MHz"
+    if f >= 1e3:
+        return f"{f / 1e3:.7g} kHz"
+    return f"{f:.6g} Hz"
+
+
+# --------------------------------------------------------------------------- #
+class DianaWorker(QThread):
+    update = Signal(object)
+    status = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, settings, simulate, sim_device=None):
+        super().__init__()
+        self.settings = settings
+        self.simulate = simulate
+        self.sim_device = sim_device
+        self._lock = threading.Lock()
+        self._pending = None
+        self._reset = False
+        self._stop = False
+
+    def set_settings(self, s):
+        with self._lock:
+            self._pending = s
+
+    def request_reset(self):
+        with self._lock:
+            self._reset = True
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        scope = FakeScope(device=self.sim_device) if self.simulate else HS3Scope()
+        try:
+            self.status.emit("Opening instrument…")
+            name = scope.open()
+            run = Runner(scope)
+            self.status.emit(f"{name}: setting up (auto range)…")
+            run.begin(self.settings)
+            self.status.emit(f"{name}: measuring")
+            scope.start()
+            last = 0.0
+            while not self._stop:
+                fr = scope.fetch(lambda: self._stop)
+                if fr is None:
+                    break
+                with self._lock:
+                    pend, self._pending = self._pending, None
+                    rst, self._reset = self._reset, False
+                if pend is not None or rst:
+                    # nothing is in flight here, so the scope can be reconfigured safely
+                    if pend is not None:
+                        msg = run.update_settings(pend)
+                        if msg:
+                            self.status.emit(f"{name}: {msg}")
+                    if rst:
+                        run.reset()
+                    scope.start()
+                    continue
+                scope.start()                 # next capture in flight while we analyse
+                run.process(fr)
+                now = time.time()
+                if now - last > 0.1 or run.done():
+                    r = run.results()
+                    if r is not None:
+                        self.update.emit(r)
+                    last = now
+                if run.done():
+                    self.status.emit(f"{name}: done ({run.acc.n} captures)")
+                    break
+            else:
+                self.status.emit("Stopped")
+            r = run.results()
+            if r is not None:
+                self.update.emit(r)
+        except Exception as e:
+            self.failed.emit(f"{type(e).__name__}: {e}")
+        finally:
+            scope.close()
+
+
+# --------------------------------------------------------------------------- #
+class DistortionTab(QWidget):
+    def __init__(self, busy=None):
+        super().__init__()
+        self.busy = busy
+        self.worker = None
+        self.latest = None
+        self._dirty = False
+        self._holding = False
+
+        # ---- source ----
+        self.gen_on = QCheckBox("Use the HS3 generator")
+        self.gen_on.setChecked(True)
+        self.freq = QLineEdit("1k")
+        self.freq.setToolTip("Test frequency: 1000, 1k, 20k …\nWith 'lock to sample clock' the "
+                             "nearest frequency with a whole number of periods is used.")
+        self.amp = QDoubleSpinBox()
+        self.amp.setRange(0.01, 12.0)
+        self.amp.setDecimals(3)
+        self.amp.setValue(1.0)
+        self.amp.setSuffix(" V pk")
+        self.coherent = QCheckBox("Lock to sample clock (coherent)")
+        self.coherent.setChecked(True)
+        self.coherent.setToolTip("The HS3 generator and sampling share one clock: a frequency\n"
+                                 "with exactly M periods per record is analysed with a plain FFT.")
+        src = QFormLayout()
+        src.addRow(self.gen_on)
+        src.addRow("Frequency", self.freq)
+        src.addRow("Amplitude", self.amp)
+        src.addRow(self.coherent)
+        src_box = QGroupBox("Signal source")
+        src_box.setLayout(src)
+
+        # ---- input ----
+        self.channel = QComboBox()
+        self.channel.addItems(["CH1", "CH2"])
+        self.reference = QCheckBox("Reference mode (other channel = device input)")
+        self.reference.setToolTip("Two-channel mode: the other channel measures the device's\n"
+                                  "input, so the generator's own distortion is cancelled.")
+        self.polarity = QComboBox()
+        self.polarity.addItems(["auto", "normal", "inverting"])
+        self.range = QComboBox()
+        self.range.addItems(["Auto"] + [f"{r:g} V" for r in config.RANGES_V[:6]])
+        inp = QFormLayout()
+        inp.addRow("Channel", self.channel)
+        inp.addRow(self.reference)
+        inp.addRow("Polarity", self.polarity)
+        inp.addRow("Range", self.range)
+        inp_box = QGroupBox("Input")
+        inp_box.setLayout(inp)
+
+        # ---- analysis ----
+        self.K = QSpinBox()
+        self.K.setRange(2, 100)
+        self.K.setValue(config.DEFAULT_HARMONICS)
+        self.captures = QSpinBox()
+        self.captures.setRange(0, 100000)
+        self.captures.setValue(0)
+        self.captures.setSpecialValueText("until Stop")
+        self.N = QComboBox()
+        self.N.addItems([str(n) for n in config.RECORD_LENGTHS])
+        self.N.setCurrentText(str(config.DEFAULT_RECORD_LENGTH))
+        self.band = QLineEdit("")
+        self.band.setPlaceholderText("none (e.g. 20k)")
+        self.simulate = QCheckBox("Simulate (no hardware)")
+        ana = QFormLayout()
+        ana.addRow("Harmonics K", self.K)
+        ana.addRow("Captures", self.captures)
+        ana.addRow("Record length", self.N)
+        ana.addRow("THD+N band", self.band)
+        ana.addRow(self.simulate)
+        ana_box = QGroupBox("Analysis")
+        ana_box.setLayout(ana)
+
+        self.start_btn = QPushButton("Start")
+        self.stop_btn = QPushButton("Stop")
+        self.reset_btn = QPushButton("Reset")
+        self.save_btn = QPushButton("Export CSV…")
+        self.stop_btn.setEnabled(False)
+        self.reset_btn.setEnabled(False)
+        self.save_btn.setEnabled(False)
+        self.start_btn.clicked.connect(self.start)
+        self.stop_btn.clicked.connect(self.stop_measurement)
+        self.reset_btn.clicked.connect(self._reset)
+        self.save_btn.clicked.connect(self.export)
+
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.readout = QLabel("")
+        self.readout.setWordWrap(True)
+        self.readout.setTextFormat(Qt.RichText)
+        self.readout.setStyleSheet("font-family: Consolas, monospace;")
+        self.hints = QLabel("")
+        self.hints.setWordWrap(True)
+        self.hints.setStyleSheet("color: #b35900;")
+
+        left = QVBoxLayout()
+        for w in (src_box, inp_box, ana_box):
+            left.addWidget(w)
+        b1 = QHBoxLayout()
+        for b in (self.start_btn, self.stop_btn, self.reset_btn):
+            b1.addWidget(b)
+        left.addLayout(b1)
+        left.addWidget(self.save_btn)
+        left.addWidget(self.status)
+        left.addStretch()
+        left_w = QWidget()
+        left_w.setLayout(left)
+        left_w.setFixedWidth(300)
+
+        # ---- plots ----
+        self.hplot = pg.PlotWidget()
+        self.hplot.setLabel("left", "Level (dB re fundamental)")
+        self.hplot.setLabel("bottom", "Harmonic")
+        self.hplot.showGrid(x=False, y=True, alpha=0.3)
+        self.hplot.getAxis("left").enableAutoSIPrefix(False)
+        self.hplot.getAxis("left").setWidth(70)
+        self.hplot.setMouseEnabled(x=False, y=True)
+        leg = self.hplot.addLegend(offset=(-10, 10))
+        self.bar_out = pg.BarGraphItem(x=[], height=[], width=0.8, brush=None,
+                                       pen=pg.mkPen("#666", width=1.5))
+        self.bar_found = pg.BarGraphItem(x=[], height=[], width=0.6, brush="#1f77b4", pen=None)
+        self.bar_lim = pg.BarGraphItem(x=[], height=[], width=0.6, brush="#d5dde6",
+                                       pen=pg.mkPen("#aab4c0"))
+        self.noise_marks = pg.ScatterPlotItem(symbol="_", size=18, pen=pg.mkPen("#d62728", width=2),
+                                              brush=None)
+        for it in (self.bar_out, self.bar_lim, self.bar_found, self.noise_marks):
+            self.hplot.addItem(it)
+        leg.addItem(self.bar_found, "found")
+        leg.addItem(self.bar_lim, "not found (upper limit)")
+        leg.addItem(self.noise_marks, "noise of the average")
+        leg.addItem(self.bar_out, "output (reference mode)")
+
+        self.rplot = pg.PlotWidget()
+        self.rplot.setLabel("left", "Residual", units="V")
+        self.rplot.setLabel("bottom", "Phase of the fundamental (°)")
+        self.rplot.getAxis("left").enableAutoSIPrefix(False)
+        self.rplot.getAxis("left").setWidth(70)
+        self.rplot.showGrid(x=True, y=True, alpha=0.3)
+        self.rplot.setXRange(0, 360, padding=0.01)
+        self.cos_curve = self.rplot.plot(pen=pg.mkPen("#999", width=1.5, style=Qt.DashLine))
+        self.res_curve = self.rplot.plot(pen=pg.mkPen("#1f77b4", width=2))
+
+        right = QVBoxLayout()
+        right.addWidget(self.hplot, 3)
+        right.addWidget(self.rplot, 2)
+        right.addWidget(self.hints)
+        res_w = QWidget()
+        rl = QVBoxLayout(res_w)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(QLabel("<b>Results</b>"))
+        rl.addWidget(self.readout)
+        rl.addStretch()
+        res_w.setFixedWidth(270)
+
+        lay = QHBoxLayout(self)
+        lay.addWidget(left_w)
+        lay.addLayout(right, 1)
+        lay.addWidget(res_w)
+
+        # live settings changes while running
+        for w in (self.freq, self.band):
+            w.editingFinished.connect(self._settings_changed)
+        for w in (self.amp, self.K, self.captures):
+            w.valueChanged.connect(self._settings_changed)
+        for w in (self.channel, self.polarity, self.range, self.N):
+            w.currentIndexChanged.connect(self._settings_changed)
+        for w in (self.gen_on, self.coherent, self.reference):
+            w.toggled.connect(self._settings_changed)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._redraw)
+        self.timer.start(125)
+
+    # ---- settings ---------------------------------------------------------- #
+    def read_settings(self):
+        f = parse_freq(self.freq.text())
+        if not 1.0 <= f <= config.GEN_FREQ_MAX:
+            raise ValueError("Frequency must be between 1 Hz and 2 MHz.")
+        bt = self.band.text().strip()
+        band = parse_freq(bt) if bt else None
+        rng = self.range.currentText()
+        return AnaSettings(
+            channel=self.channel.currentIndex(), reference=self.reference.isChecked(),
+            polarity=self.polarity.currentText(), K=self.K.value(),
+            captures=self.captures.value(), band=band, auto_range=(rng == "Auto"),
+            range_v=2.0 if rng == "Auto" else float(rng.split()[0]),
+            N=int(self.N.currentText()), gen_on=self.gen_on.isChecked(), gen_freq=f,
+            gen_amp=self.amp.value(), coherent=self.coherent.isChecked())
+
+    def _settings_changed(self, *_):
+        if self.is_running():
+            try:
+                self.worker.set_settings(self.read_settings())
+            except ValueError as e:
+                self.status.setText(str(e))
+
+    # ---- run control ---------------------------------------------------------- #
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def start(self):
+        if self.is_running():
+            return
+        try:
+            s = self.read_settings()
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        sim = self.simulate.isChecked()
+        if not sim and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                QMessageBox.information(self, "Instrument busy", "Instrument in use by another tab")
+                return
+            self._holding = True
+        self.latest = None
+        self.worker = DianaWorker(s, sim)
+        self.worker.update.connect(self._on_update)
+        self.worker.status.connect(self.status.setText)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop_measurement(self):
+        if self.is_running():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    def _reset(self):
+        if self.is_running():
+            self.worker.request_reset()
+
+    def shutdown(self):
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.stop()
+            self.worker.wait(10000)
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _on_finished(self):
+        self._set_running(False)
+        self._release()
+
+    def _on_failed(self, msg):
+        self.status.setText("Error")
+        QMessageBox.critical(self, "Distortion analyzer", msg)
+
+    def _set_running(self, running):
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        self.reset_btn.setEnabled(running)
+        self.simulate.setEnabled(not running)
+        self.save_btn.setEnabled(self.latest is not None)
+
+    def _on_update(self, r):
+        self.latest = r
+        self._dirty = True
+        self.save_btn.setEnabled(True)
+
+    def export(self):
+        if not self.latest:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export distortion analysis",
+                                              "distortion.csv", "CSV (*.csv)")
+        if path:
+            try:
+                export_csv(self.latest, path)
+                self.status.setText(f"Saved {path}")
+            except Exception as e:
+                QMessageBox.warning(self, "Export failed", str(e))
+
+    # ---- display ------------------------------------------------------------- #
+    def _redraw(self):
+        if not self._dirty or self.latest is None:
+            return
+        self._dirty = False
+        r = self.latest
+        ref = r["settings"].reference
+        h = r["harmonics"][1:]
+        ks = np.array([x["k"] for x in h], float)
+        lvl = np.array([x["level_db"] for x in h])
+        found = np.array([x["found"] for x in h])
+        noise = np.array([x["noise_db"] for x in h])
+        lim = np.array([x["limit_db"] for x in h])
+        shown = np.where(found, lvl, np.where(np.isfinite(lim), lim, lvl))
+        out = np.array([x["level_db"] for x in r["output"]["harmonics"][1:]]) if ref else None
+        vals = [v for v in np.concatenate([shown, noise[np.isfinite(noise)]] +
+                                          ([out] if ref else [])) if v > config.FLOOR_DB]
+        floor = (math.floor((min(vals) if vals else -150) / 10) - 1) * 10
+        floor = max(floor, -200)
+
+        def bars(item, x, top):
+            item.setOpts(x=x, y0=np.full(len(x), floor), height=np.maximum(top - floor, 0))
+        bars(self.bar_found, ks[found], lvl[found])
+        bars(self.bar_lim, ks[~found], shown[~found])
+        if ref:
+            bars(self.bar_out, ks[:len(out)], out)
+        else:
+            self.bar_out.setOpts(x=[], height=[])
+        ok = np.isfinite(noise)
+        self.noise_marks.setData(ks[ok], noise[ok])
+        self.hplot.setXRange(1.4, (ks.max() if len(ks) else 3) + 0.6, padding=0)
+        self.hplot.setYRange(floor, 5, padding=0)
+
+        single = r["output"] if ref else r
+        res = single["residual"]
+        FB = len(res)
+        ph = (np.arange(FB) + 0.5) * 360 / FB
+        good = np.isfinite(res)
+        self.res_curve.setData(ph[good], res[good])
+        pk = float(np.nanmax(np.abs(res))) if good.any() else 0.0
+        self.cos_curve.setData(ph, pk * np.cos(np.radians(ph)))
+
+        hw = r["hw"]
+        thd = E.fmt_db(r["thd_db"], r["thd_is_limit"])
+        thd_pct = f"{'< ' if r['thd_is_limit'] else ''}{100 * r['thd']:.4g} %"
+        lines = [
+            f"Frequency  {fmt_hz(r['freq'])}",
+            f"   ± {r['freq_std']:.2g} Hz" if math.isfinite(r["freq_std"]) else "   ± –",
+            f"Fundamental {single['fund_vrms']:.5f} V rms",
+            f"<b>THD       {thd}</b>",
+            f"          {thd_pct}" + ("  (noise unknown)" if r["noise_unknown"] else ""),
+            f"THD+N     {E.fmt_db(single['thdn_db'])}",
+        ]
+        if single.get("thdn_band") is not None:
+            lines.append(f"THD+N band {E.fmt_db(E.limit_db(single['thdn_band']))}")
+        elif single.get("band_ignored"):
+            lines.append("THD+N band ignored (< H2)")
+        lines.append(f"Noise     {E.fmt_db(single['noise_db'])}")
+        if ref:
+            pol = "inverting" if r["polarity"] == -1 else "normal"
+            lines += [f"Gain      {r['gain']:.5f} ({r['gain_db']:+.3f} dB)",
+                      f"Phase     {r['phase_deg']:+.2f}°",
+                      f"Polarity  {pol} ({r['basis']})"]
+        lines += [
+            f"Captures  {r['n']} used",
+            f"          {r['dropped']} dropped, {r['skipped_n']} skipped,",
+            f"          {r['clipped_n']} clipped, {r['restarts']} restarts",
+            f"Path      {r['path']}",
+            f"fs        {hw['fs']:.6g} S/s, {hw['res']} bit",
+            f"Record    {hw['N']} samples",
+            f"Ranges    {hw['ranges'][0]:g} / {hw['ranges'][1]:g} V",
+        ]
+        found_k = [x["k"] for x in h if x["found"]]
+        top = sorted((x for x in h if x["found"]), key=lambda x: -x["level_db"])[:6]
+        lines.append("Largest   " + (", ".join(f"H{x['k']} {x['level_db']:.1f}" for x in top)
+                                     if top else "none found"))
+        self.readout.setText("<br>".join(l.replace("  ", "&nbsp;&nbsp;") for l in lines))
+        self.hints.setText("\n".join(r.get("hints", [])))

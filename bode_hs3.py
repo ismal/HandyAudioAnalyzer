@@ -63,16 +63,29 @@ class HS3:
 
         libtiepie.device_list.update()
         self.scp = self.gen = None
+        self.serial = None
+        busy = []
         for item in libtiepie.device_list:
             if item.can_open(libtiepie.DEVICETYPE_OSCILLOSCOPE) and \
                item.can_open(libtiepie.DEVICETYPE_GENERATOR):
                 self.scp = item.open_oscilloscope()
                 self.gen = item.open_generator()
+                self.serial = item.serial_number
                 print(f"Opened {item.name}  (serial {item.serial_number})")
                 break
+            busy.append(f"{item.name} (serial {item.serial_number})")
         if self.scp is None:
-            raise RuntimeError("No TiePie instrument with scope + generator found. "
-                               "Is the HS3 plugged in and the WinUSB driver installed?")
+            if busy:
+                raise RuntimeError(
+                    f"{', '.join(busy)} is connected but in use by another program "
+                    "(another analyzer window or a test script). Close it and try again.")
+            raise RuntimeError(
+                "No TiePie instrument found.\n"
+                "• Another program (a second analyzer window or a test script) may be "
+                "using the HS3: while it does, the HS3 is invisible to everyone else. "
+                "Close it, or wait a moment, and try again.\n"
+                "• Otherwise check that the HS3 is plugged in and the TiePie WinUSB "
+                "driver is installed.")
 
         scp = self.scp
         scp.measure_mode = libtiepie.MM_BLOCK
@@ -132,6 +145,12 @@ class HS3:
             pass
         del self.scp
         del self.gen
+        # Without this the process keeps the HS3 claimed and other programs can't open it.
+        try:
+            if self.serial is not None:
+                self.lt.device_list.remove_device(self.serial)
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- #

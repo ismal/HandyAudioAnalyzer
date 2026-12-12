@@ -1,10 +1,11 @@
 """
-TiePie Handyscope HS3 analyzer GUI.
+HandyAudioAnalyzer: GUI for the TiePie Handyscope HS3.
 
-Tabs: Oscilloscope (scope_tab.py), Bode plot, THD (placeholder for now).
-Bode measurement code lives in bode_hs3.py.
+Tabs: Oscilloscope (scope_tab.py), Bode plot (here + bode_hs3.py, reference traces in
+bode_refs.py), THD (thd_tab.py), Distortion (diana/). Light/dark theme: theme.py,
+View → Theme.
 
-    pip install python-libtiepie numpy PySide6 pyqtgraph
+    pip install -r requirements.txt
     python tiepie_gui.py
 """
 
@@ -23,8 +24,13 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
+import theme
+theme.install()                              # before any plot or widget is created
+
 import bode_hs3
+from bode_refs import RefPanel
 from scope_tab import DeviceGuard, ScopeTab
+from thd_tab import ThdTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
 
 GEN_FMIN = 0.1      # Hz
@@ -256,7 +262,11 @@ class BodeTab(QWidget):
         for p in (self.gain_plot, self.phase_plot):
             p.scene().sigMouseMoved.connect(lambda pos, p=p: self._on_mouse(p, pos))
 
+        # reference traces: 4 slots above the plots
+        self.refs = RefPanel(self.gain_plot, self.phase_plot, lambda: list(self.results))
+
         right = QVBoxLayout()
+        right.addWidget(self.refs)
         right.addWidget(self.gain_plot, 1)
         right.addWidget(self.phase_plot, 1)
         right.addWidget(self.cursor_label)
@@ -291,6 +301,8 @@ class BodeTab(QWidget):
         )
 
     def start_sweep(self):
+        if self.worker is not None and self.worker.isRunning():
+            return
         try:
             cfg = self._read_settings()
         except ValueError as e:
@@ -401,32 +413,44 @@ class PlaceholderTab(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("HS3 Analyzer")
-        self.resize(1150, 720)
+        self.setWindowTitle("HandyAudioAnalyzer")
+        self.resize(1250, 800)
         tabs = QTabWidget()
         self.guard = DeviceGuard()          # only one tab may hold the HS3 at a time
         self.scope = ScopeTab(self.guard)
         self.bode = BodeTab(self.guard)
+        self.thd = ThdTab(self.guard)
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
-        tabs.addTab(PlaceholderTab("THD analysis — coming soon"), "THD")
+        tabs.addTab(self.thd, "THD")
+        tabs.addTab(PlaceholderTab("Distortion analyzer — being built"), "Distortion")
         tabs.setCurrentWidget(self.bode)
-        # leaving the scope tab stops it and releases the device
-        tabs.currentChanged.connect(
-            lambda i: tabs.widget(i) is not self.scope and self.scope.stop_acquisition(wait=True))
+        # leaving a tab that streams continuously stops it and releases the device
+        tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs = tabs
         self.setCentralWidget(tabs)
+
+    def _on_tab_changed(self, i):
+        w = self.tabs.widget(i)
+        if w is not self.scope:
+            self.scope.stop_acquisition(wait=True)
+        if w is not self.thd and self.thd.is_running():
+            self.thd.stop()
 
     def closeEvent(self, e):
         self.scope.shutdown()
         self.bode.shutdown()
+        self.thd.shutdown()
         super().closeEvent(e)
 
 
 def main():
-    pg.setConfigOptions(antialias=True, background="w", foreground="k")
+    pg.setConfigOptions(antialias=True)
     app = QApplication(sys.argv)
+    app.setApplicationName("HandyAudioAnalyzer")
+    themes = theme.ThemeManager(app)        # applies the saved theme (default: follow Windows)
     w = MainWindow()
+    themes.add_menu(w.menuBar())
     w.show()
     sys.exit(app.exec())
 

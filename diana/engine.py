@@ -254,8 +254,11 @@ def analyse(x, w=None, K=config.DEFAULT_HARMONICS, fs=None, band=None, lsb=None,
         a1rms = abs(c[0]) / math.sqrt(2)
         e1 = x - dc - (c[0] * np.conj(z)).real
         eK = e1 - _fit(c, z, set(range(2, K + 1)))
-        cap.thdn = float(np.sqrt(np.mean(e1 * e1)) / a1rms)
-        cap.noise = float(np.sqrt(np.mean(eK * eK)) / a1rms)
+        # window-weighted rms (= the full-band windowed spectral power): unbiased for
+        # noise, and free of the partial-period error a plain rms has on harmonics
+        g2 = g * g
+        cap.thdn = float(math.sqrt(np.dot(g2, e1 * e1) / S2) / a1rms)
+        cap.noise = float(math.sqrt(np.dot(g2, eK * eK) / S2) / a1rms)
         if band and fs:
             f2 = 2 * w * fs / TWO_PI
             if band < f2:
@@ -275,6 +278,59 @@ def analyse(x, w=None, K=config.DEFAULT_HARMONICS, fs=None, band=None, lsb=None,
         cap.fold_sum = np.bincount(bins, weights=e1, minlength=fold_bins)
         cap.fold_cnt = np.bincount(bins, minlength=fold_bins).astype(float)
     return cap
+
+
+def analyse_coherent(x, M, K=config.DEFAULT_HARMONICS, fs=None, band=None, lsb=None,
+                     fold_bins=config.FOLD_BINS):
+    """Path A: the record holds exactly M periods (generator and sampling share a clock and
+    f = M fs / N). A rectangular FFT is then exact: every harmonic sits on bin k*M."""
+    x = np.asarray(x, dtype=np.float64)
+    N = len(x)
+    if M < config.MIN_PERIODS:
+        raise MeasureError(f"only {M} periods in the record (need >= 4)")
+    w = TWO_PI * M / N
+    km = kmax(w, N)
+    if km < 2:
+        raise MeasureError("no harmonic below half the sample rate")
+    K = int(min(K, km))
+    X = np.fft.rfft(x)
+    dc = X[0].real / N
+    c = 2.0 * X[M * np.arange(1, K + 1)] / N
+    if lsb is not None and abs(c[0]) < config.MIN_FUND_LSB * lsb:
+        raise MeasureError(f"fundamental is only {abs(c[0]) / lsb:.1f} A/D steps")
+    phi1 = float(np.angle(c[0]))
+    k = np.arange(1, K + 1)
+    cap = Capture(w=w, N=N, K=K, dc=dc, c=c, a=c * np.exp(-1j * k * phi1), phi1=phi1,
+                  periods=float(M), kmax=km)
+    n = np.arange(N, dtype=np.float64)
+    z = np.exp(-1j * w * n)
+    a1rms = abs(c[0]) / math.sqrt(2)
+    e1 = x - dc - (c[0] * np.conj(z)).real
+    eK = e1 - _fit(c, z, set(range(2, K + 1)))
+    cap.thdn = float(np.sqrt(np.mean(e1 * e1)) / a1rms)        # whole periods: plain rms is exact
+    cap.noise = float(np.sqrt(np.mean(eK * eK)) / a1rms)
+    if band and fs:
+        if band < 2 * w * fs / TWO_PI:
+            cap.band_ignored = True
+            cap.hints.append("THD+N band lies below the 2nd harmonic: ignored")
+        else:
+            kb = min(int(math.floor(band * N / fs)), N // 2)
+
+            def band_rms(e):
+                E = np.abs(np.fft.rfft(e)) ** 2
+                return math.sqrt((E[0] + 2.0 * E[1:kb + 1].sum()) / N ** 2)
+            cap.thdn_band = band_rms(e1) / a1rms
+            cap.noise_band = band_rms(eK) / a1rms
+    bins = np.floor((w * n + phi1) * fold_bins / TWO_PI).astype(np.int64) % fold_bins
+    cap.fold_sum = np.bincount(bins, weights=e1, minlength=fold_bins)
+    cap.fold_cnt = np.bincount(bins, minlength=fold_bins).astype(float)
+    return cap
+
+
+def coherence_error_bins(x, M):
+    """How far (in bins) the path-B frequency of x lies from the assumed M periods."""
+    cap = analyse(x, K=3, extras=False)
+    return cap.w * len(x) / TWO_PI - M
 
 
 # --------------------------------------------------------------------------- #
@@ -370,8 +426,10 @@ class Accumulator:
         a = a[:self.K]
         self.sa += a
         self.sp += np.abs(a) ** 2
+        if self.n == 0:
+            self.w0 = cap.w                       # deviations: no float cancellation
         self.sw += cap.w
-        self.sw2 += cap.w ** 2
+        self.sw2 += (cap.w - self.w0) ** 2
         self.s_thdn += cap.thdn
         self.s_noise += cap.noise
         self.s_dc += cap.dc
@@ -394,7 +452,8 @@ class Accumulator:
         h = harmonic_stats(self.sa, self.sp, n, ref)
         thd, is_lim, unknown = thd_from_stats(h, n, ref)
         mw = self.sw / n
-        sdw = math.sqrt(max(0.0, self.sw2 / n - mw * mw) * n / (n - 1)) if n > 1 else float("nan")
+        dm = mw - self.w0
+        sdw = math.sqrt(max(0.0, self.sw2 / n - dm * dm) * n / (n - 1)) if n > 1 else float("nan")
         fs = self.fs or float("nan")
         with np.errstate(invalid="ignore", divide="ignore"):
             resid = np.where(self.fold_c > 0, self.fold_s / np.maximum(self.fold_c, 1), np.nan)
@@ -436,11 +495,16 @@ class PairCapture:
 
 
 def analyse_pair(xA, xB, K=config.DEFAULT_HARMONICS, fs=None, band=None,
-                 lsbA=None, lsbB=None, gains=None):
+                 lsbA=None, lsbB=None, gains=None, M=None):
     """A = device input, B = device output. B is measured at A's frequency and rotated
-    by A's fundamental phase. gains: optional measured complex G_k (k = 1..K)."""
-    A = analyse(xA, K=K, fs=fs, band=band, lsb=lsbA)
-    B = analyse(xB, w=A.w, K=A.K, fs=fs, band=band, lsb=lsbB)
+    by A's fundamental phase. gains: optional measured complex G_k (k = 1..K).
+    M: coherent periods per record (path A) or None (path B)."""
+    if M:
+        A = analyse_coherent(xA, M, K=K, fs=fs, band=band, lsb=lsbA)
+        B = analyse_coherent(xB, M, K=A.K, fs=fs, band=band, lsb=lsbB)
+    else:
+        A = analyse(xA, K=K, fs=fs, band=band, lsb=lsbA)
+        B = analyse(xB, w=A.w, K=A.K, fs=fs, band=band, lsb=lsbB)
     K = min(A.K, B.K)
     k = np.arange(1, K + 1)
     aA = A.a[:K]

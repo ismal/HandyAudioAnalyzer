@@ -89,7 +89,7 @@ def fmt_volt(v):
 def fmt_pct(p):
     if p != p:
         return "–"
-    return f"{p:.4g} %" if p >= 1e-4 else f"{p:.3e} %"
+    return f"{p:#.4g} %" if p >= 1e-4 else f"{p:.3e} %"
 
 
 def pick_range(ranges, peak, current, clipped):
@@ -155,6 +155,7 @@ class Hs3Backend:
                        item.can_open(lt.DEVICETYPE_GENERATOR):
                         self.scp = item.open_oscilloscope()
                         self.gen = item.open_generator()
+                        self.serial = item.serial_number
                         break
             except Exception as e:          # e.g. opened by another program
                 last = f"{type(e).__name__}: {e}"
@@ -249,6 +250,13 @@ class Hs3Backend:
             pass
         del self.scp
         del self.gen
+        # release the HS3 to other programs (otherwise this process keeps it claimed)
+        try:
+            if getattr(self, "serial", None) is not None:
+                import libtiepie
+                libtiepie.device_list.remove_device(self.serial)
+        except Exception:
+            pass
 
 
 class SimBackend:
