@@ -129,7 +129,7 @@ DC/AC coupling. At least one channel stays enabled.
 running apply to the next capture.
 
 **Generator**
-- **Generator ON/OFF** button (green when on). Starting the generator while the scope is
+- **Start Generator / Stop Generator** button (green while the generator runs). Starting the generator while the scope is
   stopped also starts the scope, so you see the signal at once.
 - **Waveform**: Sine, Square, Triangle, DC, Noise. **Frequency** (up to 2 MHz),
   **Amplitude** (V peak, up to 12 V), **Offset**.

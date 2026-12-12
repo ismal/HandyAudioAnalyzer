@@ -908,7 +908,8 @@ class ScopeTab(QWidget):
         self.gen_btn.blockSignals(True)
         self.gen_btn.setChecked(on)
         self.gen_btn.blockSignals(False)
-        self.gen_btn.setText("Generator ON" if on else "Generator OFF")
+        # the label names the action; the green colour shows the generator is running
+        self.gen_btn.setText("Stop Generator" if on else "Start Generator")
         self.gen_btn.setStyleSheet(
             "QPushButton { background: #2ca02c; color: white; font-weight: bold; "
             "border: 1px solid #1e7a1e; border-radius: 3px; }" if on else
