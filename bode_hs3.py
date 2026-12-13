@@ -270,7 +270,13 @@ class Simulated:
         if self.stereo:                       # CH1, CH2 = two amplifier outputs,
             t = np.arange(n) / fs             # capture starts at a generator period
             w = 2 * np.pi * self.f * t
-            H2 = 0.9 * self.gain / (1 + 1j * self.f / (0.6 * self.fc))
+            # coupling capacitors (8 / 10 Hz); CH2 0.9x the gain, narrower, with a 2nd-order
+            # high-frequency roll-off (Q = 1, +1.25 dB peak) like a marginal feedback loop
+            s = 1j * self.f
+            H = H * (s / 8.0) / (1 + s / 8.0)
+            f2 = 0.6 * self.fc
+            H2 = (0.9 * self.gain * (s / 10.0) / (1 + s / 10.0)
+                  / (1 - (self.f / f2) ** 2 + s / f2))
             x1 = self.amp * abs(H) * np.sin(w + np.angle(H))
             x2 = self.amp * abs(H2) * np.sin(w + np.angle(H2))
         else:

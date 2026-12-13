@@ -505,8 +505,9 @@ calibration, so the generator's own response is removed. Settings:
 
 ![Bode plot, stereo mode](guide/bode_stereo.png)
 
-*Bode plot in stereo mode, 10 Hz – 100 kHz (Simulate: two simulated low-passes instead of an
-amplifier), CH1 on the left axes, CH2 on the right.*
+*Bode plot in stereo mode, 10 Hz – 100 kHz (Simulate: two simulated amplifier channels), CH1
+on the left axes, CH2 on the right. ▽ marks the −3 dB points, △ a peak; the summary is in the
+Response and balance box on the left.*
 
 ### 6.1 Settings
 
@@ -556,19 +557,27 @@ amplifier's voltage gain directly (e.g. +26 dB).
 
 ### 6.4 Reading the response
 
-- **−3 dB points**: hover and find where the gain is 3 dB below the 1 kHz value, at both ends.
-- **High-frequency peak**: a peak of more than 1–2 dB before the roll-off (often at 30–100 kHz)
-  means a small stability margin in the feedback loop: do the square-wave test of
-  [section 10](#10-oscillation-and-instability).
-- **Low-frequency bump** (a rise below ~20 Hz before the roll-off): low-frequency instability
-  risk; motorboating in extreme cases.
-- **Left vs right**: the two curves should overlap within about 0.5 dB. See
+The **Response and balance** box (left, under the buttons) reads the sweep for you, relative to
+the *Reference* frequency (1 kHz):
+- **−3 dB and −1 dB points** at both ends, marked ▽ on the gain plot. "< 10 Hz" or
+  "> 100 kHz" means the gain did not fall that far inside the sweep.
+- **HF peak**: the gain rising above the 1 kHz value before the roll-off (△). More than 1–2 dB
+  (often at 30–100 kHz) means a small stability margin in the feedback loop: do the square-wave
+  test of [section 10](#10-oscillation-and-instability). Use 12–20 points per decade with
+  *Even on log axis* to catch a narrow peak.
+- **LF peak** (a rise below ~20 Hz before the roll-off): low-frequency instability risk;
+  motorboating in extreme cases.
+- **Polarity**: *normal* or *inverted* per channel (phase at 1 kHz near 0° or near ±180°). An
+  amplifier that inverts is fine if both channels do it.
+- **Left vs right**: *CH1 − CH2* should stay within ±0.5 dB from 20 Hz to 20 kHz; see
   [section 9](#9-channel-balance).
-- **Phase**: the two channels should have the same phase at 1 kHz (both near 0° or both near
-  ±180°). An amplifier that inverts reads ±180°; that is normal if both channels do it.
+
 - **Level dependence**: repeat at 0.1 W and at a higher power. At high power and low frequency the
   output transformer saturates; a sweep there shows a drop at the low end. Keep high-power sweeps
   short (the dummy loads heat up).
+
+*View* → **Normalised to the reference** puts both channels at 0 dB at 1 kHz on one axis, so
+the shapes of their roll-offs can be compared directly.
 
 For one channel with the highest accuracy, use **Transfer: CH2 / CH1** mode instead: the generator
 through the T-piece to the amplifier input **and** CH1, the amplifier output to CH2. CH1 measures
@@ -775,9 +784,25 @@ balance** (CH2 − CH1, in dB) and the polarity of each channel directly.
 4. With a volume control, repeat at several positions (full, −10 dB, −30 dB): a dual pot that
    does not track gives a balance error that changes with the volume, worst at low settings.
 
-**Response balance**: the Bode stereo sweep ([section 6](#6-frequency-response-of-both-channels))
-shows both channels on their own axes. Scale the left and right axes the same and compare the
-curves, especially the −3 dB points (output transformers, feedback networks).
+**Response balance**: after a Bode stereo sweep ([section 6](#6-frequency-response-of-both-channels))
+choose *View* → **Difference CH1 − CH2**. The gain plot shows CH1 − CH2 in dB with a green
+±0.5 dB band, the phase plot the phase difference.
+
+![Bode plot, difference view](guide/bode_balance.png)
+
+*Difference view of the simulated sweep of section 6: CH2 is 0.8 dB lower at 1 kHz, peaks
+before CH1 rolls off, and then falls faster (a different feedback network or output
+transformer). A real stereo amplifier should stay inside the band from 20 Hz to 20 kHz.*
+
+- **A constant offset** across the band: a gain difference (tubes, feedback resistors, volume
+  pot tracking), the same as the gain test's balance.
+- **Diverging only at the ends**: the channels' −3 dB points differ: output transformers,
+  coupling capacitors, or the feedback network's compensation capacitor.
+- **A phase difference** that grows at high frequencies goes with a different roll-off; one
+  near 180° everywhere is reversed polarity (the summary says so and leaves the 180° out).
+
+The summary under *CH1 − CH2* gives the difference at 1 kHz, the largest gain and phase
+difference in 20 Hz – 20 kHz, and whether the channels stay within ±0.5 dB.
 
 **Distortion balance**: the FFT tab's THD tiles and harmonics table show both channels side by
 side. A channel with clearly more H2 (push-pull) has an imbalance in its output stage or phase
@@ -787,8 +812,8 @@ splitter.
 humming channel: swap tubes between channels ([4.3](#43-which-hum-is-it-reading-the-hum-lines)).
 
 **Polarity**: both channels must have the same phase. The gain test shows *in phase* /
-*inverted* per channel and warns when they differ. In the Bode stereo sweep the phase of both
-at 1 kHz should be equal; on the oscilloscope (generator to both inputs, outputs to CH1 and CH2)
+*inverted* per channel and warns when they differ. The Bode stereo sweep's summary shows the
+polarity of each channel and warns about opposite polarity; on the oscilloscope (generator to both inputs, outputs to CH1 and CH2)
 the two waveforms should be in phase. A channel 180° out of phase has its output wiring reversed
 (output transformer leads or speaker terminals). With global feedback taken from the
 secondary, a reversed output transformer would make that channel oscillate instead.
@@ -895,7 +920,8 @@ sine: keep square-wave tests at low level.
 | Output tubes red-plating, warm load at idle | Parasitic or ultrasonic oscillation | [10.1](#101-at-rest-is-there-an-oscillation) |
 | Fuzz on one half of the sine wave | Parasitic oscillation in one output tube | [10.2](#102-with-a-signal-parasitic-oscillation-on-the-waveform), grid stoppers |
 | Slow "putt-putt" | Motorboating: dried-out decoupling capacitors | [10.1](#101-at-rest-is-there-an-oscillation), 1–2 s span |
-| HF peak in the Bode plot, ringing on square waves | Small stability margin in the feedback loop | [6.4](#64-reading-the-response), [10.3](#103-square-wave-and-capacitive-load-test-stability-margin) |
+| HF peak in the Bode plot (△, *HF peak* in the summary), ringing on square waves | Small stability margin in the feedback loop | [6.4](#64-reading-the-response), [10.3](#103-square-wave-and-capacitive-load-test-stability-margin) |
+| Bode *CH1 − CH2* outside ±0.5 dB at the ends only | Different output transformers, coupling capacitors or feedback compensation | [9](#9-channel-balance) difference view |
 | Left and right gain differ by more than 1 dB | Aged or mismatched tubes, drifted resistors, volume pot tracking | [9](#9-channel-balance) |
 | High H2 in a push-pull amplifier | Mismatched output tubes or bias, unbalanced phase splitter | [7.3](#73-reading-the-result), bias check |
 | THD rises at low level, kinks at the zero crossings | Crossover distortion: class AB bias too cold | [8.3](#83-reading-the-result) residual |

@@ -97,6 +97,7 @@ class RefSlot(QFrame):
         self.points = []
         self.name = f"Ref {index + 1}"
         self.color = QColor(DEFAULT_COLORS[index])
+        self.suppressed = False                 # hidden while the plot shows another view
 
         # gain_plot / phase_plot: a plot, or (plot, view box of the right axis). The second
         # holds the CH2 trace of a stereo measurement (gain2_db / phase2_deg), dotted.
@@ -216,7 +217,7 @@ class RefSlot(QFrame):
         self._apply_visibility()
 
     def _apply_visibility(self):
-        vis = bool(self.points) and self.show_box.isChecked()
+        vis = bool(self.points) and self.show_box.isChecked() and not self.suppressed
         for curve, _, _ in self.curves:
             curve.setVisible(vis)
 
@@ -231,3 +232,10 @@ class RefPanel(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         for s in self.slots:
             lay.addWidget(s, 1)
+
+    def set_suppressed(self, flag):
+        """Hide all reference curves (e.g. in a normalised or difference view, where
+        absolute reference traces would not line up); the slots keep their state."""
+        for s in self.slots:
+            s.suppressed = bool(flag)
+            s._apply_visibility()

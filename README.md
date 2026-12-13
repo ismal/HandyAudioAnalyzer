@@ -22,8 +22,9 @@ light and dark themes.
 - **Bode plot** — stepped-sine gain/phase from 0.1 Hz to 2 MHz with automatic ranging, points
   per decade (round 1-2-3…9 × 10ⁿ or log-even), CH2/CH1 measurement that cancels generator and
   cable effects, or a stereo mode that measures both channels of a stereo device at once
-  (each on its own axis) with a stored loop-back calibration, and **4 reference
-  traces** (store, show/hide, recolour, CSV import/export).
+  (each on its own axis) with a stored loop-back calibration; −1 / −3 dB points, peaking,
+  polarity and the **CH1 − CH2 balance** (normalised and difference views, ±0.5 dB band); and
+  **4 reference traces** (store, show/hide, recolour, CSV import/export).
 - **FFT** (THD analysis) — one or both channels (two independent level axes, a reference spectrum per
   channel); THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
   averaging, automatic resolution/sample-rate choice, spectrum, harmonics table and bar chart.
@@ -58,8 +59,9 @@ light and dark themes.
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
 inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
-from an earlier 1 V measurement. Bode: stereo mode in Simulate (two simulated low-passes; CH1 on the left
-axes, CH2 on the right) with a reference trace.
+from an earlier 1 V measurement. Bode: stereo mode in Simulate (two simulated amplifier
+channels; CH1 on the left axes, CH2 on the right) with the −3 dB points, CH2's peak and the
+response summary.
 
 ## Quick start (Windows)
 
@@ -97,6 +99,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `tiepie_gui.py` | Main window and Bode tab |
 | `amp_tab.py` | Amplifier tab: shared setup, limits, gain test |
 | `bode_hs3.py` | Bode measurement core and command-line sweep tool |
+| `bode_balance.py` | Bode response summary and channel balance |
 | `bode_refs.py` | Bode reference traces |
 | `bode_cal.py` | Bode loop-back calibration |
 | `scope_tab.py` | Oscilloscope tab, shared instrument lock |
@@ -105,7 +108,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `power_tab.py` | THD vs power tab |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
-| `tests/` | Tests of the hum & noise analysis and the THD-vs-power helpers |
+| `tests/` | Tests of the hum & noise analysis, the THD-vs-power helpers and the Bode summary |
 | `theme.py` | Light/dark themes |
 | `docs/` | User manual, amplifier testing guide (Markdown + PDF; `docs/guide/` has its images and the scripts that rebuild them), screenshots |
 

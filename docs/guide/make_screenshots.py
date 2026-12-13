@@ -81,7 +81,7 @@ shot("hum_live.png")
 h.stop()
 pump(lambda: not h.is_running(), 20)
 
-# ---- Bode: stereo mode, 10 Hz - 100 kHz (simulated low-passes) ----
+# ---- Bode: stereo mode, 10 Hz - 100 kHz (two simulated amplifier channels) ----
 b = w.bode
 w.tabs.setCurrentWidget(b)
 b.simulate.setChecked(True)
@@ -93,6 +93,9 @@ b.resolution.setCurrentText("14")
 b.start_sweep()
 pump(lambda: b.worker is not None and not b.worker.isRunning(), 180)
 shot("bode_stereo.png")
+b.view.setCurrentIndex(2)               # Difference CH1 − CH2
+shot("bode_balance.png")
+b.view.setCurrentIndex(0)
 
 # ---- FFT: 997 Hz, both channels, a simulated push-pull amp (H3 > H2) ----
 f = w.thd

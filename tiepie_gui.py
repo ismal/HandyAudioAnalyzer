@@ -17,12 +17,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QProgressBar, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QFrame, QProgressBar, QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 import app_info
@@ -31,6 +31,7 @@ import settings_store
 import theme
 theme.install()                              # before any plot or widget is created
 
+import bode_balance as bb
 import bode_cal
 import bode_hs3
 from hs3_common import Aborted, driver_error, wait
@@ -173,6 +174,9 @@ MODE_TRANSFER = "Transfer: CH2 / CH1"
 MODE_STEREO = "Stereo: CH1 and CH2 vs generator"
 GAIN_COLOR, PHASE_COLOR = "#1f77b4", "#d62728"       # transfer mode traces
 CLIP_COLOR = "#ff7f0e"                                # marks clipped (invalid) points
+DIFF_COLOR = "#2ca02c"                                # CH1 − CH2 difference traces
+VIEW_ABS, VIEW_NORM, VIEW_DIFF = range(3)
+VIEW_NAMES = ["Gain and phase", "Normalised to the reference", "Difference CH1 − CH2"]
 
 
 class BodeTab(QWidget):
@@ -236,7 +240,11 @@ class BodeTab(QWidget):
 
         self.setup = None       # the Amplifier tab (mains frequency), set by the main window
 
-        self.simulate = QCheckBox("Simulate (10 kHz RC, no hardware)")
+        self.simulate = QCheckBox("Simulate (no hardware)")
+        self.simulate.setToolTip(
+            "Transfer mode: a 10 kHz RC low-pass.\n"
+            "Stereo mode: two amplifier channels: CH1 8 Hz – 10 kHz; CH2 0.9× the gain,\n"
+            "10 Hz – 6 kHz with a +1.25 dB peak near the top (2nd-order roll-off).")
 
         form = QFormLayout()
         form.addRow("Mode", self.mode)
@@ -304,11 +312,50 @@ class BodeTab(QWidget):
         left.addWidget(self.save_btn)
         left.addWidget(self.progress)
         left.addWidget(self.status)
+
+        # ---- response and balance ----
+        self.view = QComboBox()
+        self.view.addItems(VIEW_NAMES)
+        self.view.setToolTip(
+            "Gain and phase: as measured (stereo: CH1 left axes, CH2 right axes).\n"
+            "Normalised: each channel's gain 0 dB at the reference frequency, both\n"
+            "   channels on one axis, so their shapes can be compared directly.\n"
+            "Difference CH1 − CH2 (stereo): gain and phase difference, with a ±0.5 dB band.\n"
+            "Reference traces are shown in the Gain and phase view only.")
+        self.ref_freq = QLineEdit("1k")
+        self.ref_freq.setToolTip("Reference frequency for the normalised gain, the −1 / −3 dB\n"
+                                 "points, peaking and polarity (default 1 kHz).")
+        self.summary = QLabel("")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        self.summary.setToolTip(
+            "−1 / −3 dB: where the gain has fallen that far below the reference\n"
+            "(\u25bd on the plot); '<' or '>' = not reached inside the sweep.\n"
+            "Peak: the gain rising above the reference by 0.25 dB or more (\u25b3).\n"
+            "Polarity: inverted when the phase at the reference is beyond ±90°.\n"
+            "CH1 − CH2: largest gain and phase difference in 20 Hz – 20 kHz.")
+        an_form = QFormLayout()
+        an_form.addRow("View", self.view)
+        an_form.addRow("Reference", self.ref_freq)
+        an_lay = QVBoxLayout()
+        an_lay.addLayout(an_form)
+        an_lay.addWidget(self.summary)
+        an_box = QGroupBox("Response and balance")
+        an_box.setLayout(an_lay)
+        left.addWidget(an_box)
         left.addWidget(self.readout)
         left.addStretch()
-        left_w = QWidget()
-        left_w.setLayout(left)
-        left_w.setFixedWidth(290)
+        inner = QWidget()
+        inner.setLayout(left)
+        left_w = QScrollArea()
+        left_w.setWidget(inner)
+        left_w.setWidgetResizable(True)
+        left_w.setFrameShape(QFrame.NoFrame)
+        left_w.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_w.setFixedWidth(300)
+        for c in (self.mode, self.spacing, self.view):     # long items must not widen the panel
+            c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            c.setMinimumContentsLength(12)
 
         # ---- plots ----
         # Each plot has a left axis (transfer result, or CH1 in stereo mode) and a right
@@ -358,6 +405,26 @@ class BodeTab(QWidget):
                 m.setZValue(10)
                 (p.getPlotItem() if side == 0 else self.vb2[p]).addItem(m)
                 self.clip_marks[p, side] = m
+        # normalised view: CH2 on the main axes; difference view: ±0.5 dB band
+        self.norm2_gain, self.norm2_phase = [
+            p.plot(pen=pg.mkPen(CH_COLORS[1], width=2), symbol="o", symbolSize=5,
+                   symbolBrush=CH_COLORS[1]) for p in (self.gain_plot, self.phase_plot)]
+        self.band = pg.LinearRegionItem(values=(-bb.BALANCE_TOL_DB, bb.BALANCE_TOL_DB),
+                                        orientation="horizontal", movable=False,
+                                        brush=pg.mkBrush(44, 160, 44, 40),
+                                        pen=pg.mkPen(DIFF_COLOR, style=Qt.DashLine))
+        self.band.setZValue(-20)
+        self.gain_plot.addItem(self.band, ignoreBounds=True)
+        # −3 dB points (▽) and peaks (△): CH1 / transfer on the main axes, CH2 on its
+        # own axes (gain and phase view) or on the main axes (normalised view)
+        self.marks = {}
+        for key, target in ((0, self.gain_plot.getPlotItem()), (1, self.vb2[self.gain_plot]),
+                            (2, self.gain_plot.getPlotItem())):
+            m = pg.ScatterPlotItem(size=13, brush=None)
+            m.setZValue(11)
+            target.addItem(m)
+            self.marks[key] = m
+        self._summ, self._bal = [None, None], None
         self.fit_btn = QPushButton("Fit axes")
         self.fit_btn.setToolTip("Fit frequency and all level / phase axes to the data.\n"
                                 "Scroll or drag on an axis to zoom or move that trace only;\n"
@@ -384,6 +451,8 @@ class BodeTab(QWidget):
         below.addWidget(self.fit_btn)
         right.addLayout(below)
         self.mode.currentIndexChanged.connect(self._apply_mode)
+        self.view.currentIndexChanged.connect(self._view_changed)
+        self.ref_freq.editingFinished.connect(self._view_changed)
         self._apply_mode()
         self._load_calibrations()
         self.mode.currentIndexChanged.connect(self._calibration_context_changed)
@@ -443,8 +512,12 @@ class BodeTab(QWidget):
         self.raw_results.clear()
         self._calibrating, self._cfg = calibrate, cfg
         self._prev_phase = {}
-        for c in (self.gain_curve, self.phase_curve, self.gain2_curve, self.phase2_curve):
+        for c in (self.gain_curve, self.phase_curve, self.gain2_curve, self.phase2_curve,
+                  self.norm2_gain, self.norm2_phase, *self.marks.values()):
             c.setData([], [])
+        self._summ, self._bal = [None, None], None
+        self.summary.setText("")
+        self._apply_mode()                  # the difference view needs stereo data
         for p in (self.gain_plot, self.phase_plot):
             p.getViewBox().enableAutoRange(y=True)
             self.vb2[p].enableAutoRange(y=True)
@@ -523,44 +596,202 @@ class BodeTab(QWidget):
                 + cal.replace("cal     ", "cal   "))
 
     def _draw_results(self):
-        f = [x["freq_hz"] for x in self.results]
-        self.gain_curve.setData(f, [x["gain_db"] for x in self.results])
-        self.phase_curve.setData(f, [x["phase_deg"] for x in self.results])
-        two = [x for x in self.results if "gain2_db" in x]
-        f2 = [x["freq_hz"] for x in two]
-        self.gain2_curve.setData(f2, [x["gain2_db"] for x in two])
-        self.phase2_curve.setData(f2, [x["phase2_deg"] for x in two])
-        for side, (gk, pk) in enumerate((("gain_db", "phase_deg"), ("gain2_db", "phase2_deg"))):
-            bad = [x for x in self.results if gk in x and _clipped(x, side)]
-            lf = [math.log10(x["freq_hz"]) for x in bad]
-            self.clip_marks[self.gain_plot, side].setData(lf, [x[gk] for x in bad])
-            self.clip_marks[self.phase_plot, side].setData(lf, [x[pk] for x in bad])
+        self._update_summary()
+        view = self.view.currentIndex()
+        empty = ([], [])
+        for c in (self.gain2_curve, self.phase2_curve, self.norm2_gain, self.norm2_phase,
+                  *self.marks.values(), *self.clip_marks.values()):
+            c.setData(*empty)
+        if view == VIEW_DIFF:
+            self._draw_difference()
+            return
+        for side, (g_curve, p_curve) in enumerate((
+                (self.gain_curve, self.phase_curve),
+                (self.gain2_curve, self.phase2_curve) if view == VIEW_ABS
+                else (self.norm2_gain, self.norm2_phase))):
+            f, g, p, bad = self._side_data(side)
+            if not f and side == 0:
+                g_curve.setData(*empty)
+                p_curve.setData(*empty)
+            if not f:
+                continue
+            s = self._summ[side]
+            off = s.gain_db if (view == VIEW_NORM and s is not None) else 0.0
+            g = [v - off for v in g]
+            g_curve.setData(f, g)
+            p_curve.setData(f, p)
+            if view == VIEW_ABS or side == 0:      # clip marks: on the trace's own axes
+                lf = [math.log10(x) for x, b in zip(f, bad) if b]
+                self.clip_marks[self.gain_plot, side].setData(
+                    lf, [v for v, b in zip(g, bad) if b])
+                self.clip_marks[self.phase_plot, side].setData(
+                    lf, [v for v, b in zip(p, bad) if b])
+            if s is not None:
+                ref = 0.0 if view == VIEW_NORM else s.gain_db
+                xs, ys, sym = [], [], []
+                for edge in s.edges.get(3.0, ()):
+                    if edge is not None:
+                        xs.append(math.log10(edge)); ys.append(ref - 3.0); sym.append("t")
+                for pk in (s.lf_peak, s.hf_peak):
+                    if pk is not None:
+                        xs.append(math.log10(pk[0])); ys.append(ref + pk[1]); sym.append("t1")
+                color = theme.map_color(self._side_color(side))
+                key = side if side == 0 else (1 if view == VIEW_ABS else 2)
+                self.marks[key].setData(xs, ys, symbol=sym, pen=pg.mkPen(color, width=2),
+                                        brush=None)
+
+    def _draw_difference(self):
+        """Difference view: CH1 − CH2 gain (dB) and phase (°), clipped points marked."""
+        both = [r for r in self.results if "gain2_db" in r]
+        opposite = bool(self._bal and self._bal.opposite_polarity)
+        f, dg, dp = bb.difference([r["freq_hz"] for r in both],
+                                  [r["gain_db"] for r in both], [r["phase_deg"] for r in both],
+                                  [r["gain2_db"] for r in both], [r["phase2_deg"] for r in both],
+                                  opposite)
+        self.gain_curve.setData(f, dg)
+        self.phase_curve.setData(f, dp)
+        bad = [r for r in both if _clipped(r, 0) or _clipped(r, 1)]
+        if bad:
+            bf, bg, bp = bb.difference([r["freq_hz"] for r in bad],
+                                       [r["gain_db"] for r in bad],
+                                       [r["phase_deg"] for r in bad],
+                                       [r["gain2_db"] for r in bad],
+                                       [r["phase2_deg"] for r in bad], opposite)
+            self.clip_marks[self.gain_plot, 0].setData(np.log10(bf), bg)
+            self.clip_marks[self.phase_plot, 0].setData(np.log10(bf), bp)
+
+    def _side_data(self, side):
+        """Trace `side` (0: transfer / CH1, 1: CH2): freqs, gain, phase, clipped flags."""
+        gk, pk = (("gain_db", "phase_deg"), ("gain2_db", "phase2_deg"))[side]
+        pts = [r for r in self.results if gk in r]
+        return ([r["freq_hz"] for r in pts], [r[gk] for r in pts], [r[pk] for r in pts],
+                [_clipped(r, side) for r in pts])
+
+    def _ref_hz(self):
+        try:
+            f = parse_freq(self.ref_freq.text())
+        except ValueError:
+            return 1e3
+        return f if f > 0 else 1e3
+
+    def _stereo_data(self):
+        return any("gain2_db" in r for r in self.results)
+
+    def _side_color(self, side):
+        if self._stereo_data():
+            return CH_COLORS[side]
+        return GAIN_COLOR
+
+    def _update_summary(self):
+        """Per-channel response (−1 / −3 dB, peaks, polarity) and CH1 − CH2 balance;
+        clipped points are left out."""
+        ref = self._ref_hz()
+        nan = float("nan")
+        for side in (0, 1):
+            f, g, p, bad = self._side_data(side)
+            g = [nan if b else v for v, b in zip(g, bad)]
+            self._summ[side] = bb.channel_summary(f, g, p, ref) if f else None
+        self._bal = None
+        if self._stereo_data():
+            both = [r for r in self.results if "gain2_db" in r]
+            bad = [_clipped(r, 0) or _clipped(r, 1) for r in both]
+            self._bal = bb.balance_summary(
+                [r["freq_hz"] for r in both],
+                [nan if b else r["gain_db"] for r, b in zip(both, bad)],
+                [r["phase_deg"] for r in both],
+                [nan if b else r["gain2_db"] for r, b in zip(both, bad)],
+                [r["phase2_deg"] for r in both], ref)
+        self.summary.setText(self._summary_html())
+
+    def _summary_html(self):
+        stereo = self._stereo_data()
+        lines = []
+        for side, s in enumerate(self._summ):
+            if s is None:
+                continue
+            name = f"CH{side + 1}" if stereo else "CH2 / CH1"
+            col = theme.map_color(self._side_color(side))
+            pol = ("<b>inverted</b>" if s.inverted else "normal") + f" ({s.phase_deg:+.0f}°)"
+            lines.append(f"<b style='color:{col}'>{name}</b> {s.gain_db:+.2f} dB at "
+                         f"{fmt_freq(s.ref_hz)}<br>&nbsp;&nbsp;polarity {pol}")
+            for level in (3.0, 1.0):
+                lo, hi = s.edges[level]
+                lo_t = fmt_freq(lo) if lo else f"&lt; {fmt_freq(s.f_min)}"
+                hi_t = fmt_freq(hi) if hi else f"&gt; {fmt_freq(s.f_max)}"
+                lines.append(f"&nbsp;&nbsp;−{level:g} dB: {lo_t} … {hi_t}")
+            for what, pk in (("LF", s.lf_peak), ("HF", s.hf_peak)):
+                if pk is not None:
+                    lines.append(f"&nbsp;&nbsp;⚠ {what} peak +{pk[1]:.2f} dB at {fmt_freq(pk[0])}")
+        b = self._bal
+        if b is not None:
+            lines.append(f"<b>CH1 − CH2</b> {b.diff_ref_db:+.2f} dB at {fmt_freq(b.ref_hz)}")
+            lines.append(f"&nbsp;&nbsp;largest {b.max_db:+.2f} dB at {fmt_freq(b.f_max_db)}, "
+                         f"{b.max_deg:+.1f}° at {fmt_freq(b.f_max_deg)} "
+                         f"({fmt_freq(b.band[0])} – {fmt_freq(b.band[1])})")
+            lines.append("&nbsp;&nbsp;" + (f"balanced within ±{bb.BALANCE_TOL_DB:g} dB"
+                                          if b.balanced else
+                                          f"⚠ more than ±{bb.BALANCE_TOL_DB:g} dB apart"))
+            if b.opposite_polarity:
+                lines.append("&nbsp;&nbsp;⚠ <b>opposite polarity</b> (180° left out of the "
+                             "phase difference)")
+        return "<br>".join(lines)
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.PaletteChange and hasattr(self, "marks") and self.results:
+            self._draw_results()                      # markers and summary in theme colours
+        super().changeEvent(e)
+
+    def _view_changed(self, *_):
+        self._apply_mode()
+        for p in (self.gain_plot, self.phase_plot):
+            p.getViewBox().enableAutoRange(y=True)
+            self.vb2[p].enableAutoRange(y=True)
 
     # ---- mode: axes, labels and colours ----
     def _apply_mode(self, *_):
         stereo = self.mode.currentText() == MODE_STEREO
+        diff_item = self.view.model().item(VIEW_DIFF)
+        diff_item.setEnabled(stereo or self._stereo_data())
+        if not diff_item.isEnabled() and self.view.currentIndex() == VIEW_DIFF:
+            self.view.setCurrentIndex(VIEW_ABS)          # calls back here
+            return
+        view = self.view.currentIndex()
+        two_axes = stereo and view == VIEW_ABS
         axis_color = theme.current()["axis"]
+        ref = fmt_freq(self._ref_hz())
         for p, what, unit, color, curve in (
                 (self.gain_plot, "gain", "dB", GAIN_COLOR, self.gain_curve),
                 (self.phase_plot, "phase", "°", PHASE_COLOR, self.phase_curve)):
             pi = p.getPlotItem()
             left, right = pi.getAxis("left"), pi.getAxis("right")
-            if stereo:
+            own = None
+            if view == VIEW_DIFF:
+                left.setLabel(f"CH1 − CH2 {what}", units=unit)
+                color = DIFF_COLOR
+            elif two_axes:
                 left.setLabel(f"CH1 {what}", units=unit)
                 right.setLabel(f"CH2 {what}", units=unit)
-                left._theme_text_color = CH_COLORS[0]
+                own = CH_COLORS[0]
                 right._theme_text_color = CH_COLORS[1]
-                left.setTextPen(theme.map_color(CH_COLORS[0]))
                 right.setTextPen(theme.map_color(CH_COLORS[1]))
                 color = CH_COLORS[0]
             else:
-                left.setLabel(what.capitalize(), units=unit)
-                left._theme_text_color = None
-                left.setTextPen(axis_color)
-            pi.showAxis("right", stereo)
-            self.vb2[p].setVisible(stereo)
+                if view == VIEW_NORM and what == "gain":
+                    left.setLabel(f"Gain re {ref}", units=unit)
+                else:
+                    left.setLabel(what.capitalize(), units=unit)
+                if stereo:
+                    color = CH_COLORS[0]
+            left._theme_text_color = own
+            left.setTextPen(theme.map_color(own) if own else axis_color)
+            pi.showAxis("right", two_axes)
+            self.vb2[p].setVisible(two_axes)
             curve.setPen(pg.mkPen(color, width=2))
             curve.setSymbolBrush(color)
+        self.band.setVisible(view == VIEW_DIFF)
+        self.refs.set_suppressed(view != VIEW_ABS)
+        if self.results:
+            self._draw_results()
 
     @staticmethod
     def _sync_vb2(vb, vb2):
@@ -726,6 +957,20 @@ class BodeTab(QWidget):
             return
         x = 10 ** vb.mapSceneToView(pos).x()
         r = min(self.results, key=lambda r: abs(np.log10(r["freq_hz"]) - np.log10(x)))
+        view = self.view.currentIndex()
+        if view == VIEW_DIFF and "gain2_db" in r:
+            opp = 180.0 if (self._bal and self._bal.opposite_polarity) else 0.0
+            self.cursor_label.setText(
+                f"Nearest point:  {fmt_freq(r['freq_hz'])}   CH1 − CH2 "
+                f"{r['gain_db'] - r['gain2_db']:+.3f} dB "
+                f"{bb.wrap_deg(r['phase_deg'] - r['phase2_deg'] - opp):+.2f}°")
+            return
+        if view == VIEW_NORM:
+            o1 = self._summ[0].gain_db if self._summ[0] else 0.0
+            o2 = self._summ[1].gain_db if self._summ[1] else 0.0
+            r = dict(r, gain_db=r["gain_db"] - o1)
+            if "gain2_db" in r:
+                r["gain2_db"] -= o2
         if "gain2_db" in r:
             self.cursor_label.setText(
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   "

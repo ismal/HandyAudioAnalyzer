@@ -270,8 +270,8 @@ RC low-pass to CH2.
 
 ![Bode plot](screenshots/bode.png)
 
-*Screenshot: stereo mode in Simulate (two simulated low-passes; CH1 on the left axes, CH2 on
-the right) with a reference trace loaded from CSV.*
+*Screenshot: stereo mode in Simulate (two simulated amplifier channels; CH1 on the left axes,
+CH2 on the right), with the −3 dB points (▽), CH2's peak (△) and the response summary.*
 
 ### Settings
 | Setting | Meaning |
@@ -283,7 +283,7 @@ the right) with a reference trace loaded from CSV.*
 | Total points | Resulting number of measurement points (start and stop are always included) |
 | Amplitude | Generator amplitude in V peak |
 | Resolution | 12 bit is needed above a few hundred kHz; 14/16 bit give less noise at low frequencies |
-| Simulate | Built-in 10 kHz RC low-pass, no hardware needed |
+| Simulate | No hardware needed. Transfer mode: a 10 kHz RC low-pass. Stereo mode: two amplifier channels, CH1 8 Hz – 10 kHz, CH2 0.9× the gain, 10 Hz – 6 kHz with a +1.25 dB peak near the top |
 
 ### How it measures
 A **stepped sine**: for each frequency the generator plays a continuous sine, the program waits
@@ -329,6 +329,30 @@ above 500 kHz, 64 above 1.5 MHz), because the trigger jitters by a fraction of a
   in stereo mode `gain_db, phase_deg, vout_pk` are CH1, plus `gain2_db, phase2_deg, vout2_pk`
   for CH2 (and `vin_pk` is the set amplitude). `calibrated` says whether a point was corrected
   by the loop-back calibration.
+
+### Response and balance
+The box under the sweep buttons summarises the sweep and chooses what the plots show.
+
+| Control | Function |
+|---|---|
+| View | **Gain and phase**: as measured. **Normalised to the reference**: each channel's gain set to 0 dB at the reference frequency and both channels on one axis, so their shapes can be compared directly. **Difference CH1 − CH2** (stereo): the gain difference in dB with a green ±0.5 dB band, and the phase difference in degrees. Reference traces show in the *Gain and phase* view only |
+| Reference | Reference frequency (default 1 kHz) for the normalised gain, the −1 / −3 dB points, peaking and polarity. Outside the sweep the nearest end is used |
+
+Summary, per channel (transfer mode: for CH2 / CH1):
+- **gain at the reference** and **polarity**: *inverted* when the phase there is beyond ±90°;
+- **−3 dB and −1 dB points** at both ends, interpolated between the sweep points (log f); "< 10 Hz"
+  or "> 100 kHz" means the gain did not fall that far inside the sweep. The −3 dB points are
+  marked ▽ on the gain plot;
+- **LF / HF peak**: the gain rising 0.25 dB or more above the reference below or above it (a
+  small stability margin in a feedback amplifier), marked △. The value is the highest sweep
+  point, so a narrow peak needs more points per decade.
+
+And for a stereo sweep, **CH1 − CH2**: the difference at the reference, the largest gain and
+phase difference in 20 Hz – 20 kHz, and whether the channels stay within ±0.5 dB. When the
+channels have opposite polarity this is said, and the 180° is left out of the phase difference.
+Clipped points are left out of the summary. The polarity in stereo mode is measured against the
+generator; the loop-back calibration removes the small trigger delay, which matters only above
+~100 kHz.
 
 ### Loop-back calibration
 A calibration is a sweep with the generator connected **straight to CH1 and CH2** (a BNC
@@ -734,6 +758,7 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 | `tiepie_gui.py` | Main window (Stop all, tab management), Bode tab, frequency axis |
 | `amp_tab.py` | Amplifier tab: setup shared by all tabs, limits, gain test |
 | `bode_hs3.py` | Bode measurement core (HS3 + simulated backend, sine fit) and command-line tool |
+| `bode_balance.py` | Bode response summary: −1 / −3 dB points, peaking, polarity, CH1 − CH2 balance |
 | `bode_refs.py` | Bode reference-trace slots and CSV import/export |
 | `bode_cal.py` | Bode loop-back calibration (store, interpolate, apply, file) |
 | `scope_tab.py` | Oscilloscope tab and the shared instrument lock (`DeviceGuard`) |
@@ -754,10 +779,12 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 python -m pytest tests diana/tests -q
 ```
 
-10 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+15 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
-THD-vs-power helpers (power at a THD level, frequency list).
+THD-vs-power helpers (power at a THD level, frequency list); and the Bode response summary
+(−1 / −3 dB points of a band-pass, a 2nd-order peak, polarity, CH1 − CH2 balance, clipped
+points left out).
 
 22 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel
