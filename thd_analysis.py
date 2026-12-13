@@ -295,6 +295,105 @@ def _gamma_quantile(shape, z):
     return max(0.0, 1 - 1 / (9 * shape) + z * math.sqrt(1 / (9 * shape))) ** 3
 
 
+def gamma_median(k):
+    """Median / mean of a Gamma(k) distribution (the power of a noise bin averaged over k
+    records): ln 2 for k = 1 (Wilson-Hilferty gave 1.3 % too much there, so the noise
+    density read 1.3 % low), else the Choi series (error < 1e-4)."""
+    if k <= 1:
+        return math.log(2)
+    return (k - 1 / 3 + 8 / (405 * k) + 184 / (25515 * k * k)) / k
+
+
+def median_rel_var(k, n_eff):
+    """Relative variance of the sample median of n_eff independent Gamma(k) values (the
+    noise density estimate): 1 / (4 n f(m)^2 m^2) at the median m. For k = 1 it is 2.08 / n,
+    twice a mean's; for large k it tends to pi/2 / (k n)."""
+    m = gamma_median(k)
+    logf = k * math.log(k) + (k - 1) * math.log(m) - k * m - math.lgamma(k)
+    return 1 / (4 * max(n_eff, 1.0) * math.exp(2 * logf) * m * m)
+
+
+_CUM_CACHE = {}
+
+
+def lobe_cumulants(window, n, bins):
+    """Variance and third cumulant of the noise power summed over `bins` adjacent bins of a
+    `window`ed spectrum of white noise, for one record, relative to its mean. The bins are
+    correlated complex Gaussians with covariance rho(i - j) = FFT(w^2)[i - j] / sum(w^2), so
+    the sum is sum_i lambda_i |z_i|^2 over the eigenvalues of that matrix (mean-normalised):
+    variance sum lambda^2, third cumulant 2 sum lambda^3. A Gamma with the same variance has
+    too light a tail (it flagged ~0.3 % of pure-noise lobes instead of 0.135 %)."""
+    L = max(1, int(round(bins)))
+    key = (window, n, L)
+    if key not in _CUM_CACHE:
+        W = np.fft.rfft(make_window(window, n) ** 2)[:L]
+        r = W / W[0]
+        idx = np.arange(L)
+        d = idx[:, None] - idx[None, :]
+        C = np.where(d >= 0, r[np.abs(d)], np.conj(r[np.abs(d)]))
+        lam = np.clip(np.linalg.eigvalsh(C), 0, None)
+        lam = lam / lam.sum()
+        _CUM_CACHE[key] = (float(np.sum(lam ** 2)), float(2 * np.sum(lam ** 3)))
+    return _CUM_CACHE[key]
+
+
+_GH = np.polynomial.hermite_e.hermegauss(12)
+
+
+def pearson3_survival(x, var, k3):
+    """P(X > x) for X of mean 1 with this variance and third cumulant (shifted Gamma,
+    Wilson-Hilferty for its tail; Gaussian when there is no skew)."""
+    sd = math.sqrt(var)
+    g = k3 / sd ** 3 if k3 > 0 else 0.0
+    if g < 1e-6:
+        return 0.5 * math.erfc((x - 1) / sd / math.sqrt(2))
+    shape, theta = 4 / g ** 2, sd * g / 2
+    y = (x - 1) / (theta * shape) + 1              # Gamma(shape) / its mean
+    if y <= 0:
+        return 1.0
+    a = 1 / (9 * shape)
+    return 0.5 * math.erfc((y ** (1 / 3) - (1 - a)) / math.sqrt(a) / math.sqrt(2))
+
+
+def lobe_quantile(window, n, bins, n_avg, rel_var_d, p_false):
+    """x with P(pn / e > x) = p_false for the noise in a harmonic lobe. pn: the lobe's noise
+    power (mean e), with the variance and skewness of this window's correlated bins averaged
+    over n_avg records (lobe_cumulants; checked against a million draws: 2.999 vs 2.999 at
+    0.135 % for one record). e: from a noise density with relative variance rel_var_d
+    (log-normal), folded in by Gauss-Hermite quadrature: dividing by a noisy estimate
+    lifts the tail (it was the rest of the 0.3 % false harmonics)."""
+    v1, k3_1 = lobe_cumulants(window, n, bins)
+    var, k3 = v1 / n_avg, k3_1 / n_avg ** 2
+    sd = math.sqrt(max(rel_var_d, 0.0))
+    nodes, w = _GH
+    w = w / w.sum()
+    u = np.exp(sd * nodes + 0.5 * sd * sd)        # 1 / estimated density, per node
+
+    def survival(x):
+        return float(sum(wi * pearson3_survival(x / ui, var, k3) for wi, ui in zip(w, u)))
+
+    lo, hi = 1.0, 2.0
+    while survival(hi) > p_false:
+        hi = 1 + 2 * (hi - 1)
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if survival(mid) > p_false else (lo, mid)
+    return 0.5 * (lo + hi)
+
+
+def pearson3_excess(var, k3, z):
+    """Upper quantile minus the mean, for a distribution of mean 1 with this variance and
+    third cumulant (a Gamma shifted to match the skewness: Pearson type III)."""
+    if var <= 0:
+        return 0.0
+    sd = math.sqrt(var)
+    g = k3 / sd ** 3 if k3 > 0 else 0.0
+    if g < 1e-6:
+        return z * sd
+    shape, theta = 4 / g ** 2, sd * g / 2
+    return theta * shape * (_gamma_quantile(shape, z) - 1)
+
+
 def lobe_rel_sigma(window, n, lobe_bins, n_avg=1):
     """Relative standard deviation of the noise power summed over `lobe_bins` adjacent bins
     of a `window`ed spectrum of white noise, averaged over n_avg records."""
@@ -449,9 +548,9 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     noise_bins = rest & ~harm
     p_rest = float(pbin[rest].sum())
     # Robust noise density: median of the averaged power, corrected to the mean of a
-    # Gamma(n_avg) distribution (Wilson-Hilferty approximation of its median). The
+    # Gamma(n_avg) distribution (gamma_median). The
     # harmonic lobes (all orders) are left out so they don't bias it.
-    wh = (1 - 1 / (9 * n_avg)) ** 3
+    wh = gamma_median(n_avg)
     quiet = ~spur & ~fund
     quiet[:L + 1] = False                                     # DC lobe
     dens_bins = rest & ~spur if (rest & ~spur).any() else noise_bins
@@ -469,29 +568,33 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     enbw = n * s2 / s1 ** 2
     halfwin = max(256, 8 * lobe_bins)
     z_false = -_norm_quantile(P_FALSE)
-    p_harm = floor_p = var_tot = p_sum = e_tot = 0.0
+    p_harm = floor_p = var_tot = p_sum = e_tot = k3_tot = shift_tot = 0.0
+    n_corr = lobe_rel_sigma(window, n, 64) ** 2 * 64     # bins per independent bin
     for h in harmonics:
         if not h.available:
             continue
         lo, hi = lobes[h.order]
         bins = hi - lo                             # fewer for a lobe cut at Nyquist
         rel_sigma = lobe_rel_sigma(window, n, bins, n_avg)
+        var1, k3_1 = lobe_cumulants(window, n, bins)
         pn = float(pbin[lo:hi].sum())
         a, b = max(0, lo - halfwin), min(nb, hi + halfwin)
         local = pbin[a:b][quiet[a:b]]
         if len(local) >= 32:
             dens = float(np.median(local)) / wh
-            # error of that median: ~1.25 x a mean's, over ~len/ENBW independent bins
-            rel_var_d = 1.57 / (n_avg * max(1.0, len(local) / max(enbw, 1.0)))
+            rel_var_d = median_rel_var(n_avg, len(local) / n_corr)
         else:
             dens, rel_var_d = noise_density, 0.0
         e = dens * bins
         sig = rel_sigma * e
-        # noise power summed over a lobe is Gamma-like (skewed): its 3-sigma point
-        # lies further out than a Gaussian's (a Gaussian 3 sigma flagged ~2 % of pure
-        # noise lobes as harmonics)
-        shape = 1 / max(rel_sigma ** 2 + rel_var_d, 1e-12)
-        thr = e * (_gamma_quantile(shape, z_false) - 1)
+        # noise power summed over a lobe is skewed: its 3-sigma point (0.135 %) lies
+        # further out than a Gaussian's (which flagged ~2 % of pure-noise lobes as
+        # harmonics). The test uses its variance and skewness for this window and n_avg,
+        # with the noise estimate's own error folded in (lobe_quantile); they also feed
+        # the THD sum.
+        var_h = var1 / n_avg + rel_var_d
+        k3_h = k3_1 / n_avg ** 2
+        thr = e * (lobe_quantile(window, n, bins, n_avg, rel_var_d, P_FALSE) - 1)
         floor_p += e
         h.vrms_raw, h.noise_vrms = math.sqrt(pn), math.sqrt(e)
         if not noise_correct:
@@ -500,8 +603,10 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
             p_harm += pn
         else:
             pc = pn - e
-            var_tot += sig ** 2 + e * e * rel_var_d
+            var_tot += e * e * var_h
+            k3_tot += e ** 3 * k3_h
             e_tot += e
+            shift_tot += e * rel_var_d
             p_harm += max(pc, 0.0)
             p_sum += pc
             if pc > thr:
@@ -515,9 +620,10 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     if noise_correct and lobes:
         # the test uses the plain sum: the sum of the clipped (>= 0) values is biased up by
         # about 0.4 sigma per harmonic and would call pure noise "measured" too often
-        # the same Gamma test for the sum (shape from its mean and variance)
-        thr_tot = (e_tot * (_gamma_quantile(e_tot ** 2 / var_tot, z_false) - 1)
-                   if var_tot > 0 else 0.0)
+        # the same test for the sum: the lobes are independent, so cumulants add
+        thr_tot = (shift_tot + e_tot * pearson3_excess(var_tot / e_tot ** 2,
+                                                       k3_tot / e_tot ** 3, z_false)
+                   if e_tot > 0 else 0.0)
         if p_sum <= thr_tot:
             thd_upper = True
             p_harm += thr_tot

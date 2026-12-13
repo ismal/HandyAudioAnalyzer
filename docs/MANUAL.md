@@ -1000,9 +1000,9 @@ folder used).
   (from the noise density next to it) is subtracted. A harmonic not clearly above the
   noise is shown grey as "< value", an upper limit; so is THD when the harmonics together are
   not clearly above their noise. "Clearly" is the 3 σ point (0.135 %) of the noise power summed
-  over a lobe, which is skewed (Gamma-like), not Gaussian, and includes the error of the noise
-  estimate itself: in pure noise about 0.3 % of harmonics read "measured" (it was 1.8 % with a
-  Gaussian 3 σ). σ follows from the window: neighbouring bins of a windowed spectrum are
+  over a lobe, which is skewed, not Gaussian, and includes the error of the noise estimate
+  itself: in pure noise about 0.1 % of harmonics read "measured" (1.8 % with a Gaussian 3 σ).
+  Spread and skew follow from the window: neighbouring bins of a windowed spectrum are
   correlated, which the test takes into account. The THD tile names the harmonics
   actually included, e.g. "H2–H4 of H10"; with no harmonic inside the band (a high fundamental,
   a low bandwidth) THD shows "–" and the CSV says so.
@@ -1332,13 +1332,16 @@ by 18 dB.
 - **Signal source**: *Use the HS3 generator* with frequency and amplitude.
   **Lock to sample clock (coherent)** — keep this on: the HS3's generator and sampling share one
   clock, so the program picks the nearest frequency with a whole number of periods per record
-  (1 kHz becomes 998.38 Hz) and analyses it exactly with a plain FFT. Off (or with an external
-  signal), a windowed per-capture analysis is used instead.
+  (1 kHz becomes 998.38 Hz) and analyses it exactly with a plain FFT. When no such frequency
+  lies on the generator's grid at the chosen sample rate, the rate is doubled (at most twice)
+  until one does. Off (or with an external signal), a windowed per-capture analysis is used
+  instead.
 - **Input**: channel; **Reference mode** (see below) with **Measure device gain at the
   harmonics** (on by default); polarity (*auto*, *normal*, *inverting*; used only when the gain
   is not measured at the harmonics);
   range (*Auto* keeps the peak ≤ 60 % of full scale, because the converter distorts near full
-  scale; or a fixed ±0.2 … ±80 V).
+  scale; or a fixed ±0.2 … ±80 V). When a record lasts more than 1 s (below about 10 Hz),
+  *Auto* finds the range on shorter records of a few periods: 5 s at 1 Hz instead of 20–40 s.
 - **Analysis**: number of harmonics K (default 23), number of captures (0 = until Stop), record
   length, optional THD+N band.
 - **Resolution**: *Auto* uses 16 bit when its sample rate (max 195.3 kSa/s) covers all K
@@ -1610,7 +1613,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-242 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+247 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -1640,7 +1643,9 @@ the probe factors (ranges and data of the Bode and FFT drivers in volts at the t
 level units (W, V, dBV, dBu, typed and shown); the two-load output impedance (round trip,
 a simulated sweep with the load change) and the speaker prediction (file formats, interpolation,
 zero for an ideal amplifier); a harmonic just below Nyquist counted, at Nyquist left out; and
-the false-harmonic rate in pure noise.
+the false-harmonic rate in pure noise and the lobe-noise quantile against real windowed noise;
+the Distortion tab's coherent frequency at K = 10 from 500 Hz to 2 kHz and its short
+auto-range records at low frequencies.
 
 48 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

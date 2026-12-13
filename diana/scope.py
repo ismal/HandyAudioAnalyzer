@@ -216,14 +216,7 @@ class HS3Scope(_Base):
                 gen.amplitude = s.gen_amp
             gf = self._set_freq(s.gen_freq)
             if s.coherent:
-                for Mc in coherent_candidates(s.gen_freq, fs, N):
-                    want = Mc * fs / N
-                    got = self._set_freq(want)
-                    if abs(got - want) <= 1e-9 * want:
-                        M, gf = Mc, got
-                        break
-                if M is None:
-                    gf = self._set_freq(s.gen_freq)
+                M, gf, fs = self._coherent(s.gen_freq, N, fmax)
             if raise_amp:
                 gen.amplitude = s.gen_amp
             gen.output_enable = True
@@ -243,6 +236,30 @@ class HS3Scope(_Base):
     def _set_freq(self, f):
         self.gen.frequency = f
         return self.gen.frequency
+
+    def _coherent(self, f, N, fmax):
+        """(M, generator frequency, sample rate) for f: an odd M near f whose M·fs/N the
+        generator sets exactly. When none fits at this rate, try 2 and 4 × the rate (the
+        generator's grid near 1 kHz is 0.596 Hz: with 1.49 Hz bins only even M hit it,
+        with 2.98 Hz all do), within the resolution's maximum. None: path B at the rate
+        asked for, generator at f."""
+        scp = self.scp
+        fs0 = fs = scp.sample_rate
+        for _ in range(config.COHERENT_RATE_STEPS + 1):
+            for Mc in coherent_candidates(f, fs, N):
+                want = Mc * fs / N
+                got = self._set_freq(want)
+                if abs(got - want) <= 1e-9 * want:
+                    return Mc, got, fs
+            if fs * 2 > fmax * 1.0001:
+                break
+            scp.sample_rate = fs * 2
+            if scp.sample_rate <= fs * 1.0001:
+                break
+            fs = scp.sample_rate
+        if fs != fs0:
+            scp.sample_rate = fs0
+        return None, self._set_freq(f), fs0
 
     def start(self):
         self.scp.start()
@@ -334,12 +351,17 @@ class FakeScope(_Base):
         M, gf = None, None
         if s.gen_on:
             gf = self._grid(s.gen_freq)
-            if s.coherent:
-                for Mc in coherent_candidates(s.gen_freq, fs, s.N):
-                    want = Mc * fs / s.N
-                    if abs(self._grid(want) - want) <= 1e-9 * want:
-                        M, gf = Mc, want
+            if s.coherent:                   # as HS3Scope._coherent: up to 4 × the rate
+                f_try = fs
+                for _ in range(config.COHERENT_RATE_STEPS + 1):
+                    for Mc in coherent_candidates(s.gen_freq, f_try, s.N):
+                        want = Mc * f_try / s.N
+                        if abs(self._grid(want) - want) <= 1e-9 * want:
+                            M, gf, fs = Mc, want, f_try
+                            break
+                    if M is not None or f_try * 2 > fmax * 1.0001:
                         break
+                    f_try *= 2
         self.cur = dict(fs=fs, N=s.N, ranges=ranges, res=s.resolution, gf=gf, M=M,
                         key=s.key(), amp=s.gen_amp, on=s.gen_on)
         return self.cur

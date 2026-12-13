@@ -132,12 +132,34 @@ class Runner:
             raise Aborted
         return fr
 
+    def _autorange_N(self):
+        """Record length for auto ranging: the main one, or, when a main record lasts more
+        than AUTORANGE_SHORT_S (low frequencies: 10.7 s at 1 Hz), the shortest power of two
+        holding AUTORANGE_PERIODS periods (at least 1024): the peak needs no more, and the
+        2–4 captures of auto ranging took 20–40 s at 1 Hz."""
+        c, N = self.cur, self.hw.N
+        f = c.get("gf") or (self.hw.gen_freq if self.hw.gen_on else None)
+        if not f or N / c["fs"] <= config.AUTORANGE_SHORT_S:
+            return N
+        n = 1024
+        while n < config.AUTORANGE_PERIODS * c["fs"] / f and n < N:
+            n *= 2
+        return min(n, N)
+
     def autorange(self):
         """Smallest range per channel with the peak below AUTO_RANGE_FILL of full scale."""
         rs = config.RANGES_V
         ranges = [8.0, 8.0]
-        self.hw = replace(self.hw, ranges=tuple(ranges))
+        n_main = self.hw.N
+        self.hw = replace(self.hw, ranges=tuple(ranges), N=self._autorange_N())
         self.cur = self.scope.configure(self.hw)
+        try:
+            return self._autorange_loop(rs, ranges)
+        finally:                        # back to the main record (also on Stop)
+            self.hw = replace(self.hw, N=n_main)
+            self.cur = self.scope.configure(self.hw)
+
+    def _autorange_loop(self, rs, ranges):
         for _ in range(4):
             fr = self._grab()
             new = list(ranges)

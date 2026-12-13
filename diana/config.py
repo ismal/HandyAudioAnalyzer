@@ -50,3 +50,8 @@ GAIN_STEP_LONG_S = 0.5     # a step record longer than this (only below ~16 Hz) 
 
 # --- coherent generator frequency (path A) ---
 COHERENT_MAX_REL = 0.005   # farthest a coherent frequency may be from the request (or one bin)
+COHERENT_RATE_STEPS = 2    # no coherent frequency at the rate: try up to 2^this × the rate
+
+# --- auto range ---
+AUTORANGE_SHORT_S = 1.0    # records longer than this: auto range on a short record ...
+AUTORANGE_PERIODS = 2.5    # ... of at least this many periods (the peak is all it needs)
