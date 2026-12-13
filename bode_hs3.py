@@ -37,7 +37,7 @@ import time
 
 import numpy as np
 
-from hs3_common import Aborted, close_instrument, halt
+from hs3_common import HS3_FS_MAX, Aborted, close_instrument, halt, real_limits
 
 
 # --------------------------------------------------------------------------- #
@@ -166,7 +166,13 @@ class HS3:
 
     @property
     def sample_rate_max(self):
-        return self.scp.sample_rate_max
+        """What the HS3 really sets at the current resolution (the driver's own
+        sample_rate_max is twice that at 14 and 16 bit)."""
+        scp = self.scp
+        if getattr(self, "_fs_max_res", None) != scp.resolution:
+            self._fs_max_res = scp.resolution
+            self._fs_max = real_limits(scp)[0]
+        return self._fs_max
 
     def ranges(self, ch):
         return sorted(self.scp.channels[ch].ranges)

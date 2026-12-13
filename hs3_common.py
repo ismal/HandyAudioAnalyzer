@@ -11,6 +11,24 @@ RAMP_SECONDS = 0.3
 RAMP_STEPS = 15
 
 
+# Real limits of the HS3-10, set and read back on the instrument (libtiepie 1.5.7.3). The
+# driver's sample_rate_max and record_length_max report twice these (390.6 kSa/s, 6.25 MSa/s,
+# 262 144 samples), also with only one channel enabled, but the HS3 never sets more. These
+# match the datasheet. Simulators use them; real drivers read back with real_limits().
+HS3_FS_MAX = {12: 10e6, 14: 3.125e6, 16: 195312.5}
+HS3_RECORD_MAX = 131072
+
+
+def real_limits(scp):
+    """(max sample rate, max record length) the scope really sets at its current resolution:
+    sets the reported maxima and reads back what the instrument accepted. Leaves the scope
+    at those values, so set the rate and record length you want afterwards."""
+    scp.sample_rate = scp.sample_rate_max
+    fs = float(scp.sample_rate)
+    scp.record_length = scp.record_length_max
+    return fs, int(scp.record_length)
+
+
 class Aborted(Exception):
     """The user stopped the measurement (or the window is closing)."""
 

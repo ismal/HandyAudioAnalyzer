@@ -236,7 +236,7 @@ class BodeTab(QWidget):
         self.resolution = QComboBox()
         self.resolution.addItems(["12", "14", "16"])
         self.resolution.setToolTip("12 bit: up to 10 MSa/s (needed for high frequencies).\n"
-                                   "14/16 bit: lower noise, but max 6.25 MSa/s / 390.6 kSa/s.")
+                                   "14/16 bit: lower noise, but max 3.125 MSa/s / 195.3 kSa/s.")
 
         self.setup = None       # the Amplifier tab (mains frequency), set by the main window
 

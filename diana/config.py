@@ -3,9 +3,10 @@
 # --- Handyscope HS3-10, measured / read from the device ---
 RANGES_V = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]   # full-scale, +- volts
 RESOLUTIONS = [12, 14, 16]                                      # bits (14/16 = enhanced)
-# max sample rate per resolution is read from the device (scp.sample_rate_max)
-# after setting the resolution; these are the values seen on the HS3-10:
-SAMPLE_RATE_MAX = {12: 10e6, 14: 6.25e6, 16: 390625.0}   # measured (datasheet: 3.125 M / 195 k)
+# max sample rate per resolution: what the HS3-10 really sets (read back, = datasheet). The
+# driver's scp.sample_rate_max reports twice this at 14 and 16 bit, so the real driver reads
+# back instead (scope.HS3Scope.fs_max); the simulator uses these values.
+SAMPLE_RATE_MAX = {12: 10e6, 14: 3.125e6, 16: 195312.5}
 RECORD_LENGTHS = [4096, 8192, 16384, 32768, 65536]
 DEFAULT_RECORD_LENGTH = 16384
 

@@ -207,7 +207,7 @@ DC/AC coupling. At least one channel stays enabled.
 **Timebase**
 - **Time span**: the total time shown, from 10 µs to 5 s (1-2-5 presets, or type e.g. `200u`,
   `10 ms`).
-- **Record length**: 1 k … 200 k samples.
+- **Record length**: 1 k … 131 072 samples (the HS3's maximum).
 - **Resolution**: 12, 14 or 16 bit. Higher resolution means less noise but a lower maximum
   sample rate.
 - The panel shows the resulting sample rate (record length ÷ span, limited by the instrument).
@@ -560,7 +560,7 @@ by 18 dB.
   scale; or a fixed ±0.2 … ±80 V).
 - **Analysis**: number of harmonics K (default 23), number of captures (0 = until Stop), record
   length, optional THD+N band.
-- **Resolution**: *Auto* uses 16 bit when its sample rate (max 390.6 kSa/s) covers all K
+- **Resolution**: *Auto* uses 16 bit when its sample rate (max 195.3 kSa/s) covers all K
   harmonics, otherwise 14 bit, then 12 bit. Or fix 16, 14 or 12 bit: the slowest rate of that
   resolution that covers the harmonics is used (harmonics above half its maximum rate are
   reported as unavailable). Rates are always the maximum ÷ 2ⁿ, so the generator can stay locked
@@ -726,8 +726,8 @@ Measured on an HS3-10 with python-libtiepie 1.5.7.
 | Quantity | Value |
 |---|---|
 | Inputs | 2, ±0.2 … ±80 V, 1 MΩ, DC/AC |
-| Resolution / max. sample rate (accepted by the instrument) | 12 bit 10 MSa/s · 14 bit 6.25 MSa/s · 16 bit 390.6 kSa/s |
-| Max. record length | 262 144 samples |
+| Resolution / max. sample rate (set and read back) | 12 bit 10 MSa/s · 14 bit 3.125 MSa/s · 16 bit 195.3 kSa/s |
+| Max. record length | 131 072 samples per channel, at every resolution |
 | Generator | sine/square/triangle/DC/noise, up to 2 MHz, ±12 V, 50 Ω |
 | Generator and sampling clock | shared (measured frequency equals the setting to 2·10⁻⁹) |
 | Bode loop-back flatness, 10 Hz – 2 MHz | ±0.12 dB, ±0.4° |
@@ -736,8 +736,12 @@ Measured on an HS3-10 with python-libtiepie 1.5.7.
 | Noise of the averaged harmonics, 64 captures | −119 dB |
 | Attenuator switch-over | at the 2 V range (≈ 12 dB more noise from there up) |
 
-Some limits differ from the datasheet (16 bit: 390.6 kSa/s instead of 195 kSa/s). The
-instrument also rounds requested sample rates *down*; the program compensates for that.
+These are the datasheet figures. The driver *reports* twice as much (`sample_rate_max`
+6.25 MSa/s at 14 bit and 390.6 kSa/s at 16 bit, `record_length_max` 262 144), also with only one
+channel enabled, but the HS3 never sets more than the values above, so the program reads back
+what was really set instead of trusting the reported maxima. Using one channel instead of two
+gives no higher rate or longer record. The instrument also rounds requested sample rates
+*down*; the program compensates for that.
 
 ## 16. Troubleshooting
 

@@ -204,7 +204,7 @@ class DistortionTab(QWidget):
         self.res = QComboBox()
         self.res.addItems(["Auto", "16 bit", "14 bit", "12 bit"])
         self.res.setToolTip(
-            "Auto: 16 bit when its sample rate (max 390.6 kSa/s) covers all K harmonics,\n"
+            "Auto: 16 bit when its sample rate (max 195.3 kSa/s) covers all K harmonics,\n"
             "otherwise 14 bit, then 12 bit. 16 bit has the lowest noise; 12 bit the highest\n"
             "sample rate. A fixed resolution uses the slowest rate that covers the\n"
             "harmonics; harmonics above half its maximum rate are reported as unavailable.")

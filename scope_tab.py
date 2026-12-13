@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
-from hs3_common import generator_off
+from hs3_common import HS3_FS_MAX, HS3_RECORD_MAX, generator_off, real_limits
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
 
@@ -40,7 +40,7 @@ def _themed(c):
 CH_COLORS = ("#1f77b4", "#d62728")
 DEFAULT_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]
 SPANS = [k * 10.0 ** e for e in range(-5, 1) for k in (1, 2, 5)]          # 10 µs … 5 s
-RECORD_LENGTHS = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000]
+RECORD_LENGTHS = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 131072]   # HS3 max 131 072
 PRE_SAMPLE_RATIO = 0.5                       # trigger point mid-screen
 AUTO_TIMEOUT_MIN = 0.1                       # s, Auto mode: free-run after this
 MAX_FPS = 30
@@ -53,8 +53,8 @@ GEN_DEFAULT_LIMITS = dict(freq_min=1e-3, freq_max=2e6, amp_min=0.0, amp_max=12.0
                           offset_min=-12.0, offset_max=12.0)
 
 # Simulated HS3 limits (12/14/16 bit), as read from the HS3-10 with both channels on
-SIM_SR_MAX = {12: 10e6, 14: 6.25e6, 16: 390625.0}
-SIM_RL_MAX = 262144
+SIM_SR_MAX = dict(HS3_FS_MAX)
+SIM_RL_MAX = HS3_RECORD_MAX
 
 
 # --------------------------------------------------------------------------- #
@@ -326,9 +326,9 @@ class HwScope:
             ch.coupling = lt.CK_ACV if s.ac[i] else lt.CK_DCV
             ch.trigger.enabled = False
             ranges.append(ch.range)
-        scp.sample_rate = min(s.record_length / s.span, scp.sample_rate_max)
+        sr_max, rl_max = real_limits(scp)        # the driver's own maxima are 2x too high
+        scp.sample_rate = min(s.record_length / s.span, sr_max)
         fs = scp.sample_rate
-        rl_max = scp.record_length_max
         n = int(min(max(round(s.span * fs), 16), rl_max))   # samples shown on screen
 
         self.trig_on = s.trig_source is not None
@@ -363,7 +363,7 @@ class HwScope:
             scp.trigger.timeout = 0                     # no trigger: start immediately
         self.s = s
         return dict(fs=fs, n=n, ranges=ranges, resolution=scp.resolution,
-                    sr_max=scp.sample_rate_max, rl_max=rl_max)
+                    sr_max=sr_max, rl_max=rl_max)
 
     def _window(self, d, timeout):
         """Pick the n samples to show from the record and the trigger index in them."""
@@ -711,7 +711,7 @@ class ScopeTab(QWidget):
         self.resolution = QComboBox()
         self.resolution.addItems(["12", "14", "16"])
         self.resolution.setToolTip("12 bit: up to 10 MSa/s. 14/16 bit: lower noise, "
-                                   "but max 6.25 MSa/s / 390 kSa/s.")
+                                   "but max 3.125 MSa/s / 195.3 kSa/s.")
         self.resolution.currentIndexChanged.connect(self._push)
         self.rate_label = QLabel("–")
         self.rate_label.setWordWrap(True)

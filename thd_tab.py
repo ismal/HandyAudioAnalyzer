@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 import thd_analysis as ta
-from hs3_common import close_instrument, driver_error
+from hs3_common import HS3_FS_MAX, HS3_RECORD_MAX, close_instrument, driver_error, real_limits
 
 try:                                   # shared helpers (no Qt, no circular import)
     from si_units import fmt_freq, fmt_rate, parse_freq
@@ -62,7 +62,7 @@ OWNER = "FFT"
 HS3_RANGES = [0.2, 0.4, 0.8, 2, 4, 8, 20, 40, 80]
 # Nominal HS3 limits, only used for the settings preview and the simulator.
 # The real values are read from the instrument every time it is opened.
-NOMINAL_RATES = {16: (195312.5, 131072), 14: (3.125e6, 131072), 12: (10e6, 131072)}
+NOMINAL_RATES = {b: (HS3_FS_MAX[b], HS3_RECORD_MAX) for b in (16, 14, 12)}
 GEN_FMAX = 2e6
 WAVEFORMS = ["Sine", "Square", "Triangle"]
 RECORD_LENGTHS = [8192, 16384, 32768, 65536, 131072]
@@ -209,27 +209,25 @@ class Hs3Backend:
             raise
 
     def rates(self):
-        # sample_rate_max / record_length_max overstate what the HS3 accepts
-        # (390.6 kSa/s and 256 k at 16 bit, but it sets 195.3 kSa/s and 128 k),
-        # so set the reported maxima and read back the real ones.
+        # sample_rate_max / record_length_max overstate what the HS3 accepts (see
+        # hs3_common.real_limits), so read back the real ones
         scp, out = self.scp, {}
         for bits in (16, 14, 12):
             scp.resolution = bits
-            scp.sample_rate = scp.sample_rate_max
-            fs = float(scp.sample_rate)
-            scp.record_length = scp.record_length_max
-            out[bits] = (fs, int(scp.record_length))
+            out[bits] = real_limits(scp)
+        self._fs_max = {b: v[0] for b, v in out.items()}
         return out
 
     def configure(self, bits, fs, n, fs_min=None):
         scp = self.scp
         scp.resolution = bits
         scp.record_length = n               # set before and after: each may limit the other
+        fmax = getattr(self, "_fs_max", {}).get(bits) or real_limits(scp)[0]
         target = fs
         for _ in range(25):                 # rates are discrete: step up if rounded too low
-            scp.sample_rate = min(target, scp.sample_rate_max)
+            scp.sample_rate = min(target, fmax)
             act = scp.sample_rate
-            if fs_min is None or act >= fs_min * 0.999 or act >= scp.sample_rate_max * 0.999:
+            if fs_min is None or act >= fs_min * 0.999 or act >= fmax * 0.999:
                 break
             target = max(target * 1.2, fs_min)
         scp.record_length = n

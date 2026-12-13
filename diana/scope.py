@@ -162,14 +162,22 @@ class HS3Scope(_Base):
         self.gen.offset = 0
 
     def fs_max(self, res):
-        self.scp.resolution = res
-        return self.scp.sample_rate_max
+        """Highest rate the HS3 really sets at `res` bits. scp.sample_rate_max reports
+        twice that at 14 and 16 bit (6.25 M / 390.6 k instead of 3.125 M / 195.3 k, also
+        with one channel), so set it and read back."""
+        cache = self.__dict__.setdefault("_fs_max", {})
+        if res not in cache:
+            scp = self.scp
+            scp.resolution = res
+            scp.sample_rate = scp.sample_rate_max
+            cache[res] = float(scp.sample_rate)
+        return cache[res]
 
     def configure(self, s: HwSettings):
         scp, gen = self.scp, self.gen
+        fmax = self.fs_max(s.resolution)
         scp.resolution = s.resolution
         # the HS3 rounds a requested rate down to its grid: step up until it covers s.fs
-        fmax = scp.sample_rate_max
         req = min(s.fs, fmax)
         scp.sample_rate = req
         for _ in range(40):
