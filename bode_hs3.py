@@ -246,6 +246,10 @@ class Simulated:
     def set_generator_trigger(self, on):
         self.stereo = bool(on)
 
+    def transfer_h(self, f):
+        """The simulated device's response (transfer mode: CH2 / CH1)."""
+        return self.gain / (1 + 1j * f / self.fc)
+
     def set_trigger_timeout(self, seconds):
         pass
 
@@ -272,7 +276,7 @@ class Simulated:
         if self.should_stop is not None and self.should_stop():
             raise Aborted
         fs = min(fs, self.sample_rate_max)
-        H = self.gain / (1 + 1j * self.f / self.fc)
+        H = self.transfer_h(self.f)
         if self.stereo:                       # CH1, CH2 = two amplifier outputs,
             t = np.arange(n) / fs             # capture starts at a generator period
             w = 2 * np.pi * self.f * t

@@ -36,6 +36,9 @@ light and dark themes.
   logarithmically and re-levelled per step (tube amplifiers compress) up to the THD or power
   limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies to show output-transformer
   saturation.
+- **Output impedance** — Zout and damping factor of each channel from 20 Hz to 100 kHz by current
+  injection (a series resistor into the output, no load switching), magnitude and phase, Left
+  vs Right.
 - **Hum & noise** — the residual hum and noise of an amplifier at rest, both channels: hum lines
   at 50/100/150 Hz … (mains frequency measured) with their likely causes, noise without the
   hum lines, A-weighted (IEC 61672) and unweighted, S/N re a power into the load, live hum bars
@@ -54,8 +57,8 @@ light and dark themes.
 | ![THD](docs/screenshots/thd.png) | ![Distortion](docs/screenshots/distortion.png) |
 | **Hum & noise** (simulated amplifier) | **Amplifier** (gain test, simulated) |
 | ![Hum & noise](docs/screenshots/hum.png) | ![Amplifier](docs/screenshots/amplifier.png) |
-| **THD vs power** (simulated tube amplifier, 1 kHz and 30 Hz) | |
-| ![THD vs power](docs/screenshots/thd_vs_power.png) | |
+| **THD vs power** (simulated tube amplifier, 1 kHz and 30 Hz) | **Output impedance** (simulated, Left and Right) |
+| ![THD vs power](docs/screenshots/thd_vs_power.png) | ![Output impedance](docs/screenshots/output_impedance.png) |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
 inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
@@ -106,9 +109,10 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `hs3_common.py` | Shared HS3 helpers (stop on request, safe release) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
 | `power_tab.py` | THD vs power tab |
+| `impedance_tab.py` | Output impedance tab |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
-| `tests/` | Tests of the hum & noise analysis, the THD-vs-power helpers and the Bode summary |
+| `tests/` | Tests of the hum & noise analysis, the THD-vs-power helpers, the Bode summary and the output impedance |
 | `theme.py` | Light/dark themes |
 | `docs/` | User manual, amplifier testing guide (Markdown + PDF; `docs/guide/` has its images and the scripts that rebuild them), screenshots |
 

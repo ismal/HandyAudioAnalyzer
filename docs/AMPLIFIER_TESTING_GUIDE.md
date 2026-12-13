@@ -19,7 +19,7 @@ numbers in them are examples, not measurements.
 3. [Before you start](#3-before-you-start)
 4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing)
 5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio)
-6. [Frequency response of both channels](#6-frequency-response-of-both-channels)
+6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor)
 7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power)
 8. [Low-level distortion without the generator's distortion](#8-low-level-distortion-without-the-generators-distortion)
 9. [Channel balance](#9-channel-balance)
@@ -156,7 +156,7 @@ amplifier does not produce. Therefore:
   there (see [MANUAL: General behaviour](MANUAL.md#4-general-behaviour)).
 - **File → Save settings as…** after you have set up a procedure (e.g. `hum_balance.xml`,
   `thd_1W.xml`). Next time you open it and start at once. See
-  [MANUAL: Settings files](MANUAL.md#12-settings-files-file-menu).
+  [MANUAL: Settings files](MANUAL.md#13-settings-files-file-menu).
 
 ### 3.3 Measure the HS3's own noise floor (once per session)
 The HS3's own noise (about 54 µV unweighted, 43 µV A-weighted on the ±0.2 V range in 20 Hz –
@@ -224,7 +224,7 @@ generator limit is too low for the 1 W step, it measures only the first level an
 Hum is the most common complaint about tube amplifiers. The **Hum & noise** tab measures the hum
 lines at 50, 100, 150 Hz … separately, per channel, and its **Continuous** mode turns the hum bars
 into a live meter for adjusting a hum-balance pot or heater elevation. For the tab's settings
-and results see [MANUAL: Hum & noise tab](MANUAL.md#11-hum--noise-tab).
+and results see [MANUAL: Hum & noise tab](MANUAL.md#12-hum--noise-tab).
 
 ![Hum & noise tab in Continuous mode](guide/hum_live.png)
 
@@ -583,12 +583,41 @@ For one channel with the highest accuracy, use **Transfer: CH2 / CH1** mode inst
 through the T-piece to the amplifier input **and** CH1, the amplifier output to CH2. CH1 measures
 what actually arrives at the input, so the generator and cables cancel out.
 
+### 6.5 Output impedance and damping factor
+
+The **Output impedance** tab measures how stiff each output is: its output impedance Zout from
+20 Hz to 100 kHz and the damping factor DF = load ÷ |Zout|. A loudspeaker's impedance varies
+with frequency, so a high Zout changes its response: with 3 Ω, the bass resonance of a speaker
+gets a few dB louder. Details: [MANUAL: Output impedance tab](MANUAL.md#8-output-impedance-tab).
+
+**Wiring**, one channel at a time:
+1. Amplifier on, warmed up, **input shorted** (shorting plug), dummy load on the output.
+2. Generator to CH1, and through a 22 Ω / 1 W resistor (Rs) to the amplifier output (+).
+3. The amplifier output (+) also to CH2. All grounds together at the output − terminal.
+4. Enter Rs and the dummy load as measured with a multimeter.
+
+Start the sweep (2 V pk is enough: a few millivolts at the output). Measure Left, rewire, set
+*Channel* to Right and measure again; both curves stay on the plot.
+
+**Reading it**
+- Mid-band (1 kHz): push-pull with feedback about 0.5–2 Ω (DF 4–16 into 8 Ω); single-ended
+  without feedback 2–8 Ω (DF 1–4).
+- Zout rising at low frequencies: less feedback there and the output transformer's primary
+  inductance. A strong rise above 50 Hz points to a small transformer or a weak coupling
+  capacitor.
+- Zout rising at high frequencies with a phase towards +90°: leakage inductance. A peak, or a
+  dip followed by a sharp rise, means the feedback loop is near its limit, as in [6.4](#64-reading-the-response).
+- Left and Right should agree within about 20 %. A higher Zout on one side with the same gain
+  means less feedback there: a weaker output tube, a different feedback resistor, a tap wired
+  wrongly.
+- Using the 4 Ω tap? Set the load to 4 Ω on the Amplifier tab so DF refers to it.
+
 ---
 
 ## 7. THD at a fixed level
 
 The **FFT** tab measures THD, THD+N and the individual harmonics of both channels at once, at one
-frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#8-fft-tab).
+frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#9-fft-tab).
 
 ![FFT tab, 997 Hz, both channels](guide/fft_997.png)
 
@@ -647,7 +676,7 @@ result near that level is limited by the instrument: use [section 8](#8-low-leve
 
 The **THD vs power** tab steps the output power up and measures both channels at every step:
 the curve shows where the amplifier starts to compress and clip, and its power at 1, 3, 5 and
-10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#9-thd-vs-power-tab).
+10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#10-thd-vs-power-tab).
 
 ![THD vs power tab](screenshots/thd_vs_power.png)
 
@@ -704,7 +733,7 @@ HS3 generator's own distortion (H2 ≈ −70 dBc). The **Distortion** tab in **r
 measures the amplifier's input and output together and removes the part of the output's
 harmonics that came from the generator. Its floor is about −80 dB THD, and averaging many
 captures pulls harmonics far below the noise. Method and settings:
-[MANUAL: Distortion tab](MANUAL.md#10-distortion-tab).
+[MANUAL: Distortion tab](MANUAL.md#11-distortion-tab).
 
 ![Distortion tab, reference mode](guide/distortion_reference.png)
 
@@ -928,6 +957,7 @@ sine: keep square-wave tests at low level.
 | Sidebands at f ± 100 Hz around the test tone | B+ ripple modulates the signal | [7.3](#73-reading-the-result) |
 | THD+N much larger than THD | Hum, noise or out-of-band content | [7.3](#73-reading-the-result): low edge 400, bandwidth 20k; [4](#4-hum-measuring-and-hum-balancing), [5](#5-noise-and-signal-to-noise-ratio) |
 | THD at 43 Hz ≫ THD at 997 Hz (high power) | Output transformer saturation | [7.4](#74-thd-vs-output-power), frequencies `997, 43, 23` |
+| Bass boomy or thin on one channel only, both measure flat into the load | Output impedance differs: less feedback on that side, output tube | [6.5](#65-output-impedance-and-damping-factor) Left vs Right |
 | One channel reaches 1 % THD at much lower power | Weak output tube, low B+ or bias on that side | [7.4](#74-thd-vs-output-power), swap tubes L↔R |
 
 ---
@@ -946,7 +976,8 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 | −3 dB bandwidth at 1 W | ~10 Hz – 50…100 kHz | ~20 Hz – 20…40 kHz | HF peak > 2 dB |
 | Gain difference L / R at 1 kHz | < 0.5 dB | < 0.5 dB | > 1 dB |
 | Crosstalk at 1 kHz | −50…−70 dB | −50…−70 dB | > −40 dB |
+| Output impedance at 1 kHz (8 Ω tap) | 0.5–2 Ω (DF 4–16) | 2–8 Ω (DF 1–4) | channels differ > 20 %, sharp HF peak |
 
 The HS3's own limits for comparison: noise floor about 54 µV (unweighted) on the ±0.2 V range,
 single-channel THD about −70 dB, reference-mode floor about −80 dB THD
-([MANUAL: Measured performance of the HS3](MANUAL.md#15-measured-performance-of-the-hs3)).
+([MANUAL: Measured performance of the HS3](MANUAL.md#16-measured-performance-of-the-hs3)).

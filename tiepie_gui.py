@@ -2,8 +2,9 @@
 HandyAudioAnalyzer: GUI for the TiePie Handyscope HS3.
 
 Tabs: Amplifier (amp_tab.py), Oscilloscope (scope_tab.py), Bode plot (here + bode_hs3.py,
-reference traces in bode_refs.py), FFT (thd_tab.py), THD vs power (power_tab.py),
-Distortion (diana/), Hum & noise (hum_tab.py). Light/dark theme: theme.py, View → Theme.
+reference traces in bode_refs.py), Output impedance (impedance_tab.py), FFT (thd_tab.py),
+THD vs power (power_tab.py), Distortion (diana/), Hum & noise (hum_tab.py).
+Light/dark theme: theme.py, View → Theme.
 
     pip install -r requirements.txt
     python tiepie_gui.py
@@ -42,6 +43,7 @@ from diana.distortion_tab import DistortionTab
 from hum_tab import HumTab
 from amp_tab import AmpTab
 from power_tab import PowerTab
+from impedance_tab import ZoutTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
 
 GEN_FMIN = 0.1      # Hz
@@ -1023,9 +1025,11 @@ class MainWindow(QMainWindow):
         self.hum = HumTab(self.guard)
         self.amp = AmpTab(self.guard)
         self.power = PowerTab(self.guard)
+        self.zout = ZoutTab(self.guard)
         tabs.addTab(self.amp, "Amplifier")
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
+        tabs.addTab(self.zout, "Output impedance")
         tabs.addTab(self.thd, "FFT")
         tabs.addTab(self.power, "THD vs power")
         tabs.addTab(self.dist, "Distortion")
@@ -1046,7 +1050,7 @@ class MainWindow(QMainWindow):
         tabs.setCornerWidget(self.stop_all_btn, Qt.TopRightCorner)
         QShortcut(QKeySequence("F12"), self, self.stop_all, context=Qt.ApplicationShortcut)
         # the Amplifier tab's setup is used by the others
-        for t in (self.bode, self.thd, self.power, self.dist, self.hum):
+        for t in (self.bode, self.zout, self.thd, self.power, self.dist, self.hum):
             t.setup = self.amp
         self.amp.changed.connect(self._apply_setup)
         self._apply_setup()
@@ -1084,7 +1088,8 @@ class MainWindow(QMainWindow):
         return self._values(settings_store.snapshot(self)) != self._values(self._saved)
 
     def _measuring_tabs(self):
-        return (self.amp, self.scope, self.bode, self.thd, self.power, self.dist, self.hum)
+        return (self.amp, self.scope, self.bode, self.zout, self.thd, self.power, self.dist,
+                self.hum)
 
     def _busy(self):
         return any(t.is_running() for t in self._measuring_tabs())
@@ -1100,6 +1105,7 @@ class MainWindow(QMainWindow):
         self.hum.stop()
         self.amp.stop()
         self.power.stop()
+        self.zout.stop()
         self.statusBar().showMessage(
             "Stop all: stopping " + ", ".join(self.tabs.tabText(self.tabs.indexOf(t))
                                               .replace("&&", "&") for t in running) if running else
@@ -1114,6 +1120,7 @@ class MainWindow(QMainWindow):
         self.scope.set_gen_amp_limit(lim)
         self.hum.update_from_setup()
         self.power.update_from_setup()
+        self.zout.update_from_setup()
 
     def _refuse_if_busy(self):
         if self._busy():

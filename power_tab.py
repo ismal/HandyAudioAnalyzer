@@ -63,6 +63,9 @@ class LogAxis(pg.AxisItem):
     def __init__(self, orientation, fmt):
         super().__init__(orientation=orientation)
         self.enableAutoSIPrefix(False)
+        # tickValues already picks which ticks get a label; pyqtgraph's default fill limit
+        # would drop the 2 / 5 labels again with a 9-pt UI font
+        self.setStyle(textFillLimits=[(0, 0.9)])
         self.fmt = fmt
         self._labelled = []
 
@@ -75,7 +78,9 @@ class LogAxis(pg.AxisItem):
                   if minVal <= d + math.log10(m) <= maxVal]
         labelled = list(majors)
         span = maxVal - minVal
-        if span > 0 and size / span > (220 if self.orientation == "bottom" else 120):
+        if span > 0 and size / span > 600:                 # less than ~a decade: all
+            labelled += minors
+        elif span > 0 and size / span > (220 if self.orientation == "bottom" else 120):
             labelled += [v for v in minors if round(10 ** (v - math.floor(v))) in (2, 5)]
         self._labelled = labelled
         return [(1.0, majors), (0.1, minors)]
