@@ -193,6 +193,7 @@ RC low-pass to CH2.
 | Amplitude | Generator amplitude in V peak |
 | Resolution | 12 bit is needed above a few hundred kHz; 14/16 bit give less noise at low frequencies |
 | Simulate | Built-in 10 kHz RC low-pass, no hardware needed |
+| Plot | **One plot, two axes** (default): gain on the left axis, phase on the right. **Two plots**: gain above, phase below. Can be changed at any time, also after a sweep |
 
 ### How it measures
 A **stepped sine**: for each frequency the generator plays a continuous sine, the program waits
@@ -203,8 +204,13 @@ frequency gives the amplitude and phase of each channel; **H(f) = CH2 / CH1**. H
 noise are largely rejected. The phase is unwrapped, so it does not jump at ±180°.
 
 ### Reading the plots
-- Gain in dB (top) and phase in degrees (bottom) on a log frequency axis labelled in Hz / kHz /
-  MHz. The two plots zoom and pan together (mouse wheel / drag; right-click → *View All*).
+- **One plot, two axes**: gain in dB on the **left** axis and phase in degrees on the **right**
+  axis, each axis numbered in its trace's colour, on a log frequency axis labelled in Hz / kHz /
+  MHz. Scroll or drag on the left axis to zoom or move the gain only, on the right axis for the
+  phase only; inside the plot the mouse zooms and pans the frequency. **Fit axes** (below the
+  plot) fits all three axes to the data.
+- **Two plots**: gain (top) and phase (bottom); the two plots zoom and pan together (mouse
+  wheel / drag; right-click → *View All*).
 - Hover over a plot to read the nearest point. The panel on the left shows the latest point,
   including the input/output voltages and the ranges used.
 - **Save CSV…** saves `freq_hz, gain_db, phase_deg, vin_pk, vout_pk, fs, range_ch1, range_ch2`.
@@ -219,8 +225,8 @@ Four slots above the plots let you compare measurements:
 | **Store** | Copy the current sweep into the slot (asks before overwriting) |
 | **⋯** menu | **Load CSV…**, **Export CSV…**, **Clear** |
 
-Reference traces are drawn dashed in their slot colour on both plots, behind the live
-measurement. *Load CSV* accepts this program's files and those of other tools: comma,
+Reference traces are drawn in their slot colour behind the live measurement: dashed on both
+plots, and in the one-plot view dashed for gain and dotted for phase. *Load CSV* accepts this program's files and those of other tools: comma,
 semicolon or tab separated, with headers such as `Frequency (Hz);Gain (dB);Phase (deg)`, or no
 header at all (then the first three columns are frequency, gain, phase).
 
@@ -258,7 +264,8 @@ loop-back sweep and use it as a reference (or subtract it).
   tile shows one line per channel, in the channel's colour.
 - Spectrum in dBV or dBc, linear or log frequency axis, harmonics marked and numbered.
 - Harmonics bar chart (dBc; two channels side by side per order), table (channel, order,
-  frequency, V rms, dBc, %) and a time view of four periods. Harmonics close to the noise floor
+  frequency, V rms, dBc, %; with two channels the rows alternate per order: CH1 fund., CH2
+  fund., CH1 H2, CH2 H2, CH1 H3 …) and a time view of four periods. Harmonics close to the noise floor
   are shown grey.
 
 ### Two channels: two level axes
@@ -338,9 +345,11 @@ by 18 dB.
   found, THD is shown as an upper limit, e.g. "< −95 dB" — never as a value made of noise.
 - **Residual**: the distortion waveform over one period of the fundamental (with the noise
   averaged away), with the fundamental's shape dashed behind it for orientation.
-- **Results panel**: frequency, fundamental (V rms), THD, THD+N, noise, captures used /
-  dropped / skipped / clipped, analysis path, sample rate, record length, ranges, and the
-  largest harmonics.
+- **Result tiles** across the top (as on the THD tab): **THD** (dB and %), **THD+N**,
+  **Noise**, **Fundamental** (frequency ± its spread, V rms) and the **Largest harmonics**; in
+  reference mode also **Gain** (dB, factor, phase, polarity). The line below the tiles gives
+  the captures used / dropped / skipped / clipped, the analysis path, sample rate and
+  resolution, record length and input ranges.
 - Hints appear for a range that is too large, too few periods, harmonics above Nyquist, clipping
   and automatic restarts (e.g. when the signal frequency or level changes).
 

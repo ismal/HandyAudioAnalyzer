@@ -16,9 +16,10 @@ from dataclasses import replace
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from . import config
@@ -223,10 +224,21 @@ class DistortionTab(QWidget):
 
         self.status = QLabel("Ready")
         self.status.setWordWrap(True)
-        self.readout = QLabel("")
-        self.readout.setWordWrap(True)
-        self.readout.setTextFormat(Qt.RichText)
-        self.readout.setStyleSheet("font-family: Consolas, monospace;")
+        # result tiles across the top (as on the THD tab) and a details line below them
+        self.tiles = {}
+        self.tiles_row = QHBoxLayout()
+        self.tiles_row.setSpacing(6)
+        self.tile_frames = {}
+        for key, title in (("thd", "THD"), ("thdn", "THD+N"), ("noise", "Noise"),
+                           ("f0", "Fundamental"), ("largest", "Largest harmonics"),
+                           ("gain", "Gain (reference mode)")):
+            fr = self._make_tile(key, title)
+            self.tile_frames[key] = fr
+            self.tiles_row.addWidget(fr, 2 if key == "largest" else 1)
+        self.tile_frames["gain"].setVisible(False)
+        self.details = QLabel(" ")
+        self.details.setWordWrap(True)
+        self.details.setStyleSheet("color: #666666;")
         self.hints = QLabel("")
         self.hints.setWordWrap(True)
         self.hints.setStyleSheet("color: #b35900;")
@@ -279,21 +291,15 @@ class DistortionTab(QWidget):
         self.res_curve = self.rplot.plot(pen=pg.mkPen("#1f77b4", width=2))
 
         right = QVBoxLayout()
+        right.addLayout(self.tiles_row)
+        right.addWidget(self.details)
         right.addWidget(self.hplot, 3)
         right.addWidget(self.rplot, 2)
         right.addWidget(self.hints)
-        res_w = QWidget()
-        rl = QVBoxLayout(res_w)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.addWidget(QLabel("<b>Results</b>"))
-        rl.addWidget(self.readout)
-        rl.addStretch()
-        res_w.setFixedWidth(270)
 
         lay = QHBoxLayout(self)
         lay.addWidget(left_w)
         lay.addLayout(right, 1)
-        lay.addWidget(res_w)
 
         # live settings changes while running
         for w in (self.freq, self.band):
@@ -414,6 +420,35 @@ class DistortionTab(QWidget):
                 QMessageBox.warning(self, "Export failed", str(e))
 
     # ---- display ------------------------------------------------------------- #
+    def _make_tile(self, key, title):
+        f = QFrame()
+        f.setFrameShape(QFrame.StyledPanel)
+        f.setStyleSheet("QFrame { background: #f6f8fa; border: 1px solid #d0d7de; "
+                        "border-radius: 4px; } QLabel { border: none; }")
+        v = QVBoxLayout(f)
+        v.setContentsMargins(8, 4, 8, 4)
+        v.setSpacing(0)
+        t = QLabel(title)
+        t.setStyleSheet("color: #555; font-size: 11px;")
+        val = QLabel("–")
+        font = QFont()
+        font.setPointSize(16)
+        font.setBold(True)
+        val.setFont(font)
+        sub = QLabel(" ")
+        sub.setStyleSheet("color: #333; font-size: 11px;")
+        sub.setWordWrap(True)
+        for w in (t, val, sub):
+            v.addWidget(w)
+        v.addStretch()
+        self.tiles[key] = (val, sub)
+        return f
+
+    def _set_tile(self, key, value, sub=" "):
+        val, s = self.tiles[key]
+        val.setText(value)
+        s.setText(sub)
+
     def _redraw(self):
         if not self._dirty or self.latest is None:
             return
@@ -459,36 +494,31 @@ class DistortionTab(QWidget):
         self.res_used.setText(f"Used: {hw['res']} bit, {hw['fs'] / 1e3:.4g} kSa/s")
         thd = E.fmt_db(r["thd_db"], r["thd_is_limit"])
         thd_pct = f"{'< ' if r['thd_is_limit'] else ''}{100 * r['thd']:.4g} %"
-        lines = [
-            f"Frequency  {fmt_hz(r['freq'])}",
-            f"   ± {r['freq_std']:.2g} Hz" if math.isfinite(r["freq_std"]) else "   ± –",
-            f"Fundamental {single['fund_vrms']:.5f} V rms",
-            f"<b>THD       {thd}</b>",
-            f"          {thd_pct}" + ("  (noise unknown)" if r["noise_unknown"] else ""),
-            f"THD+N     {E.fmt_db(single['thdn_db'])}",
-        ]
+        self._set_tile("thd", thd, thd_pct + ("  (noise unknown)" if r["noise_unknown"] else ""))
         if single.get("thdn_band") is not None:
-            lines.append(f"THD+N band {E.fmt_db(E.limit_db(single['thdn_band']))}")
+            band = f"in band: {E.fmt_db(E.limit_db(single['thdn_band']))}"
         elif single.get("band_ignored"):
-            lines.append("THD+N band ignored (< H2)")
-        lines.append(f"Noise     {E.fmt_db(single['noise_db'])}")
+            band = "band ignored (< H2)"
+        else:
+            band = "full bandwidth"
+        self._set_tile("thdn", E.fmt_db(single["thdn_db"]), band)
+        self._set_tile("noise", E.fmt_db(single["noise_db"]), "re fundamental")
+        std = f"± {r['freq_std']:.2g} Hz" if math.isfinite(r["freq_std"]) else "± –"
+        self._set_tile("f0", fmt_hz(r["freq"]), f"{std} · {single['fund_vrms']:.5f} V rms")
+        top = sorted((x for x in h if x["found"]), key=lambda x: -x["level_db"])[:6]
+        if top:
+            self._set_tile("largest", f"H{top[0]['k']} {top[0]['level_db']:.1f} dB",
+                           ", ".join(f"H{x['k']} {x['level_db']:.1f}" for x in top[1:]) or " ")
+        else:
+            self._set_tile("largest", "none found", " ")
+        self.tile_frames["gain"].setVisible(bool(ref))
         if ref:
             pol = "inverting" if r["polarity"] == -1 else "normal"
-            lines += [f"Gain      {r['gain']:.5f} ({r['gain_db']:+.3f} dB)",
-                      f"Phase     {r['phase_deg']:+.2f}°",
-                      f"Polarity  {pol} ({r['basis']})"]
-        lines += [
-            f"Captures  {r['n']} used",
-            f"          {r['dropped']} dropped, {r['skipped_n']} skipped,",
-            f"          {r['clipped_n']} clipped, {r['restarts']} restarts",
-            f"Path      {r['path']}",
-            f"fs        {hw['fs']:.6g} S/s, {hw['res']} bit",
-            f"Record    {hw['N']} samples",
-            f"Ranges    {hw['ranges'][0]:g} / {hw['ranges'][1]:g} V",
-        ]
-        found_k = [x["k"] for x in h if x["found"]]
-        top = sorted((x for x in h if x["found"]), key=lambda x: -x["level_db"])[:6]
-        lines.append("Largest   " + (", ".join(f"H{x['k']} {x['level_db']:.1f}" for x in top)
-                                     if top else "none found"))
-        self.readout.setText("<br>".join(l.replace("  ", "&nbsp;&nbsp;") for l in lines))
+            self._set_tile("gain", f"{r['gain_db']:+.3f} dB",
+                           f"{r['gain']:.5f} · {r['phase_deg']:+.2f}° · {pol} ({r['basis']})")
+        self.details.setText(
+            f"Captures: {r['n']} used, {r['dropped']} dropped, {r['skipped_n']} skipped, "
+            f"{r['clipped_n']} clipped, {r['restarts']} restarts  ·  path {r['path']}  ·  "
+            f"{hw['fs']:.6g} S/s, {hw['res']} bit  ·  record {hw['N']} samples  ·  "
+            f"ranges {hw['ranges'][0]:g} / {hw['ranges'][1]:g} V")
         self.hints.setText("\n".join(r.get("hints", [])))

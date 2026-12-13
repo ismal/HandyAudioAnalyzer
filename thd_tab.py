@@ -1074,12 +1074,13 @@ class ThdTab(QWidget):
         for key, (v, sb) in tile.items():
             self._set_tile(key, v, sb)
 
-        # table: rows per channel
+        # table: channels interleaved per order (CH1 fund., CH2 fund., CH1 H2, CH2 H2 …)
         rows = []
         for c in chans:
             res = c["res"]
             rows += [(c["ch"], h) for h in
                      [ta.Harmonic(1, res.f0, True, res.v1_rms, 0.0, 100.0)] + res.harmonics]
+        rows.sort(key=lambda r: (r[1].order, r[0]))
         self.table.setRowCount(len(rows))
         grey = QColor("#888")
         for i, (ch, h) in enumerate(rows):

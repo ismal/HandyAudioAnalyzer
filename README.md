@@ -16,7 +16,8 @@ light and dark themes.
   changes.
 - **Bode plot** — stepped-sine gain/phase from 0.1 Hz to 2 MHz with automatic ranging, points
   per decade (round 1-2-3…9 × 10ⁿ or log-even), CH2/CH1 measurement that cancels generator and
-  cable effects, and **4 reference traces** (store, show/hide, recolour, CSV import/export).
+  cable effects, gain and phase in one plot on two axes (or two plots), and **4 reference
+  traces** (store, show/hide, recolour, CSV import/export).
 - **THD** — one or both channels (two independent level axes, a reference spectrum per
   channel); THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
   averaging, automatic resolution/sample-rate choice, spectrum, harmonics table and bar chart.

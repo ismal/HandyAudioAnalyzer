@@ -93,11 +93,23 @@ class RefSlot(QFrame):
         self.name = f"Ref {index + 1}"
         self.color = QColor(DEFAULT_COLORS[index])
 
-        self.gain_curve = pg.PlotDataItem()
-        self.phase_curve = pg.PlotDataItem()
-        for plot, curve in ((gain_plot, self.gain_curve), (phase_plot, self.phase_curve)):
-            curve.setZValue(-10 + index)        # behind the live measurement
-            plot.addItem(curve)
+        # gain_plot / phase_plot: one plot, or a list of plots or view boxes (the separate
+        # plots and the combined two-axis plot). Items put straight into a view box are
+        # not log-scaled by a PlotItem, so they get log-x here.
+        def targets(x):
+            return list(x) if isinstance(x, (list, tuple)) else [x]
+        self.gain_curves, self.phase_curves = [], []
+        for plots, curves, dotted in ((targets(gain_plot), self.gain_curves, False),
+                                      (targets(phase_plot), self.phase_curves, True)):
+            for k, plot in enumerate(plots):
+                curve = pg.PlotDataItem()
+                curve.setZValue(-10 + index)    # behind the live measurement
+                if isinstance(plot, pg.ViewBox):
+                    curve.setLogMode(True, False)
+                curve._ref_dotted = dotted and k > 0      # phase in the combined view
+                plot.addItem(curve)
+                curves.append(curve)
+        self.gain_curve, self.phase_curve = self.gain_curves[0], self.phase_curves[0]
 
         self.setFrameShape(QFrame.StyledPanel)
         self.swatch = QPushButton()
@@ -163,9 +175,9 @@ class RefSlot(QFrame):
             QMessageBox.warning(self, "Can't load file", f"{os.path.basename(path)}:\n{e}")
             return
         self.set_points(pts, f"Ref {self.index + 1} · {os.path.splitext(os.path.basename(path))[0]}")
-        for plot in (self.gain_curve.getViewBox(), self.phase_curve.getViewBox()):
-            if plot is not None:
-                plot.enableAutoRange()
+        for curve in self.gain_curves + self.phase_curves:
+            if curve.getViewBox() is not None:
+                curve.getViewBox().enableAutoRange()
 
     def export_csv(self):
         if not self.points:
@@ -189,10 +201,12 @@ class RefSlot(QFrame):
     # ---- display ----
     def _refresh(self):
         has = bool(self.points)
-        pen = pg.mkPen(self.color, width=2, style=Qt.DashLine)
         f = [p["freq_hz"] for p in self.points]
-        self.gain_curve.setData(f, [p["gain_db"] for p in self.points], pen=pen)
-        self.phase_curve.setData(f, [p["phase_deg"] for p in self.points], pen=pen)
+        for curves, key in ((self.gain_curves, "gain_db"), (self.phase_curves, "phase_deg")):
+            for c in curves:
+                pen = pg.mkPen(self.color, width=2,
+                               style=Qt.DotLine if c._ref_dotted else Qt.DashLine)
+                c.setData(f, [p[key] for p in self.points], pen=pen)
         self.swatch.setStyleSheet(
             f"background-color: {self.color.name()}; border: 1px solid #555; border-radius: 3px;")
         self.show_box.setText(self.name if has else f"Ref {self.index + 1} (empty)")
@@ -204,8 +218,8 @@ class RefSlot(QFrame):
 
     def _apply_visibility(self):
         vis = bool(self.points) and self.show_box.isChecked()
-        self.gain_curve.setVisible(vis)
-        self.phase_curve.setVisible(vis)
+        for c in self.gain_curves + self.phase_curves:
+            c.setVisible(vis)
 
 
 class RefPanel(QWidget):

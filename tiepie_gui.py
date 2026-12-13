@@ -33,7 +33,7 @@ theme.install()                              # before any plot or widget is crea
 
 import bode_hs3
 from bode_refs import RefPanel
-from scope_tab import DeviceGuard, ScopeTab
+from scope_tab import DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
 from thd_tab import ThdTab
 from diana.distortion_tab import DistortionTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
@@ -151,6 +151,10 @@ class SweepWorker(QThread):
 # --------------------------------------------------------------------------- #
 # Bode tab
 # --------------------------------------------------------------------------- #
+LAYOUT_ONE = "One plot, two axes"
+LAYOUT_TWO = "Two plots"
+
+
 class BodeTab(QWidget):
     OWNER = "Bode sweep"
 
@@ -198,6 +202,12 @@ class BodeTab(QWidget):
 
         self.simulate = QCheckBox("Simulate (10 kHz RC, no hardware)")
 
+        self.layout_choice = QComboBox()
+        self.layout_choice.addItems([LAYOUT_ONE, LAYOUT_TWO])
+        self.layout_choice.setToolTip(
+            "One plot: gain on the left axis, phase on the right axis.\n"
+            "Two plots: gain above, phase below.")
+
         form = QFormLayout()
         form.addRow("Start frequency", self.fstart)
         form.addRow("Stop frequency", self.fstop)
@@ -207,6 +217,7 @@ class BodeTab(QWidget):
         form.addRow("Amplitude", self.amplitude)
         form.addRow("Resolution (bit)", self.resolution)
         form.addRow(self.simulate)
+        form.addRow("Plot", self.layout_choice)
         box = QGroupBox("Sweep settings")
         box.setLayout(form)
 
@@ -261,20 +272,67 @@ class BodeTab(QWidget):
         self.phase_curve = self.phase_plot.plot(pen=pg.mkPen("#d62728", **pen), symbol="o",
                                                 symbolSize=5, symbolBrush="#d62728")
 
+        # ---- one plot, two axes: gain on the left, phase on the right ----
+        self.combo_axis = FreqAxis()
+        self.combo_plot = pg.PlotWidget(viewBox=_TimeOnlyAreaViewBox(),
+                                        axisItems={"bottom": self.combo_axis})
+        cp = self.combo_plot.getPlotItem()
+        cp.setLogMode(x=True, y=False)
+        cp.showGrid(x=True, y=True, alpha=0.3)
+        cp.getAxis("bottom").setStyle(hideOverlappingLabels=False)
+        cp.setLabel("bottom", "Frequency")
+        self.combo_vb = cp.getViewBox()
+        self.combo_vb2 = pg.ViewBox()
+        self.combo_vb2.setZValue(-1)
+        cp.scene().addItem(self.combo_vb2)
+        cp.showAxis("right")
+        cp.getAxis("right").linkToView(self.combo_vb2)
+        self.combo_vb2.setXLink(self.combo_vb)
+        self.combo_vb.sigResized.connect(self._sync_combo_vb2)
+        for side, label, unit, color in (("left", "Gain", "dB", "#1f77b4"),
+                                         ("right", "Phase", "°", "#d62728")):
+            ax = cp.getAxis(side)
+            ax.enableAutoSIPrefix(False)
+            ax.setWidth(60)
+            ax.setLabel(label, units=unit)
+            ax._theme_text_color = color          # numbers in the trace colour
+            ax.setTextPen(theme.map_color(color))
+        legend = cp.addLegend(offset=(-10, 10))
+        self.combo_gain = cp.plot(pen=pg.mkPen("#1f77b4", **pen), symbol="o", symbolSize=5,
+                                  symbolBrush="#1f77b4", name="Gain")
+        self.combo_phase = pg.PlotDataItem(pen=pg.mkPen("#d62728", **pen), symbol="o",
+                                           symbolSize=5, symbolBrush="#d62728")
+        self.combo_phase.setLogMode(True, False)
+        self.combo_vb2.addItem(self.combo_phase)
+        legend.addItem(self.combo_phase, "Phase")
+        self.combo_fit_btn = QPushButton("Fit axes")
+        self.combo_fit_btn.setToolTip(
+            "Fit frequency, gain and phase to the data.\n"
+            "Scroll or drag on the left / right axis to zoom or move gain / phase only;\n"
+            "in the plot, the frequency axis.")
+        self.combo_fit_btn.clicked.connect(self._fit_combo)
+
         # hover readout
         self.cursor_label = QLabel(" ")
         self.cursor_label.setStyleSheet("font-family: Consolas, monospace; color: #555;")
-        for p in (self.gain_plot, self.phase_plot):
+        for p in (self.gain_plot, self.phase_plot, self.combo_plot):
             p.scene().sigMouseMoved.connect(lambda pos, p=p: self._on_mouse(p, pos))
 
-        # reference traces: 4 slots above the plots
-        self.refs = RefPanel(self.gain_plot, self.phase_plot, lambda: list(self.results))
+        # reference traces: 4 slots above the plots, drawn in both layouts
+        self.refs = RefPanel([self.gain_plot, self.combo_plot],
+                             [self.phase_plot, self.combo_vb2], lambda: list(self.results))
 
         right = QVBoxLayout()
         right.addWidget(self.refs)
         right.addWidget(self.gain_plot, 1)
         right.addWidget(self.phase_plot, 1)
-        right.addWidget(self.cursor_label)
+        right.addWidget(self.combo_plot, 2)
+        below = QHBoxLayout()
+        below.addWidget(self.cursor_label, 1)
+        below.addWidget(self.combo_fit_btn)
+        right.addLayout(below)
+        self.layout_choice.currentIndexChanged.connect(self._apply_layout)
+        self._apply_layout()
 
         layout = QHBoxLayout(self)
         layout.addWidget(left_w)
@@ -323,11 +381,14 @@ class BodeTab(QWidget):
             self._holding_guard = True
         self.results.clear()
         self._prev_phase = None
-        self.gain_curve.setData([], [])
-        self.phase_curve.setData([], [])
-        for ax in (self.gain_axis, self.phase_axis):
+        for c in (self.gain_curve, self.phase_curve, self.combo_gain, self.combo_phase):
+            c.setData([], [])
+        for ax in (self.gain_axis, self.phase_axis, self.combo_axis):
             ax.extra = [cfg.fstart, cfg.fstop]
         self.gain_plot.setXRange(np.log10(cfg.fstart), np.log10(cfg.fstop), padding=0.02)
+        self.combo_plot.setXRange(np.log10(cfg.fstart), np.log10(cfg.fstop), padding=0.02)
+        self.combo_vb.enableAutoRange(y=True)
+        self.combo_vb2.enableAutoRange(y=True)
         self.progress.setRange(0, len(cfg.freqs))
         self.progress.setValue(0)
         self.readout.setText("")
@@ -361,8 +422,12 @@ class BodeTab(QWidget):
         r["phase_deg"] = self._prev_phase = p
         self.results.append(r)
         f = [x["freq_hz"] for x in self.results]
-        self.gain_curve.setData(f, [x["gain_db"] for x in self.results])
-        self.phase_curve.setData(f, [x["phase_deg"] for x in self.results])
+        g = [x["gain_db"] for x in self.results]
+        ph = [x["phase_deg"] for x in self.results]
+        self.gain_curve.setData(f, g)
+        self.phase_curve.setData(f, ph)
+        self.combo_gain.setData(f, g)
+        self.combo_phase.setData(f, ph)
         self.readout.setText(
             f"f     {fmt_freq(r['freq_hz'])}\n"
             f"gain  {r['gain_db']:+.3f} dB\n"
@@ -382,11 +447,29 @@ class BodeTab(QWidget):
         self._set_running(False)
         self.save_btn.setEnabled(bool(self.results))
 
+    # ---- layout ----
+    def _apply_layout(self, *_):
+        one = self.layout_choice.currentText() == LAYOUT_ONE
+        self.combo_plot.setVisible(one)
+        self.combo_fit_btn.setVisible(one)
+        self.gain_plot.setVisible(not one)
+        self.phase_plot.setVisible(not one)
+        if one:                                    # same frequency span as the other view
+            self.combo_plot.setXRange(*self.gain_plot.getViewBox().viewRange()[0], padding=0)
+
+    def _sync_combo_vb2(self):
+        self.combo_vb2.setGeometry(self.combo_vb.sceneBoundingRect())
+        self.combo_vb2.linkedViewChanged(self.combo_vb, self.combo_vb2.XAxis)
+
+    def _fit_combo(self):
+        self.combo_vb.enableAutoRange()
+        self.combo_vb2.enableAutoRange()
+
     def _set_running(self, running):
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         for w in (self.fstart, self.fstop, self.points, self.spacing, self.amplitude,
-                  self.resolution, self.simulate):
+                  self.resolution, self.simulate):     # (the plot layout stays changeable)
             w.setEnabled(not running)
 
     def _on_mouse(self, plot, pos):
