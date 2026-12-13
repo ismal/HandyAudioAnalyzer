@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QKeySequence
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
@@ -40,6 +40,7 @@ from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOn
 from thd_tab import ThdTab
 from diana.distortion_tab import DistortionTab
 from hum_tab import HumTab
+from amp_tab import AmpTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
 
 GEN_FMIN = 0.1      # Hz
@@ -233,12 +234,7 @@ class BodeTab(QWidget):
         self.resolution.setToolTip("12 bit: up to 10 MSa/s (needed for high frequencies).\n"
                                    "14/16 bit: lower noise, but max 6.25 MSa/s / 390.6 kSa/s.")
 
-        self.mains = QComboBox()
-        self.mains.addItems(["50 Hz", "60 Hz"])
-        self.mains.setToolTip(
-            "Mains frequency. Hum at its harmonics (50, 100, 150 … Hz) is fitted and\n"
-            "removed from the result; points too close to a hum frequency to separate\n"
-            "are averaged over 8 captures instead.")
+        self.setup = None       # the Amplifier tab (mains frequency), set by the main window
 
         self.simulate = QCheckBox("Simulate (10 kHz RC, no hardware)")
 
@@ -251,7 +247,6 @@ class BodeTab(QWidget):
         form.addRow("Total points", self.npoints)
         form.addRow("Amplitude", self.amplitude)
         form.addRow("Resolution (bit)", self.resolution)
-        form.addRow("Mains", self.mains)
         form.addRow(self.simulate)
         box = QGroupBox("Sweep settings")
         box.setLayout(form)
@@ -424,7 +419,7 @@ class BodeTab(QWidget):
             amplitude=self.amplitude.value(), resolution=int(self.resolution.currentText()),
             simulate=self.simulate.isChecked(),
             mode="stereo" if self.mode.currentText() == MODE_STEREO else "transfer",
-            mains=50.0 if self.mains.currentIndex() == 0 else 60.0,
+            mains=self.setup.mains_hz() if self.setup else 50.0,
             record_length=10000, periods=20, settle=0.02, settle_periods=5,
         )
 
@@ -781,6 +776,8 @@ class MainWindow(QMainWindow):
         self.thd = ThdTab(self.guard)
         self.dist = DistortionTab(self.guard)
         self.hum = HumTab(self.guard)
+        self.amp = AmpTab(self.guard)
+        tabs.addTab(self.amp, "Amplifier")
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
         tabs.addTab(self.thd, "FFT")
@@ -790,6 +787,22 @@ class MainWindow(QMainWindow):
         # leaving a tab that streams continuously stops it and releases the device
         tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs = tabs
+        # one button, always visible: stop every measurement, generator off (ramped down)
+        self.stop_all_btn = QPushButton("■ Stop all · generator off  (F12)")
+        self.stop_all_btn.setToolTip(
+            "Stops every running measurement on every tab. Each one ramps the generator\n"
+            "down, switches it off and releases the HS3. Shortcut F12, from anywhere.")
+        self.stop_all_btn.setStyleSheet(
+            "QPushButton { background: #b42318; color: white; font-weight: bold; "
+            "border-radius: 3px; padding: 3px 10px; } QPushButton:pressed { background: #7a1810; }")
+        self.stop_all_btn.clicked.connect(self.stop_all)
+        tabs.setCornerWidget(self.stop_all_btn, Qt.TopRightCorner)
+        QShortcut(QKeySequence("F12"), self, self.stop_all, context=Qt.ApplicationShortcut)
+        # the Amplifier tab's setup is used by the others
+        for t in (self.bode, self.thd, self.dist, self.hum):
+            t.setup = self.amp
+        self.amp.changed.connect(self._apply_setup)
+        self._apply_setup()
         self.setCentralWidget(tabs)
         self._close_deadline = None         # set while closing: waiting for workers to stop
 
@@ -823,9 +836,35 @@ class MainWindow(QMainWindow):
     def settings_changed(self):
         return self._values(settings_store.snapshot(self)) != self._values(self._saved)
 
+    def _measuring_tabs(self):
+        return (self.amp, self.scope, self.bode, self.thd, self.dist, self.hum)
+
     def _busy(self):
-        return (self.scope.is_running() or self.thd.is_running() or self.dist.is_running()
-                or (self.bode.worker is not None and self.bode.worker.isRunning()))
+        return any(t.is_running() for t in self._measuring_tabs())
+
+    def stop_all(self):
+        """Stop every measurement; each worker ramps the generator down, switches it off and
+        releases the HS3 (see hs3_common.generator_off)."""
+        running = [t for t in self._measuring_tabs() if t.is_running()]
+        self.scope.stop_acquisition(wait=False)
+        self.bode.request_stop()
+        self.thd.stop()
+        self.dist.stop_measurement()
+        self.hum.stop()
+        self.amp.stop()
+        self.statusBar().showMessage(
+            "Stop all: stopping " + ", ".join(self.tabs.tabText(self.tabs.indexOf(t))
+                                              .replace("&&", "&") for t in running) if running else
+            "Stop all: nothing was running (the generator is off).", 5000)
+
+    def _apply_setup(self):
+        """Amplifier tab changed: generator limit for every tab, load/mains labels."""
+        lim = self.amp.gen_limit_vpk()
+        for spin in (self.bode.amplitude, self.thd.amplitude, self.dist.amp):
+            spin.setMaximum(lim)
+            spin.setToolTip(f"Peak amplitude, at most {lim:g} V (generator limit, Amplifier tab).")
+        self.scope.set_gen_amp_limit(lim)
+        self.hum.update_from_setup()
 
     def _refuse_if_busy(self):
         if self._busy():
@@ -938,6 +977,8 @@ class MainWindow(QMainWindow):
             self.dist.stop_measurement()
         if w is not self.hum and self.hum.is_running():
             self.hum.stop()
+        if w is not self.amp and self.amp.is_running():
+            self.amp.stop()
 
     def add_help_menu(self):
         m = self.menuBar().addMenu("&Help")
@@ -966,12 +1007,8 @@ class MainWindow(QMainWindow):
                 e.ignore()
                 return
             self._close_deadline = time.monotonic() + 30
-            self.scope.stop_acquisition(wait=False)
-            self.bode.request_stop()
-            self.thd.stop()
-            self.dist.stop_measurement()
-            self.hum.stop()
-        tabs = (self.scope, self.bode, self.thd, self.dist, self.hum)
+            self.stop_all()
+        tabs = self._measuring_tabs()
         if any(t.is_running() for t in tabs) and time.monotonic() < self._close_deadline:
             e.ignore()
             self.setWindowTitle(f"{app_info.NAME} – stopping measurements…")

@@ -519,6 +519,7 @@ class ThdWorker(QThread):
 class ThdTab(QWidget):
     def __init__(self, busy=None):
         super().__init__()
+        self.setup = None           # the Amplifier tab (load, limits), set by the main window
         self.busy = busy
         self.worker = None
         self.last = None              # last result dict
@@ -1083,7 +1084,8 @@ class ThdTab(QWidget):
                     ("thdn", warn + fmt_pct(res.thdn_pct), f"{res.thdn_db:.2f} dB   {band}"),
                     ("sinad", f"{res.sinad_db:.2f} dB", f"ENOB {res.enob:.2f} bit{enob_fs}"),
                     ("snr", f"{res.snr_db:.2f} dB", f"noise {fmt_volt(res.noise_rms)} rms"),
-                    ("f0", fmt_freq_precise(res.f0), f"{fmt_volt(res.v1_rms)} rms   ({res.v1_dbv:.2f} dBV)")):
+                    ("f0", fmt_freq_precise(res.f0), f"{fmt_volt(res.v1_rms)} rms   ({res.v1_dbv:.2f} dBV)"
+                     + (f" · {self.setup.power_text(res.v1_rms)}" if self.setup else ""))):
                 tile[key][0].append((ch, v))
                 tile[key][1].append((ch, sb))
         for key, (v, sb) in tile.items():
@@ -1122,9 +1124,18 @@ class ThdTab(QWidget):
         clipped = [f"CH{c['ch'] + 1}" for c in chans if c["clipped"]]
         if clipped:
             msg += f"  ⚠ {' and '.join(clipped)} clipped – choose a larger range"
+        if self.setup is not None:
+            for c in chans:
+                res, name = c["res"], f"CH{c['ch'] + 1}"
+                if self.setup.power(res.v1_rms) > self.setup.max_power_w():
+                    msg += (f"  ⚠ {name} output {self.setup.power_text(res.v1_rms)} is above "
+                            f"the power limit ({self.setup.max_power_w():g} W)")
+                if res.thd_pct > self.setup.max_thd_pct():
+                    msg += f"  ⚠ {name} THD above the limit ({self.setup.max_thd_pct():g} %)"
+        mains = (self.setup.mains_hz(),) if self.setup else (50.0, 60.0)
         if d["f_gen"] is not None:
             msg += f"  · generator {fmt_freq(d['f_gen'])}"
-            if any(abs(d["f_gen"] - m * round(d["f_gen"] / m)) < 1.0 for m in (50.0, 60.0)):
+            if any(abs(d["f_gen"] - m * round(d["f_gen"] / m)) < 1.0 for m in mains):
                 msg += ("  · tip: a frequency like 997 Hz keeps mains hum off the "
                         "fundamental and harmonics")
         self.status.setText(msg)

@@ -10,6 +10,10 @@ light and dark themes.
 
 ## Features
 
+- **Amplifier setup** — the amplifier under test set once for all tabs: load, rated power,
+  mains frequency, a generator amplitude limit, power and THD limits, generator ramp-down; a
+  **gain test** (gain, polarity, channel balance, input for 1 W and rated power); and a red
+  **Stop all · generator off** button (F12) that stops every measurement at once.
 - **Oscilloscope** — 2 channels, ±0.2 … ±80 V, AC/DC, 12/14/16 bit, each on its own voltage
   axis, with a reference waveform per channel; edge trigger (auto/normal) with draggable level;
   run/single; Vpp, Vrms, mean and frequency per channel; full control of
@@ -43,8 +47,8 @@ light and dark themes.
 | ![Oscilloscope](docs/screenshots/oscilloscope.png) | ![Bode](docs/screenshots/bode.png) |
 | **FFT** | **Distortion** |
 | ![THD](docs/screenshots/thd.png) | ![Distortion](docs/screenshots/distortion.png) |
-| **Hum & noise** (simulated amplifier) | |
-| ![Hum & noise](docs/screenshots/hum.png) | |
+| **Hum & noise** (simulated amplifier) | **Amplifier** (gain test, simulated) |
+| ![Hum & noise](docs/screenshots/hum.png) | ![Amplifier](docs/screenshots/amplifier.png) |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
 inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
@@ -82,6 +86,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | Path | Contents |
 |---|---|
 | `tiepie_gui.py` | Main window and Bode tab |
+| `amp_tab.py` | Amplifier tab: shared setup, limits, gain test |
 | `bode_hs3.py` | Bode measurement core and command-line sweep tool |
 | `bode_refs.py` | Bode reference traces |
 | `bode_cal.py` | Bode loop-back calibration |

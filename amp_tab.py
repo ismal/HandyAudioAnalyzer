@@ -1,0 +1,500 @@
+"""
+Amplifier tab: the amplifier under test, set once for all tabs, and a gain test.
+
+Setup (read by the other tabs through the getters below):
+  load resistance, rated power, mains frequency, generator amplitude limit, power and
+  THD limits, generator ramp-down time.
+Gain test (stereo wiring: generator to both amplifier inputs, outputs on their loads to
+CH1/CH2): gain and polarity of each channel at a small level, then at 1 W; from that the
+input needed for 1 W and (extrapolated) for the rated power, and the channel balance.
+"""
+
+import math
+from types import SimpleNamespace
+
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+import bode_hs3
+import hs3_common
+from hs3_common import Aborted, driver_error, wait
+from si_units import fmt_freq, parse_freq
+
+OWNER = "Gain test"
+GEN_MAX_VPK = 12.0                 # the HS3 generator's own maximum
+CH_COLORS = ("#1f77b4", "#d62728")
+
+
+def fmt_v(v):
+    if v >= 0.9995:
+        return f"{v:.3g} V"
+    if v >= 0.9995e-3:
+        return f"{v * 1e3:.3g} mV"
+    return f"{v * 1e6:.3g} µV"
+
+
+def fmt_w(p):
+    if p >= 0.9995:
+        return f"{p:.3g} W"
+    if p >= 0.9995e-3:
+        return f"{p * 1e3:.3g} mW"
+    return f"{p * 1e6:.3g} µW"
+
+
+def polarity(phase_deg):
+    return "in phase" if abs((phase_deg + 180) % 360 - 180) < 90 else "inverted"
+
+
+# --------------------------------------------------------------------------- #
+# Worker
+# --------------------------------------------------------------------------- #
+class GainWorker(QThread):
+    step = Signal(object)          # dict: one measured level
+    status = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        stop = lambda: self._stop          # noqa: E731
+        try:
+            self.status.emit("Opening instrument…")
+            if c.simulate:
+                dev = bode_hs3.Simulated(fc=40e3, noise=0.3e-3, gain=c.sim_gain)
+            else:
+                dev = bode_hs3.HS3(16)
+            dev.should_stop = stop
+            dev.set_generator_trigger(True)
+            rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
+
+            # 1. small level
+            vin = c.level_rms
+            c.f_act = dev.start_generator(c.freq, vin * math.sqrt(2))
+            self.status.emit(f"Measuring at {fmt_v(vin)} rms input…")
+            wait(0.3 if not c.simulate else 0.05, stop)
+            r = bode_hs3.measure_point(dev, c.f_act, self._args(vin), rng)
+            res = self._result(r, vin, "small signal")
+            self.step.emit(res)
+            if self._too_much(res):
+                return
+            # 2. at 1 W (the louder channel), if the limits allow it
+            if c.at_1w:
+                g = max(res["gain"])
+                if g <= 0:
+                    raise RuntimeError("No output signal: check the wiring.")
+                target = min(1.0, c.max_power)
+                vin1 = math.sqrt(target * c.load) / g
+                if vin1 * math.sqrt(2) > c.gen_limit:
+                    self.status.emit(f"Not measured at {fmt_w(target)}: needs "
+                                     f"{fmt_v(vin1 * math.sqrt(2))} pk from the generator, "
+                                     f"above the limit of {c.gen_limit:g} V pk.")
+                    return
+                # raise the level in steps, so a channel that behaves differently is
+                # caught before the full level
+                for v in (vin1 / 4, vin1):
+                    if v <= vin:
+                        continue
+                    dev.set_amplitude(v * math.sqrt(2))
+                    wait(0.3 if not c.simulate else 0.05, stop)
+                    r = bode_hs3.measure_point(dev, c.f_act, self._args(v), rng)
+                    res = self._result(r, v, f"{fmt_w(target)}" if v == vin1 else "¼ level")
+                    if v == vin1:
+                        self.step.emit(res)
+                    if self._too_much(res):
+                        return
+            self.status.emit("Done")
+        except Aborted:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                dev.close()
+
+    def _args(self, vin_rms):
+        return SimpleNamespace(mode="stereo", amplitude=vin_rms * math.sqrt(2),
+                               mains=self.cfg.mains, record_length=10000, periods=20)
+
+    def _result(self, r, vin, label):
+        c = self.cfg
+        gains = [10 ** (r["gain_db"] / 20), 10 ** (r["gain2_db"] / 20)]
+        phases = [r["phase_deg"], r["phase2_deg"]]
+        vout = [g * vin for g in gains]
+        return dict(label=label, vin=vin, gain=gains, gain_db=[r["gain_db"], r["gain2_db"]],
+                    phase=phases, vout=vout, power=[v * v / c.load for v in vout],
+                    clip=[r["clip_ch1"], r["clip_ch2"]], freq=r["freq_hz"], load=c.load)
+
+    def _too_much(self, res):
+        c = self.cfg
+        if max(res["power"]) > c.max_power * 1.05:
+            self.status.emit(f"Stopped: output {fmt_w(max(res['power']))} is above the "
+                             f"limit of {fmt_w(c.max_power)}.")
+            return True
+        if any(res["clip"]):
+            self.status.emit("Stopped: an input clipped (output above ±80 V?).")
+            return True
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# Tab
+# --------------------------------------------------------------------------- #
+class AmpTab(QWidget):
+    """Amplifier setup shared by all tabs, and the gain test."""
+    changed = Signal()
+
+    def __init__(self, busy=None):
+        super().__init__()
+        self.busy = busy
+        self.worker = None
+        self._holding = False
+        self.results = []
+
+        # ---- amplifier ----
+        self.load = QComboBox()
+        self.load.setEditable(True)
+        self.load.addItems(["4", "8", "16"])
+        self.load.setCurrentText("8")
+        self.load.setToolTip("Load resistor on each output (Ω): the speaker impedance the\n"
+                             "output transformer tap is meant for. Never run a tube amplifier\n"
+                             "without a load.")
+        self.rated = QDoubleSpinBox()
+        self.rated.setRange(0.1, 2000)
+        self.rated.setDecimals(1)
+        self.rated.setValue(10.0)
+        self.rated.setSuffix(" W")
+        self.rated.setToolTip("Rated output power per channel.")
+        self.mains = QComboBox()
+        self.mains.addItems(["50 Hz", "60 Hz"])
+        self.mains.setToolTip("Mains frequency: hum lines, hum rejection in the Bode sweep,\n"
+                              "and the test-tone tip of the FFT tab use it.")
+        amp_form = QFormLayout()
+        amp_form.addRow("Load", self.load)
+        amp_form.addRow("Rated power", self.rated)
+        amp_form.addRow("Mains", self.mains)
+        amp_box = QGroupBox("Amplifier")
+        amp_box.setLayout(amp_form)
+
+        # ---- limits ----
+        self.gen_limit = QDoubleSpinBox()
+        self.gen_limit.setRange(0.01, GEN_MAX_VPK)
+        self.gen_limit.setDecimals(2)
+        self.gen_limit.setValue(GEN_MAX_VPK)
+        self.gen_limit.setSuffix(" V pk")
+        self.gen_limit.setToolTip(
+            "Largest generator amplitude any tab may set. The generator can give ±12 V,\n"
+            "while a power amplifier reaches full power with 0.5 … 2 V rms: set this a little\n"
+            "above the input needed for the rated power (see the gain test).")
+        self.max_power = QDoubleSpinBox()
+        self.max_power.setRange(0.01, 5000)
+        self.max_power.setDecimals(2)
+        self.max_power.setValue(15.0)
+        self.max_power.setSuffix(" W")
+        self.max_power.setToolTip("The gain test stops above this output power per channel;\n"
+                                  "the FFT and Distortion tabs warn above it.")
+        self.max_thd = QDoubleSpinBox()
+        self.max_thd.setRange(0.01, 100)
+        self.max_thd.setDecimals(2)
+        self.max_thd.setValue(10.0)
+        self.max_thd.setSuffix(" %")
+        self.max_thd.setToolTip("Level sweeps (THD vs power) stop when THD exceeds this;\n"
+                                "the FFT tab warns above it.")
+        self.ramp = QDoubleSpinBox()
+        self.ramp.setRange(0.0, 3.0)
+        self.ramp.setDecimals(2)
+        self.ramp.setSingleStep(0.1)
+        self.ramp.setValue(0.3)
+        self.ramp.setSuffix(" s")
+        self.ramp.setToolTip("When the generator is switched off (Stop, end of a measurement,\n"
+                             "closing), its amplitude is first lowered to 1 % over this time,\n"
+                             "so the sine stops without a click. 0 = off at once.\n"
+                             "Note: the output relay of the HS3 still makes a short step of up\n"
+                             "to 1.6 V when the output is switched off; turn the volume down\n"
+                             "first if that matters.")
+        lim_form = QFormLayout()
+        lim_form.addRow("Generator limit", self.gen_limit)
+        lim_form.addRow("Max. output power", self.max_power)
+        lim_form.addRow("Max. THD", self.max_thd)
+        lim_form.addRow("Generator ramp-down", self.ramp)
+        lim_box = QGroupBox("Limits and safety")
+        lim_box.setLayout(lim_form)
+
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+
+        # ---- gain test ----
+        self.freq = QLineEdit("1k")
+        self.freq.setToolTip("Test frequency (Hz). 1 kHz is the usual reference.")
+        self.level = QDoubleSpinBox()
+        self.level.setRange(0.001, 5.0)
+        self.level.setDecimals(3)
+        self.level.setValue(0.010)
+        self.level.setSuffix(" V rms")
+        self.level.setToolTip("Generator level for the first, small-signal step. 10 mV is safe\n"
+                              "for any power amplifier (×100 gives 1 V = 0.125 W into 8 Ω).")
+        self.at_1w = QCheckBox("Then measure at 1 W")
+        self.at_1w.setChecked(True)
+        self.at_1w.setToolTip("Raise the level (in two steps) until the louder channel gives\n"
+                              "1 W into the load, and measure again: tube amplifiers often have\n"
+                              "less gain at higher level. Skipped if the power or generator limit\n"
+                              "does not allow it.")
+        self.simulate = QCheckBox("Simulate (no hardware)")
+        self.measure_btn = QPushButton("Measure gain")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.measure_btn.clicked.connect(self.start)
+        self.stop_btn.clicked.connect(self.stop)
+        g_form = QFormLayout()
+        g_form.addRow("Frequency", self.freq)
+        g_form.addRow("First level", self.level)
+        g_form.addRow(self.at_1w)
+        g_form.addRow(self.simulate)
+        btns = QHBoxLayout()
+        btns.addWidget(self.measure_btn)
+        btns.addWidget(self.stop_btn)
+        g_form.addRow(btns)
+        g_box = QGroupBox("Gain test")
+        g_box.setLayout(g_form)
+
+        wiring = QLabel(
+            "<b>Wiring for the gain test</b>"
+            "<pre style='font-family: Consolas, monospace;'>"
+            " AWG out ──┬──► left input      left output  (on its load) ──► CH1\n"
+            "           └──► right input     right output (on its load) ──► CH2</pre>"
+            "Volume control fully up (or at the position you want to measure).")
+        wiring.setTextFormat(Qt.RichText)
+        wiring.setWordWrap(True)
+
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+
+        left = QVBoxLayout()
+        for w in (amp_box, lim_box, self.summary, g_box):
+            left.addWidget(w)
+        left.addWidget(self.status)
+        left.addStretch()
+        inner = QWidget()
+        inner.setLayout(left)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(320)
+
+        # ---- results ----
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["", "CH1", "CH2"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.note = QLabel("")
+        self.note.setWordWrap(True)
+        right = QVBoxLayout()
+        right.addWidget(wiring)
+        right.addWidget(self.table, 1)
+        right.addWidget(self.note)
+        layout = QHBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addLayout(right, 1)
+
+        for w in (self.rated, self.gen_limit, self.max_power, self.max_thd, self.ramp):
+            w.valueChanged.connect(self._changed)
+        self.load.currentTextChanged.connect(self._changed)
+        self.mains.currentIndexChanged.connect(self._changed)
+        self._changed()
+
+    # ------------------------------------------------------------------ setup getters
+    def load_ohm(self):
+        try:
+            r = float(self.load.currentText().replace(",", ".").replace("Ω", "").strip())
+            return r if r > 0 else 8.0
+        except ValueError:
+            return 8.0
+
+    def rated_w(self):
+        return self.rated.value()
+
+    def mains_hz(self):
+        return 50.0 if self.mains.currentIndex() == 0 else 60.0
+
+    def gen_limit_vpk(self):
+        return self.gen_limit.value()
+
+    def max_power_w(self):
+        return self.max_power.value()
+
+    def max_thd_pct(self):
+        return self.max_thd.value()
+
+    def power(self, vrms):
+        """Power of `vrms` into the load."""
+        return vrms * vrms / self.load_ohm()
+
+    def power_text(self, vrms):
+        return f"{fmt_w(self.power(vrms))} into {self.load_ohm():g} Ω"
+
+    def _changed(self, *_):
+        hs3_common.RAMP_SECONDS = self.ramp.value()
+        r = self.load_ohm()
+        v1, vr = math.sqrt(r), math.sqrt(self.rated_w() * r)
+        self.summary.setText(
+            f"Into {r:g} Ω: 1 W = {v1:.3g} V rms ({v1 * math.sqrt(2):.3g} V pk); "
+            f"rated {self.rated_w():g} W = {vr:.3g} V rms ({vr * math.sqrt(2):.3g} V pk). "
+            + ("The HS3's ±80 V range covers it." if vr * math.sqrt(2) * 1.15 <= 80 else
+               "⚠ More than the HS3's ±80 V range: use a resistive divider for full power."))
+        self.changed.emit()
+
+    # ------------------------------------------------------------------ gain test
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def start(self):
+        if self.is_running():
+            return
+        try:
+            freq = parse_freq(self.freq.text())
+            if not 10 <= freq <= 100e3:
+                raise ValueError("Frequency: 10 Hz … 100 kHz.")
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        level_pk = self.level.value() * math.sqrt(2)
+        if level_pk > self.gen_limit_vpk():
+            QMessageBox.warning(self, "Invalid settings",
+                                f"First level {level_pk:.3g} V pk is above the generator "
+                                f"limit ({self.gen_limit_vpk():g} V pk).")
+            return
+        cfg = SimpleNamespace(freq=freq, level_rms=self.level.value(), at_1w=self.at_1w.isChecked(),
+                              load=self.load_ohm(), max_power=self.max_power_w(),
+                              gen_limit=self.gen_limit_vpk(), mains=self.mains_hz(),
+                              simulate=self.simulate.isChecked(), sim_gain=20.0, f_act=freq)
+        if not cfg.simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding = True
+        self.results = []
+        self.table.setRowCount(0)
+        self.note.setText("")
+        self.worker = GainWorker(cfg)
+        self.worker.step.connect(self._on_step)
+        self.worker.status.connect(self.status.setText)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop(self):
+        if self.is_running():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    request_stop = stop
+
+    def shutdown(self):
+        if self.is_running():
+            self.worker.stop()
+            if not self.worker.wait(10000):
+                return
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _set_running(self, running):
+        self.measure_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        for w in (self.freq, self.level, self.at_1w, self.simulate, self.load, self.mains):
+            w.setEnabled(not running)
+
+    def _on_failed(self, msg):
+        self.status.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "Gain test failed", msg)
+
+    def _on_finished(self):
+        self._release()
+        self._set_running(False)
+        if self.status.text() == "Stopping…":
+            self.status.setText("Stopped")
+
+    def _on_step(self, res):
+        self.results.append(res)
+        self._fill_table()
+
+    def _fill_table(self):
+        rows = []
+        load = self.results[0]["load"]
+        for res in self.results:
+            rows.append((f"Input ({res['label']})", [fmt_v(res["vin"]) + " rms"] * 2))
+            rows.append(("  Output", [f"{fmt_v(v)} rms = {fmt_w(p)}" + (" ⚠ clipped" if c else "")
+                                      for v, p, c in zip(res["vout"], res["power"], res["clip"])]))
+            rows.append(("  Gain", [f"{gd:.2f} dB (×{g:.3g})"
+                                    for gd, g in zip(res["gain_db"], res["gain"])]))
+            rows.append(("  Phase / polarity", [f"{ph:+.1f}° · {polarity(ph)}"
+                                                for ph in res["phase"]]))
+        last = self.results[-1]
+        rows.append(("Channel balance (CH2 − CH1)",
+                     [f"{last['gain_db'][1] - last['gain_db'][0]:+.2f} dB", ""]))
+        rated = self.rated_w()
+        for p, extra in ((1.0, ""), (rated, " (extrapolated)" if rated > 1 else "")):
+            vin = [math.sqrt(p * load) / g if g > 0 else float("nan") for g in last["gain"]]
+            rows.append((f"Input for {p:g} W{extra}", [f"{fmt_v(v)} rms ({fmt_v(v * math.sqrt(2))} pk)"
+                                                     for v in vin]))
+        if len(self.results) > 1:
+            d = [b - a for a, b in zip(self.results[0]["gain_db"], last["gain_db"])]
+            rows.append(("Gain change small → 1 W", [f"{x:+.2f} dB" for x in d]))
+        self.table.setRowCount(len(rows))
+        for i, (name, vals) in enumerate(rows):
+            it = QTableWidgetItem(name)
+            if not name.startswith("  "):
+                f = it.font()
+                f.setBold(True)
+                it.setFont(f)
+            self.table.setItem(i, 0, it)
+            for j, v in enumerate(vals):
+                cell = QTableWidgetItem(v)
+                cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if "inverted" in v or "⚠" in v:
+                    cell.setForeground(QColor("#d62728"))
+                self.table.setItem(i, j + 1, cell)
+        pol = [polarity(p) for p in last["phase"]]
+        notes = [f"At {fmt_freq(last['freq'])} into {load:g} Ω. Gain is the output over the "
+                 "generator's set level (±0.1 dB); phase is against the generator."]
+        if pol[0] != pol[1]:
+            notes.append("⚠ The channels have opposite polarity: check the output transformer "
+                         "or speaker wiring of one channel.")
+        elif pol[0] == "inverted":
+            notes.append("Both channels invert (normal for some designs; the speaker wiring "
+                         "can compensate).")
+        if abs(last["gain_db"][1] - last["gain_db"][0]) > 1.0:
+            notes.append("⚠ The channels differ by more than 1 dB: check the tubes, the "
+                         "feedback network and the volume/balance control.")
+        need = max(math.sqrt(rated * load) / g for g in last["gain"] if g > 0) * math.sqrt(2)
+        if need > self.gen_limit_vpk():
+            notes.append(f"The rated power needs {need:.3g} V pk from the generator: above the "
+                         f"generator limit ({self.gen_limit_vpk():g} V pk).")
+        else:
+            notes.append(f"Tip: a generator limit of about {need * 1.2:.2g} V pk allows up to the "
+                         "rated power with a little margin.")
+        self.note.setText("\n".join(notes))

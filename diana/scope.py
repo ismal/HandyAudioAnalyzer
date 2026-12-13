@@ -17,6 +17,16 @@ from dataclasses import dataclass, field
 import numpy as np
 
 try:
+    from hs3_common import generator_off
+except ImportError:                     # diana used on its own
+    def generator_off(gen):
+        for step in (gen.stop, lambda: setattr(gen, "output_enable", False)):
+            try:
+                step()
+            except Exception:
+                pass
+
+try:
     from . import config
 except ImportError:
     import config  # type: ignore
@@ -225,13 +235,8 @@ class HS3Scope(_Base):
                      gen_freq=c["gf"], M=c["M"], key=c["key"])
 
     def close(self):
-        # each step on its own, so a failing stop() can't leave the output enabled
-        for step in (lambda: self.gen.stop(), lambda: setattr(self.gen, "output_enable", False)):
-            try:
-                if self.gen is not None:
-                    step()
-            except Exception:
-                pass
+        if self.gen is not None:
+            generator_off(self.gen)     # ramp down, stop, output off (each step on its own)
         # a capture is usually still in flight: halt it before letting go (stop() right
         # after start() can fail on the HS3 while the measurement keeps running: retry)
         for _ in range(100):

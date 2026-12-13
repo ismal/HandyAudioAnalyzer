@@ -186,6 +186,10 @@ class HS3:
         self.gen.frequency = f
         return self.gen.frequency
 
+    def set_amplitude(self, a):
+        self.gen.amplitude = a
+        return self.gen.amplitude
+
     def set_generator_trigger(self, on):
         """Stereo mode: start every capture at the start of a generator period, so the
         phase of each channel is measured against the generator's own sine."""
@@ -253,6 +257,10 @@ class Simulated:
     def set_frequency(self, f):
         self.f = f
         return f
+
+    def set_amplitude(self, a):
+        self.amp = a
+        return a
 
     def acquire(self, fs, n):
         if self.should_stop is not None and self.should_stop():

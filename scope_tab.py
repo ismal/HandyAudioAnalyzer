@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
+from hs3_common import generator_off
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
 
@@ -382,9 +383,7 @@ class HwScope:
     def set_generator(self, s):
         lt, gen = self.lt, self.gen
         if not s.gen_on:
-            if gen.is_running:
-                gen.stop()
-            gen.output_enable = False
+            generator_off(gen)
             return dict(on=False)
         st = getattr(lt, dict((w, c) for w, c, _ in WAVEFORMS)[s.gen_wave])
         if gen.signal_type != st:
@@ -443,12 +442,8 @@ class HwScope:
                     ys=[d[i] if s.enabled[i] else None for i in range(2)])
 
     def close(self):
-        try:
-            if self.gen is not None:
-                self.gen.stop()
-                self.gen.output_enable = False
-        except Exception:
-            pass
+        if self.gen is not None:
+            generator_off(self.gen)
         try:
             if self.scp is not None:
                 self._halt()
@@ -668,6 +663,7 @@ class ScopeTab(QWidget):
         self.guard = guard if guard is not None else DeviceGuard()
         self.worker = None
         self.gen_limits = dict(GEN_DEFAULT_LIMITS)
+        self.gen_amp_limit = GEN_DEFAULT_LIMITS["amp_max"]
         self.ac_supported = True
         self.last_frame = None
         self._holding_guard = False
@@ -1070,12 +1066,19 @@ class ScopeTab(QWidget):
 
     def _apply_gen_limits(self):
         g = self.gen_limits
+        amp_max = min(g["amp_max"], self.gen_amp_limit)   # instrument and Amplifier tab limit
         self.gen_amp.blockSignals(True)
-        self.gen_amp.setRange(0.0, g["amp_max"])            # 0 … the instrument's maximum
+        self.gen_amp.setRange(0.0, amp_max)
         self.gen_amp.blockSignals(False)
         self.gen_amp.setToolTip(
-            f"Peak amplitude, 0 … {g['amp_max']:g} V (arrow keys 10 mV, Page Up/Down 1 V; "
-            "double-click the value for 1 V).")
+            f"Peak amplitude, 0 … {amp_max:g} V (arrow keys 10 mV, Page Up/Down 1 V; "
+            "double-click the value for 1 V)."
+            + (" Limited on the Amplifier tab." if amp_max < g["amp_max"] else ""))
+
+    def set_gen_amp_limit(self, v):
+        """Largest generator amplitude (V pk), from the Amplifier tab."""
+        self.gen_amp_limit = v
+        self._apply_gen_limits()
         # the offset slider always spans -12 … +12 V; the instrument limits what it outputs
         self.gen_offset.setToolTip(
             "DC offset, -12 … +12 V (arrow keys 10 mV, Page Up/Down 1 V; double-click the "

@@ -140,6 +140,7 @@ class DianaWorker(QThread):
 class DistortionTab(QWidget):
     def __init__(self, busy=None):
         super().__init__()
+        self.setup = None           # the Amplifier tab (load, limits), set by the main window
         self.busy = busy
         self.worker = None
         self.latest = None
@@ -518,7 +519,8 @@ class DistortionTab(QWidget):
         self._set_tile("thdn", E.fmt_db(single["thdn_db"]), band)
         self._set_tile("noise", E.fmt_db(single["noise_db"]), "re fundamental")
         std = f"± {r['freq_std']:.2g} Hz" if math.isfinite(r["freq_std"]) else "± –"
-        self._set_tile("f0", fmt_hz(r["freq"]), f"{std} · {single['fund_vrms']:.5f} V rms")
+        power = f" · {self.setup.power_text(single['fund_vrms'])}" if self.setup else ""
+        self._set_tile("f0", fmt_hz(r["freq"]), f"{std} · {single['fund_vrms']:.5f} V rms{power}")
         top = sorted((x for x in h if x["found"]), key=lambda x: -x["level_db"])[:6]
         if top:
             self._set_tile("largest", f"H{top[0]['k']} {top[0]['level_db']:.1f} dB",
@@ -535,4 +537,12 @@ class DistortionTab(QWidget):
             f"{r['clipped_n']} clipped, {r['restarts']} restarts  ·  path {r['path']}  ·  "
             f"{hw['fs']:.6g} S/s, {hw['res']} bit  ·  record {hw['N']} samples  ·  "
             f"ranges {hw['ranges'][0]:g} / {hw['ranges'][1]:g} V")
-        self.hints.setText("\n".join(r.get("hints", [])))
+        hints = list(r.get("hints", []))
+        if self.setup is not None:
+            if self.setup.power(single["fund_vrms"]) > self.setup.max_power_w():
+                hints.insert(0, f"⚠ Output {self.setup.power_text(single['fund_vrms'])} is above "
+                                f"the power limit ({self.setup.max_power_w():g} W, Amplifier tab).")
+            if 100 * r["thd"] > self.setup.max_thd_pct():
+                hints.insert(0, f"⚠ THD above the limit ({self.setup.max_thd_pct():g} %, "
+                                "Amplifier tab).")
+        self.hints.setText("\n".join(hints))

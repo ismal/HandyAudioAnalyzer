@@ -5,6 +5,11 @@ releasing the instrument safely (generator off, scope halted, device given back)
 
 import time
 
+# Generator ramp-down time when switching off (s); set from the Amplifier tab. A sine
+# that stops abruptly gives a click, which a high-gain amplifier and speaker don't like.
+RAMP_SECONDS = 0.3
+RAMP_STEPS = 15
+
 
 class Aborted(Exception):
     """The user stopped the measurement (or the window is closing)."""
@@ -35,9 +40,35 @@ def halt(scp):
         time.sleep(0.005)
 
 
-def generator_off(gen):
-    """Stop the generator and switch its output off; each step on its own, so a
-    failing stop() can't leave the output enabled."""
+def ramp_down(gen, seconds=None):
+    """Lower the amplitude of a running generator to 1 % in `seconds` (default
+    RAMP_SECONDS), logarithmically, so a following stop makes no audible click.
+    Does nothing for a stopped generator or a DC signal; never raises."""
+    seconds = RAMP_SECONDS if seconds is None else seconds
+    if seconds <= 0:
+        return
+    try:
+        if not (gen.is_running and gen.output_enable and gen.has_amplitude):
+            return
+        import libtiepie
+        if gen.signal_type == libtiepie.ST_DC:
+            return
+        a0, a_min = gen.amplitude, gen.amplitude_min
+        if a0 <= max(a_min, 0.01):
+            return
+        for k in range(1, RAMP_STEPS + 1):
+            gen.amplitude = max(a0 * 0.01 ** (k / RAMP_STEPS), a_min)
+            time.sleep(seconds / RAMP_STEPS)
+    except Exception:
+        pass
+
+
+def generator_off(gen, ramp=True):
+    """Stop the generator and switch its output off, after a short amplitude ramp
+    (see ramp_down); each step on its own, so a failing stop() can't leave the output
+    enabled."""
+    if ramp:
+        ramp_down(gen)
     try:
         gen.stop()
     except Exception:

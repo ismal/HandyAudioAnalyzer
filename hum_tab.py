@@ -286,8 +286,6 @@ class HumTab(QWidget):
         in_box.setLayout(in_form)
 
         # ---- analysis ----
-        self.mains = QComboBox()
-        self.mains.addItems(["50 Hz", "60 Hz"])
         self.f_low = QLineEdit("20")
         self.f_high = QLineEdit("20k")
         for w in (self.f_low, self.f_high):
@@ -312,7 +310,6 @@ class HumTab(QWidget):
                               "readings.\nUse 1 for the fastest live hum bars (about 1 per "
                               "second at 1.5 Hz resolution).")
         an_form = QFormLayout()
-        an_form.addRow("Mains", self.mains)
         an_form.addRow("Band low", self.f_low)
         an_form.addRow("Band high", self.f_high)
         an_form.addRow("Hum lines", self.n_lines)
@@ -322,12 +319,9 @@ class HumTab(QWidget):
         an_box.setLayout(an_form)
 
         # ---- S/N reference ----
-        self.load = QDoubleSpinBox()
-        self.load.setRange(0.5, 100000)
-        self.load.setDecimals(1)
-        self.load.setValue(8.0)
-        self.load.setSuffix(" Ω")
-        self.load.setToolTip("Load resistor on the amplifier output (the speaker impedance).")
+        self.setup = None               # the Amplifier tab: load and mains (set by the window)
+        self.load_info = QLabel("8 Ω")
+        self.load_info.setToolTip("Set on the Amplifier tab.")
         self.ref_power = QDoubleSpinBox()
         self.ref_power.setRange(0.001, 10000)
         self.ref_power.setDecimals(3)
@@ -336,7 +330,7 @@ class HumTab(QWidget):
         self.ref_power.setToolTip("S/N is referred to this output power into the load:\n"
                                   "1 W is common for comparisons, or use the rated power.")
         ref_form = QFormLayout()
-        ref_form.addRow("Load", self.load)
+        ref_form.addRow("Load (Amplifier tab)", self.load_info)
         ref_form.addRow("Reference power", self.ref_power)
         ref_box = QGroupBox("Signal-to-noise reference")
         ref_box.setLayout(ref_form)
@@ -523,6 +517,11 @@ class HumTab(QWidget):
                                 for ch, _, s in lines))
 
     # ------------------------------------------------------------------ settings
+    def update_from_setup(self):
+        if self.setup is not None:
+            self.load_info.setText(f"{self.setup.load_ohm():g} Ω, mains "
+                                   f"{self.setup.mains_hz():g} Hz")
+
     def _read_settings(self, continuous, floor=False):
         f_low = parse_freq(self.f_low.text()) if self.f_low.text().strip() else 0.0
         f_high = parse_freq(self.f_high.text())
@@ -538,10 +537,10 @@ class HumTab(QWidget):
         return SimpleNamespace(
             channels=list(self.channel.currentData()), range=self.range.currentData(),
             coupling_ac=self.coupling.currentIndex() == 0,
-            mains=50.0 if self.mains.currentIndex() == 0 else 60.0,
+            mains=self.setup.mains_hz() if self.setup else 50.0,
             f_low=f_low, f_high=f_high, n_lines=self.n_lines.value(),
             divider=div, n_avg=self.n_avg.value(),
-            load=self.load.value(), ref_power=self.ref_power.value(),
+            load=self.setup.load_ohm() if self.setup else 8.0, ref_power=self.ref_power.value(),
             simulate=self.simulate.isChecked(), continuous=continuous, floor=floor,
             open_timeout=self.open_timeout)
 
@@ -612,7 +611,7 @@ class HumTab(QWidget):
         self.cont_btn.setEnabled(not running)
         self.floor_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
-        for w in (self.channel, self.range, self.coupling, self.mains, self.f_low, self.f_high,
+        for w in (self.channel, self.range, self.coupling, self.f_low, self.f_high,
                   self.n_lines, self.resolution, self.n_avg, self.simulate):
             w.setEnabled(not running)
 
