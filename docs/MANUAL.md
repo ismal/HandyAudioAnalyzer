@@ -162,6 +162,8 @@ charger is unplugged, that is the measurement, not the amplifier.
 
 - **One user of the HS3 at a time.** The tabs share the instrument through a lock. If you start
   a measurement while another tab is using the HS3, you get an *Instrument busy* message.
+- **Button colours**: buttons that start something (a measurement, a sweep, the sequence, the
+  generator) are light green, buttons that stop it are red; grey while they cannot be clicked.
 - **Stop all** (red button at the top right, or **F12** from anywhere) stops every running
   measurement on every tab and the test sequence: each ramps the generator down, switches it
   off and releases the HS3.
@@ -293,7 +295,11 @@ gives no result has no table or CSV in the report (rather than the tab's previou
 
 **The report** goes to `Documents\HandyAudioAnalyzer\reports\<date>_<time>_<device>\`:
 `report.html`, `report.pdf`, `summary.csv` (step, result, status, time, file names) and per
-step `NN_<step>.csv` and `NN_<step>.png`. **Open report** and **Open folder** open them. A step
+step `NN_<step>.csv` and `NN_<step>.png`. **Open report** and **Open folder** open them.
+The link at the end of the log shows the report in the log panel itself; its CSV links show
+each file as a table there. **◀ Back** goes one page back, **Back to log** returns to the log
+and **Open in another program** opens the page shown (the report in a web browser, a CSV in a
+spreadsheet). A new sequence, or new log text, brings the log back by itself. A step
 whose status reports a problem (stopped, clipped, a ⚠ warning, not measured, limit reached
 early) is marked *check* in the summary; read its section.
 
@@ -356,7 +362,7 @@ References are drawn dashed on their channel's axis, behind the live traces, pos
 relative to the trigger point, so you can compare a new signal with an earlier one.
 
 **Generator**
-- **Start Generator / Stop Generator** button (green while the generator runs). Starting the generator while the scope is
+- **Start Generator / Stop Generator** button (light green while it starts the generator, red while it stops it). Starting the generator while the scope is
   stopped also starts the scope, so you see the signal at once.
 - **Waveform**: Sine, Square, Triangle, DC, Noise. **Frequency** 1 Hz … 2 MHz.
 - **Amplitude**: a slider from 0 V up to the generator's maximum (12 V peak on the HS3), in
@@ -1134,7 +1140,8 @@ it takes under 2 minutes.
 *Screenshot: SMPTE in Simulate, both channels of a simulated tube amplifier at 1 W (the right
 channel has more 2nd-order distortion).*
 
-Intermodulation distortion with two tones played together. A non-linear amplifier mixes them:
+Intermodulation distortion with two tones played together, or with 27 at once (multitone), at one
+power or swept over a range of powers. A non-linear amplifier mixes them:
 the products fall at sums and differences of the tones, many of them where no harmonic would be,
 which is why IMD is often heard sooner than THD.
 
@@ -1143,6 +1150,7 @@ which is why IMD is often heard sooner than THD.
 | **SMPTE** | 60 Hz + 7 kHz, 4 : 1 | The low tone modulates the high one: sidebands at 7 kHz ± n·60 Hz. Output-transformer non-linearity, power-supply sag, bias shifting with the bass |
 | **DIN** | 250 Hz + 8 kHz, 4 : 1 | The same with a low tone less affected by the output transformer's low-frequency limit |
 | **CCIF / DFD** | 19 + 20 kHz, 1 : 1 | High-frequency non-linearity: the difference tone at 1 kHz (2nd order) and 18 / 21 kHz (3rd), 17 / 22 kHz (5th): slew rate and feedback running out at high frequencies |
+| **Multitone** | 27 tones, 20 Hz – 20 kHz, equal level | Closest to music: every tone mixes with every other, so the products fill the whole band. One figure for all of them (total distortion), split into even and odd order |
 
 The HS3 plays the tones from one arbitrary buffer at 3.125 MSa/s whose length holds whole
 cycles of both, so they come out at 59.6 + 6997.6 Hz (SMPTE), 250.3 + 7998.9 Hz (DIN) and
@@ -1159,9 +1167,11 @@ grid.
 ### Settings
 | Setting | Meaning |
 |---|---|
-| Method | SMPTE, DIN or CCIF / DFD |
-| Mode | Stereo or Reference (not for CCIF: there the generator's own floor is already 0.016 %) |
-| Output power | Level as the power of a **sine with the same peak** (IEC): at 1 W into 8 Ω the two tones together peak at 4 V. The tab first measures the gain at f2 with 50 mV pk, then sets the generator; limited on the Amplifier tab |
+| Method | SMPTE, DIN, CCIF / DFD or Multitone |
+| Mode | Stereo or Reference (SMPTE and DIN only: CCIF's generator floor is already 0.016 %, and multitone has no reference subtraction) |
+| Sweep the power | Measure at a series of powers and plot the IMD against the power (see below) |
+| Output power / Sweep from | Level as the power of a **sine with the same peak** (IEC): at 1 W into 8 Ω the tones together peak at 4 V. The tab first measures the gain at f2 (multitone: the tone nearest 1 kHz) with 50 mV pk, then sets the generator; limited on the Amplifier tab. With a sweep, the first power |
+| Sweep to, Levels / decade | The last power of a sweep (limited on the Amplifier tab) and how many levels per decade (default 5: 1, 1.6, 2.5, 4, 6.3, 10 W) |
 | Averages | Captures of 1.34 s each (default 4), averaged as complex numbers. With 1 there is no scatter to test against, so every product counts as measured, also one in the noise: use at least 2 to see which are upper limits |
 | Repeat until Stop | Measure again and again, to watch the IMD while adjusting bias or balance. Leaving the tab stops it |
 
@@ -1189,6 +1199,14 @@ input, complex) stands for theirs. Output minus gain × input leaves the amplifi
 V(3f2 − 2f1), relative to the sum of both tones (IEC 60268 DFD); **d2 CCIF** relative to one tone,
 6 dB higher.
 
+**Multitone**, relative to the total power of the tones:
+- **TD total**: every product between the tones, the noise beside each taken out.
+- **Even order** (2nd, 4th …) and **Odd order** (3rd, 5th …) apart. A single-ended amplifier is
+  mostly even order, a push-pull one mostly odd.
+- **Noise (band)**: the noise floor from 20 Hz to 20 kHz (hum lines are not counted: they are on
+  the Hum & noise tab), and **TD + noise** together.
+- The tone level and how many of the product bins stand clearly above the noise.
+
 The plots show the spectrum around the products (top, ○ = measured product, △ = upper limit) and
 the whole spectrum (bottom), in dB relative to f2; the table gives every figure in % and dB and the
 tone levels. **Save CSV…** writes every component and result.
@@ -1200,6 +1218,32 @@ tone levels. **Save CSV…** writes every component and result.
 | CCIF / DFD total | 0.016 % (−76 dB) | – |
 
 A measurement takes about 11 s with 4 averages.
+
+### Multitone: how it works
+The buffer holds 27 tones of equal level, three per octave from 36 Hz to 20 kHz, with phases
+chosen for a low crest factor (9.7 dB, a sine has 3 dB). The buffer repeats every 83.9 ms, so
+everything the amplifier makes of it, tones and products alike, lies on multiples of 11.92 Hz.
+Each tone sits on an **odd** multiple, so all even-order products (sum or difference of two
+tones) land on even multiples, never on a tone; odd-order products land on the odd multiples
+between the tones. The tab reads each multiple's power and subtracts the noise measured in the
+bins between the multiples, right beside it. Multiples on a mains-hum line (up to 40 × mains,
+the mains frequency from the Amplifier tab) are left out. Products are marked ○ only when they
+stand clearly above the noise (all product bins tested together, about 1 % false marks).
+
+The output power is still the equivalent sine of the same peak: with the higher crest factor
+the tones then carry about 6.7 dB less power than that sine.
+
+### IMD vs power
+With **Sweep the power** on, the tab measures at a series of powers from *Sweep from* to *Sweep
+to* (log-spaced, *Levels / decade*) and plots the main figure (SMPTE / DIN total, DFD total or
+multitone TD) of both channels against the power each channel actually delivered, measured from
+its tone level. Upper limits are △. The spectrum and the table show the last level. The sweep
+ends early when the IMD passes 10 % (well past clipping), at the generator limit, or when the HS3
+input clips. **Save CSV…** adds the whole sweep below the last level's components.
+
+Most amplifiers show IMD falling with power at first (noise and hum dominate the product
+bins) and then rising steeply near clipping; a single-ended stage rises steadily from low
+power, as its 2nd-order products grow with the level.
 
 ## 18. Distortion tab
 
@@ -1488,14 +1532,15 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-192 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+198 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
 (round trip with and without a load, complex Zout, "open" detection); the crosstalk helpers
 (complex averaging, upper limit in the noise, generator level); the IMD analysis (frequency
 plan on the scope grid, products of a known non-linearity against theory, upper limits,
-reference subtraction); the THD-vs-frequency helpers (frequency grid clear of the mains lines,
+reference subtraction; the multitone plan, even and odd order against a direct calculation,
+its noise figure, the sweep levels); the sequence report panel (Back, Back to log); the THD-vs-frequency helpers (frequency grid clear of the mains lines,
 half-power edges of the power bandwidth); the square-wave and stability analysis (overshoot,
 ringing frequency and ζ of a 2nd-order system, tilt and f<sub>L</sub> of a high-pass, an
 oscillation on half the cycle found with its sidebands, the burst buffer, gain recovery with a

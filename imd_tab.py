@@ -33,7 +33,7 @@ import imd_analysis as ia
 import theme
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
-from power_tab import LogAxis
+from power_tab import LogAxis, fmt_pct_axis, fmt_w
 from scope_tab import CH_COLORS
 from thd_tab import HS3_RANGES
 from si_units import fmt_freq
@@ -48,6 +48,7 @@ PROBE_VPK = 0.05           # generator peak for the gain measurement
 RESOLUTION = 16
 SETTLE = 0.5               # seconds after a level change
 CLIP_FRACTION = 0.99
+SWEEP_STOP = 0.10          # a power sweep ends once the IMD passes 10 % (past clipping)
 MODES = ["Stereo (both outputs)", "Reference (CH1 = input)"]
 METHOD_KEYS = list(ia.METHODS)
 
@@ -191,74 +192,129 @@ class ImdWorker(QThread):
             self.status.emit("Opening instrument…")
             dev = SimImd(c) if c.simulate else ImdHS3()
             dev.should_stop = stop
-            _, f1, f2, ratio = ia.METHODS[c.method]
-            c1, c2, f1a, f2a = ia.plan(f1, f2, dev.fa, N_BUF)
-            buf, a1, a2 = ia.two_tone_buffer(c1, c2, ratio, N_BUF)
+            multi = c.method == "multitone"
+            if multi:
+                counts = ia.multitone_plan(dev.fa, N_BUF)
+                buf, a_tone, crest = ia.multitone_buffer(counts, N_BUF)
+                step = dev.fa / N_BUF
+                f_ref = min(counts, key=lambda k: abs(k * step - 1000.0)) * step
+                a_ref = a_tone
+                comps, freqs, f1a, f2a = None, None, counts[0] * step, counts[-1] * step
+            else:
+                _, f1, f2, ratio = ia.METHODS[c.method]
+                c1, c2, f1a, f2a = ia.plan(f1, f2, dev.fa, N_BUF)
+                buf, a1, a2 = ia.two_tone_buffer(c1, c2, ratio, N_BUF)
+                comps = ia.components(c.method, f1a, f2a)
+                freqs = [a * f1a + b * f2a for _, a, b in comps]
+                f_ref, a_ref, crest, counts = f2a, a2, None, None
             dev.load(buf)
-            comps = ia.components(c.method, f1a, f2a)
-            freqs = [a * f1a + b * f2a for _, a, b in comps]
             rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
 
-            # level: gain at f2 with a small signal, then the equivalent sine of the power
+            # level: gain at a tone with a small signal, then the equivalent sine of the power
             self.status.emit("Measuring the gain…")
             probe = min(PROBE_VPK, c.gen_limit)
             dev.start(probe)
             wait(0.05 if c.simulate else SETTLE, stop)
             fs, xs, _ = self._capture(dev, N_PROBE, rng)
-            v = [abs(ia.phasors(x, fs, [f2a])[0]) for x in xs]
+            v = [abs(ia.phasors(x, fs, [f_ref])[0]) for x in xs]
             if c.reference:
                 gain = v[1] / max(v[0], 1e-12)
             else:
-                gain = max(v) / (probe * a2)
+                gain = max(v) / (probe * a_ref)
             if gain < 0.1 or max(v) < 1e-4:
                 raise RuntimeError(
                     f"Hardly any signal at the output ({max(v) * 1e3:.2f} mV at "
-                    f"{fmt_freq(f2a)} for {probe * 1e3:.0f} mV pk from the generator). "
+                    f"{fmt_freq(f_ref)} for {probe * 1e3:.0f} mV pk from the generator). "
                     "Check the wiring, and that the amplifier is on.")
-            vpk_eq = math.sqrt(2 * c.power * c.load)
-            amp = min(vpk_eq / gain, c.gen_limit)
-            p_act = (amp * gain) ** 2 / 2 / c.load
-            dev.set_amplitude(amp)
-            self.level.emit(amp, gain, p_act)
-            wait(0.05 if c.simulate else SETTLE, stop)
-            fs, xs, clip = self._capture(dev, N_PROBE, rng)
 
-            rnd = 0
-            while not self._stop:
-                rnd += 1
-                self.status.emit("Measuring…" if rnd == 1 else f"Measuring (round {rnd})…")
-                caps = {0: [], 1: []}
-                spec = [np.zeros(N_REC // 2 + 1), np.zeros(N_REC // 2 + 1)]
-                w = ia.bh4(N_REC)
-                clipped = [False, False]
-                for k in range(c.averages):
-                    fs, xs, clip = self._capture(dev, N_REC, rng, autorange=False)
-                    for ch in (0, 1):
-                        caps[ch].append(ia.phasors(xs[ch], fs, freqs, w))
-                        spec[ch] += np.abs(np.fft.rfft(xs[ch] * w)) ** 2
-                        clipped[ch] = clipped[ch] or clip[ch]
-                    self.progress.emit(k + 1, c.averages)
-                chans = {}
-                timing = caps[0]                       # one time base for both channels
-                for ch in (0, 1):
-                    m, se = ia.average(ia.align(caps[ch], comps, timing))
-                    chans[ch] = dict(mean=m, se=se, raw_mean=m)
-                if c.reference:
-                    m, se = ia.subtract_input(comps, chans[1]["mean"], chans[1]["se"],
-                                              chans[0]["mean"], chans[0]["se"])
-                    chans[1] = dict(mean=m, se=se, raw_mean=chans[1]["mean"])
-                for ch in (0, 1):
-                    mags, ok = ia.magnitudes(chans[ch]["mean"], chans[ch]["se"])
-                    chans[ch].update(mags=mags, ok=ok,
-                                     res=ia.results(c.method, comps, mags, ok),
-                                     spectrum=np.sqrt(spec[ch] / c.averages) * 2 / w.sum(),
-                                     clip=clipped[ch], range=rng[ch])
-                self.result.emit(dict(
-                    run=c.run, method=c.method, comps=comps, freqs=freqs, f1=f1a, f2=f2a,
-                    fs=fs, spec_f=np.fft.rfftfreq(N_REC, 1 / fs), chans=chans,
-                    averages=c.averages, round=rnd))
-                if not c.repeat:
+            levels = c.levels if c.sweep else [c.power]
+            total = len(levels) * c.averages
+            w = ia.bh4(N_REC)
+            for li, power in enumerate(levels):
+                if self._stop:
                     break
+                vpk_eq = math.sqrt(2 * power * c.load)
+                amp = min(vpk_eq / gain, c.gen_limit)
+                at_limit = vpk_eq / gain > c.gen_limit * 1.0001
+                p_act = (amp * gain) ** 2 / 2 / c.load
+                dev.set_amplitude(amp)
+                self.level.emit(amp, gain, p_act)
+                if c.sweep:
+                    self.status.emit(f"Level {li + 1} of {len(levels)}: {fmt_w(p_act)}…")
+                wait(0.05 if c.simulate else SETTLE, stop)
+                fs, xs, clip = self._capture(dev, N_PROBE, rng)
+
+                rnd = 0
+                while not self._stop:
+                    rnd += 1
+                    if not c.sweep:
+                        self.status.emit("Measuring…" if rnd == 1 else
+                                         f"Measuring (round {rnd})…")
+                    caps = {0: [], 1: []}
+                    spec = [np.zeros(N_REC // 2 + 1), np.zeros(N_REC // 2 + 1)]
+                    clipped = [False, False]
+                    for k in range(c.averages):
+                        fs, xs, clip = self._capture(dev, N_REC, rng, autorange=False)
+                        for ch in (0, 1):
+                            if not multi:
+                                caps[ch].append(ia.phasors(xs[ch], fs, freqs, w))
+                            spec[ch] += np.abs(np.fft.rfft(xs[ch] * w)) ** 2
+                            clipped[ch] = clipped[ch] or clip[ch]
+                        self.progress.emit(li * c.averages + k + 1, total)
+                    chans = {}
+                    scale = 2 / w.sum()
+                    for ch in (0, 1):
+                        pw = spec[ch] / c.averages * scale ** 2
+                        chans[ch] = dict(spectrum=np.sqrt(pw), clip=clipped[ch],
+                                         range=rng[ch])
+                    if multi:
+                        for ch in (0, 1):
+                            mt = ia.multitone_results(
+                                chans[ch]["spectrum"] ** 2, fs, dev.fa, N_BUF, counts,
+                                c.averages, mains=c.mains)
+                            chans[ch].update(mt=mt, res=mt["res"], ref_amp=mt["ref"],
+                                             p_eq=(mt["ref"] / a_tone) ** 2 / 2 / c.load)
+                    else:
+                        timing = caps[0]                   # one time base for both channels
+                        for ch in (0, 1):
+                            m, se = ia.average(ia.align(caps[ch], comps, timing))
+                            chans[ch].update(mean=m, se=se, raw_mean=m)
+                        if c.reference:
+                            m, se = ia.subtract_input(comps, chans[1]["mean"], chans[1]["se"],
+                                                      chans[0]["mean"], chans[0]["se"])
+                            chans[1].update(mean=m, se=se)
+                        for ch in (0, 1):
+                            cc = chans[ch]
+                            mags, ok = ia.magnitudes(cc["mean"], cc["se"])
+                            v2 = abs(cc["raw_mean"][1])
+                            cc.update(mags=mags, ok=ok, ref_amp=v2,
+                                      res=ia.results(c.method, comps, mags, ok),
+                                      p_eq=(v2 / a2) ** 2 / 2 / c.load)
+                    key = ia.MAIN[c.method]
+                    point = dict(power=power, vpk=amp, at_limit=at_limit,
+                                 p=[chans[ch]["p_eq"] for ch in (0, 1)],
+                                 main=[chans[ch]["res"][key] for ch in (0, 1)],
+                                 clip=[chans[ch]["clip"] for ch in (0, 1)])
+                    self.result.emit(dict(
+                        run=c.run, method=c.method, comps=comps, freqs=freqs, f1=f1a, f2=f2a,
+                        fs=fs, spec_f=np.fft.rfftfreq(N_REC, 1 / fs), chans=chans,
+                        averages=c.averages, round=rnd, crest=crest, counts=counts,
+                        point=point, level_index=li, n_levels=len(levels)))
+                    if c.sweep or not c.repeat:
+                        break
+                if c.sweep and not self._stop:
+                    outs = [1] if c.reference else [0, 1]
+                    v = max(point["main"][ch][0] for ch in outs)
+                    if any(point["clip"][ch] for ch in outs):
+                        self.status.emit(f"Done: the HS3 input clipped at {fmt_w(p_act)}.")
+                        return
+                    if v > SWEEP_STOP:
+                        self.status.emit(f"Done: {ia.pct(v):.1f} % at {fmt_w(p_act)}, past "
+                                         "clipping.")
+                        return
+                    if at_limit:
+                        self.status.emit(f"Done: generator limit reached at {fmt_w(p_act)}.")
+                        return
             self.status.emit("Stopped" if self._stop else "Done")
         except Aborted:
             self.status.emit("Stopped")
@@ -267,6 +323,15 @@ class ImdWorker(QThread):
         finally:
             if dev is not None:
                 dev.close()                         # ramps the generator down, output off
+
+
+def sweep_levels(p_from, p_to, per_decade):
+    """Powers from p_from to p_to, log-spaced, per_decade per decade (both ends included)."""
+    p_from, p_to = min(p_from, p_to), max(p_from, p_to)
+    if p_to <= p_from * 1.0001:
+        return [p_from]
+    n = max(1, int(math.ceil(math.log10(p_to / p_from) * per_decade)))
+    return [p_from * (p_to / p_from) ** (i / n) for i in range(n + 1)]
 
 
 # --------------------------------------------------------------------------- #
@@ -292,7 +357,10 @@ class ImdTab(QWidget):
             "SMPTE: 60 Hz + 7 kHz at 4:1, sidebands of 7 kHz (the HS3 plays 59.6 + 6997.6 Hz).\n"
             "DIN: 250 Hz + 8 kHz at 4:1. Both show output-transformer and power-supply\n"
             "modulation. CCIF / DFD: 19 + 20 kHz at equal level: high-frequency non-linearity,\n"
-            "the products fall at 1 kHz and around the tones.")
+            "the products fall at 1 kHz and around the tones.\n"
+            "Multitone: 27 equal tones over 20 Hz – 20 kHz, like music: every product\n"
+            "between them counts (total distortion, split into even and odd order). Stereo\n"
+            "mode only.")
         self.mode = QComboBox()
         self.mode.addItems(MODES)
         self.mode.setToolTip(
@@ -315,6 +383,22 @@ class ImdTab(QWidget):
                                  "tones): noise and hum fall with √averages, the products stay.\n"
                                  "With 1 there is no scatter to test against: every product then\n"
                                  "counts as measured. Use 2 or more to see the upper limits.")
+        self.sweep = QCheckBox("Sweep the power (IMD vs power)")
+        self.sweep.setToolTip("Measure at a series of levels, from the output power above up\n"
+                              "to the end power, and plot the IMD against the power. Ends\n"
+                              "early at 10 % IMD (past clipping), at the generator limit or\n"
+                              "when the HS3 input clips.")
+        self.sweep_to = QDoubleSpinBox()
+        self.sweep_to.setRange(0.01, 100)
+        self.sweep_to.setDecimals(2)
+        self.sweep_to.setValue(10.0)
+        self.sweep_to.setSuffix(" W")
+        self.sweep_to.setToolTip("Highest power of the sweep (equivalent sine; limited on the\n"
+                                 "Amplifier tab).")
+        self.per_decade = QSpinBox()
+        self.per_decade.setRange(2, 20)
+        self.per_decade.setValue(5)
+        self.per_decade.setToolTip("Levels per decade of power (5: 1, 1.6, 2.5, 4, 6.3, 10 W).")
         self.repeat = QCheckBox("Repeat until Stop")
         self.repeat.setToolTip("Measure again and again: watch the IMD while adjusting bias or\n"
                                "balance.")
@@ -322,9 +406,14 @@ class ImdTab(QWidget):
         form = QFormLayout()
         form.addRow("Method", self.method)
         form.addRow("Mode", self.mode)
+        form.addRow(self.sweep)
         form.addRow("Output power", self.power)
+        form.addRow("Sweep to", self.sweep_to)
+        form.addRow("Levels / decade", self.per_decade)
         form.addRow("Averages", self.averages)
         form.addRow(self.repeat)
+        self.form = form
+        self.sweep.toggled.connect(self._sweep_changed)
         form.addRow(self.simulate)
         box = QGroupBox("Measurement")
         box.setLayout(form)
@@ -338,7 +427,9 @@ class ImdTab(QWidget):
         self.wiring.setWordWrap(True)
 
         self.start_btn = QPushButton("Measure")
+        theme.set_role(self.start_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.stop_btn.setEnabled(False)
         self.save_btn = QPushButton("Save CSV…")
         self.save_btn.setEnabled(False)
@@ -398,17 +489,41 @@ class ImdTab(QWidget):
             self.marks[ch] = pg.ScatterPlotItem(size=9, pen=pg.mkPen(CH_COLORS[ch], width=1.5),
                                                 brush=None)
             self.zoom.addItem(self.marks[ch])
+        self.fmarks = {}
+        for ch in (0, 1):
+            self.fmarks[ch] = pg.ScatterPlotItem(size=7, pen=pg.mkPen(CH_COLORS[ch], width=1.2),
+                                                 brush=None)
+            self.full.addItem(self.fmarks[ch])
+        # IMD vs power
+        self.sweep_plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_w),
+                                                   "left": LogAxis("left", fmt_pct_axis)})
+        self.sweep_plot.setLogMode(x=True, y=True)
+        self.sweep_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.sweep_plot.getAxis("left").setWidth(55)
+        self.sweep_plot.setLabel("bottom", "Output power (equivalent sine)")
+        self.scurves, self.slimits = {}, {}
+        for ch in (0, 1):
+            self.scurves[ch] = self.sweep_plot.plot(
+                pen=pg.mkPen(CH_COLORS[ch], width=2), symbol="o", symbolSize=6,
+                symbolPen=pg.mkPen(CH_COLORS[ch]), symbolBrush=CH_COLORS[ch])
+            self.slimits[ch] = pg.ScatterPlotItem(size=9, symbol="t1", brush=None,
+                                                  pen=pg.mkPen(CH_COLORS[ch], width=1.5))
+            self.sweep_plot.addItem(self.slimits[ch])
+        self.sweep_plot.setVisible(False)
+        self.points = []
         self.key = QLabel(" ")
         self.key.setTextFormat(Qt.RichText)
         right = QVBoxLayout()
         right.addWidget(self.zoom, 3)
         right.addWidget(self.full, 2)
+        right.addWidget(self.sweep_plot, 3)
         right.addWidget(self.key)
 
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
         layout.addLayout(right, 1)
         self._method_changed()
+        self._sweep_changed()
 
     # ------------------------------------------------------------------ setup
     def _load(self):
@@ -417,6 +532,7 @@ class ImdTab(QWidget):
     def update_from_setup(self):
         if self.setup is not None:
             self.power.setMaximum(max(0.01, self.setup.max_power_w()))
+            self.sweep_to.setMaximum(max(0.01, self.setup.max_power_w()))
 
     def _method_key(self):
         return self.method.currentData()
@@ -424,12 +540,30 @@ class ImdTab(QWidget):
     def _reference(self):
         return self.mode.currentIndex() == 1
 
+    def _sweep_changed(self):
+        on = self.sweep.isChecked()
+        for w in (self.sweep_to, self.per_decade):
+            w.setVisible(on)
+            self.form.labelForField(w).setVisible(on)
+        self.form.labelForField(self.power).setText("Sweep from" if on else "Output power")
+        self.repeat.setEnabled(not on and not self.is_running())
+        self._layout_plots()
+
+    def _layout_plots(self):
+        multi = self._method_key() == "multitone"
+        sweep = self.sweep.isChecked()
+        self.zoom.setVisible(not multi)
+        self.full.setVisible(multi or not sweep)
+        self.sweep_plot.setVisible(sweep)
+
     def _method_changed(self):
-        ccif = self._method_key() == "ccif"
+        ccif = self._method_key() in ("ccif", "multitone")
         if ccif and self._reference():
             self.mode.setCurrentIndex(0)        # re-enters with stereo
             return
         self.mode.model().item(1).setEnabled(not ccif)
+        if hasattr(self, "sweep_plot"):
+            self._layout_plots()
         if self._reference():
             self.wiring.setText(
                 "<b>Wiring</b> (one channel): generator → the amplifier input <b>and</b> CH1; "
@@ -445,7 +579,9 @@ class ImdTab(QWidget):
                  else ("Left (CH1)", "Right (CH2)"))
         self.key.setText("&nbsp;&nbsp;&nbsp;".join(
             f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>—— {names[ch]}</span>"
-            for ch in (0, 1)) + "&nbsp;&nbsp;&nbsp;○ products (△ in the noise: upper limit)")
+            for ch in (0, 1)) + ("&nbsp;&nbsp;&nbsp;○ products clearly above the noise"
+                                 if self._method_key() == "multitone" else
+                                 "&nbsp;&nbsp;&nbsp;○ products (△ in the noise: upper limit)"))
 
     # ------------------------------------------------------------------ run
     def is_running(self):
@@ -460,7 +596,12 @@ class ImdTab(QWidget):
             run=self._run, method=self._method_key(), reference=self._reference(),
             power=self.power.value(), load=self._load(),
             gen_limit=s.gen_limit_vpk() if s is not None else 12.0,
-            averages=self.averages.value(), repeat=self.repeat.isChecked(),
+            averages=self.averages.value(),
+            repeat=self.repeat.isChecked() and not self.sweep.isChecked(),
+            sweep=self.sweep.isChecked(),
+            levels=sweep_levels(self.power.value(), self.sweep_to.value(),
+                                self.per_decade.value()),
+            mains=(s.mains_hz() if s is not None and hasattr(s, "mains_hz") else 0) or 50.0,
             simulate=self.simulate.isChecked())
         if not cfg.simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
@@ -473,12 +614,18 @@ class ImdTab(QWidget):
         self.level = None
         self.last = None                  # a failed run must not leave the old result to save
         self.save_btn.setEnabled(False)
-        self.progress.setRange(0, cfg.averages)
+        self.points = []
+        if cfg.sweep:
+            for ch in (0, 1):
+                self.scurves[ch].setData([], [])
+                self.slimits[ch].setData([])
+        self.progress.setRange(0, cfg.averages * (len(cfg.levels) if cfg.sweep else 1))
         self.progress.setValue(0)
         self.worker = ImdWorker(cfg)
         self.worker.level.connect(lambda v, g, p, r=cfg.run: self._on_level(r, v, g, p))
         self.worker.result.connect(self._on_result)
-        self.worker.progress.connect(lambda i, n: self.progress.setValue(i))
+        self.worker.progress.connect(lambda i, n: (self.progress.setMaximum(n),
+                                                   self.progress.setValue(i)))
         self.worker.status.connect(self.status.setText)
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_finished)
@@ -508,8 +655,10 @@ class ImdTab(QWidget):
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         for w in (self.method, self.mode, self.power, self.averages, self.repeat,
-                  self.simulate):
+                  self.simulate, self.sweep, self.sweep_to, self.per_decade):
             w.setEnabled(not running)
+        if not running:
+            self.repeat.setEnabled(not self.sweep.isChecked())
 
     def _on_failed(self, msg):
         self.status.setText(f"Error: {msg}")
@@ -528,7 +677,7 @@ class ImdTab(QWidget):
         if run != self._run:
             return
         self.level = (vpk, gain, p)
-        if p < self.power.value() * 0.98:
+        if not self.cfg.sweep and p < self.power.value() * 0.98:
             self.status.setText(f"Generator limit: {p:.3g} W instead of "
                                 f"{self.power.value():g} W. Measuring…")
 
@@ -539,15 +688,54 @@ class ImdTab(QWidget):
         self.last = r
         self.last["reference"] = self.cfg.reference
         self.last["level"] = self.level
+        self.last["sweep"] = self.cfg.sweep
+        if self.cfg.sweep:
+            pt = dict(r["point"])
+            pt["gen_vpk"] = self.level[0] if self.level else float("nan")
+            self.points.append(pt)
+            self._draw_sweep()
+        self.last["points"] = list(self.points)
         self._draw()
         self._fill_table()
         self.save_btn.setEnabled(True)
 
     def _ref_mag(self, r, ch):
-        return abs(r["chans"][ch]["raw_mean"][1])            # f2
+        return r["chans"][ch]["ref_amp"]          # f2, or the mean tone (multitone)
+
+    def _sweep_channels(self):
+        return [1] if self.cfg is not None and self.cfg.reference else [0, 1]
+
+    def _draw_sweep(self):
+        method = self.last["method"] if self.last else self._method_key()
+        names = {"total": "IMD total (rms)", "td": "Total distortion"}
+        label = names[ia.MAIN[method]] + (" (DFD)" if method == "ccif" else "")
+        self.sweep_plot.setLabel("left", label + " (%)")
+        for ch in (0, 1):
+            if ch not in self._sweep_channels():
+                self.scurves[ch].setData([], [])
+                self.slimits[ch].setData([])
+                continue
+            pts = [(p["p"][ch], 100 * p["main"][ch][0], p["main"][ch][1])
+                   for p in self.points if p["p"][ch] > 0 and p["main"][ch][0] > 0]
+            xs = [x for x, y, ok in pts]
+            ys = [y for x, y, ok in pts]
+            self.scurves[ch].setData(xs, ys,
+                                     pen=pg.mkPen(theme.map_color(CH_COLORS[ch]), width=2),
+                                     symbolPen=pg.mkPen(theme.map_color(CH_COLORS[ch])),
+                                     symbolBrush=theme.map_color(CH_COLORS[ch]))
+            lim = [dict(pos=(math.log10(x), math.log10(y))) for x, y, ok in pts if not ok]
+            self.slimits[ch].setData(lim, pen=pg.mkPen(theme.map_color(CH_COLORS[ch]),
+                                                       width=1.5), brush=None)
 
     def _draw(self):
         r = self.last
+        if ia.kind(r["method"]) == "multitone":
+            self._draw_multitone()
+            return
+        for ch in (0, 1):
+            self.fmarks[ch].setData([])
+        self.zoom.setLabel("left", "dB re f2")
+        self.full.setLabel("left", "dB re f2")
         f = r["spec_f"]
         smpte = ia.kind(r["method"]) == "smpte"
         if smpte:
@@ -576,6 +764,28 @@ class ImdTab(QWidget):
         self.full.setYRange(-130, 20, padding=0)        # f1 is 12 dB above f2 (4:1)
         self._update_key()
 
+    def _draw_multitone(self):
+        r = self.last
+        f = r["spec_f"]
+        pos = f > 0
+        self.full.setLabel("left", "dB re one tone")
+        for ch in (0, 1):
+            c = r["chans"][ch]
+            mt = c["mt"]
+            ref = max(mt["ref"], 1e-12)
+            spec_db = 20 * np.log10(np.maximum(c["spectrum"], 1e-12) / ref)
+            self.fcurves[ch].setData(f[pos], spec_db[pos])
+            self.curves[ch].setData([], [])
+            self.marks[ch].setData([])
+            sig = mt["prod_sig"]
+            pts = [dict(pos=(math.log10(fr), ia.db(a / ref)), symbol="o")
+                   for fr, a in zip(mt["prod_f"][sig], mt["prod_amp"][sig])]
+            self.fmarks[ch].setData(pts, pen=pg.mkPen(theme.map_color(CH_COLORS[ch]),
+                                                      width=1.2), brush=None)
+        self.full.setXRange(math.log10(15), math.log10(min(r["fs"] / 2, 25000)), padding=0.01)
+        self.full.setYRange(-140, 10, padding=0)
+        self._update_key()
+
     def _fill_table(self):
         r = self.last
         ref = r["reference"]
@@ -585,7 +795,11 @@ class ImdTab(QWidget):
                                                                      "Right (CH2)"]
         chs = [1, 0] if ref else [0, 1]
         rows = []
-        if ia.kind(r["method"]) == "smpte":
+        multi = ia.kind(r["method"]) == "multitone"
+        if multi:
+            rows = [("TD total", "td"), ("Even order", "even"), ("Odd order", "odd"),
+                    ("Noise (band)", "noise"), ("TD + noise", "tdn")]
+        elif ia.kind(r["method"]) == "smpte":
             rows = [("Total (rms)", "total"), ("Arithmetic sum", "arith"),
                     ("d2  f2 ± f1", "d2"), ("d3  f2 ± 2·f1", "d3"), ("d4  f2 ± 3·f1", "d4"),
                     ("d5  f2 ± 4·f1", "d5"), ("2·f1 re f1", "2f1"), ("3·f1 re f1", "3f1")]
@@ -599,8 +813,17 @@ class ImdTab(QWidget):
         self.table.setRowCount(len(rows) + 2)
         bold = QFont()
         bold.setBold(True)
+        tips = {"td": "Total distortion: every product between the tones, noise taken out,\n"
+                      "re the total power of the tones",
+                "even": "Products on even multiples of the buffer step: 2nd, 4th … order\n"
+                        "(sums and differences of two tones)",
+                "odd": "Products between the tones on odd multiples: 3rd, 5th … order",
+                "noise": "Noise 20 Hz – 20 kHz (hum lines not counted: Hum & noise tab)",
+                "tdn": "Total distortion and noise together"}
         for i, (lab, key) in enumerate(rows):
             it = QTableWidgetItem(lab)
+            if multi and key in tips:
+                it.setToolTip(tips[key])
             if i == 0:
                 it.setFont(bold)
             self.table.setItem(i, 0, it)
@@ -611,18 +834,30 @@ class ImdTab(QWidget):
                     it.setFont(bold)
                 self.table.setItem(i, j + 1, it)
         n = len(rows)
-        self.table.setItem(n, 0, QTableWidgetItem(f"f1 = {r['f1']:.1f} Hz (V pk)"))
-        self.table.setItem(n + 1, 0, QTableWidgetItem(f"f2 = {r['f2']:.1f} Hz (V pk)"))
-        for j, ch in enumerate(chs):
-            m = r["chans"][ch]["raw_mean"]
-            self.table.setItem(n, j + 1, QTableWidgetItem(f"{abs(m[0]):.3f} V"))
-            self.table.setItem(n + 1, j + 1, QTableWidgetItem(f"{abs(m[1]):.3f} V"))
+        if multi:
+            it = QTableWidgetItem(f"Each of {len(r['counts'])} tones")
+            it.setToolTip(f"{len(r['counts'])} tones of equal level, crest factor "
+                          f"{20 * math.log10(r['crest']):.1f} dB (a sine: 3.0 dB)")
+            self.table.setItem(n, 0, it)
+            self.table.setItem(n + 1, 0, QTableWidgetItem("Products > noise"))
+            for j, ch in enumerate(chs):
+                mt = r["chans"][ch]["mt"]
+                self.table.setItem(n, j + 1, QTableWidgetItem(f"{mt['ref']:.3g} V pk"))
+                self.table.setItem(n + 1, j + 1, QTableWidgetItem(
+                    f"{int(mt['prod_sig'].sum())} of {mt['n_prod']}"))
+        else:
+            self.table.setItem(n, 0, QTableWidgetItem(f"f1 = {r['f1']:.1f} Hz (V pk)"))
+            self.table.setItem(n + 1, 0, QTableWidgetItem(f"f2 = {r['f2']:.1f} Hz (V pk)"))
+            for j, ch in enumerate(chs):
+                m = r["chans"][ch]["raw_mean"]
+                self.table.setItem(n, j + 1, QTableWidgetItem(f"{abs(m[0]):.3f} V"))
+                self.table.setItem(n + 1, j + 1, QTableWidgetItem(f"{abs(m[1]):.3f} V"))
         self.table.resizeRowsToContents()
         h = self.table.horizontalHeader().height() + 2 * self.table.frameWidth()
         self.table.setFixedHeight(h + sum(self.table.rowHeight(i)
                                           for i in range(self.table.rowCount())))
         lvl = r.get("level")
-        if lvl:
+        if lvl and not r.get("sweep"):
             vpk, gain, p = lvl
             self.status.setText(self.status.text().split("  (")[0] +
                                 f"  ({p:.3g} W equivalent sine, generator {vpk:.3f} V pk, "
@@ -634,6 +869,8 @@ class ImdTab(QWidget):
             self._update_key()
             if self.last is not None:
                 self._draw()
+                if self.points:
+                    self._draw_sweep()
         super().changeEvent(e)
 
     # ------------------------------------------------------------------ export
@@ -652,25 +889,53 @@ class ImdTab(QWidget):
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
                 w.writerows(dut_rows(getattr(self, "setup", None)))
-                lvl = r.get("level") or (float("nan"),) * 3
+                lvl = (r.get("level") if not r.get("sweep") else None) or (float("nan"),) * 3
                 w.writerow(["# IMD", ia.METHODS[r["method"]][0], time.strftime("%Y-%m-%d %H:%M:%S"),
                             "reference" if r["reference"] else "stereo",
                             f"power {lvl[2]:.4g} W", f"generator {lvl[0]:.4g} V pk",
                             f"averages {r['averages']}"])
-                w.writerow(["channel", "component", "freq_hz", "v_pk", "db_re_f2", "measured"])
-                for ch in (0, 1):
-                    c = r["chans"][ch]
-                    ref = max(abs(c["raw_mean"][1]), 1e-12)
-                    for i, ((lab, a, b), fr) in enumerate(zip(r["comps"], r["freqs"])):
-                        w.writerow([names[ch], lab.replace("−", "-").replace("·", "*"), fr,
-                                    c["mags"][i], ia.db(c["mags"][i] / ref),
-                                    "yes" if c["ok"][i] else "upper limit"])
+                if ia.kind(r["method"]) == "multitone":
+                    w.writerow(["# tones", len(r["counts"]),
+                                f"crest factor {20 * math.log10(r['crest']):.2f} dB"])
+                    w.writerow(["channel", "component", "freq_hz", "v_pk", "db_re_one_tone",
+                                "above_noise"])
+                    for ch in (0, 1):
+                        mt = r["chans"][ch]["mt"]
+                        ref = max(mt["ref"], 1e-12)
+                        for fr, a in zip(mt["tone_f"], mt["tone_amp"]):
+                            w.writerow([names[ch], "tone", fr, a, ia.db(a / ref), "yes"])
+                        for fr, a, sig in zip(mt["prod_f"], mt["prod_amp"], mt["prod_sig"]):
+                            w.writerow([names[ch], "product", fr, a, ia.db(a / ref),
+                                        "yes" if sig else "no"])
+                else:
+                    w.writerow(["channel", "component", "freq_hz", "v_pk", "db_re_f2",
+                                "measured"])
+                    for ch in (0, 1):
+                        c = r["chans"][ch]
+                        ref = max(abs(c["raw_mean"][1]), 1e-12)
+                        for i, ((lab, a, b), fr) in enumerate(zip(r["comps"], r["freqs"])):
+                            w.writerow([names[ch], lab.replace("−", "-").replace("·", "*"),
+                                        fr, c["mags"][i], ia.db(c["mags"][i] / ref),
+                                        "yes" if c["ok"][i] else "upper limit"])
                 w.writerow([])
                 w.writerow(["channel", "result", "percent", "db", "measured"])
                 for ch in (0, 1):
                     for key, (v, ok) in r["chans"][ch]["res"].items():
                         w.writerow([names[ch], key, ia.pct(v), ia.db(v),
                                     "yes" if ok else "upper limit"])
+                pts = r.get("points") or []
+                if r.get("sweep") and pts:
+                    key = ia.MAIN[r["method"]]
+                    w.writerow([])
+                    w.writerow(["# IMD vs power", key, "(the last level's spectrum above)"])
+                    w.writerow(["channel", "power_w", "generator_v_pk", f"{key}_percent",
+                                f"{key}_db", "measured", "input_clipped"])
+                    for p in pts:
+                        for ch in (0, 1):
+                            v, ok = p["main"][ch]
+                            w.writerow([names[ch], p["p"][ch], p["gen_vpk"], ia.pct(v),
+                                        ia.db(v), "yes" if ok else "upper limit",
+                                        "yes" if p["clip"][ch] else "no"])
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return

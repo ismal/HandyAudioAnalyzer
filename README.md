@@ -65,6 +65,8 @@ light and dark themes.
 - **IMD** — two-tone intermodulation: SMPTE, DIN and CCIF / DFD, both channels, per order and
   total, from one arbitrary-waveform buffer locked to the scope's clock; captures lined up on the
   tones and averaged as complex numbers; a reference mode cancels the generator's own IMD.
+  Multitone (27 tones, 20 Hz – 20 kHz: total distortion split into even and odd order) and
+  IMD against output power.
 - **Hum & noise** — the residual hum and noise of an amplifier at rest, both channels: hum lines
   at 50/100/150 Hz … (mains frequency measured) with their likely causes, noise without the
   hum lines, A-weighted (IEC 61672) and unweighted, S/N re a power into the load, live hum bars

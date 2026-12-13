@@ -408,9 +408,12 @@ class BalanceTab(QWidget):
         self.mode.currentIndexChanged.connect(self._mode_changed)
 
         self.start_btn = QPushButton("Start")
+        theme.set_role(self.start_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.stop_btn.setEnabled(False)
         self.cal_btn = QPushButton("Measure open")
+        theme.set_role(self.cal_btn, "start")
         self.zero_btn = QPushButton("Zero (probe tips shorted)")
         self.zero_btn.setToolTip("While reading: short each probe tip to its ground clip (or\n"
                                  "connect it to the amplifier ground), then click. The next\n"

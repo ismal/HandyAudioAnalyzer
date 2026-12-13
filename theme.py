@@ -155,6 +155,9 @@ def _mapped(key, value):
     return map_brush(value)
 
 
+PLOT_TOP_MARGIN = 18         # pixels above every plot's axes
+
+
 def install():
     """Patch the colour-setting calls. Call once, before tabs are built."""
     global _installed
@@ -213,6 +216,15 @@ def install():
             self.setProperty("_themeText", None)
         return _orig["label_setText"](self, text)
 
+    # room above every plot, so the top tick label and markers are not on the edge
+    _orig["pi_init"] = pg.PlotItem.__init__
+
+    def pi_init(self, *args, **kw):
+        _orig["pi_init"](self, *args, **kw)
+        l, t, r, b = self.layout.getContentsMargins()
+        self.layout.setContentsMargins(l, max(t, PLOT_TOP_MARGIN), r, b)
+
+    pg.PlotItem.__init__ = pi_init
     PDI.setData = setData
     PDI.setPen = single("setPen", "pen")
     PDI.setSymbolPen = single("setSymbolPen", "symbolPen")
@@ -260,7 +272,30 @@ def _app_css(t):
     QProgressBar {{ background:{t['base']}; border:1px solid {t['border']}; border-radius:5px;
                     text-align:center; }}
     QProgressBar::chunk {{ background:{t['accent']}; border-radius:4px; }}
+    QPushButton[role="start"], QPushButton[role="stop"] {{
+        border-radius:4px; padding:4px 10px; font-weight:bold; }}
+    QPushButton[role="start"] {{ background:#9be3a9; color:#0d3318; border:1px solid #5fb873; }}
+    QPushButton[role="start"]:hover {{ background:#b4ecbe; }}
+    QPushButton[role="start"]:pressed {{ background:#7fd290; }}
+    QPushButton[role="stop"] {{ background:#c62f22; color:white; border:1px solid #8f1d14; }}
+    QPushButton[role="stop"]:hover {{ background:#d8473a; }}
+    QPushButton[role="stop"]:pressed {{ background:#8f1d14; }}
+    QPushButton[role="start"]:disabled, QPushButton[role="stop"]:disabled {{
+        background:{t['panel']}; color:{t['muted']}; border:1px solid {t['border']};
+        font-weight:normal; }}
     """
+
+
+def set_role(button, role):
+    """Colour a push button by what it does: 'start' (light green: starts a measurement,
+    a sweep, the generator), 'stop' (red) or None (the theme's normal button). Greyed out,
+    as usual, while it cannot be clicked."""
+    if button.property("role") == role:
+        return
+    button.setProperty("role", role)
+    button.style().unpolish(button)
+    button.style().polish(button)
+    button.update()
 
 
 def _palette(t):

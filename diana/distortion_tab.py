@@ -35,10 +35,13 @@ except ImportError:                     # diana used on its own
 from .scope import FakeScope, HS3Scope
 
 try:                                    # light / dark theme of the main program
-    from theme import map_color as _map_color
+    from theme import map_color as _map_color, set_role as _set_role
 except ImportError:                     # diana used on its own
     def _map_color(c):
         return c
+
+    def _set_role(button, role):
+        pass
 
 try:
     from settings_store import default_folder as _default_folder
@@ -262,7 +265,9 @@ class DistortionTab(QWidget):
         ana_box.setLayout(ana)
 
         self.start_btn = QPushButton("Start")
+        _set_role(self.start_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        _set_role(self.stop_btn, "stop")
         self.reset_btn = QPushButton("Reset")
         self.save_btn = QPushButton("Export CSV…")
         self.stop_btn.setEnabled(False)

@@ -36,6 +36,7 @@ from hs3_common import driver_error, wait, Aborted
 from si_units import fmt_freq, parse_freq
 from thd_tab import (CH_COLORS, CLIP_FRACTION, HS3_RANGES, NOMINAL_RATES, Hs3Backend,
                      pick_range, theme_color)
+import theme
 
 OWNER = "THD vs power"
 THD_MARKS = (1.0, 3.0, 5.0, 10.0)                   # % : horizontal marks and power table
@@ -90,9 +91,16 @@ class LogAxis(pg.AxisItem):
                   if minVal <= d + math.log10(m) <= maxVal]
         labelled = list(majors)
         span = maxVal - minVal
-        if span > 0 and size / span > 600:                 # less than ~a decade: all
+        # room a label needs along the axis: its text width on a horizontal axis
+        if self.orientation in ("bottom", "top"):
+            texts = [self.fmt(10 ** v) for v in majors + minors] or ["0"]
+            need = 6.5 * max(len(t) for t in texts) + 10
+        else:
+            need = 16
+        ppd = size / span if span > 0 else 0               # pixels per decade
+        if ppd > max(600, need / math.log10(10 / 9)):     # room between 9 and 10: all
             labelled += minors
-        elif span > 0 and size / span > (220 if self.orientation == "bottom" else 120):
+        elif ppd > max(220 if self.orientation == "bottom" else 120, need / math.log10(2)):
             labelled += [v for v in minors if round(10 ** (v - math.floor(v))) in (2, 5)]
         self._labelled = labelled
         return [(1.0, majors), (0.1, minors)]
@@ -463,7 +471,9 @@ class PowerTab(QWidget):
         disp.addWidget(self.key_label)
 
         self.start_btn = QPushButton("Start sweep")
+        theme.set_role(self.start_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.stop_btn.setEnabled(False)
         self.export_btn = QPushButton("Export CSV…")
         self.export_btn.setEnabled(False)

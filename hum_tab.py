@@ -34,6 +34,7 @@ from hs3_common import driver_error, generator_off
 from si_units import fmt_freq, parse_freq
 from thd_tab import (CLIP_FRACTION, CH_COLORS, HS3_RANGES, NOMINAL_RATES, Hs3Backend, HzAxis,
                      fmt_volt, pick_range, theme_color)
+import theme
 
 OWNER = "Hum & noise"
 CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
@@ -340,6 +341,7 @@ class HumTab(QWidget):
         self.floor_label = QLabel("Not measured.")
         self.floor_label.setWordWrap(True)
         self.floor_btn = QPushButton("Measure instrument floor…")
+        theme.set_role(self.floor_btn, "start")
         self.floor_btn.setToolTip("With the HS3 inputs shorted: measures the HS3's own noise\n"
                                   "on the ranges ±0.2 … ±8 V, so results close to it are flagged\n"
                                   "and can be corrected.")
@@ -353,10 +355,13 @@ class HumTab(QWidget):
         self.simulate = QCheckBox("Simulate (no hardware)")
 
         self.measure_btn = QPushButton("Measure")
+        theme.set_role(self.measure_btn, "start")
         self.cont_btn = QPushButton("Continuous")
+        theme.set_role(self.cont_btn, "start")
         self.cont_btn.setToolTip("Repeat until stopped: the hum bars become a live meter, e.g.\n"
                                  "for a hum-balance pot or heater elevation.")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.stop_btn.setEnabled(False)
         self.export_btn = QPushButton("Export CSV…")
         self.export_btn.setEnabled(False)

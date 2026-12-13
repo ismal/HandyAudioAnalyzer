@@ -75,6 +75,8 @@ MAINS_COLOR = "#ff7f0e"                    # hum lines and supply sidebands
 CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: yellow / cyan)
 from ref_slot import REF_COLORS, ChannelRefSlot
 from scope_tab import AxisOnlyViewBox
+import theme
+
 CHANNEL_CHOICES = [("CH1", [0]), ("CH2", [1]), ("CH1 + CH2", [0, 1])]
 
 
@@ -707,8 +709,11 @@ class ThdTab(QWidget):
 
         # ---- buttons / status ----
         self.measure_btn = QPushButton("Measure")
+        theme.set_role(self.measure_btn, "start")
         self.cont_btn = QPushButton("Continuous")
+        theme.set_role(self.cont_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.export_btn = QPushButton("Export CSV…")
         self.stop_btn.setEnabled(False)
         self.export_btn.setEnabled(False)

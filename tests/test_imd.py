@@ -99,3 +99,73 @@ def test_reference_subtraction():
     mo, so = ia.average(ia.align(cout, comps, cin))
     m, se = ia.subtract_input(comps, mo, so, mi, si)
     assert np.max(np.abs(m[2:])) < 1e-9 * abs(m[1])
+
+
+# ---------------------------------------------------------------- multitone
+def test_multitone_plan_and_buffer():
+    counts = ia.multitone_plan(FA, NB)
+    assert len(counts) == 27 and counts == sorted(set(counts))
+    assert all(c % 2 == 1 for c in counts)              # even-order products never on a tone
+    step = FA / NB
+    assert counts[0] * step >= 20 and counts[-1] * step <= 20000
+    x, amp, crest = ia.multitone_buffer(counts, NB)
+    assert np.max(np.abs(x)) == pytest.approx(1.0)
+    assert 2.5 < crest < 3.5                            # about 10 dB
+    a = np.abs(np.fft.rfft(x)) * 2 / NB
+    assert np.allclose(a[counts], amp)
+    assert np.sum(a ** 2) == pytest.approx(len(counts) * amp ** 2)
+
+
+def _mt_spectrum(k2, k3, noise, navg, seed=0):
+    counts = ia.multitone_plan(FA, NB)
+    x, amp, _ = ia.multitone_buffer(counts, NB)
+    rng = np.random.default_rng(seed)
+    w = ia.bh4(N)
+    acc = np.zeros(N // 2 + 1)
+    for _ in range(navg):
+        idx = ((rng.uniform(0, NB / FA) + np.arange(N) / FS) * FA).astype(np.int64) % NB
+        s = x[idx]
+        y = s + k2 * s * s + k3 * s ** 3 + rng.normal(0, noise, N)
+        acc += np.abs(np.fft.rfft(y * w) * 2 / w.sum()) ** 2
+    return ia.multitone_results(acc / navg, FS, FA, NB, counts, navg, mains=50.0), x, counts, amp
+
+
+def _direct_td(x, counts, amp, k2, k3, parity=None):
+    """The products' power on the empty grid points, computed from the distortion alone."""
+    idx = ((np.arange(N) / FS) * FA).astype(np.int64) % NB
+    s = x[idx]
+    d = np.fft.rfft(k2 * s * s + k3 * s ** 3) / N * 2
+    f = np.fft.rfftfreq(N, 1 / FS)
+    g = np.arange(len(d)) // 16
+    on = (np.arange(len(d)) % 16 == 0) & ~np.isin(g, counts) & (f >= 20) & (f <= 20000)
+    if parity is not None:
+        on &= g % 2 == parity
+    return math.sqrt(np.sum(np.abs(d[on]) ** 2) / 2 / (len(counts) * amp ** 2 / 2))
+
+
+def test_multitone_even_and_odd_order():
+    r, x, counts, amp = _mt_spectrum(0.01, 0.0, 50e-6, 4)
+    td, ok = r["res"]["td"]
+    assert ok and td == pytest.approx(_direct_td(x, counts, amp, 0.01, 0), rel=0.05)
+    assert r["res"]["even"][1] and not r["res"]["odd"][1]
+    r, x, counts, amp = _mt_spectrum(0.0, 0.01, 50e-6, 4, seed=1)
+    assert r["res"]["odd"][1] and not r["res"]["even"][1]
+    assert r["res"]["odd"][0] == pytest.approx(_direct_td(x, counts, amp, 0, 0.01, 1), rel=0.05)
+
+
+def test_multitone_clean_signal_and_noise():
+    r, x, counts, amp = _mt_spectrum(0.0, 0.0, 50e-6, 4, seed=2)
+    assert not any(r["res"][k][1] for k in ("td", "even", "odd"))
+    assert int(r["prod_sig"].sum()) == 0
+    # white noise in 20 Hz - 20 kHz, re the tones' total rms
+    expect = 50e-6 * math.sqrt((20000 - 20) / (FS / 2)) / math.sqrt(len(counts) * amp ** 2 / 2)
+    assert r["res"]["noise"][0] == pytest.approx(expect, rel=0.05)
+
+
+def test_sweep_levels():
+    import imd_tab
+    lv = imd_tab.sweep_levels(0.1, 10, 5)
+    assert len(lv) == 11 and lv[0] == pytest.approx(0.1) and lv[-1] == pytest.approx(10)
+    assert lv[5] == pytest.approx(1.0)
+    assert imd_tab.sweep_levels(2, 2, 5) == [2]
+    assert imd_tab.sweep_levels(10, 1, 3)[0] == pytest.approx(1)

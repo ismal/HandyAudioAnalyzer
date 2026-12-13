@@ -10,6 +10,13 @@ CCIF / DFD   two high tones of equal level, f2 − f1 = 1 kHz. Difference-freque
                  d2 = V(f2 − f1),  d3 = V(2f1 − f2) + V(2f2 − f1),  d5 = V(3f1 − 2f2) + V(3f2 − 2f1)
              IEC 60268 DFD relative to the sum of both tones (= twice one tone); CCIF/ITU relative
              to one tone, 6.02 dB higher.
+Multitone    about 25 tones of equal level, log-spaced over 20 Hz – 20 kHz, all on odd multiples
+             of the buffer's frequency step. Every product of a periodic signal also sits on
+             that grid: the even-order products (sum or difference of two odd multiples) on
+             even multiples, the odd-order ones on odd multiples between the tones. The
+             power on the empty grid points, less the noise measured just beside them, is the
+             total distortion (TD), split into even and odd order; the noise in the band is
+             reported on its own. All relative to the total power of the tones.
 
 The generator plays a buffer holding whole numbers of cycles of both tones, from the same clock
 as the scope, so every component sits exactly on a known frequency. Each capture starts at an
@@ -30,10 +37,16 @@ METHODS = {
     "smpte": ("SMPTE (60 Hz + 7 kHz, 4:1)", 60.0, 7000.0, 4.0),
     "din": ("DIN (250 Hz + 8 kHz, 4:1)", 250.0, 8000.0, 4.0),
     "ccif": ("CCIF / DFD (19 + 20 kHz, 1:1)", 19000.0, 20000.0, 1.0),
+    "multitone": ("Multitone (20 Hz – 20 kHz, 1/3 octave)", 20.0, 20000.0, None),
 }
+
+# the figure that sums up a method (IMD vs power)
+MAIN = {"smpte": "total", "din": "total", "ccif": "total", "multitone": "td"}
 
 
 def kind(method):
+    if method == "multitone":
+        return "multitone"
     return "ccif" if method == "ccif" else "smpte"
 
 
@@ -204,3 +217,148 @@ def spectrum(captures, fs):
         acc += np.abs(np.fft.rfft(np.asarray(x, dtype=float) * w)) ** 2
     amp = np.sqrt(acc / len(captures)) * 2.0 / w.sum()
     return np.fft.rfftfreq(n, 1.0 / fs), amp
+
+
+# --------------------------------------------------------------------------- #
+# Multitone
+# --------------------------------------------------------------------------- #
+ENBW_BH4 = 2.0044           # equivalent noise bandwidth of the 4-term Blackman-Harris, in bins
+MAINLOBE = 4                # its main lobe: +/- 4 bins
+
+
+def multitone_plan(fa, n_buf, f_lo=20.0, f_hi=20000.0, per_octave=3):
+    """Buffer cycle counts of the tones: log-spaced, per_octave per octave, each an odd
+    number (so even-order products never land on a tone) and each tone alone on its count.
+    The buffer step fa / n_buf (11.92 Hz on the HS3) leaves the lowest octave sparse."""
+    step = fa / n_buf
+    lo = max(1, math.ceil(f_lo / step))
+    n = int(round(math.log2(f_hi / f_lo) * per_octave)) + 1
+    counts = []
+    for i in range(n):
+        f = f_lo * (f_hi / f_lo) ** (i / (n - 1))
+        c = max(lo, int(round(f / step)))
+        if c % 2 == 0:
+            c += 1 if f / step >= c else -1
+        if c < lo:
+            c += 2
+        if c * step <= f_hi * 1.0001 and c not in counts:
+            counts.append(c)
+    return sorted(counts)
+
+
+def multitone_buffer(counts, n_buf, tries=64, seed=1):
+    """One buffer of equal tones at the given cycle counts, phases picked (fixed seed, so
+    every run plays the same signal) for the lowest crest factor among `tries` random sets.
+    Normalised to a peak of exactly 1. Returns (samples, tone amplitude, crest factor)."""
+    rng = np.random.default_rng(seed)
+    spec = np.zeros(n_buf // 2 + 1, complex)
+    best = None
+    for _ in range(tries):
+        spec[:] = 0
+        spec[counts] = np.exp(1j * rng.uniform(0, 2 * np.pi, len(counts)))
+        x = np.fft.irfft(spec, n_buf)
+        peak = float(np.max(np.abs(x)))
+        crest = peak / float(np.sqrt(np.mean(x * x)))
+        if best is None or crest < best[2]:
+            best = (x, peak, crest)
+    x, peak, crest = best
+    amp = 2.0 / n_buf / peak                # one tone's peak in the normalised signal
+    return x / peak, amp, crest
+
+
+def _gamma_quantile(shape, z):
+    """Upper quantile / mean of a Gamma with this shape (Wilson-Hilferty)."""
+    return max(0.0, 1 - 1 / (9 * shape) + z * math.sqrt(1 / (9 * shape))) ** 3
+
+
+def multitone_results(power, fs, fa, n_buf, counts, n_avg, mains=50.0, f_lo=20.0,
+                      f_hi=20000.0):
+    """Analyse a power-averaged spectrum of the multitone signal.
+
+    power   mean |X|^2 per bin of the Blackman-Harris spectrum, scaled to peak amplitude^2
+            (so a tone of peak a on its bin reads a^2)
+    Returns a dict: res (named ratios with 'measured' flags, as results()), tone_f,
+    tone_amp, prod_f, prod_amp, prod_sig (bins clearly above the noise), noise_amp (per
+    product bin), ref (mean tone amplitude), crest-independent figures for the table."""
+    from thd_analysis import _norm_quantile
+    n = 2 * (len(power) - 1)
+    dbin = fs / n
+    m = n * fa / (fs * n_buf)               # FFT bins per buffer step
+    M = int(round(m))
+    if M < 2 * MAINLOBE + 4 or abs(m - M) > 1e-6:
+        raise ValueError(f"the record does not hold whole buffers ({m:.4f} bins per step)")
+    step = fa / n_buf
+    f_hi = min(f_hi, 0.45 * fs)
+    g_lo, g_hi = max(1, math.ceil(f_lo / step)), int(f_hi / step)
+    tones = set(counts)
+    # noise per bin: median of the bins between grid points, clear of the main lobes
+    offs = np.arange(MAINLOBE + 2, M - MAINLOBE - 1)
+    gaps = (np.arange(g_lo - 1, g_hi + 1)[:, None] * M + offs[None, :])
+    gaps = gaps[(gaps > 0) & (gaps < len(power))]
+    gap_p = power[gaps]
+    # median of a gamma(n_avg) sample, relative to its mean
+    med_corr = 1 - 1 / (3 * n_avg) + 0.02 / n_avg ** 2
+
+    def noise_at(b):
+        w = 8 * M
+        sel = gap_p[np.abs(gaps - b) <= w]
+        return float(np.median(sel)) / med_corr if len(sel) else 0.0
+
+    hum = [k * mains for k in range(1, 41)] if mains and mains > 0 else []
+    tone_f, tone_amp, prod_f, prod_p, prod_n, prod_even = [], [], [], [], [], []
+    floor_b, floor_p = [], []
+    t_pow = 0.0
+    excluded = 0
+    for g in range(g_lo, g_hi + 1):
+        b = g * M
+        if b >= len(power):
+            break
+        nb = noise_at(b)
+        floor_b.append(b)
+        floor_p.append(nb)
+        if g in tones:
+            a2 = max(power[b] - nb, 0.0)
+            tone_f.append(g * step)
+            tone_amp.append(math.sqrt(a2))
+            t_pow += a2 / 2
+            continue
+        if any(abs(g * step - h) < (MAINLOBE + 1) * dbin for h in hum):
+            excluded += 1                   # a hum line sits on this grid point
+            continue
+        prod_f.append(g * step)
+        prod_p.append(float(power[b]))
+        prod_n.append(nb)
+        prod_even.append(g % 2 == 0)
+    prod_p, prod_n = np.array(prod_p), np.array(prod_n)
+    prod_even = np.array(prod_even, bool)
+    # a product bin is marked above the (1 - 0.005 / bins) quantile of its noise: a Gamma
+    # whose relative variance adds the bin's own (1 / n_avg) and that of the median it is
+    # compared with (about 1.44^2 / its independent bins / n_avg)
+    n_ind = (16 + 1) * len(offs) / ENBW_BH4
+    rel_var = (1 + 1.443 ** 2 / n_ind) / n_avg
+    z = _norm_quantile(1 - 0.005 / max(1, len(prod_p)))
+    q = _gamma_quantile(1 / rel_var, z)
+    prod_sig = prod_p > q * prod_n
+    d = (prod_p - prod_n) / 2               # rms^2 per grid point, noise taken out
+    sd = prod_n / 2 * math.sqrt(rel_var)    # its scatter (noise only)
+    out = {}
+    t_pow = max(t_pow, 1e-30)
+    for key, sel in (("td", np.ones(len(d), bool)), ("even", prod_even),
+                     ("odd", ~prod_even)):
+        tot, err = float(d[sel].sum()), float(math.sqrt(np.sum(sd[sel] ** 2)))
+        ok = tot > SIGNIFICANCE * err
+        out[key] = (math.sqrt(max(tot, 0.0) / t_pow) if ok else
+                    math.sqrt(SIGNIFICANCE * err / t_pow), bool(ok))
+    # noise in the band: the noise floor (medians, so hum lines do not count) over every
+    # bin, the window's ENBW taken out. Hum is measured on the Hum & noise tab.
+    band = np.flatnonzero((np.arange(len(power)) * dbin >= f_lo) &
+                          (np.arange(len(power)) * dbin <= f_hi))
+    n_pow = float(np.interp(band, floor_b, floor_p).sum()) / 2 / ENBW_BH4 if floor_b else 0.0
+    out["noise"] = (math.sqrt(n_pow / t_pow), True)
+    td = out["td"][0] if out["td"][1] else 0.0
+    out["tdn"] = (math.sqrt(td * td + n_pow / t_pow), True)
+    ref = float(np.mean(tone_amp)) if tone_amp else 1.0
+    return dict(res=out, tone_f=np.array(tone_f), tone_amp=np.array(tone_amp),
+                prod_f=np.array(prod_f), prod_amp=np.sqrt(np.maximum(prod_p, 0)),
+                prod_sig=prod_sig, noise_amp=np.sqrt(prod_n), ref=ref,
+                tone_rms=math.sqrt(t_pow), excluded=excluded, n_prod=len(prod_p))

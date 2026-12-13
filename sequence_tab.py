@@ -164,6 +164,43 @@ def thump_metrics(xs, fs, load, rng):
 # --------------------------------------------------------------------------- #
 # Power-up thump recorder
 # --------------------------------------------------------------------------- #
+
+def csv_html(path, max_rows=5000):
+    """A CSV file as an HTML table for the report panel (comment lines as plain text)."""
+    try:
+        with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+            rows = list(csv.reader(fh))
+    except OSError as e:
+        return f"<p>Could not read {html.escape(path)}: {html.escape(str(e))}</p>"
+    out, table = [], []
+
+    def flush():
+        if table:
+            out.append("<table border='1' cellspacing='0' cellpadding='3'>" + "".join(table)
+                       + "</table>")
+            table.clear()
+    for n, row in enumerate(rows):
+        if n >= max_rows:
+            flush()
+            out.append(f"<p>… {len(rows) - max_rows} more rows: open it in another "
+                       "program.</p>")
+            break
+        if not row or not any(c.strip() for c in row):
+            flush()
+            continue
+        if row[0].startswith("#"):
+            flush()
+            out.append("<p>" + html.escape(" · ".join(c for c in row if c)) + "</p>")
+            continue
+        cells = []
+        for c in row:
+            num = re.fullmatch(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?|nan|inf", c.strip())
+            al = " align='right'" if num else ""
+            cells.append(f"<td{al}>{html.escape(c)}</td>")
+        table.append("<tr>" + "".join(cells) + "</tr>")
+    flush()
+    return "".join(out) or "<p>(empty file)</p>"
+
 class SimThump:
     """Simulated: each output jumps when the B+ comes up (a 1.5 Hz damped swing), then
     settles with a little hum."""
@@ -294,7 +331,9 @@ class SequenceTab(QWidget):
         opt_box.setLayout(form)
 
         self.start_btn = QPushButton("Start sequence")
+        theme.set_role(self.start_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.stop_btn.setEnabled(False)
         self.start_btn.clicked.connect(self.start)
         self.stop_btn.clicked.connect(self.stop)
@@ -323,6 +362,7 @@ class SequenceTab(QWidget):
         self.thump_range.setToolTip("Input range (V) for the record. Too small clips the thump;\n"
                                     "the result then says 'at least'.")
         self.thump_btn = QPushButton("Record power-up thump…")
+        theme.set_role(self.thump_btn, "start")
         self.thump_btn.setToolTip(
             "Amplifier off, input shorted, dummy loads on both outputs → CH1 / CH2.\n"
             "Click, then switch the amplifier on: records 10.7 s of both outputs.")
@@ -351,7 +391,30 @@ class SequenceTab(QWidget):
         scroll.setFixedWidth(300)
 
         self.log = QTextBrowser()
-        self.log.setOpenExternalLinks(True)
+        self.log.setOpenLinks(False)            # followed in _open_link, with a way back
+        self.log.anchorClicked.connect(self._open_link)
+        self._view = None                       # what the panel shows: None = the log, or a file
+        self._history = []                      # earlier views, for Back
+        self._log_html = ""
+        self.back_btn = QPushButton("◀ Back")
+        self.back_btn.clicked.connect(self._back)
+        self.home_btn = QPushButton("Back to log")
+        self.home_btn.clicked.connect(self._show_log)
+        self.ext_btn = QPushButton("Open in another program")
+        self.ext_btn.setToolTip("Open this file in the program Windows uses for it (a web\n"
+                                "browser for the report, a spreadsheet for a CSV).")
+        self.ext_btn.clicked.connect(lambda: self._view is not None and
+                                     QDesktopServices.openUrl(self._view))
+        self.view_label = QLabel()
+        nav_l = QHBoxLayout()
+        nav_l.setContentsMargins(0, 0, 0, 0)
+        for w in (self.back_btn, self.home_btn):
+            nav_l.addWidget(w)
+        nav_l.addWidget(self.view_label, 1)
+        nav_l.addWidget(self.ext_btn)
+        self.nav = QWidget()
+        self.nav.setLayout(nav_l)
+        self.nav.setVisible(False)
         self.plot = pg.PlotWidget()
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self.plot.setLabel("bottom", "Time", units="s")
@@ -359,6 +422,7 @@ class SequenceTab(QWidget):
         self.plot.getAxis("left").setWidth(60)
         self.plot.setVisible(False)
         right = QVBoxLayout()
+        right.addWidget(self.nav)
         right.addWidget(self.log, 3)
         right.addWidget(self.plot, 2)
         layout = QHBoxLayout(self)
@@ -446,7 +510,56 @@ class SequenceTab(QWidget):
         return "continue" if b is cont else "skip" if b is skip else "stop"
 
     def _log(self, text):
+        if self._view is not None:
+            self._show_log()
         self.log.append(text)
+
+    # ------------------------------------------------------------------ report viewer
+    _IN_PANEL = (".html", ".htm", ".csv", ".txt")
+
+    def _open_link(self, url):
+        """A link in the log or in a page shown from it: the report and the CSVs are shown in
+        the panel (with Back and Back to log), anything else in its own program."""
+        if url.scheme() == "" and url.path() == "" and url.fragment():
+            self.log.scrollToAnchor(url.fragment())
+            return
+        if self._view is not None and url.isRelative():
+            url = self._view.resolved(url)
+        path = url.toLocalFile() if url.isLocalFile() else ""
+        if not path or os.path.splitext(path)[1].lower() not in self._IN_PANEL:
+            QDesktopServices.openUrl(url)
+            return
+        if self._view is None:
+            self._log_html = self.log.toHtml()
+            pos = self.log.verticalScrollBar().value()
+            self._log_scroll = pos
+        self._history.append(self._view)
+        self._show(url)
+
+    def _show(self, url):
+        self._view = url
+        if url is None:
+            self.log.setHtml(self._log_html)
+            bar = self.log.verticalScrollBar()
+            bar.setValue(getattr(self, "_log_scroll", bar.maximum()))
+        else:
+            path = url.toLocalFile()
+            if path.lower().endswith(".csv"):
+                self.log.setHtml(csv_html(path))
+            else:
+                self.log.setSource(url)
+            self.view_label.setText(f"<b>{html.escape(os.path.basename(path))}</b>")
+        self.nav.setVisible(url is not None)
+        self.back_btn.setEnabled(bool(self._history))
+
+    def _back(self):
+        if self._history:
+            self._show(self._history.pop())
+
+    def _show_log(self):
+        self._history.clear()
+        if self._view is not None:
+            self._show(None)
 
     # ------------------------------------------------------------------ sequence
     def is_running(self):
@@ -485,6 +598,7 @@ class SequenceTab(QWidget):
         self.open_btn.setEnabled(False)
         self.folder_btn.setEnabled(True)
         self._set_running(True)
+        self._show_log()
         self.log.clear()
         self._log(f"<b>Test sequence</b> {stamp:%Y-%m-%d %H:%M} · {len(queue)} steps · "
                   f"{fmt_w(self._test_power)}" + (" · <b>simulated</b>" if self._sim else ""))
@@ -602,6 +716,7 @@ class SequenceTab(QWidget):
             self._set(tab.mode, 0)
             self._set(tab.power, P)
             self._set(tab.repeat, False)
+            self._set(tab.sweep, False)
         elif key == "square":
             self._set(tab.mode, 0)
             self._set(tab.freq, "1k")

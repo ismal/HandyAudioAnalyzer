@@ -94,3 +94,44 @@ def test_steps_and_wiring_consistent():
     assert len(keys) == len(set(keys))
     for s in st.STEPS:
         assert s[2] in st.WIRING
+
+
+# ---------------------------------------------------------------- report panel
+def test_report_panel_goes_back(app, tmp_path, monkeypatch):
+    """Report link → report in the panel → its CSV → Back → Back to log, log intact."""
+    from PySide6.QtCore import QUrl
+    opened = []
+    monkeypatch.setattr(st.QDesktopServices, "openUrl", staticmethod(opened.append))
+    (tmp_path / "01_gain.csv").write_text("# Gain,x\nfreq_hz,gain_db\n1000,26.1\n",
+                                          encoding="utf-8")
+    (tmp_path / "report.html").write_text(
+        "<h1>Report</h1><a href='01_gain.csv'>01_gain.csv</a> <a href='report.pdf'>pdf</a>",
+        encoding="utf-8")
+    tab = st.SequenceTab(SimpleNamespace(statusBar=lambda: None))
+    tab._log("step one done")
+    rep = QUrl.fromLocalFile(str(tmp_path / "report.html"))
+    tab._log(f"Report: <a href='{rep.toString()}'>report</a>")
+    tab._open_link(rep)
+    assert tab._view == rep and not tab.nav.isHidden()
+    assert "Report" in tab.log.toPlainText()
+    tab._open_link(QUrl("01_gain.csv"))                  # relative, as in the report
+    assert tab._view.toLocalFile().endswith("01_gain.csv")
+    assert "26.1" in tab.log.toPlainText() and tab.back_btn.isEnabled()
+    tab._open_link(QUrl("report.pdf"))                   # not shown in the panel
+    assert opened and opened[0].toLocalFile().endswith("report.pdf")
+    tab._back()
+    assert tab._view == rep and "Report" in tab.log.toPlainText()
+    tab._show_log()
+    assert tab._view is None and tab.nav.isHidden()
+    assert "step one done" in tab.log.toPlainText()
+    tab._open_link(rep)
+    tab._log("next sequence")                            # new log text returns to the log
+    assert tab._view is None and "next sequence" in tab.log.toPlainText()
+
+
+def test_csv_html_tables_and_comments(tmp_path):
+    p = tmp_path / "a.csv"
+    p.write_text("# Device,amp <1>\n\nf,v\n1e3,-0.5\nx,y\n", encoding="utf-8")
+    h = st.csv_html(str(p))
+    assert "amp &lt;1&gt;" in h and "<table" in h and "align='right'>1e3" in h
+    assert "align='right'>x" not in h

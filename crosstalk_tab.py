@@ -274,7 +274,9 @@ class CrosstalkTab(QWidget):
         wiring.setWordWrap(True)
 
         self.start_btn = QPushButton("Start sweep")
+        theme.set_role(self.start_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.stop_btn.setEnabled(False)
         self.save_btn = QPushButton("Save CSV…")
         self.save_btn.setEnabled(False)

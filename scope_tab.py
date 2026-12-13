@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from hs3_common import HS3_FS_MAX, HS3_RECORD_MAX, generator_off, real_limits
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
+import theme
 
 
 def _themed(c):
@@ -841,8 +842,11 @@ class ScopeTab(QWidget):
 
         # ---- run controls ----
         self.run_btn = QPushButton("Run")
+        theme.set_role(self.run_btn, "start")
         self.single_btn = QPushButton("Single")
+        theme.set_role(self.single_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.stop_btn.setEnabled(False)
         self.run_btn.clicked.connect(lambda: self.start_acquisition(single=False))
         self.single_btn.clicked.connect(lambda: self.start_acquisition(single=True))
@@ -1140,13 +1144,9 @@ class ScopeTab(QWidget):
         self.gen_btn.blockSignals(True)
         self.gen_btn.setChecked(on)
         self.gen_btn.blockSignals(False)
-        # the label names the action; the green colour shows the generator is running
+        # the label and colour name the action: green starts it, red (while running) stops it
         self.gen_btn.setText("Stop Generator" if on else "Start Generator")
-        self.gen_btn.setStyleSheet(
-            "QPushButton { background: #2ca02c; color: white; font-weight: bold; "
-            "border: 1px solid #1e7a1e; border-radius: 3px; }" if on else
-            "QPushButton { background: #d9d9d9; color: #333; font-weight: bold; "
-            "border: 1px solid #aaa; border-radius: 3px; }")
+        theme.set_role(self.gen_btn, "stop" if on else "start")
         if not on:
             self.gen_actual.setText("")
 

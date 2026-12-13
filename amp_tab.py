@@ -26,6 +26,7 @@ import hs3_common
 from dut_info import dut_rows  # noqa: F401  (re-exported)
 from hs3_common import Aborted, driver_error, wait
 from si_units import fmt_freq, parse_freq
+import theme
 
 OWNER = "Gain test"
 GEN_MAX_VPK = 12.0                 # the HS3 generator's own maximum
@@ -270,7 +271,9 @@ class AmpTab(QWidget):
                               "does not allow it.")
         self.simulate = QCheckBox("Simulate (no hardware)")
         self.measure_btn = QPushButton("Measure gain")
+        theme.set_role(self.measure_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.stop_btn.setEnabled(False)
         self.measure_btn.clicked.connect(self.start)
         self.stop_btn.clicked.connect(self.stop)

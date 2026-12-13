@@ -274,7 +274,9 @@ class BodeTab(QWidget):
         box.setLayout(form)
 
         self.start_btn = QPushButton("Start sweep")
+        theme.set_role(self.start_btn, "start")
         self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
         self.save_btn = QPushButton("Save CSV…")
         self.stop_btn.setEnabled(False)
         self.save_btn.setEnabled(False)
@@ -296,6 +298,7 @@ class BodeTab(QWidget):
         self.cal_label = QLabel()
         self.cal_label.setWordWrap(True)
         self.cal_measure_btn = QPushButton("Measure calibration…")
+        theme.set_role(self.cal_measure_btn, "start")
         self.cal_measure_btn.setToolTip(
             "Connect the generator straight to CH1 and CH2 (no device) and sweep with the\n"
             "current settings. The result is stored for this mode and subtracted from\n"
