@@ -34,7 +34,7 @@ DPI = 300
 # sections (by number) that start on a new page; the others follow on
 NEW_PAGE = {"1", "4", "11"}
 # headings that must start on a new page because they would otherwise be orphaned
-NEW_PAGE_EXTRA = set()
+NEW_PAGE_EXTRA = {"10.3"}
 
 CSS = f"""
 body {{ font-family: '{BODY_FONT}'; font-size: {BODY_PT}pt; color: #1a1a1a; }}
