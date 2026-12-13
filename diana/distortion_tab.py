@@ -475,7 +475,7 @@ class DistortionTab(QWidget):
         if ref:
             bars(self.bar_out, ks[:len(out)], out)
         else:
-            self.bar_out.setOpts(x=[], height=[])
+            self.bar_out.setOpts(x=[], y0=[], height=[])
         ok = np.isfinite(noise)
         self.noise_marks.setData(ks[ok], noise[ok])
         self.hplot.setXRange(1.4, (ks.max() if len(ks) else 3) + 0.6, padding=0)
