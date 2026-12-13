@@ -7,7 +7,7 @@ arbitrary waveform generator (AWG) into a small audio and analog measurement lab
 |---|---|
 | **Oscilloscope** | Live two-channel scope with trigger, measurements and generator control |
 | **Bode plot** | Gain and phase of a circuit versus frequency (stepped-sine network analyzer), with 4 reference traces |
-| **THD** | Single-shot / continuous harmonic distortion: THD, THD+N, SINAD, SNR, spectrum, harmonics table |
+| **FFT** | Single-shot / continuous harmonic distortion: THD, THD+N, SINAD, SNR, spectrum, harmonics table |
 | **Distortion** | DiAna-style averaging distortion analyzer: measures far below one capture's noise floor, cancels the generator's own distortion in two-channel mode |
 
 All numbers quoted in this manual were measured on an HS3-10 (10 MSa/s model) unless stated
@@ -23,7 +23,7 @@ otherwise.
 4. [General behaviour](#4-general-behaviour)
 5. [Oscilloscope tab](#5-oscilloscope-tab)
 6. [Bode plot tab](#6-bode-plot-tab)
-7. [THD tab](#7-thd-tab)
+7. [FFT tab](#7-fft-tab)
 8. [Distortion tab](#8-distortion-tab)
 9. [Settings files (File menu)](#9-settings-files-file-menu)
 10. [Light and dark theme](#10-light-and-dark-theme)
@@ -83,10 +83,20 @@ T-piece to split the generator output.
 CH1 measures the signal that actually arrives at the DUT, so the generator's 50 Ω output
 impedance and cable effects cancel out of the result.
 
+**Bode plot, stereo mode** — a stereo (two-channel) device, both channels at once:
+
+```
+ AWG out ──┬──► DUT left input      DUT left output  ──► CH1
+           └──► DUT right input     DUT right output ──► CH2
+```
+
+No channel measures the input here: the program assumes the generator delivers an ideal sine
+of the set amplitude (see *Accuracy* in the Bode section).
+
 **Self-test / loop-back** — both inputs directly on the generator (no DUT). A Bode sweep should
 then read about 0 dB / 0°, and the distortion tabs measure the HS3's own floor.
 
-**THD tab and single-channel Distortion** — the generator (or an external source) through the
+**FFT tab and single-channel Distortion** — the generator (or an external source) through the
 DUT into the selected input channel.
 
 > The generator can output up to ±12 V. Check that the amplitude is safe for your circuit
@@ -181,11 +191,13 @@ RC low-pass to CH2.
 
 ![Bode plot](screenshots/bode.png)
 
-*Screenshot: Simulate mode (10 kHz RC low-pass) with two reference traces.*
+*Screenshot: stereo mode in Simulate (two simulated low-passes; CH1 on the left axes, CH2 on
+the right) with a reference trace loaded from CSV.*
 
 ### Settings
 | Setting | Meaning |
 |---|---|
+| Mode | **Transfer: CH2 / CH1** — generator to CH1 and the DUT input, DUT output to CH2 (one result). **Stereo: CH1 and CH2 vs generator** — generator to both inputs of a stereo DUT, its outputs to CH1 and CH2 (two results, see *Wiring*) |
 | Start / Stop frequency | Sweep range, 0.1 Hz … 2 MHz |
 | Points / decade | Number of frequencies per decade |
 | Spacing | **Round**: 1, 2, 3 … 9 × 10ⁿ (with 9 points/decade: 10, 20 … 90, 100, 200 …). **Even on log axis**: 10^(k/N), equal gaps on the plot — better for narrow resonances |
@@ -193,7 +205,6 @@ RC low-pass to CH2.
 | Amplitude | Generator amplitude in V peak |
 | Resolution | 12 bit is needed above a few hundred kHz; 14/16 bit give less noise at low frequencies |
 | Simulate | Built-in 10 kHz RC low-pass, no hardware needed |
-| Plot | **One plot, two axes** (default): gain on the left axis, phase on the right. **Two plots**: gain above, phase below. Can be changed at any time, also after a sweep |
 
 ### How it measures
 A **stepped sine**: for each frequency the generator plays a continuous sine, the program waits
@@ -203,17 +214,24 @@ adjusted automatically when it clips or is too large. A least-squares sine fit a
 frequency gives the amplitude and phase of each channel; **H(f) = CH2 / CH1**. Harmonics and
 noise are largely rejected. The phase is unwrapped, so it does not jump at ±180°.
 
+**Stereo mode** compares each channel with an *ideal* sine of the set amplitude instead:
+gain = channel amplitude / set amplitude. For the phase, every capture starts at the start of
+a generator period (the HS3's *Generator new period* trigger), so the phase is measured against
+the generator itself. Above 20 kHz several captures are averaged (3, and 8 above 200 kHz),
+because the trigger jitters by a fraction of a sample.
+
 ### Reading the plots
-- **One plot, two axes**: gain in dB on the **left** axis and phase in degrees on the **right**
-  axis, each axis numbered in its trace's colour, on a log frequency axis labelled in Hz / kHz /
-  MHz. Scroll or drag on the left axis to zoom or move the gain only, on the right axis for the
-  phase only; inside the plot the mouse zooms and pans the frequency. **Fit axes** (below the
-  plot) fits all three axes to the data.
-- **Two plots**: gain (top) and phase (bottom); the two plots zoom and pan together (mouse
-  wheel / drag; right-click → *View All*).
+- Gain in dB (top) and phase in degrees (bottom) on a log frequency axis labelled in Hz /
+  kHz / MHz; the two plots zoom and pan together in frequency.
+- **Stereo mode**: CH1 on the **left** axes and CH2 on the **right** axes of both plots, each
+  axis numbered in its channel's colour, so the two channels can be scaled independently.
+- Scroll or drag on an axis to zoom or move that trace only; inside a plot the mouse zooms and
+  pans the frequency. **Fit axes** (below the plots) fits all axes to the data.
 - Hover over a plot to read the nearest point. The panel on the left shows the latest point,
   including the input/output voltages and the ranges used.
-- **Save CSV…** saves `freq_hz, gain_db, phase_deg, vin_pk, vout_pk, fs, range_ch1, range_ch2`.
+- **Save CSV…** saves `freq_hz, gain_db, phase_deg, vin_pk, vout_pk, fs, range_ch1, range_ch2`;
+  in stereo mode `gain_db, phase_deg, vout_pk` are CH1, plus `gain2_db, phase2_deg, vout2_pk`
+  for CH2 (and `vin_pk` is the set amplitude).
 
 ### Reference traces
 Four slots above the plots let you compare measurements:
@@ -225,8 +243,9 @@ Four slots above the plots let you compare measurements:
 | **Store** | Copy the current sweep into the slot (asks before overwriting) |
 | **⋯** menu | **Load CSV…**, **Export CSV…**, **Clear** |
 
-Reference traces are drawn in their slot colour behind the live measurement: dashed on both
-plots, and in the one-plot view dashed for gain and dotted for phase. *Load CSV* accepts this program's files and those of other tools: comma,
+Reference traces are drawn dashed in their slot colour behind the live measurement; a stereo
+reference also has a dotted CH2 trace on the right axes. *Load CSV* accepts this program's
+files (also stereo ones) and those of other tools: comma,
 semicolon or tab separated, with headers such as `Frequency (Hz);Gain (dB);Phase (deg)`, or no
 header at all (then the first three columns are frequency, gain, phase).
 
@@ -237,7 +256,14 @@ phase bump around 12 kHz — is a small CH1/CH2 front-end mismatch; swapping the
 change it, so it is the instrument, not the cables. If you need better than that, measure a
 loop-back sweep and use it as a reference (or subtract it).
 
-## 7. THD tab
+**Stereo mode** includes the generator's own response, because nothing measures it. Loop-back
+on the HS3 (1 V): within **0.07 dB and 0.7° up to 10 kHz** (with a +5° outlier at 100 Hz),
+−0.13 dB / −2.4° at 100 kHz, −0.4 dB / −11° at 1 MHz and −1 dB / −34° at 2 MHz, the same in
+both channels (generator roll-off and a fixed delay of a few tens of ns between generator and
+trigger). For audio work this is good enough; above ~50 kHz use transfer mode, or compare with
+a stored loop-back sweep in a reference slot.
+
+## 7. FFT tab
 
 ![THD](screenshots/thd.png)
 
@@ -345,7 +371,7 @@ by 18 dB.
   found, THD is shown as an upper limit, e.g. "< −95 dB" — never as a value made of noise.
 - **Residual**: the distortion waveform over one period of the fundamental (with the noise
   averaged away), with the fundamental's shape dashed behind it for orientation.
-- **Result tiles** across the top (as on the THD tab): **THD** (dB and %), **THD+N**,
+- **Result tiles** across the top (as on the FFT tab): **THD** (dB and %), **THD+N**,
   **Noise**, **Fundamental** (frequency ± its spread, V rms) and the **Largest harmonics**; in
   reference mode also **Gain** (dB, factor, phase, polarity). The line below the tiles gives
   the captures used / dropped / skipped / clipped, the analysis path, sample rate and
@@ -451,7 +477,7 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 | `bode_hs3.py` | Bode measurement core (HS3 + simulated backend, sine fit) and command-line tool |
 | `bode_refs.py` | Bode reference-trace slots and CSV import/export |
 | `scope_tab.py` | Oscilloscope tab and the shared instrument lock (`DeviceGuard`) |
-| `thd_tab.py`, `thd_analysis.py` | THD tab and its pure-numpy analysis |
+| `thd_tab.py`, `thd_analysis.py` | FFT tab and its pure-numpy analysis |
 | `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |
 | `theme.py` | Light/dark themes and the View → Theme menu |
 | `settings_store.py` | Settings files (XML) for the File menu |

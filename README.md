@@ -16,9 +16,10 @@ light and dark themes.
   changes.
 - **Bode plot** — stepped-sine gain/phase from 0.1 Hz to 2 MHz with automatic ranging, points
   per decade (round 1-2-3…9 × 10ⁿ or log-even), CH2/CH1 measurement that cancels generator and
-  cable effects, gain and phase in one plot on two axes (or two plots), and **4 reference
+  cable effects, or a stereo mode that measures both channels of a stereo device at once
+  (each on its own axis), and **4 reference
   traces** (store, show/hide, recolour, CSV import/export).
-- **THD** — one or both channels (two independent level axes, a reference spectrum per
+- **FFT** (THD analysis) — one or both channels (two independent level axes, a reference spectrum per
   channel); THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
   averaging, automatic resolution/sample-rate choice, spectrum, harmonics table and bar chart.
 - **Distortion analyzer** — the DiAna method: harmonics averaged as complex numbers over many
@@ -35,13 +36,13 @@ light and dark themes.
 | Oscilloscope | Bode plot |
 |---|---|
 | ![Oscilloscope](docs/screenshots/oscilloscope.png) | ![Bode](docs/screenshots/bode.png) |
-| **THD** | **Distortion** |
+| **FFT** | **Distortion** |
 | ![THD](docs/screenshots/thd.png) | ![Distortion](docs/screenshots/distortion.png) |
 
-Oscilloscope, THD and Distortion: real HS3-10 measurements (generator connected straight to the
-inputs). THD shows both channels on their own level axes, with a reference spectrum per channel
-from an earlier 1 V measurement. Bode: Simulate mode (10 kHz RC low-pass) with two reference
-traces.
+Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
+inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
+from an earlier 1 V measurement. Bode: stereo mode in Simulate (two simulated low-passes; CH1 on the left
+axes, CH2 on the right) with a reference trace.
 
 ## Quick start (Windows)
 
@@ -77,7 +78,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `bode_hs3.py` | Bode measurement core and command-line sweep tool |
 | `bode_refs.py` | Bode reference traces |
 | `scope_tab.py` | Oscilloscope tab, shared instrument lock |
-| `thd_tab.py`, `thd_analysis.py` | THD tab and analysis |
+| `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
 | `theme.py` | Light/dark themes |
 | `docs/` | User manual and screenshots |

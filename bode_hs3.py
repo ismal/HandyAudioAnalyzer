@@ -126,6 +126,19 @@ class HS3:
         self.gen.frequency = f
         return self.gen.frequency
 
+    def set_generator_trigger(self, on):
+        """Stereo mode: start every capture at the start of a generator period, so the
+        phase of each channel is measured against the generator's own sine."""
+        for t in self.scp.trigger_inputs:
+            t.enabled = bool(on) and "new period" in t.name.lower()
+        if on and not any(t.enabled for t in self.scp.trigger_inputs):
+            raise RuntimeError("This instrument has no 'Generator new period' trigger, "
+                               "needed for stereo mode.")
+        self.scp.trigger.timeout = 0 if not on else 1.0
+
+    def set_trigger_timeout(self, seconds):
+        self.scp.trigger.timeout = seconds
+
     def acquire(self, fs, n):
         scp = self.scp
         scp.sample_rate = fs
@@ -165,6 +178,13 @@ class Simulated:
         self.f = 1e3
         self.amp = 1.0
         self.rng_v = [8.0, 8.0]
+        self.stereo = False
+
+    def set_generator_trigger(self, on):
+        self.stereo = bool(on)
+
+    def set_trigger_timeout(self, seconds):
+        pass
 
     def ranges(self, ch):
         return [0.2, 0.4, 0.8, 2, 4, 8, 20, 40, 80]
@@ -183,11 +203,18 @@ class Simulated:
 
     def acquire(self, fs, n):
         fs = min(fs, self.sample_rate_max)
-        t = np.arange(n) / fs + self.rng.uniform(0, 1)   # random start phase
         H = 1 / (1 + 1j * self.f / self.fc)
-        w = 2 * np.pi * self.f * t
-        x1 = self.amp * np.cos(w)
-        x2 = self.amp * abs(H) * np.cos(w + np.angle(H))
+        if self.stereo:                       # CH1, CH2 = two amplifier outputs,
+            t = np.arange(n) / fs             # capture starts at a generator period
+            w = 2 * np.pi * self.f * t
+            H2 = 0.9 / (1 + 1j * self.f / (0.6 * self.fc))
+            x1 = self.amp * abs(H) * np.sin(w + np.angle(H))
+            x2 = self.amp * abs(H2) * np.sin(w + np.angle(H2))
+        else:
+            t = np.arange(n) / fs + self.rng.uniform(0, 1)   # random start phase
+            w = 2 * np.pi * self.f * t
+            x1 = self.amp * np.cos(w)
+            x2 = self.amp * abs(H) * np.cos(w + np.angle(H))
         out = []
         for ch, x in enumerate((x1, x2)):
             r = self.rng_v[ch]
@@ -215,9 +242,14 @@ def autorange(dev, ch, peak, current):
 
 
 def measure_point(dev, f, args, rng_state):
+    """Transfer mode: H = CH2 / CH1. Stereo mode (args.mode == 'stereo'): CH1 and CH2
+    each against an ideal sine of the set amplitude, starting at the generator period."""
+    stereo = getattr(args, "mode", "transfer") == "stereo"
     # Sample rate: aim for `periods` periods in `record_length` samples,
     # but never more than the instrument can do.
     fs = min(f * args.record_length / args.periods, dev.sample_rate_max)
+    if stereo:
+        dev.set_trigger_timeout(max(0.2, 3.0 / f))     # wait at most ~3 periods
 
     for _ in range(6):                               # autorange iterations
         fs_act, x1, x2 = dev.acquire(fs, args.record_length)
@@ -232,6 +264,31 @@ def measure_point(dev, f, args, rng_state):
 
     p1 = sine_fit(x1, fs_act, f)
     p2 = sine_fit(x2, fs_act, f)
+    if stereo:
+        # the generator-period trigger jitters by a fraction of a sample: average more
+        # captures at high frequencies, where that is a larger part of a period
+        n_avg = 1 if f < 20e3 else 3 if f < 200e3 else 8
+        for _ in range(n_avg - 1):
+            fs_act, x1, x2 = dev.acquire(fs, args.record_length)
+            p1 += sine_fit(x1, fs_act, f)
+            p2 += sine_fit(x2, fs_act, f)
+        p1, p2 = p1 / n_avg, p2 / n_avg
+        g = args.amplitude * np.exp(-0.5j * np.pi)      # ideal sine (cosine = 0° reference)
+        H1, H2 = p1 / g, p2 / g
+        return {
+            "freq_hz": f,
+            "gain_db": 20 * math.log10(abs(H1)),
+            "phase_deg": math.degrees(np.angle(H1)),
+            "gain2_db": 20 * math.log10(abs(H2)),
+            "phase2_deg": math.degrees(np.angle(H2)),
+            "vin_pk": args.amplitude,
+            "vout_pk": abs(p1),
+            "vout2_pk": abs(p2),
+            "fs": fs_act,
+            "range_ch1": rng_state[0],
+            "range_ch2": rng_state[1],
+            "captures": n_avg,
+        }
     H = p2 / p1
     return {
         "freq_hz": f,

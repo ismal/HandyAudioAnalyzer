@@ -129,6 +129,9 @@ def save(window, path):
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
 
 
+OLD_TAB_NAMES = {"THD": "FFT"}       # tabs renamed since: files saved before still load
+
+
 def load(window, path):
     """Apply a settings file. Returns a list of entries that could not be applied."""
     root = ET.parse(path).getroot()
@@ -137,7 +140,7 @@ def load(window, path):
     tabs = dict(_tabs(window))
     problems = []
     for el in root.findall("tab"):
-        tab = tabs.get(el.get("name"))
+        tab = tabs.get(OLD_TAB_NAMES.get(el.get("name"), el.get("name")))
         if tab is None:
             continue
         widgets = {n: (w, k) for n, w, k in _widgets(tab)}
@@ -153,8 +156,9 @@ def load(window, path):
     win = root.find("window")
     if win is not None:
         titles = [t for t, _ in _tabs(window)]
-        if win.get("tab") in titles:
-            window.tabs.setCurrentIndex(titles.index(win.get("tab")))
+        shown = OLD_TAB_NAMES.get(win.get("tab"), win.get("tab"))
+        if shown in titles:
+            window.tabs.setCurrentIndex(titles.index(shown))
         try:
             window.resize(int(win.get("width")), int(win.get("height")))
         except (TypeError, ValueError):

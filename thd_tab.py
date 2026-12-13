@@ -57,7 +57,7 @@ except ImportError:                    # pragma: no cover - fallback copies
                 return f"{fs / div:.4g} {unit}"
         return f"{fs:.4g} Sa/s"
 
-OWNER = "THD"
+OWNER = "FFT"
 HS3_RANGES = [0.2, 0.4, 0.8, 2, 4, 8, 20, 40, 80]
 # Nominal HS3 limits, only used for the settings preview and the simulator.
 # The real values are read from the instrument every time it is opened.

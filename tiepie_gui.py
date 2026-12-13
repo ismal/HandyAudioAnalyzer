@@ -33,7 +33,7 @@ theme.install()                              # before any plot or widget is crea
 
 import bode_hs3
 from bode_refs import RefPanel
-from scope_tab import DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
+from scope_tab import CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
 from thd_tab import ThdTab
 from diana.distortion_tab import DistortionTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
@@ -125,6 +125,7 @@ class SweepWorker(QThread):
             dev = bode_hs3.Simulated() if c.simulate else bode_hs3.HS3(c.resolution)
             freqs = c.freqs
             rng_state = [dev.set_range(0, 8), dev.set_range(1, 8)]
+            dev.set_generator_trigger(c.mode == "stereo")
             dev.start_generator(freqs[0], c.amplitude)
             self.status.emit("Sweeping…")
             for i, f in enumerate(freqs):
@@ -151,8 +152,9 @@ class SweepWorker(QThread):
 # --------------------------------------------------------------------------- #
 # Bode tab
 # --------------------------------------------------------------------------- #
-LAYOUT_ONE = "One plot, two axes"
-LAYOUT_TWO = "Two plots"
+MODE_TRANSFER = "Transfer: CH2 / CH1"
+MODE_STEREO = "Stereo: CH1 and CH2 vs generator"
+GAIN_COLOR, PHASE_COLOR = "#1f77b4", "#d62728"       # transfer mode traces
 
 
 class BodeTab(QWidget):
@@ -164,9 +166,18 @@ class BodeTab(QWidget):
         self._holding_guard = False
         self.results = []
         self.worker = None
-        self._prev_phase = None
+        self._prev_phase = {}
 
         # ---- settings panel ----
+        self.mode = QComboBox()
+        self.mode.addItems([MODE_TRANSFER, MODE_STEREO])
+        self.mode.setToolTip(
+            "Transfer: generator → CH1 and the device input; device output → CH2.\n"
+            "   H = CH2 / CH1, so the generator's own response cancels out.\n"
+            "Stereo: generator → both inputs of a stereo device; its outputs → CH1 and CH2.\n"
+            "   Each channel is compared with an ideal sine of the set amplitude\n"
+            "   (phase from the generator's period start); CH1 on the left axes,\n"
+            "   CH2 on the right axes.")
         self.fstart = QLineEdit("10")
         self.fstop = QLineEdit("1M")
         for w in (self.fstart, self.fstop):
@@ -202,13 +213,8 @@ class BodeTab(QWidget):
 
         self.simulate = QCheckBox("Simulate (10 kHz RC, no hardware)")
 
-        self.layout_choice = QComboBox()
-        self.layout_choice.addItems([LAYOUT_ONE, LAYOUT_TWO])
-        self.layout_choice.setToolTip(
-            "One plot: gain on the left axis, phase on the right axis.\n"
-            "Two plots: gain above, phase below.")
-
         form = QFormLayout()
+        form.addRow("Mode", self.mode)
         form.addRow("Start frequency", self.fstart)
         form.addRow("Stop frequency", self.fstop)
         form.addRow("Points / decade", self.points)
@@ -217,7 +223,6 @@ class BodeTab(QWidget):
         form.addRow("Amplitude", self.amplitude)
         form.addRow("Resolution (bit)", self.resolution)
         form.addRow(self.simulate)
-        form.addRow("Plot", self.layout_choice)
         box = QGroupBox("Sweep settings")
         box.setLayout(form)
 
@@ -253,86 +258,71 @@ class BodeTab(QWidget):
         left_w.setFixedWidth(290)
 
         # ---- plots ----
+        # Each plot has a left axis (transfer result, or CH1 in stereo mode) and a right
+        # axis with its own view box for CH2 (stereo mode only). Scroll/drag on an axis
+        # zooms/moves that trace only; inside the plot, the frequency axis.
         self.gain_axis, self.phase_axis = FreqAxis(), FreqAxis()
-        self.gain_plot = pg.PlotWidget(axisItems={"bottom": self.gain_axis})
-        self.phase_plot = pg.PlotWidget(axisItems={"bottom": self.phase_axis})
-        for p, label, unit in ((self.gain_plot, "Gain", "dB"),
-                               (self.phase_plot, "Phase", "°")):
+        self.gain_plot = pg.PlotWidget(viewBox=_TimeOnlyAreaViewBox(),
+                                       axisItems={"bottom": self.gain_axis})
+        self.phase_plot = pg.PlotWidget(viewBox=_TimeOnlyAreaViewBox(),
+                                        axisItems={"bottom": self.phase_axis})
+        self.vb2 = {}
+        for p in (self.gain_plot, self.phase_plot):
+            pi = p.getPlotItem()
             p.setLogMode(x=True, y=False)
             p.showGrid(x=True, y=True, alpha=0.3)
-            p.getAxis("left").enableAutoSIPrefix(False)   # always dB / °, never mdB
-            p.getAxis("left").setWidth(70)                # same width -> plots line up
+            for side in ("left", "right"):
+                pi.getAxis(side).enableAutoSIPrefix(False)   # always dB / °, never mdB
+                pi.getAxis(side).setWidth(70)                # same width -> plots line up
             p.getAxis("bottom").setStyle(hideOverlappingLabels=False)  # keep edge labels
-            p.setLabel("left", label, units=unit)
+            vb2 = pg.ViewBox()
+            vb2.setZValue(-1)
+            pi.scene().addItem(vb2)
+            pi.getAxis("right").linkToView(vb2)
+            vb2.setXLink(pi.getViewBox())
+            pi.getViewBox().sigResized.connect(
+                lambda *_, vb=pi.getViewBox(), vb2=vb2: self._sync_vb2(vb, vb2))
+            self.vb2[p] = vb2
         self.phase_plot.setLabel("bottom", "Frequency")
         self.phase_plot.setXLink(self.gain_plot)
         pen = dict(width=2)
-        self.gain_curve = self.gain_plot.plot(pen=pg.mkPen("#1f77b4", **pen), symbol="o",
-                                              symbolSize=5, symbolBrush="#1f77b4")
-        self.phase_curve = self.phase_plot.plot(pen=pg.mkPen("#d62728", **pen), symbol="o",
-                                                symbolSize=5, symbolBrush="#d62728")
-
-        # ---- one plot, two axes: gain on the left, phase on the right ----
-        self.combo_axis = FreqAxis()
-        self.combo_plot = pg.PlotWidget(viewBox=_TimeOnlyAreaViewBox(),
-                                        axisItems={"bottom": self.combo_axis})
-        cp = self.combo_plot.getPlotItem()
-        cp.setLogMode(x=True, y=False)
-        cp.showGrid(x=True, y=True, alpha=0.3)
-        cp.getAxis("bottom").setStyle(hideOverlappingLabels=False)
-        cp.setLabel("bottom", "Frequency")
-        self.combo_vb = cp.getViewBox()
-        self.combo_vb2 = pg.ViewBox()
-        self.combo_vb2.setZValue(-1)
-        cp.scene().addItem(self.combo_vb2)
-        cp.showAxis("right")
-        cp.getAxis("right").linkToView(self.combo_vb2)
-        self.combo_vb2.setXLink(self.combo_vb)
-        self.combo_vb.sigResized.connect(self._sync_combo_vb2)
-        for side, label, unit, color in (("left", "Gain", "dB", "#1f77b4"),
-                                         ("right", "Phase", "°", "#d62728")):
-            ax = cp.getAxis(side)
-            ax.enableAutoSIPrefix(False)
-            ax.setWidth(60)
-            ax.setLabel(label, units=unit)
-            ax._theme_text_color = color          # numbers in the trace colour
-            ax.setTextPen(theme.map_color(color))
-        legend = cp.addLegend(offset=(-10, 10))
-        self.combo_gain = cp.plot(pen=pg.mkPen("#1f77b4", **pen), symbol="o", symbolSize=5,
-                                  symbolBrush="#1f77b4", name="Gain")
-        self.combo_phase = pg.PlotDataItem(pen=pg.mkPen("#d62728", **pen), symbol="o",
-                                           symbolSize=5, symbolBrush="#d62728")
-        self.combo_phase.setLogMode(True, False)
-        self.combo_vb2.addItem(self.combo_phase)
-        legend.addItem(self.combo_phase, "Phase")
-        self.combo_fit_btn = QPushButton("Fit axes")
-        self.combo_fit_btn.setToolTip(
-            "Fit frequency, gain and phase to the data.\n"
-            "Scroll or drag on the left / right axis to zoom or move gain / phase only;\n"
-            "in the plot, the frequency axis.")
-        self.combo_fit_btn.clicked.connect(self._fit_combo)
+        self.gain_curve = self.gain_plot.plot(pen=pg.mkPen(GAIN_COLOR, **pen), symbol="o",
+                                              symbolSize=5, symbolBrush=GAIN_COLOR)
+        self.phase_curve = self.phase_plot.plot(pen=pg.mkPen(PHASE_COLOR, **pen), symbol="o",
+                                                symbolSize=5, symbolBrush=PHASE_COLOR)
+        self.gain2_curve, self.phase2_curve = [
+            pg.PlotDataItem(pen=pg.mkPen(CH_COLORS[1], **pen), symbol="o", symbolSize=5,
+                            symbolBrush=CH_COLORS[1]) for _ in range(2)]
+        for p, c in ((self.gain_plot, self.gain2_curve), (self.phase_plot, self.phase2_curve)):
+            c.setLogMode(True, False)              # not log-scaled by a PlotItem
+            self.vb2[p].addItem(c)
+        self.fit_btn = QPushButton("Fit axes")
+        self.fit_btn.setToolTip("Fit frequency and all level / phase axes to the data.\n"
+                                "Scroll or drag on an axis to zoom or move that trace only;\n"
+                                "in the plot, the frequency axis.")
+        self.fit_btn.clicked.connect(self._fit_axes)
 
         # hover readout
         self.cursor_label = QLabel(" ")
         self.cursor_label.setStyleSheet("font-family: Consolas, monospace; color: #555;")
-        for p in (self.gain_plot, self.phase_plot, self.combo_plot):
+        for p in (self.gain_plot, self.phase_plot):
             p.scene().sigMouseMoved.connect(lambda pos, p=p: self._on_mouse(p, pos))
 
-        # reference traces: 4 slots above the plots, drawn in both layouts
-        self.refs = RefPanel([self.gain_plot, self.combo_plot],
-                             [self.phase_plot, self.combo_vb2], lambda: list(self.results))
+        # reference traces: 4 slots above the plots
+        self.refs = RefPanel((self.gain_plot, self.vb2[self.gain_plot]),
+                             (self.phase_plot, self.vb2[self.phase_plot]),
+                             lambda: list(self.results))
 
         right = QVBoxLayout()
         right.addWidget(self.refs)
         right.addWidget(self.gain_plot, 1)
         right.addWidget(self.phase_plot, 1)
-        right.addWidget(self.combo_plot, 2)
         below = QHBoxLayout()
         below.addWidget(self.cursor_label, 1)
-        below.addWidget(self.combo_fit_btn)
+        below.addWidget(self.fit_btn)
         right.addLayout(below)
-        self.layout_choice.currentIndexChanged.connect(self._apply_layout)
-        self._apply_layout()
+        self.mode.currentIndexChanged.connect(self._apply_mode)
+        self._apply_mode()
 
         layout = QHBoxLayout(self)
         layout.addWidget(left_w)
@@ -360,6 +350,7 @@ class BodeTab(QWidget):
             fstart=fstart, fstop=fstop, freqs=freqs,
             amplitude=self.amplitude.value(), resolution=int(self.resolution.currentText()),
             simulate=self.simulate.isChecked(),
+            mode="stereo" if self.mode.currentText() == MODE_STEREO else "transfer",
             record_length=10000, periods=20, settle=0.02, settle_periods=5,
         )
 
@@ -380,15 +371,15 @@ class BodeTab(QWidget):
                 return
             self._holding_guard = True
         self.results.clear()
-        self._prev_phase = None
-        for c in (self.gain_curve, self.phase_curve, self.combo_gain, self.combo_phase):
+        self._prev_phase = {}
+        for c in (self.gain_curve, self.phase_curve, self.gain2_curve, self.phase2_curve):
             c.setData([], [])
-        for ax in (self.gain_axis, self.phase_axis, self.combo_axis):
+        for p in (self.gain_plot, self.phase_plot):
+            p.getViewBox().enableAutoRange(y=True)
+            self.vb2[p].enableAutoRange(y=True)
+        for ax in (self.gain_axis, self.phase_axis):
             ax.extra = [cfg.fstart, cfg.fstop]
         self.gain_plot.setXRange(np.log10(cfg.fstart), np.log10(cfg.fstop), padding=0.02)
-        self.combo_plot.setXRange(np.log10(cfg.fstart), np.log10(cfg.fstop), padding=0.02)
-        self.combo_vb.enableAutoRange(y=True)
-        self.combo_vb2.enableAutoRange(y=True)
         self.progress.setRange(0, len(cfg.freqs))
         self.progress.setValue(0)
         self.readout.setText("")
@@ -416,25 +407,77 @@ class BodeTab(QWidget):
     # ---- worker callbacks ----
     def _on_point(self, r):
         # unwrap phase on the fly so it doesn't jump at ±180°
-        p = r["phase_deg"]
-        if self._prev_phase is not None:
-            p -= 360 * round((p - self._prev_phase) / 360)
-        r["phase_deg"] = self._prev_phase = p
+        for key in ("phase_deg", "phase2_deg"):
+            if key not in r:
+                continue
+            p, prev = r[key], self._prev_phase.get(key)
+            if prev is not None:
+                p -= 360 * round((p - prev) / 360)
+            r[key] = self._prev_phase[key] = p
         self.results.append(r)
+        self._draw_results()
+        if "gain2_db" in r:
+            self.readout.setText(
+                f"f       {fmt_freq(r['freq_hz'])}\n"
+                f"CH1     {r['gain_db']:+.3f} dB  {r['phase_deg']:+.2f}°\n"
+                f"CH2     {r['gain2_db']:+.3f} dB  {r['phase2_deg']:+.2f}°\n"
+                f"Vgen    {r['vin_pk']:.3f} V pk (ideal)\n"
+                f"Vout    {r['vout_pk']:.4f} / {r['vout2_pk']:.4f} V pk\n"
+                f"range   {r['range_ch1']:g} / {r['range_ch2']:g} V\n"
+                f"captures {r['captures']}")
+        else:
+            self.readout.setText(
+                f"f     {fmt_freq(r['freq_hz'])}\n"
+                f"gain  {r['gain_db']:+.3f} dB\n"
+                f"phase {r['phase_deg']:+.2f}°\n"
+                f"Vin   {r['vin_pk']:.3f} V pk\n"
+                f"Vout  {r['vout_pk']:.4f} V pk\n"
+                f"range {r['range_ch1']:g} / {r['range_ch2']:g} V")
+
+    def _draw_results(self):
         f = [x["freq_hz"] for x in self.results]
-        g = [x["gain_db"] for x in self.results]
-        ph = [x["phase_deg"] for x in self.results]
-        self.gain_curve.setData(f, g)
-        self.phase_curve.setData(f, ph)
-        self.combo_gain.setData(f, g)
-        self.combo_phase.setData(f, ph)
-        self.readout.setText(
-            f"f     {fmt_freq(r['freq_hz'])}\n"
-            f"gain  {r['gain_db']:+.3f} dB\n"
-            f"phase {r['phase_deg']:+.2f}°\n"
-            f"Vin   {r['vin_pk']:.3f} V pk\n"
-            f"Vout  {r['vout_pk']:.4f} V pk\n"
-            f"range {r['range_ch1']:g} / {r['range_ch2']:g} V")
+        self.gain_curve.setData(f, [x["gain_db"] for x in self.results])
+        self.phase_curve.setData(f, [x["phase_deg"] for x in self.results])
+        two = [x for x in self.results if "gain2_db" in x]
+        f2 = [x["freq_hz"] for x in two]
+        self.gain2_curve.setData(f2, [x["gain2_db"] for x in two])
+        self.phase2_curve.setData(f2, [x["phase2_deg"] for x in two])
+
+    # ---- mode: axes, labels and colours ----
+    def _apply_mode(self, *_):
+        stereo = self.mode.currentText() == MODE_STEREO
+        axis_color = theme.current()["axis"]
+        for p, what, unit, color, curve in (
+                (self.gain_plot, "gain", "dB", GAIN_COLOR, self.gain_curve),
+                (self.phase_plot, "phase", "°", PHASE_COLOR, self.phase_curve)):
+            pi = p.getPlotItem()
+            left, right = pi.getAxis("left"), pi.getAxis("right")
+            if stereo:
+                left.setLabel(f"CH1 {what}", units=unit)
+                right.setLabel(f"CH2 {what}", units=unit)
+                left._theme_text_color = CH_COLORS[0]
+                right._theme_text_color = CH_COLORS[1]
+                left.setTextPen(theme.map_color(CH_COLORS[0]))
+                right.setTextPen(theme.map_color(CH_COLORS[1]))
+                color = CH_COLORS[0]
+            else:
+                left.setLabel(what.capitalize(), units=unit)
+                left._theme_text_color = None
+                left.setTextPen(axis_color)
+            pi.showAxis("right", stereo)
+            self.vb2[p].setVisible(stereo)
+            curve.setPen(pg.mkPen(color, width=2))
+            curve.setSymbolBrush(color)
+
+    @staticmethod
+    def _sync_vb2(vb, vb2):
+        vb2.setGeometry(vb.sceneBoundingRect())
+        vb2.linkedViewChanged(vb, vb2.XAxis)
+
+    def _fit_axes(self):
+        for p in (self.gain_plot, self.phase_plot):
+            p.getViewBox().enableAutoRange()
+            self.vb2[p].enableAutoRange()
 
     def _on_failed(self, msg):
         self.status.setText("Error")
@@ -447,29 +490,11 @@ class BodeTab(QWidget):
         self._set_running(False)
         self.save_btn.setEnabled(bool(self.results))
 
-    # ---- layout ----
-    def _apply_layout(self, *_):
-        one = self.layout_choice.currentText() == LAYOUT_ONE
-        self.combo_plot.setVisible(one)
-        self.combo_fit_btn.setVisible(one)
-        self.gain_plot.setVisible(not one)
-        self.phase_plot.setVisible(not one)
-        if one:                                    # same frequency span as the other view
-            self.combo_plot.setXRange(*self.gain_plot.getViewBox().viewRange()[0], padding=0)
-
-    def _sync_combo_vb2(self):
-        self.combo_vb2.setGeometry(self.combo_vb.sceneBoundingRect())
-        self.combo_vb2.linkedViewChanged(self.combo_vb, self.combo_vb2.XAxis)
-
-    def _fit_combo(self):
-        self.combo_vb.enableAutoRange()
-        self.combo_vb2.enableAutoRange()
-
     def _set_running(self, running):
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
-        for w in (self.fstart, self.fstop, self.points, self.spacing, self.amplitude,
-                  self.resolution, self.simulate):     # (the plot layout stays changeable)
+        for w in (self.mode, self.fstart, self.fstop, self.points, self.spacing,
+                  self.amplitude, self.resolution, self.simulate):
             w.setEnabled(not running)
 
     def _on_mouse(self, plot, pos):
@@ -478,9 +503,15 @@ class BodeTab(QWidget):
             return
         x = 10 ** vb.mapSceneToView(pos).x()
         r = min(self.results, key=lambda r: abs(np.log10(r["freq_hz"]) - np.log10(x)))
-        self.cursor_label.setText(
-            f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
-            f"{r['gain_db']:+.3f} dB   {r['phase_deg']:+.2f}°")
+        if "gain2_db" in r:
+            self.cursor_label.setText(
+                f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
+                f"CH1 {r['gain_db']:+.3f} dB {r['phase_deg']:+.2f}°   "
+                f"CH2 {r['gain2_db']:+.3f} dB {r['phase2_deg']:+.2f}°")
+        else:
+            self.cursor_label.setText(
+                f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
+                f"{r['gain_db']:+.3f} dB   {r['phase_deg']:+.2f}°")
 
     def shutdown(self):
         if self.worker and self.worker.isRunning():
@@ -511,7 +542,7 @@ class MainWindow(QMainWindow):
         self.dist = DistortionTab(self.guard)
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
-        tabs.addTab(self.thd, "THD")
+        tabs.addTab(self.thd, "FFT")
         tabs.addTab(self.dist, "Distortion")
         tabs.setCurrentWidget(self.bode)
         # leaving a tab that streams continuously stops it and releases the device

@@ -63,11 +63,16 @@ def load_bode_csv(path):
         return fallback
 
     fi, gi, pi = pick(_FREQ_COLS, 0), pick(_GAIN_COLS, 1), pick(_PHASE_COLS, 2)
+    # a stereo measurement of this program also has CH2 columns
+    g2 = header.index("gain2_db") if header and "gain2_db" in header else None
+    p2 = header.index("phase2_deg") if header and "phase2_deg" in header else None
     out = []
     for r in data:
         try:
-            out.append({"freq_hz": float(r[fi]), "gain_db": float(r[gi]),
-                        "phase_deg": float(r[pi])})
+            d = {"freq_hz": float(r[fi]), "gain_db": float(r[gi]), "phase_deg": float(r[pi])}
+            if g2 is not None and p2 is not None:
+                d["gain2_db"], d["phase2_deg"] = float(r[g2]), float(r[p2])
+            out.append(d)
         except (ValueError, IndexError):
             continue                                  # skip malformed lines
     if not out:
@@ -93,23 +98,19 @@ class RefSlot(QFrame):
         self.name = f"Ref {index + 1}"
         self.color = QColor(DEFAULT_COLORS[index])
 
-        # gain_plot / phase_plot: one plot, or a list of plots or view boxes (the separate
-        # plots and the combined two-axis plot). Items put straight into a view box are
-        # not log-scaled by a PlotItem, so they get log-x here.
-        def targets(x):
-            return list(x) if isinstance(x, (list, tuple)) else [x]
-        self.gain_curves, self.phase_curves = [], []
-        for plots, curves, dotted in ((targets(gain_plot), self.gain_curves, False),
-                                      (targets(phase_plot), self.phase_curves, True)):
-            for k, plot in enumerate(plots):
+        # gain_plot / phase_plot: a plot, or (plot, view box of the right axis). The second
+        # holds the CH2 trace of a stereo measurement (gain2_db / phase2_deg), dotted.
+        self.curves = []                        # (curve, key, dotted)
+        for targets, keys in ((gain_plot, ("gain_db", "gain2_db")),
+                              (phase_plot, ("phase_deg", "phase2_deg"))):
+            targets = targets if isinstance(targets, (list, tuple)) else [targets]
+            for k, plot in enumerate(targets):
                 curve = pg.PlotDataItem()
                 curve.setZValue(-10 + index)    # behind the live measurement
                 if isinstance(plot, pg.ViewBox):
-                    curve.setLogMode(True, False)
-                curve._ref_dotted = dotted and k > 0      # phase in the combined view
+                    curve.setLogMode(True, False)   # not log-scaled by a PlotItem
                 plot.addItem(curve)
-                curves.append(curve)
-        self.gain_curve, self.phase_curve = self.gain_curves[0], self.phase_curves[0]
+                self.curves.append((curve, keys[k], k > 0))
 
         self.setFrameShape(QFrame.StyledPanel)
         self.swatch = QPushButton()
@@ -175,7 +176,7 @@ class RefSlot(QFrame):
             QMessageBox.warning(self, "Can't load file", f"{os.path.basename(path)}:\n{e}")
             return
         self.set_points(pts, f"Ref {self.index + 1} · {os.path.splitext(os.path.basename(path))[0]}")
-        for curve in self.gain_curves + self.phase_curves:
+        for curve, _, _ in self.curves:
             if curve.getViewBox() is not None:
                 curve.getViewBox().enableAutoRange()
 
@@ -201,12 +202,10 @@ class RefSlot(QFrame):
     # ---- display ----
     def _refresh(self):
         has = bool(self.points)
-        f = [p["freq_hz"] for p in self.points]
-        for curves, key in ((self.gain_curves, "gain_db"), (self.phase_curves, "phase_deg")):
-            for c in curves:
-                pen = pg.mkPen(self.color, width=2,
-                               style=Qt.DotLine if c._ref_dotted else Qt.DashLine)
-                c.setData(f, [p[key] for p in self.points], pen=pen)
+        for curve, key, dotted in self.curves:
+            pts = [p for p in self.points if p.get(key) is not None]
+            pen = pg.mkPen(self.color, width=2, style=Qt.DotLine if dotted else Qt.DashLine)
+            curve.setData([p["freq_hz"] for p in pts], [p[key] for p in pts], pen=pen)
         self.swatch.setStyleSheet(
             f"background-color: {self.color.name()}; border: 1px solid #555; border-radius: 3px;")
         self.show_box.setText(self.name if has else f"Ref {self.index + 1} (empty)")
@@ -218,8 +217,8 @@ class RefSlot(QFrame):
 
     def _apply_visibility(self):
         vis = bool(self.points) and self.show_box.isChecked()
-        for c in self.gain_curves + self.phase_curves:
-            c.setVisible(vis)
+        for curve, _, _ in self.curves:
+            curve.setVisible(vis)
 
 
 class RefPanel(QWidget):
