@@ -3,8 +3,8 @@ HandyAudioAnalyzer: GUI for the TiePie Handyscope HS3.
 
 Tabs: Amplifier (amp_tab.py), Oscilloscope (scope_tab.py), Bode plot (here + bode_hs3.py,
 reference traces in bode_refs.py), Output impedance (impedance_tab.py), Crosstalk
-(crosstalk_tab.py), FFT (thd_tab.py), THD vs power (power_tab.py), Distortion (diana/),
-Hum & noise (hum_tab.py).
+(crosstalk_tab.py), FFT (thd_tab.py), THD vs power (power_tab.py), IMD (imd_tab.py),
+Distortion (diana/), Hum & noise (hum_tab.py).
 Light/dark theme: theme.py, View → Theme.
 
     pip install -r requirements.txt
@@ -46,6 +46,7 @@ from amp_tab import AmpTab
 from power_tab import PowerTab
 from impedance_tab import ZoutTab
 from crosstalk_tab import CrosstalkTab
+from imd_tab import ImdTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
 
 GEN_FMIN = 0.1      # Hz
@@ -1030,6 +1031,7 @@ class MainWindow(QMainWindow):
         self.power = PowerTab(self.guard)
         self.zout = ZoutTab(self.guard)
         self.xtalk = CrosstalkTab(self.guard)
+        self.imd = ImdTab(self.guard)
         tabs.addTab(self.amp, "Amplifier")
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
@@ -1037,6 +1039,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self.xtalk, "Crosstalk")
         tabs.addTab(self.thd, "FFT")
         tabs.addTab(self.power, "THD vs power")
+        tabs.addTab(self.imd, "IMD")
         tabs.addTab(self.dist, "Distortion")
         tabs.addTab(self.hum, "Hum && noise")
         tabs.setCurrentWidget(self.bode)
@@ -1055,7 +1058,8 @@ class MainWindow(QMainWindow):
         tabs.setCornerWidget(self.stop_all_btn, Qt.TopRightCorner)
         QShortcut(QKeySequence("F12"), self, self.stop_all, context=Qt.ApplicationShortcut)
         # the Amplifier tab's setup is used by the others
-        for t in (self.bode, self.zout, self.xtalk, self.thd, self.power, self.dist, self.hum):
+        for t in (self.bode, self.zout, self.xtalk, self.imd, self.thd, self.power, self.dist,
+                  self.hum):
             t.setup = self.amp
         self.amp.changed.connect(self._apply_setup)
         self._apply_setup()
@@ -1094,7 +1098,7 @@ class MainWindow(QMainWindow):
 
     def _measuring_tabs(self):
         return (self.amp, self.scope, self.bode, self.zout, self.xtalk, self.thd, self.power,
-                self.dist, self.hum)
+                self.imd, self.dist, self.hum)
 
     def _busy(self):
         return any(t.is_running() for t in self._measuring_tabs())
@@ -1112,6 +1116,7 @@ class MainWindow(QMainWindow):
         self.power.stop()
         self.zout.stop()
         self.xtalk.stop()
+        self.imd.stop()
         self.statusBar().showMessage(
             "Stop all: stopping " + ", ".join(self.tabs.tabText(self.tabs.indexOf(t))
                                               .replace("&&", "&") for t in running) if running else
@@ -1128,6 +1133,7 @@ class MainWindow(QMainWindow):
         self.power.update_from_setup()
         self.zout.update_from_setup()
         self.xtalk.update_from_setup()
+        self.imd.update_from_setup()
 
     def _refuse_if_busy(self):
         if self._busy():
@@ -1244,6 +1250,8 @@ class MainWindow(QMainWindow):
             self.amp.stop()
         if w is not self.power and self.power.is_running():
             self.power.stop()           # drives the amplifier hard: never unattended
+        if w is not self.imd and self.imd.is_running():
+            self.imd.stop()             # "Repeat until Stop" would otherwise run on unseen
 
     def add_help_menu(self):
         m = self.menuBar().addMenu("&Help")

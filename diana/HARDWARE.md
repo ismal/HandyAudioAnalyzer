@@ -59,6 +59,20 @@ normal (phase), **device THD −79.6 dB** (H2 −87.4, H3 −88.1, many higher o
 This is the difference between the two inputs' own distortion: the floor of reference mode.
 The source's H2 (−70.2 dB) is cancelled.
 
+## Arbitrary generator (two-tone IMD, 2026-12-13)
+
+- `ST_ARBITRARY` with `FM_SAMPLERATE`; `data_length_max` 262 144 (only readable in arbitrary
+  mode). `set_data` needs an `array.array('f')`.
+- **Buffer lengths are rounded up to a power of two** and the data stretched to it: 1000 → 1024,
+  100 000 → 131 072, 250 000 → 262 144 (a 250 000-point buffer played 5 % slow).
+- **Sample rates are 50 MHz ÷ an integer**, rounded to the nearest: 2.62144 M → 2.5 M, 3 M →
+  3.125 M, 1.31072 M → 1.3158 M. 3.125 MSa/s (÷ 16) with 262 144 points gives 11.92 Hz per
+  buffer = 16 bins of a 131 072-point capture at 97.66 kSa/s: every tone is coherent.
+- Tone amplitudes at 1 V pk: within 0.3 % at 60 Hz / 7 kHz, −2.7 % at 19 / 20 kHz.
+- Two-tone floor, generator on CH1 and CH2, 1 V pk, 8 captures: SMPTE 0.10 % (d2 −60 dB,
+  2·f1 −71 dB), DIN 0.10 %, CCIF / DFD 0.016 % (d2 −76 dB). Reference mode (CH2 − gain × CH1):
+  SMPTE 0.017 %. 8 captures of 1.34 s take 12.5 s.
+
 ## Pitfalls checked (brief section 6)
 
 1. **Timing glitches:** none. Residual after removing harmonics at 16 bit 19.5 k–390 kS/s, 14 bit

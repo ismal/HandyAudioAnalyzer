@@ -1,0 +1,206 @@
+"""
+Two-tone intermodulation distortion (IMD), pure numpy.
+
+SMPTE / DIN  a low tone f1 and a high tone f2 at 4:1. Products f2 ± n·f1 (n = 1 … 4) modulate the
+             high tone. Per order (n = 1 is 2nd order, n = 2 3rd, …)
+                 d(n+1) = (|V(f2 − n·f1)| + |V(f2 + n·f1)|) / |V(f2)|
+             total = √(Σ d²) (SMPTE RP120 / IEC 60268-3) and the arithmetic sum. 2·f1 and 3·f1
+             (harmonics of the low tone: output-transformer saturation) are reported against f1.
+CCIF / DFD   two high tones of equal level, f2 − f1 = 1 kHz. Difference-frequency products
+                 d2 = V(f2 − f1),  d3 = V(2f1 − f2) + V(2f2 − f1),  d5 = V(3f1 − 2f2) + V(3f2 − 2f1)
+             IEC 60268 DFD relative to the sum of both tones (= twice one tone); CCIF/ITU relative
+             to one tone, 6.02 dB higher.
+
+The generator plays a buffer holding whole numbers of cycles of both tones, from the same clock
+as the scope, so every component sits exactly on a known frequency. Each capture starts at an
+arbitrary point of the buffer: a time shift τ turns a component at a·f1 + b·f2 by
+a·Δφ1 + b·Δφ2, where Δφ1, Δφ2 are the shifts of the two tones themselves. Undoing that rotation
+lines the captures up, so they can be averaged as complex numbers: noise and hum (not locked to
+the tones) average out, the products stay.
+"""
+
+import math
+
+import numpy as np
+
+SIGNIFICANCE = 3.0          # a product must exceed this many standard errors to count
+
+METHODS = {
+    # key: (label, f1, f2, amplitude ratio f1 : f2)
+    "smpte": ("SMPTE (60 Hz + 7 kHz, 4:1)", 60.0, 7000.0, 4.0),
+    "din": ("DIN (250 Hz + 8 kHz, 4:1)", 250.0, 8000.0, 4.0),
+    "ccif": ("CCIF / DFD (19 + 20 kHz, 1:1)", 19000.0, 20000.0, 1.0),
+}
+
+
+def kind(method):
+    return "ccif" if method == "ccif" else "smpte"
+
+
+# --------------------------------------------------------------------------- #
+# Stimulus
+# --------------------------------------------------------------------------- #
+def plan(f1, f2, fa, n_buf):
+    """Whole numbers of cycles in a buffer of n_buf samples played at fa: (c1, c2, f1 actual,
+    f2 actual). The actual frequencies are c·fa / n_buf."""
+    c1 = max(1, int(round(f1 * n_buf / fa)))
+    c2 = max(1, int(round(f2 * n_buf / fa)))
+    if c2 == c1:
+        c2 += 1
+    return c1, c2, c1 * fa / n_buf, c2 * fa / n_buf
+
+
+def two_tone_buffer(c1, c2, ratio, n_buf):
+    """One buffer of the two-tone signal, normalised to a peak of exactly 1. Returns
+    (samples, a1, a2): the peak amplitudes of the two tones in that normalised signal."""
+    k = np.arange(n_buf)
+    x = ratio * np.cos(2 * np.pi * c1 * k / n_buf) + np.cos(2 * np.pi * c2 * k / n_buf)
+    peak = float(np.max(np.abs(x)))
+    return x / peak, ratio / peak, 1.0 / peak
+
+
+# --------------------------------------------------------------------------- #
+# Components
+# --------------------------------------------------------------------------- #
+def components(method, f1, f2):
+    """[(label, a, b)]: the components at a·f1 + b·f2 to measure, the two tones first."""
+    comps = [("f1", 1, 0), ("f2", 0, 1)]
+    if kind(method) == "smpte":
+        comps += [("2·f1", 2, 0), ("3·f1", 3, 0)]
+        for n in range(1, 5):
+            comps += [(f"f2−{n}·f1" if n > 1 else "f2−f1", -n, 1),
+                      (f"f2+{n}·f1" if n > 1 else "f2+f1", n, 1)]
+    else:
+        comps += [("f2−f1", -1, 1), ("2f1−f2", 2, -1), ("2f2−f1", -1, 2),
+                  ("3f1−2f2", 3, -2), ("3f2−2f1", -2, 3)]
+    return comps
+
+
+def bh4(n):
+    a = (0.35875, 0.48829, 0.14128, 0.01168)
+    k = np.arange(n) * (2 * np.pi / n)
+    return a[0] - a[1] * np.cos(k) + a[2] * np.cos(2 * k) - a[3] * np.cos(3 * k)
+
+
+def phasors(x, fs, freqs, window=None):
+    """Complex peak amplitudes of x at the given frequencies (Blackman-Harris windowed DFT
+    at exactly those frequencies, so no bin grid is needed)."""
+    n = len(x)
+    w = bh4(n) if window is None else window
+    t = np.arange(n) / fs
+    xw = np.asarray(x, dtype=float) * w
+    scale = 2.0 / w.sum()
+    return np.array([scale * np.dot(xw, np.exp(-2j * np.pi * f * t)) for f in freqs])
+
+
+def align(per_capture, comps, timing=None):
+    """Rotate every capture's phasors onto the first capture's time base. per_capture: list of
+    arrays in the order of comps (f1, f2 first). timing: the captures whose tone phases give
+    the time shifts (default per_capture itself); pass the other channel's to put both
+    channels on one time base."""
+    ab = np.array([(a, b) for _, a, b in comps], dtype=float)
+    timing = per_capture if timing is None else timing
+    p0 = timing[0]
+    out = []
+    for p, q in zip(per_capture, timing):
+        d1 = np.angle(q[0]) - np.angle(p0[0])
+        d2 = np.angle(q[1]) - np.angle(p0[1])
+        out.append(p * np.exp(-1j * (ab[:, 0] * d1 + ab[:, 1] * d2)))
+    return out
+
+
+def subtract_input(comps, out_mean, out_se, in_mean, in_se):
+    """Reference mode (SMPTE / DIN): take the products already present at the amplifier input
+    (the generator's own IMD) out of the output. Each input product reaches the output with the
+    amplifier's gain at its frequency; the sidebands of f2 lie within ±4·f1 of it, so the gain at
+    f2 (output ÷ input, complex) stands for theirs, and the gain at f1 for 2·f1 and 3·f1."""
+    h1 = out_mean[0] / in_mean[0]
+    h2 = out_mean[1] / in_mean[1]
+    m, se = out_mean.copy(), out_se.copy()
+    for i, (_, a, b) in enumerate(comps):
+        if i < 2:
+            continue
+        h = h2 if b != 0 else h1
+        m[i] = out_mean[i] - h * in_mean[i]
+        se[i] = math.hypot(out_se[i], abs(h) * in_se[i])
+    return m, se
+
+
+def average(aligned):
+    """Mean phasor and standard error per component (0 for one capture)."""
+    v = np.array(aligned)
+    m = v.mean(axis=0)
+    if len(v) < 2:
+        return m, np.zeros(len(m))
+    se = np.sqrt(np.sum(np.abs(v - m) ** 2, axis=0) / (len(v) - 1) / len(v))
+    return m, se
+
+
+def magnitudes(mean, se):
+    """|value| per component, and whether it is clearly above its noise. A component in the
+    noise gets SIGNIFICANCE × standard error: an upper limit."""
+    mags, ok = [], []
+    for m, s in zip(mean, se):
+        if s > 0 and abs(m) < SIGNIFICANCE * s:
+            mags.append(SIGNIFICANCE * s)
+            ok.append(False)
+        else:
+            mags.append(abs(m))
+            ok.append(True)
+    return np.array(mags), np.array(ok)
+
+
+# --------------------------------------------------------------------------- #
+# Figures
+# --------------------------------------------------------------------------- #
+def pct(x):
+    return 100.0 * x
+
+
+def db(x):
+    return 20 * math.log10(max(x, 1e-15))
+
+
+def results(method, comps, mags, ok):
+    """Named results (ratios, not %): see the module docstring. Each value comes with a flag:
+    True = measured, False = upper limit (one of its products is in the noise)."""
+    m = {lab: (v, o) for (lab, _, _), v, o in zip(comps, mags, ok)}
+    out = {}
+    if kind(method) == "smpte":
+        v2 = m["f2"][0]
+        orders = []
+        for n in range(1, 5):
+            lo = m["f2−f1" if n == 1 else f"f2−{n}·f1"]
+            hi = m["f2+f1" if n == 1 else f"f2+{n}·f1"]
+            d = (lo[0] + hi[0]) / v2
+            out[f"d{n + 1}"] = (d, lo[1] and hi[1])
+            orders.append(d)
+        measured = [out[f"d{n + 1}"][1] for n in range(1, 5)]
+        out["total"] = (math.sqrt(sum(d * d for d in orders)), any(measured))
+        out["arith"] = (sum(orders), any(measured))
+        v1 = m["f1"][0]
+        out["2f1"] = (m["2·f1"][0] / v1, m["2·f1"][1])
+        out["3f1"] = (m["3·f1"][0] / v1, m["3·f1"][1])
+    else:
+        ref = m["f1"][0] + m["f2"][0]           # IEC: re the sum of both tones
+        d2 = m["f2−f1"]
+        d3 = (m["2f1−f2"][0] + m["2f2−f1"][0], m["2f1−f2"][1] and m["2f2−f1"][1])
+        d5 = (m["3f1−2f2"][0] + m["3f2−2f1"][0], m["3f1−2f2"][1] and m["3f2−2f1"][1])
+        out["d2"] = (d2[0] / ref, d2[1])
+        out["d3"] = (d3[0] / ref, d3[1])
+        out["d5"] = (d5[0] / ref, d5[1])
+        tot = math.sqrt(d2[0] ** 2 + d3[0] ** 2 + d5[0] ** 2) / ref
+        out["total"] = (tot, d2[1] or d3[1] or d5[1])
+        out["ccif_d2"] = (2 * d2[0] / ref, d2[1])  # re one tone: 6.02 dB higher
+    return out
+
+
+def spectrum(captures, fs):
+    """Power-averaged Blackman-Harris spectrum: (frequencies, peak amplitude per bin)."""
+    n = len(captures[0])
+    w = bh4(n)
+    acc = np.zeros(n // 2 + 1)
+    for x in captures:
+        acc += np.abs(np.fft.rfft(np.asarray(x, dtype=float) * w)) ** 2
+    amp = np.sqrt(acc / len(captures)) * 2.0 / w.sum()
+    return np.fft.rfftfreq(n, 1.0 / fs), amp

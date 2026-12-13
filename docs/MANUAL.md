@@ -12,6 +12,7 @@ arbitrary waveform generator (AWG) into a small audio and analog measurement lab
 | **Crosstalk** | How much of one channel leaks into the other against frequency, both directions, down to about −100 dB, with the HS3's own floor for comparison |
 | **FFT** | Single-shot / continuous harmonic distortion: THD, THD+N, SINAD, SNR, spectrum, harmonics table |
 | **THD vs power** | THD, THD+N, H2 and H3 of both channels against output power, stepped up to the THD or power limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies (output-transformer saturation) |
+| **IMD** | Two-tone intermodulation distortion: SMPTE (60 Hz + 7 kHz), DIN (250 Hz + 8 kHz) and CCIF / DFD (19 + 20 kHz), both channels, per order and total; reference mode cancels the generator's own IMD |
 | **Distortion** | DiAna-style averaging distortion analyzer: measures far below one capture's noise floor, cancels the generator's own distortion in two-channel mode |
 | **Hum & noise** | Residual hum and noise of an amplifier at rest: hum lines at 50/100/150 Hz … with likely causes, noise unweighted and A-weighted, S/N re a power into the load, live hum bars |
 
@@ -34,15 +35,16 @@ channel balance, oscillation) see the **[Amplifier testing guide](AMPLIFIER_TEST
 9. [Crosstalk tab](#9-crosstalk-tab)
 10. [FFT tab](#10-fft-tab)
 11. [THD vs power tab](#11-thd-vs-power-tab)
-12. [Distortion tab](#12-distortion-tab)
-13. [Hum & noise tab](#13-hum--noise-tab)
-14. [Settings files (File menu)](#14-settings-files-file-menu)
-15. [Light and dark theme](#15-light-and-dark-theme)
-16. [Command-line Bode sweep](#16-command-line-bode-sweep)
-17. [Measured performance of the HS3](#17-measured-performance-of-the-hs3)
-18. [Troubleshooting](#18-troubleshooting)
-19. [Project structure](#19-project-structure)
-20. [Running the tests](#20-running-the-tests)
+12. [IMD tab](#12-imd-tab)
+13. [Distortion tab](#13-distortion-tab)
+14. [Hum & noise tab](#14-hum--noise-tab)
+15. [Settings files (File menu)](#15-settings-files-file-menu)
+16. [Light and dark theme](#16-light-and-dark-theme)
+17. [Command-line Bode sweep](#17-command-line-bode-sweep)
+18. [Measured performance of the HS3](#18-measured-performance-of-the-hs3)
+19. [Troubleshooting](#19-troubleshooting)
+20. [Project structure](#20-project-structure)
+21. [Running the tests](#21-running-the-tests)
 
 ---
 
@@ -154,7 +156,7 @@ charger is unplugged, that is the measurement, not the amplifier.
   the instrument.
 - **The HS3 is released after each measurement**, so other programs (including TiePie's own
   software or a second copy of this program) can use it when this one is idle. While a program
-  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#18-troubleshooting).
+  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#19-troubleshooting).
 - **Frequency fields** accept engineering notation: `10`, `1k`, `2.5M`, `1e6`, `250 Hz`,
   `1.5 kHz`.
 - **Stop** takes effect at once, also in the middle of a long capture (a Bode point at 1 Hz,
@@ -162,7 +164,7 @@ charger is unplugged, that is the measurement, not the amplifier.
 - **Closing the window** stops every running measurement, waits ("stopping measurements…",
   normally a fraction of a second) until each one has switched the generator output off and
   released the HS3, and then closes. If you changed any setting, the program first offers to
-  save the settings (see [Settings files](#14-settings-files-file-menu)).
+  save the settings (see [Settings files](#15-settings-files-file-menu)).
 - **Help → About** shows the program name and version (currently 0.1).
 
 ## 5. Amplifier tab
@@ -670,7 +672,81 @@ their target and THD reads 0.02–0.05 % from 10 mW to the generator's 12 V pk (
 generator's own H2, the floor of this measurement. A sweep at 997 Hz with 6 steps per decade
 takes about half a minute.
 
-## 12. Distortion tab
+## 12. IMD tab
+
+![IMD tab](screenshots/imd.png)
+
+*Screenshot: SMPTE in Simulate, both channels of a simulated tube amplifier at 1 W (the right
+channel has more 2nd-order distortion).*
+
+Intermodulation distortion with two tones played together. A non-linear amplifier mixes them:
+the products fall at sums and differences of the tones, many of them where no harmonic would be,
+which is why IMD is often heard sooner than THD.
+
+| Method | Tones | What it shows |
+|---|---|---|
+| **SMPTE** | 60 Hz + 7 kHz, 4 : 1 | The low tone modulates the high one: sidebands at 7 kHz ± n·60 Hz. Output-transformer non-linearity, power-supply sag, bias shifting with the bass |
+| **DIN** | 250 Hz + 8 kHz, 4 : 1 | The same with a low tone less affected by the output transformer's low-frequency limit |
+| **CCIF / DFD** | 19 + 20 kHz, 1 : 1 | High-frequency non-linearity: the difference tone at 1 kHz (2nd order) and 18 / 21 kHz (3rd), 17 / 22 kHz (5th): slew rate and feedback running out at high frequencies |
+
+The HS3 plays the tones from one arbitrary buffer at 3.125 MSa/s whose length holds whole
+cycles of both, so they come out at 59.6 + 6997.6 Hz (SMPTE), 250.3 + 7998.9 Hz (DIN) and
+19 002 + 20 003 Hz (CCIF): close enough to the standards, and exactly on the scope's frequency
+grid.
+
+### Wiring
+- **Stereo** (default): generator to both amplifier inputs (T-piece); left output on its load
+  → CH1, right output → CH2. Both channels are measured at once.
+- **Reference** (SMPTE and DIN): one channel; generator to the amplifier input **and** CH1, the
+  output → CH2. The products already present in the generator's signal are taken out of the
+  output (see below). Use it when the result is below about 0.3 %.
+
+### Settings
+| Setting | Meaning |
+|---|---|
+| Method | SMPTE, DIN or CCIF / DFD |
+| Mode | Stereo or Reference (not for CCIF: there the generator's own floor is already 0.016 %) |
+| Output power | Level as the power of a **sine with the same peak** (IEC): at 1 W into 8 Ω the two tones together peak at 4 V. The tab first measures the gain at f2 with 50 mV pk, then sets the generator; limited on the Amplifier tab |
+| Averages | Captures of 1.34 s each (default 4), averaged as complex numbers |
+| Repeat until Stop | Measure again and again, to watch the IMD while adjusting bias or balance. Leaving the tab stops it |
+
+### How it measures
+Each capture is 131 072 points at 97.66 kSa/s, 16 bit. The components are read with a
+Blackman-Harris window at exactly the known frequencies. A capture starts anywhere in the
+generator buffer, but a time shift turns a component at a·f1 + b·f2 by a·Δφ1 + b·Δφ2, where Δφ1
+and Δφ2 are the shifts of the tones themselves: undoing it lines the captures up, so they are
+averaged as complex numbers. Noise and hum, not locked to the tones, average out; a product not
+at least 3 standard errors above that noise is reported as an upper limit ("<").
+
+**Reference mode**: each product at the amplifier input (the generator's own) reaches the output
+with the amplifier's gain; the sidebands lie within ±240 Hz of f2, so the gain at f2 (output ÷
+input, complex) stands for theirs. Output minus gain × input leaves the amplifier's own IMD.
+
+### Results
+**SMPTE / DIN**, relative to f2:
+- **d2** (f2 ± f1, 2nd order), **d3** (f2 ± 2·f1), **d4**, **d5**: per order the two sidebands
+  added, (V<sub>lower</sub> + V<sub>upper</sub>) ÷ V(f2).
+- **Total (rms)** = √(d2² + d3² + d4² + d5²), the usual SMPTE figure; **Arithmetic sum** as well.
+- **2·f1 and 3·f1** relative to f1: harmonics of the low tone, rising first when the output
+  transformer saturates.
+
+**CCIF / DFD**: **d2** = V(f2 − f1), **d3** = V(2f1 − f2) + V(2f2 − f1), **d5** = V(3f1 − 2f2) +
+V(3f2 − 2f1), relative to the sum of both tones (IEC 60268 DFD); **d2 CCIF** relative to one tone,
+6 dB higher.
+
+The plots show the spectrum around the products (top, ○ = measured product, △ = upper limit) and
+the whole spectrum (bottom), in dB relative to f2; the table gives every figure in % and dB and the
+tone levels. **Save CSV…** writes every component and result.
+
+### The HS3's own floor (loop-back, 1 V pk)
+| Method | Stereo | Reference |
+|---|---|---|
+| SMPTE / DIN total | 0.10 % (−60 dB), mostly d2: the generator | 0.017 % (−75 dB) |
+| CCIF / DFD total | 0.016 % (−76 dB) | – |
+
+A measurement takes about 11 s with 4 averages.
+
+## 13. Distortion tab
 
 ![Distortion](screenshots/distortion.png)
 
@@ -735,7 +811,7 @@ The floor of this mode is the mismatch between the two inputs: **about −80 dB 
 - The HS3 has no steep anti-alias filter at the slow 16-bit rates. Out-of-band content folding
   back raises THD+N, not THD. A 30–50 kHz RC low-pass on the generator output helps.
 
-## 13. Hum & noise tab
+## 14. Hum & noise tab
 
 ![Hum & noise tab](screenshots/hum.png)
 
@@ -810,7 +886,7 @@ an amplifier whose noise is close to it needs the instrument floor subtracted, o
 preamplifier in front of the HS3. A quiet tube power amplifier gives 0.1 … 1 mV hum + noise
 at its output (≈ 90 … 70 dB S/N re 1 W into 8 Ω).
 
-## 14. Settings files (File menu)
+## 15. Settings files (File menu)
 
 All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options,
 simulate boxes…) plus the open tab and window size can be stored in an **XML settings file**.
@@ -834,13 +910,13 @@ simulate boxes…) plus the open tab and window size can be stored in an **XML s
 - Not stored: measurement results and reference traces (save those with *Export CSV…*), and
   the theme, which the View menu remembers on its own.
 
-## 15. Light and dark theme
+## 16. Light and dark theme
 
 **View → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
 choice is remembered. In the dark theme CH1 / gain traces are yellow and CH2 / phase traces
 cyan, as on most bench oscilloscopes; panels are blue-grey, plot areas a shade darker.
 
-## 16. Command-line Bode sweep
+## 17. Command-line Bode sweep
 
 ```powershell
 python bode_hs3.py --fstart 10 --fstop 1e6 --points 60 --amplitude 1
@@ -850,7 +926,7 @@ python bode_hs3.py --help
 
 Writes `bode.csv` and `bode.png` (matplotlib). Points are spaced evenly on a log axis.
 
-## 17. Measured performance of the HS3
+## 18. Measured performance of the HS3
 
 Measured on an HS3-10 with python-libtiepie 1.5.7.
 
@@ -875,7 +951,7 @@ gives no higher rate or longer record. The datasheet's 256 k record at 8 bit doe
 here, because this unit has no 8-bit mode. The instrument also rounds requested sample rates
 *down*; the program compensates for that.
 
-## 18. Troubleshooting
+## 19. Troubleshooting
 
 | Problem | Cause and remedy |
 |---|---|
@@ -888,7 +964,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | Distortion tab: high THD+N, normal THD | Aliased out-of-band content (generator images) or too large an input range; use a smaller range and/or an RC low-pass on the generator. |
 | Distortion tab: "upper limit" instead of a value | The harmonics are below the noise of the average. Increase the number of captures. |
 
-## 19. Project structure
+## 20. Project structure
 
 | File | Contents |
 |---|---|
@@ -904,6 +980,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `power_tab.py` | THD vs power tab (level-stepping sweep, simulated tube amplifier) |
 | `impedance_tab.py` | Output impedance tab (current injection, damping factor, simulated amplifier) |
 | `crosstalk_tab.py` | Crosstalk tab (synchronous detection, noise-limit detection, simulated amplifier) |
+| `imd_tab.py`, `imd_analysis.py` | IMD tab (arbitrary two-tone buffer, simulated amplifier) and its analysis (phase-aligned averaging, SMPTE / DIN / CCIF figures, reference subtraction) |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and its analysis (hum lines, noise without hum, A-weighting) |
 | `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |
 | `theme.py` | Light/dark themes and the View → Theme menu |
@@ -912,18 +989,20 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `si_units.py` | Frequency/time parsing and formatting |
 | `hs3_*.csv/png` | Example loop-back measurements of an HS3-10 |
 
-## 20. Running the tests
+## 21. Running the tests
 
 ```powershell
 python -m pytest tests diana/tests -q
 ```
 
-33 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+39 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
 (round trip with and without a load, complex Zout, "open" detection); the crosstalk helpers
-(complex averaging, upper limit in the noise, generator level); and the Bode response summary
+(complex averaging, upper limit in the noise, generator level); the IMD analysis (frequency
+plan on the scope grid, products of a known non-linearity against theory, upper limits,
+reference subtraction); and the Bode response summary
 (−1 / −3 dB points of a band-pass, a 2nd-order peak, polarity, CH1 − CH2 balance, clipped
 points left out).
 

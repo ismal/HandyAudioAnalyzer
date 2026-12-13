@@ -20,7 +20,7 @@ numbers in them are examples, not measurements.
 4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing)
 5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio)
 6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor)
-7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power)
+7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD)
 8. [Low-level distortion without the generator's distortion](#8-low-level-distortion-without-the-generators-distortion)
 9. [Channel balance](#9-channel-balance)
 10. [Oscillation and instability](#10-oscillation-and-instability)
@@ -161,7 +161,7 @@ amplifier does not produce. Therefore:
   there (see [MANUAL: General behaviour](MANUAL.md#4-general-behaviour)).
 - **File → Save settings as…** after you have set up a procedure (e.g. `hum_balance.xml`,
   `thd_1W.xml`). Next time you open it and start at once. See
-  [MANUAL: Settings files](MANUAL.md#14-settings-files-file-menu).
+  [MANUAL: Settings files](MANUAL.md#15-settings-files-file-menu).
 
 ### 3.3 Measure the HS3's own noise floor (once per session)
 The HS3's own noise (about 54 µV unweighted, 43 µV A-weighted on the ±0.2 V range in 20 Hz –
@@ -229,7 +229,7 @@ generator limit is too low for the 1 W step, it measures only the first level an
 Hum is the most common complaint about tube amplifiers. The **Hum & noise** tab measures the hum
 lines at 50, 100, 150 Hz … separately, per channel, and its **Continuous** mode turns the hum bars
 into a live meter for adjusting a hum-balance pot or heater elevation. For the tab's settings
-and results see [MANUAL: Hum & noise tab](MANUAL.md#13-hum--noise-tab).
+and results see [MANUAL: Hum & noise tab](MANUAL.md#14-hum--noise-tab).
 
 ![Hum & noise tab in Continuous mode](guide/hum_live.png)
 
@@ -729,6 +729,33 @@ Reading the result:
 - **Clipped** (⚠ in the Range column) means the HS3 input clipped: the output exceeded ±80 V,
   which does not happen below about 300 W into 8 Ω.
 
+### 7.5 Intermodulation distortion (IMD)
+
+Two tones at once show distortion that a single sine hides: products where no harmonic falls,
+and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#12-imd-tab).
+
+**Wiring**: as for THD (generator to both inputs, outputs on their loads to CH1 / CH2).
+
+1. *Method* **SMPTE**, *Output power* **1 W**, *Averages* 4, **Measure** (about 11 s).
+2. Repeat at a higher power (e.g. half the rated power) and with **DIN**.
+3. **CCIF / DFD** at 1 W for the high-frequency behaviour.
+4. When SMPTE reads below about 0.3 %: measure each channel in **Reference** mode (generator
+   also to CH1, that channel's output to CH2). Stereo mode cannot read below the generator's own
+   0.1 %.
+
+**Reading it**
+- SMPTE at 1 W: push-pull with feedback about 0.05–0.5 %; single-ended without feedback
+  several %. Roughly 3–4 × the THD at the same level is normal.
+- **d2 dominant** (f2 ± f1): asymmetry, as H2 in THD: unmatched push-pull tubes, an
+  unbalanced phase splitter, single-ended operation.
+- **d3 dominant** (f2 ± 2·f1): symmetrical compression: output stage near its limit, low bias.
+- SMPTE much worse than DIN, with **2·f1 / 3·f1** up: the output transformer saturates at 60 Hz.
+- SMPTE rising quickly with power while THD stays low: the power supply sags with the bass (B+
+  modulation) or the bias shifts.
+- **CCIF d2** (1 kHz) high: asymmetry at high frequencies; **d3** (18 / 21 kHz) high: the
+  feedback loop running out of gain or the driver stage slewing.
+- Left and right should agree within about 2 ×.
+
 ---
 
 ## 8. Low-level distortion without the generator's distortion
@@ -738,7 +765,7 @@ HS3 generator's own distortion (H2 ≈ −70 dBc). The **Distortion** tab in **r
 measures the amplifier's input and output together and removes the part of the output's
 harmonics that came from the generator. Its floor is about −80 dB THD, and averaging many
 captures pulls harmonics far below the noise. Method and settings:
-[MANUAL: Distortion tab](MANUAL.md#12-distortion-tab).
+[MANUAL: Distortion tab](MANUAL.md#13-distortion-tab).
 
 ![Distortion tab, reference mode](guide/distortion_reference.png)
 
@@ -972,6 +999,7 @@ sine: keep square-wave tests at low level.
 | THD+N much larger than THD | Hum, noise or out-of-band content | [7.3](#73-reading-the-result): low edge 400, bandwidth 20k; [4](#4-hum-measuring-and-hum-balancing), [5](#5-noise-and-signal-to-noise-ratio) |
 | THD at 43 Hz ≫ THD at 997 Hz (high power) | Output transformer saturation | [7.4](#74-thd-vs-output-power), frequencies `997, 43, 23` |
 | Bass boomy or thin on one channel only, both measure flat into the load | Output impedance differs: less feedback on that side, output tube | [6.5](#65-output-impedance-and-damping-factor) Left vs Right |
+| Bass makes the treble rough; THD fine | Intermodulation: bias shift or B+ sag with the bass, output transformer | [7.5](#75-intermodulation-distortion-imd) SMPTE vs DIN, 2·f1 / 3·f1 |
 | One channel reaches 1 % THD at much lower power | Weak output tube, low B+ or bias on that side | [7.4](#74-thd-vs-output-power), swap tubes L↔R |
 
 ---
@@ -987,6 +1015,7 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 | S/N A-weighted re 1 W into 8 Ω | 80–95 dB | 70–85 dB | < 70 dB |
 | Largest hum line | 50 Hz or 100 Hz, < 0.5 mV | 100 Hz, < 2 mV | a line > 3 mV |
 | THD at 1 W, 997 Hz | 0.05–0.5 %, mostly H3 | 0.5–3 %, mostly H2 | H2 > H3 in push-pull; channels differ > 2× |
+| SMPTE IMD at 1 W | 0.05–0.5 % | 1–5 % | channels differ > 2×, d2 ≫ d3 in push-pull |
 | −3 dB bandwidth at 1 W | ~10 Hz – 50…100 kHz | ~20 Hz – 20…40 kHz | HF peak > 2 dB |
 | Gain difference L / R at 1 kHz | < 0.5 dB | < 0.5 dB | > 1 dB |
 | Crosstalk at 1 kHz | −50…−70 dB | −50…−70 dB | > −40 dB |
@@ -994,4 +1023,4 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 
 The HS3's own limits for comparison: noise floor about 54 µV (unweighted) on the ±0.2 V range,
 single-channel THD about −70 dB, reference-mode floor about −80 dB THD
-([MANUAL: Measured performance of the HS3](MANUAL.md#17-measured-performance-of-the-hs3)).
+([MANUAL: Measured performance of the HS3](MANUAL.md#18-measured-performance-of-the-hs3)).

@@ -42,6 +42,9 @@ light and dark themes.
 - **Crosstalk** — leakage of one channel into the other against frequency, both directions, by
   synchronous detection to about −100 dB, with the HS3's own floor; noise-limited points shown
   as upper limits.
+- **IMD** — two-tone intermodulation: SMPTE, DIN and CCIF / DFD, both channels, per order and
+  total, from one arbitrary-waveform buffer locked to the scope's clock; captures lined up on the
+  tones and averaged as complex numbers; a reference mode cancels the generator's own IMD.
 - **Hum & noise** — the residual hum and noise of an amplifier at rest, both channels: hum lines
   at 50/100/150 Hz … (mains frequency measured) with their likely causes, noise without the
   hum lines, A-weighted (IEC 61672) and unweighted, S/N re a power into the load, live hum bars
@@ -62,8 +65,8 @@ light and dark themes.
 | ![Hum & noise](docs/screenshots/hum.png) | ![Amplifier](docs/screenshots/amplifier.png) |
 | **THD vs power** (simulated tube amplifier, 1 kHz and 30 Hz) | **Output impedance** (simulated, Left and Right) |
 | ![THD vs power](docs/screenshots/thd_vs_power.png) | ![Output impedance](docs/screenshots/output_impedance.png) |
-| **Crosstalk** (simulated, both directions and the HS3 floor) | |
-| ![Crosstalk](docs/screenshots/crosstalk.png) | |
+| **Crosstalk** (simulated, both directions and the HS3 floor) | **IMD** (SMPTE, simulated tube amplifier) |
+| ![Crosstalk](docs/screenshots/crosstalk.png) | ![IMD](docs/screenshots/imd.png) |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
 inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
@@ -116,9 +119,10 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `power_tab.py` | THD vs power tab |
 | `impedance_tab.py` | Output impedance tab |
 | `crosstalk_tab.py` | Crosstalk tab |
+| `imd_tab.py`, `imd_analysis.py` | IMD tab and analysis |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
-| `tests/` | Tests of the hum & noise analysis, the THD-vs-power helpers, the Bode summary, the output impedance and the crosstalk |
+| `tests/` | Tests of the hum & noise analysis, the THD-vs-power helpers, the Bode summary, the output impedance, the crosstalk and the IMD |
 | `theme.py` | Light/dark themes |
 | `docs/` | User manual, amplifier testing guide (Markdown + PDF; `docs/guide/` has its images and the scripts that rebuild them), screenshots |
 
