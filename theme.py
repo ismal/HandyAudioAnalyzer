@@ -274,22 +274,23 @@ def _app_css(t):
     QProgressBar::chunk {{ background:{t['accent']}; border-radius:4px; }}
     QPushButton[role="start"], QPushButton[role="stop"] {{
         border-radius:4px; padding:4px 10px; font-weight:bold; }}
-    QPushButton[role="start"] {{ background:#9be3a9; color:#0d3318; border:1px solid #5fb873; }}
-    QPushButton[role="start"]:hover {{ background:#b4ecbe; }}
-    QPushButton[role="start"]:pressed {{ background:#7fd290; }}
+    QPushButton[role="start"] {{ background:#5cbf6e; color:#06240f; border:1px solid #3a8f4b; }}
+    QPushButton[role="start"]:hover {{ background:#70cc81; }}
+    QPushButton[role="start"]:pressed {{ background:#46a658; }}
     QPushButton[role="stop"] {{ background:#c62f22; color:white; border:1px solid #8f1d14; }}
     QPushButton[role="stop"]:hover {{ background:#d8473a; }}
     QPushButton[role="stop"]:pressed {{ background:#8f1d14; }}
-    QPushButton[role="start"]:disabled, QPushButton[role="stop"]:disabled {{
-        background:{t['panel']}; color:{t['muted']}; border:1px solid {t['border']};
-        font-weight:normal; }}
+    QPushButton[role="start"]:disabled {{ background:rgba(92,191,110,0.35);
+        color:rgba(6,36,15,0.55); border:1px solid rgba(58,143,75,0.45); }}
+    QPushButton[role="stop"]:disabled {{ background:rgba(198,47,34,0.40);
+        color:rgba(255,255,255,0.60); border:1px solid rgba(143,29,20,0.50); }}
     """
 
 
 def set_role(button, role):
-    """Colour a push button by what it does: 'start' (light green: starts a measurement,
-    a sweep, the generator), 'stop' (red) or None (the theme's normal button). Greyed out,
-    as usual, while it cannot be clicked."""
+    """Colour a push button by what it does: 'start' (green: starts a measurement, a
+    sweep, the generator), 'stop' (red) or None (the theme's normal button). Faded, in the
+    same colour, while it cannot be clicked."""
     if button.property("role") == role:
         return
     button.setProperty("role", role)

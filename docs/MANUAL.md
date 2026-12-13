@@ -163,7 +163,8 @@ charger is unplugged, that is the measurement, not the amplifier.
 - **One user of the HS3 at a time.** The tabs share the instrument through a lock. If you start
   a measurement while another tab is using the HS3, you get an *Instrument busy* message.
 - **Button colours**: buttons that start something (a measurement, a sweep, the sequence, the
-  generator) are light green, buttons that stop it are red; grey while they cannot be clicked.
+  generator) are green, buttons that stop it are red; faded in the same colour while they cannot
+  be clicked (a Stop button while nothing runs).
 - **Stop all** (red button at the top right, or **F12** from anywhere) stops every running
   measurement on every tab and the test sequence: each ramps the generator down, switches it
   off and releases the HS3.
@@ -362,7 +363,7 @@ References are drawn dashed on their channel's axis, behind the live traces, pos
 relative to the trigger point, so you can compare a new signal with an earlier one.
 
 **Generator**
-- **Start Generator / Stop Generator** button (light green while it starts the generator, red while it stops it). Starting the generator while the scope is
+- **Start Generator / Stop Generator** button (green while it starts the generator, red while it stops it). Starting the generator while the scope is
   stopped also starts the scope, so you see the signal at once.
 - **Waveform**: Sine, Square, Triangle, DC, Noise. **Frequency** 1 Hz … 2 MHz.
 - **Amplitude**: a slider from 0 V up to the generator's maximum (12 V peak on the HS3), in
