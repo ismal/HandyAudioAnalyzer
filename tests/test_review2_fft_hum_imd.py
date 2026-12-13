@@ -217,6 +217,10 @@ def test_imd_tab_shows_and_exports_the_total_as_upper_limit(app, monkeypatch, tm
     assert rows["Total (rms)"].startswith("< ")
     assert rows["Arithmetic sum"].startswith("< ")
     assert not rows["d2  f2 ± f1"].startswith("<")
+    # tone rows: the unit with the value, not in the row label
+    tones = {k: v for k, v in rows.items() if k.startswith(("f1 = ", "f2 = "))}
+    assert len(tones) == 2
+    assert all(k.endswith(" Hz") and v.endswith(" V pk") for k, v in tones.items()), tones
     path = str(tmp_path / "imd.csv")
     monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (path, "")))
     tab.save_csv()

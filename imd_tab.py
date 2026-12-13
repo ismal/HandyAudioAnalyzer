@@ -856,12 +856,12 @@ class ImdTab(QWidget):
                 self.table.setItem(n + 1, j + 1, QTableWidgetItem(
                     f"{int(mt['prod_sig'].sum())} of {mt['n_prod']}"))
         else:
-            self.table.setItem(n, 0, QTableWidgetItem(f"f1 = {r['f1']:.1f} Hz (V pk)"))
-            self.table.setItem(n + 1, 0, QTableWidgetItem(f"f2 = {r['f2']:.1f} Hz (V pk)"))
+            self.table.setItem(n, 0, QTableWidgetItem(f"f1 = {r['f1']:.1f} Hz"))
+            self.table.setItem(n + 1, 0, QTableWidgetItem(f"f2 = {r['f2']:.1f} Hz"))
             for j, ch in enumerate(chs):
                 m = r["chans"][ch]["raw_mean"]
-                self.table.setItem(n, j + 1, QTableWidgetItem(f"{abs(m[0]):.3f} V"))
-                self.table.setItem(n + 1, j + 1, QTableWidgetItem(f"{abs(m[1]):.3f} V"))
+                self.table.setItem(n, j + 1, QTableWidgetItem(f"{abs(m[0]):.3f} V pk"))
+                self.table.setItem(n + 1, j + 1, QTableWidgetItem(f"{abs(m[1]):.3f} V pk"))
         self.table.resizeRowsToContents()
         h = self.table.horizontalHeader().height() + 2 * self.table.frameWidth()
         self.table.setFixedHeight(h + sum(self.table.rowHeight(i)

@@ -22,9 +22,9 @@ gain, cyan CH2 / phase, as on most bench oscilloscopes.
 import re
 
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QPointF, QSettings, Qt, Signal
-from PySide6.QtGui import QActionGroup, QBrush, QColor, QPalette, QPen
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
+from PySide6.QtCore import QObject, QPointF, QRect, QSettings, Qt, Signal
+from PySide6.QtGui import QActionGroup, QBrush, QColor, QPainter, QPalette, QPen
+from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QWidget
 
 LIGHT = dict(
     name="light",
@@ -36,7 +36,7 @@ DARK = dict(
     name="dark",
     window="#232830", panel="#2A3039", base="#171B21", plot="#12161B",
     border="#38404B", text="#D8DEE6", muted="#8C96A3", accent="#3FB6C9",
-    axis="#AEB7C2", highlight_text="#0E1116",
+    axis="#AEB7C2", highlight_text="#0E1116", tab_selected="#F5A623",
 )
 THEMES = {"light": LIGHT, "dark": DARK}
 
@@ -276,6 +276,9 @@ def install():
 
     AX.resizeEvent = ax_resize
     AX._updateMaxTextSize = ax_maxtext
+
+    _orig["pb_paint"] = QProgressBar.paintEvent
+    QProgressBar.paintEvent = _pb_paint
     PDI.setData = setData
     PDI.setPen = single("setPen", "pen")
     PDI.setSymbolPen = single("setSymbolPen", "symbolPen")
@@ -318,10 +321,11 @@ def _app_css(t):
     QTabBar::tab {{ background:{t['window']}; color:{t['muted']}; padding:7px 9px;
                     border:1px solid transparent; border-top-left-radius:6px;
                     border-top-right-radius:6px; }}
-    QTabBar::tab:selected {{ background:{t['panel']}; color:{t['text']};
-                             border-color:{t['border']}; border-bottom-color:{t['panel']}; }}
+    QTabBar::tab:selected {{ background:{t['panel']}; color:{t.get('tab_selected', t['text'])};
+                             border-color:{t['border']}; border-bottom-color:{t['panel']};
+                             {'font-weight:bold;' if 'tab_selected' in t else ''} }}
     QProgressBar {{ background:{t['base']}; border:1px solid {t['border']}; border-radius:5px;
-                    text-align:center; }}
+                    text-align:center; color:transparent; }}  /* text: _pb_paint, two colours */
     QProgressBar::chunk {{ background:{t['accent']}; border-radius:4px; }}
     QPushButton[role="start"], QPushButton[role="stop"], QPushButton[role="alt"] {{
         border-radius:4px; padding:4px 10px; font-weight:bold; }}
@@ -341,6 +345,37 @@ def _app_css(t):
     QPushButton[role="alt"]:disabled {{ background:rgba(61,127,217,0.40);
         color:rgba(255,255,255,0.60); border:1px solid rgba(42,95,168,0.50); }}
     """
+
+
+def _pb_paint(bar, ev):
+    """QProgressBar.paintEvent: groove and chunk by the style (its text is transparent in the
+    style sheet), then the text in two colours - the theme's highlight text where the chunk is
+    behind it, its normal text over the empty groove. One colour was unreadable somewhere:
+    light text on the dark theme's light-blue chunk (100 %), dark text on the empty groove."""
+    _orig["pb_paint"](bar, ev)
+    if not bar.isTextVisible() or bar.orientation() != Qt.Horizontal:
+        return
+    span = bar.maximum() - bar.minimum()
+    if span <= 0:
+        return                                  # busy indicator: no text
+    t = _active or LIGHT
+    frac = min(1.0, max(0.0, (bar.value() - bar.minimum()) / span))
+    r = bar.rect()
+    split = int(round(r.left() + 1 + (r.width() - 2) * frac))
+    if bar.invertedAppearance():
+        split = r.right() + 1 - (split - r.left())
+    p = QPainter(bar)
+    p.setFont(bar.font())
+    on = QColor(t["highlight_text"])           # muted grey is unreadable on the chunk
+    off = QColor(t["text"] if bar.isEnabled() else t["muted"])
+    left, right = (on, off) if not bar.invertedAppearance() else (off, on)
+    for col, clip in ((left, QRect(r.left(), r.top(), split - r.left(), r.height())),
+                      (right, QRect(split, r.top(), r.right() + 1 - split, r.height()))):
+        if clip.width() > 0:
+            p.setClipRect(clip)
+            p.setPen(col)
+            p.drawText(r, Qt.AlignCenter, bar.text())
+    p.end()
 
 
 def set_role(button, role):
