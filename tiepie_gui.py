@@ -1143,9 +1143,7 @@ class MainWindow(QMainWindow):
             "Stops every running measurement on every tab and the test sequence, and switches\n"
             "the generator off: each one ramps the generator\n"
             "down, switches it off and releases the HS3. Shortcut F12, from anywhere.")
-        self.stop_all_btn.setStyleSheet(
-            "QPushButton { background: #b42318; color: white; font-weight: bold; "
-            "border-radius: 3px; padding: 3px 10px; } QPushButton:pressed { background: #7a1810; }")
+        theme.set_role(self.stop_all_btn, "stop")   # white bold text in both themes
         self.stop_all_btn.clicked.connect(self.stop_all)
         tabs.setCornerWidget(self.stop_all_btn, Qt.TopRightCorner)
         QShortcut(QKeySequence("F12"), self, self.stop_all, context=Qt.ApplicationShortcut)
