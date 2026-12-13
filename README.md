@@ -65,6 +65,9 @@ axes, CH2 on the right) with a reference trace.
    ```
 
 Full instructions, wiring, every control and troubleshooting: **[User manual](docs/MANUAL.md)**.
+Step-by-step procedures for testing and debugging (tube) amplifiers — safety, hum balancing,
+noise, frequency response, THD, channel balance, oscillation: **[Amplifier testing guide](docs/AMPLIFIER_TESTING_GUIDE.md)**
+([PDF](docs/AMPLIFIER_TESTING_GUIDE.pdf)).
 
 ## What the HS3 achieves with this software
 
@@ -97,7 +100,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
 | `tests/` | Tests of the hum & noise analysis |
 | `theme.py` | Light/dark themes |
-| `docs/` | User manual and screenshots |
+| `docs/` | User manual, amplifier testing guide (Markdown + PDF; `docs/guide/` has its images and the scripts that rebuild them), screenshots |
 
 Tests: `python -m pytest tests diana/tests -q`.
 

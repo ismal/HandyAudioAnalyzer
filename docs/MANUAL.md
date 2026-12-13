@@ -13,7 +13,8 @@ arbitrary waveform generator (AWG) into a small audio and analog measurement lab
 | **Hum & noise** | Residual hum and noise of an amplifier at rest: hum lines at 50/100/150 Hz … with likely causes, noise unweighted and A-weighted, S/N re a power into the load, live hum bars |
 
 All numbers quoted in this manual were measured on an HS3-10 (10 MSa/s model) unless stated
-otherwise.
+otherwise. For step-by-step procedures (safety, hum balancing, noise, frequency response, THD,
+channel balance, oscillation) see the **[Amplifier testing guide](AMPLIFIER_TESTING_GUIDE.md)**.
 
 ---
 
