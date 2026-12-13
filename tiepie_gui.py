@@ -2,7 +2,7 @@
 HandyAudioAnalyzer: GUI for the TiePie Handyscope HS3.
 
 Tabs: Amplifier (amp_tab.py), Oscilloscope (scope_tab.py), Bode plot (here + bode_hs3.py,
-reference traces in bode_refs.py), Square & stability (step_tab.py), Output impedance (impedance_tab.py), Crosstalk
+reference traces in bode_refs.py), Square & stability (step_tab.py), XY transfer (xy_tab.py), Bias & balance (balance_tab.py), Output impedance (impedance_tab.py), Crosstalk
 (crosstalk_tab.py), FFT (thd_tab.py), THD vs power (power_tab.py), THD vs frequency
 (freq_tab.py), IMD (imd_tab.py),
 Distortion (diana/), Hum & noise (hum_tab.py).
@@ -50,6 +50,8 @@ from crosstalk_tab import CrosstalkTab
 from imd_tab import ImdTab
 from freq_tab import FreqTab
 from step_tab import StepTab
+from xy_tab import XYTab
+from balance_tab import BalanceTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
 
 GEN_FMIN = 0.1      # Hz
@@ -1037,10 +1039,14 @@ class MainWindow(QMainWindow):
         self.imd = ImdTab(self.guard)
         self.freq = FreqTab(self.guard)
         self.step = StepTab(self.guard)
+        self.xy = XYTab(self.guard)
+        self.balance = BalanceTab(self.guard)
         tabs.addTab(self.amp, "Amplifier")
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
         tabs.addTab(self.step, "Square && stability")
+        tabs.addTab(self.xy, "XY transfer")
+        tabs.addTab(self.balance, "Bias && balance")
         tabs.addTab(self.zout, "Output impedance")
         tabs.addTab(self.xtalk, "Crosstalk")
         tabs.addTab(self.thd, "FFT")
@@ -1065,7 +1071,7 @@ class MainWindow(QMainWindow):
         tabs.setCornerWidget(self.stop_all_btn, Qt.TopRightCorner)
         QShortcut(QKeySequence("F12"), self, self.stop_all, context=Qt.ApplicationShortcut)
         # the Amplifier tab's setup is used by the others
-        for t in (self.bode, self.step, self.zout, self.xtalk, self.imd, self.freq, self.thd,
+        for t in (self.bode, self.step, self.xy, self.balance, self.zout, self.xtalk, self.imd, self.freq, self.thd,
                   self.power, self.dist, self.hum):
             t.setup = self.amp
         self.amp.changed.connect(self._apply_setup)
@@ -1104,7 +1110,7 @@ class MainWindow(QMainWindow):
         return self._values(settings_store.snapshot(self)) != self._values(self._saved)
 
     def _measuring_tabs(self):
-        return (self.amp, self.scope, self.bode, self.step, self.zout, self.xtalk, self.thd,
+        return (self.amp, self.scope, self.bode, self.step, self.xy, self.balance, self.zout, self.xtalk, self.thd,
                 self.power, self.freq, self.imd, self.dist, self.hum)
 
     def _busy(self):
@@ -1126,6 +1132,8 @@ class MainWindow(QMainWindow):
         self.imd.stop()
         self.freq.stop()
         self.step.stop()
+        self.xy.stop()
+        self.balance.stop()
         self.statusBar().showMessage(
             "Stop all: stopping " + ", ".join(self.tabs.tabText(self.tabs.indexOf(t))
                                               .replace("&&", "&") for t in running) if running else
@@ -1145,6 +1153,8 @@ class MainWindow(QMainWindow):
         self.imd.update_from_setup()
         self.freq.update_from_setup()
         self.step.update_from_setup()
+        self.xy.update_from_setup()
+        self.balance.update_from_setup()
 
     def _refuse_if_busy(self):
         if self._busy():
@@ -1267,6 +1277,11 @@ class MainWindow(QMainWindow):
             self.freq.stop()            # drives the amplifier hard: never unattended
         if w is not self.step and self.step.is_running():
             self.step.stop()            # repeats, or overdrives the amplifier
+        if w is not self.xy and self.xy.is_running():
+            self.xy.stop()              # "Repeat until Stop" would otherwise run on unseen
+        if (w is not self.balance and self.balance.is_running()
+                and self.balance.cfg.mode == 0):
+            self.balance.stop()         # the live bias readout; sweeps run on
 
     def add_help_menu(self):
         m = self.menuBar().addMenu("&Help")

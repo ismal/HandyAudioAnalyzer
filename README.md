@@ -42,6 +42,13 @@ light and dark themes.
 - **Square & stability** — square-wave response at 40 Hz … 10 kHz (rise time, overshoot, ringing
   and its damping, LF tilt; resistive vs capacitive load); a 10 MSa/s check for ultrasonic and
   parasitic oscillation, idle and driven; and tone-burst overload recovery (grid blocking).
+- **XY transfer** — the transfer curve (output against input) with the straight line taken out:
+  crossover kinks (bias too cold), soft and hard clipping, asymmetric clipping; incremental gain
+  at the peaks and around zero; repeat mode for adjusting the bias.
+- **Bias & balance** — live cathode currents of two output tubes (match, ripple, dissipation);
+  push-pull balance of the phase splitter through B+-rated probes (imbalance and phase error
+  from 180°); input impedance through a series resistor; the output transformer unpowered
+  (turns ratio, reflected impedance, primary resonance, the balance of its halves).
 - **Output impedance** — Zout and damping factor of each channel from 20 Hz to 100 kHz by current
   injection (a series resistor into the output, no load switching), magnitude and phase, Left
   vs Right.
@@ -75,6 +82,8 @@ light and dark themes.
 | ![Crosstalk](docs/screenshots/crosstalk.png) | ![IMD](docs/screenshots/imd.png) |
 | **THD vs frequency** (simulated tube amplifier, 1 W) | **Square & stability** (1 kHz square, simulated) |
 | ![THD vs frequency](docs/screenshots/thd_vs_frequency.png) | ![Square & stability](docs/screenshots/square_stability.png) |
+| **XY transfer** (simulated push-pull amplifier, 6 W) | **Bias & balance** (cathode currents, simulated) |
+| ![XY transfer](docs/screenshots/xy_transfer.png) | ![Bias & balance](docs/screenshots/bias_balance.png) |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
 inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
@@ -127,12 +136,14 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `power_tab.py` | THD vs power tab |
 | `freq_tab.py` | THD vs frequency tab |
 | `step_tab.py`, `step_analysis.py` | Square & stability tab and analysis |
+| `xy_tab.py`, `xy_analysis.py` | XY transfer tab and analysis |
+| `balance_tab.py` | Bias & balance tab |
 | `impedance_tab.py` | Output impedance tab |
 | `crosstalk_tab.py` | Crosstalk tab |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab and analysis |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
-| `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
-| `tests/` | Tests of the hum & noise analysis, the THD-vs-power and THD-vs-frequency helpers, the Bode summary, the output impedance, the crosstalk, the IMD and the square-wave / stability analysis |
+| `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 23 tests) |
+| `tests/` | Tests of the hum & noise analysis, the THD-vs-power and THD-vs-frequency helpers, the Bode summary, the output impedance, the crosstalk, the IMD, the square-wave / stability analysis, the XY transfer and the bias / balance maths |
 | `theme.py` | Light/dark themes |
 | `docs/` | User manual, amplifier testing guide (Markdown + PDF; `docs/guide/` has its images and the scripts that rebuild them), screenshots |
 

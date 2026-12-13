@@ -88,6 +88,14 @@ The source's H2 (−70.2 dB) is cancelled.
   sine on the 8 V range 1 mV at 4.6 MHz, band 4.6 mV rms (12-bit quantisation and the generator's
   noise).
 
+## DC offset and the generator output (2026-12-13)
+
+- DC coupled, 16 bit, generator driving 0 V into a loop-back: +0.4 / −2.9 mV (CH1 / CH2) on the
+  2 V range, +9 / +1 mV on the 8 V range. The Bias & balance tab's *Zero* takes this out.
+- With the generator output **disabled** the looped-back inputs float: 1.6 V at first, decaying
+  to tens of mV, with 0.16 V rms of pickup on the 8 V range. Not an offset; with the probes on a
+  low-impedance point (a cathode resistor) it does not occur.
+
 ## Pitfalls checked (brief section 6)
 
 1. **Timing glitches:** none. Residual after removing harmonics at 16 bit 19.5 k–390 kS/s, 14 bit

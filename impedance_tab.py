@@ -51,6 +51,8 @@ REPORT_FREQS = (20.0, 1e3, 20e3)
 def fmt_ohm(z):
     if z is None or not math.isfinite(z):
         return "open"
+    if z >= 999.5e3:
+        return f"{z / 1e6:.3g} MΩ"
     if z >= 999.5:
         return f"{z / 1e3:.3g} kΩ"
     if z >= 0.9995:

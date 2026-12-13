@@ -16,13 +16,13 @@ numbers in them are examples, not measurements.
 
 1. [Safety first](#1-safety-first)
 2. [Equipment](#2-equipment)
-3. [Before you start](#3-before-you-start)
+3. [Before you start](#3-before-you-start) (3.5: bias of the output tubes)
 4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing)
 5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio)
-6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor)
-7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD, 7.6: THD vs frequency and power bandwidth)
+6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor, 6.6: input impedance, 6.7: output transformer)
+7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD, 7.6: THD vs frequency and power bandwidth, 7.7: transfer curve)
 8. [Low-level distortion without the generator's distortion](#8-low-level-distortion-without-the-generators-distortion)
-9. [Channel balance](#9-channel-balance)
+9. [Channel balance](#9-channel-balance) (9.1: push-pull balance of the phase splitter)
 10. [Oscillation and instability](#10-oscillation-and-instability) (square waves, capacitive load, overload recovery)
 11. [Symptom → likely cause → which test](#11-symptom--likely-cause--which-test)
 12. [Typical values for tube amplifiers](#12-typical-values-for-tube-amplifiers)
@@ -161,7 +161,7 @@ amplifier does not produce. Therefore:
   there (see [MANUAL: General behaviour](MANUAL.md#4-general-behaviour)).
 - **File → Save settings as…** after you have set up a procedure (e.g. `hum_balance.xml`,
   `thd_1W.xml`). Next time you open it and start at once. See
-  [MANUAL: Settings files](MANUAL.md#17-settings-files-file-menu).
+  [MANUAL: Settings files](MANUAL.md#19-settings-files-file-menu).
 
 ### 3.3 Measure the HS3's own noise floor (once per session)
 The HS3's own noise (about 54 µV unweighted, 43 µV A-weighted on the ±0.2 V range in 20 Hz –
@@ -222,6 +222,35 @@ generator; 25 W rated (20 V pk out) needs 1.0 V pk, so a generator limit of abou
 The test stops at once when an output goes above *Max. output power* or an input clips. If the
 generator limit is too low for the 1 W step, it measures only the first level and says so.
 
+### 3.5 Check the bias (cathode currents)
+
+In a push-pull output stage the two tubes should draw the same idle current, at the level the
+design asks for. Too cold gives crossover distortion ([7.7](#77-transfer-curve-crossover-and-clipping)),
+too hot shortens the tubes' life, and a mismatch gives H2 and 100 Hz hum
+([4.3](#43-which-hum-is-it-reading-the-hum-lines)). The **Bias & balance** tab, mode *Bias
+(cathode currents)*, reads both currents at once. Details:
+[MANUAL: Bias & balance tab](MANUAL.md#10-bias--balance-tab).
+
+Most amplifiers built for bias adjustment have a 1–10 Ω sense resistor in each output tube's
+cathode, with test points. Where there is none, a cathode resistor shared by both tubes gives the
+total only.
+
+1. Amplifier **off**: clip CH1's probe to one sense resistor, CH2's to the other, the ground
+   clips to the amplifier's ground. The test points are at a few hundred mV, but B+ is close by:
+   connect everything before switching on.
+2. Enter both resistors; for the dissipation also the plate voltage (B+ minus the cathode
+   voltage) and the tubes' rated dissipation.
+3. Switch on, **Start**. The trend shows the currents settle over the first minutes.
+4. Before trusting small differences: with the amplifier off, short the probe tips to their
+   ground clips and click **Zero** (the HS3 reads a few mV at 0 V).
+5. Adjust the bias pot(s) with an insulated tool until each current is at the design value and
+   the difference reads *well matched* (within 2 %).
+
+Typical idle dissipation in class AB is 60–70 % of the tube's rating (an EL34 at 25 W: 15–17 W).
+The **ripple** at twice the mains frequency is the B+ ripple through the tube; a large difference
+between the two tubes, or a 50 Hz ripple well above the 100 Hz one, points to the bias supply
+(often a half-wave rectifier with a small capacitor).
+
 ---
 
 ## 4. Hum: measuring and hum balancing
@@ -229,7 +258,7 @@ generator limit is too low for the 1 W step, it measures only the first level an
 Hum is the most common complaint about tube amplifiers. The **Hum & noise** tab measures the hum
 lines at 50, 100, 150 Hz … separately, per channel, and its **Continuous** mode turns the hum bars
 into a live meter for adjusting a hum-balance pot or heater elevation. For the tab's settings
-and results see [MANUAL: Hum & noise tab](MANUAL.md#16-hum--noise-tab).
+and results see [MANUAL: Hum & noise tab](MANUAL.md#18-hum--noise-tab).
 
 ![Hum & noise tab in Continuous mode](guide/hum_live.png)
 
@@ -593,7 +622,7 @@ what actually arrives at the input, so the generator and cables cancel out.
 The **Output impedance** tab measures how stiff each output is: its output impedance Zout from
 20 Hz to 100 kHz and the damping factor DF = load ÷ |Zout|. A loudspeaker's impedance varies
 with frequency, so a high Zout changes its response: with 3 Ω, the bass resonance of a speaker
-gets a few dB louder. Details: [MANUAL: Output impedance tab](MANUAL.md#9-output-impedance-tab).
+gets a few dB louder. Details: [MANUAL: Output impedance tab](MANUAL.md#11-output-impedance-tab).
 
 **Wiring**, one channel at a time:
 1. Amplifier on, warmed up, **input shorted** (shorting plug), dummy load on the output.
@@ -617,12 +646,53 @@ Start the sweep (2 V pk is enough: a few millivolts at the output). Measure Left
   wrongly.
 - Using the 4 Ω tap? Set the load to 4 Ω on the Amplifier tab so DF refers to it.
 
+### 6.6 Input impedance
+
+A tube amplifier's input is normally 47 kΩ … 1 MΩ, set by the volume pot and the first grid
+resistor; it falls at high frequencies through the Miller capacitance of the first stage. A low or
+falling input impedance loads the preamplifier, and a cracked volume pot shows as a value that
+changes with the knob. **Bias & balance** tab, mode *Input impedance*.
+
+1. A series resistor of about the expected input impedance (100 kΩ, measured with a multimeter).
+   Generator to CH1 and to one end; the other end to CH2 only (amplifier input unplugged).
+2. **Measure open**: stores what the HS3 input and the cable load that point with.
+3. Connect the resistor's free end to the amplifier input as well. Amplifier on, dummy loads
+   connected, volume up. **Start sweep**.
+
+The Result box gives |Z| and its equivalent R ∥ C at 20 Hz, 1 kHz and 20 kHz. Expect the R to
+match the volume pot (or the input resistor) within 20 % and a C of 50–300 pF. A much larger C
+means a high-gain first stage without a grid stopper, or long shielded input wiring.
+
+### 6.7 Output transformer (unpowered)
+
+The output transformer sets the low- and high-frequency limits and how much feedback the
+amplifier can take. Measured from the secondary with the amplifier **off and unplugged**
+(the generator's 0.5 V on the secondary gives tens of volts on the primary, harmless but not
+zero: keep fingers off the plate ends during the sweep). **Bias & balance** tab, mode *Output
+transformer (unpowered)*.
+
+1. Generator to the secondary tap the amplifier uses (8 Ω) and to CH1; the secondary's common to
+   ground. The speaker terminals are a convenient place.
+2. CH2 to one plate end of the primary (an output-tube plate pin, tube removed), the other plate
+   end to ground. Set CH2's probe factor if you use one.
+3. **Start sweep** (20 Hz … 200 kHz).
+
+- **Turns ratio** at 1 kHz: n² × the load is the plate-to-plate impedance, e.g. 25 : 1 on 8 Ω is
+  5 kΩ. A value far from the data or from the other channel's transformer: a wrong tap, a
+  shorted turn (the ratio then falls with frequency).
+- **Resonance**: the primary's leakage inductance and capacitance. Typically 40–100 kHz for a
+  push-pull transformer; lower means less room for feedback, and a sharp peak calls for the
+  amplifier's compensation network.
+- **Primary halves**: mode *Push-pull balance* with the centre tap to ground and CH1 / CH2 on the
+  two plate ends (the generator still on the secondary). The two halves should match within
+  1–2 % and 1–2° up to 20 kHz.
+
 ---
 
 ## 7. THD at a fixed level
 
 The **FFT** tab measures THD, THD+N and the individual harmonics of both channels at once, at one
-frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#11-fft-tab).
+frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#13-fft-tab).
 
 ![FFT tab, 997 Hz, both channels](guide/fft_997.png)
 
@@ -681,7 +751,7 @@ result near that level is limited by the instrument: use [section 8](#8-low-leve
 
 The **THD vs power** tab steps the output power up and measures both channels at every step:
 the curve shows where the amplifier starts to compress and clip, and its power at 1, 3, 5 and
-10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#12-thd-vs-power-tab).
+10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#14-thd-vs-power-tab).
 
 ![THD vs power tab](screenshots/thd_vs_power.png)
 
@@ -732,7 +802,7 @@ Reading the result:
 ### 7.5 Intermodulation distortion (IMD)
 
 Two tones at once show distortion that a single sine hides: products where no harmonic falls,
-and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#14-imd-tab).
+and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#16-imd-tab).
 
 **Wiring**: as for THD (generator to both inputs, outputs on their loads to CH1 / CH2).
 
@@ -761,7 +831,7 @@ and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#14-imd
 THD at one level across the band shows where the amplifier is worst: at low frequencies the
 output transformer, at high frequencies the feedback running out and slewing. The power
 bandwidth shows how much power is left at each end. Settings:
-[MANUAL: THD vs frequency tab](MANUAL.md#13-thd-vs-frequency-tab).
+[MANUAL: THD vs frequency tab](MANUAL.md#15-thd-vs-frequency-tab).
 
 ![THD vs frequency tab](screenshots/thd_vs_frequency.png)
 
@@ -790,6 +860,32 @@ Reading the result:
 - Left and right should be close; a channel that loses power earlier at one end has a different
   transformer, coupling capacitor or feedback network.
 
+### 7.7 Transfer curve: crossover and clipping
+
+THD gives one number; the **XY transfer** tab shows *where* in the cycle the distortion
+happens. It plots the output against the input with the straight line taken out, so the
+remaining bends are easy to see. Details: [MANUAL: XY transfer tab](MANUAL.md#9-xy-transfer-tab).
+
+![XY transfer tab](screenshots/xy_transfer.png)
+
+*Simulated push-pull amplifier at 6 W: CH1 compresses symmetrically and has a slight crossover
+kink, CH2 flattens its positive peaks first.*
+
+Wiring as in [7.1](#71-wiring) (*Both outputs*), or with the generator also on CH1 and one
+output on CH2 (*Input and output*: shows the real input, polarity and phase too).
+
+1. *Output power* **0.5 W**: the crossover region. A step or dip in the lower plot around zero,
+   and *⚠ crossover kink* in the Result box, mean the output stage's idle current is too low.
+   Check the bias ([3.5](#35-check-the-bias-cathode-currents)); with **Repeat until Stop** you
+   can watch the kink shrink while adjusting it.
+2. *Output power* near the rated power: the ends bend over. **Compressing** (gain at the peak
+   20–90 %) is the soft onset of clipping that tube amplifiers are liked for; **hard
+   clipping** (below 20 %) is the output stage running out of voltage.
+3. Compare the + and − peaks: if one end bends much earlier, the output stage clips
+   asymmetrically: a weak output tube, an unbalanced phase splitter
+   ([9.1](#91-push-pull-balance-phase-splitter)), or the driver running into grid current on
+   one side. In a single-ended amplifier some asymmetry is normal (it is the H2).
+
 ---
 
 ## 8. Low-level distortion without the generator's distortion
@@ -799,7 +895,7 @@ HS3 generator's own distortion (H2 ≈ −70 dBc). The **Distortion** tab in **r
 measures the amplifier's input and output together and removes the part of the output's
 harmonics that came from the generator. Its floor is about −80 dB THD, and averaging many
 captures pulls harmonics far below the noise. Method and settings:
-[MANUAL: Distortion tab](MANUAL.md#15-distortion-tab).
+[MANUAL: Distortion tab](MANUAL.md#17-distortion-tab).
 
 ![Distortion tab, reference mode](guide/distortion_reference.png)
 
@@ -913,7 +1009,7 @@ the two waveforms should be in phase. A channel 180° out of phase has its outpu
 (output transformer leads or speaker terminals). With global feedback taken from the
 secondary, a reversed output transformer would make that channel oscillate instead.
 
-**Crosstalk**: the **Crosstalk** tab ([MANUAL: Crosstalk tab](MANUAL.md#10-crosstalk-tab)).
+**Crosstalk**: the **Crosstalk** tab ([MANUAL: Crosstalk tab](MANUAL.md#12-crosstalk-tab)).
 1. Generator to the left input, the right input shorted, dummy loads on both outputs; the left
    output to CH1, the right output to CH2. *Direction* Left → Right, *Output power* 1 W.
 2. Start the sweep, then swap everything round for Right → Left.
@@ -926,6 +1022,30 @@ the power supply, so check the B+ decoupling capacitors between the channels. Wo
 the volume pot, grid wiring); a phase near +90° confirms it. Very different values in the two
 directions point to one channel's layout or a shared ground return carrying one channel's
 output current.
+
+### 9.1 Push-pull balance (phase splitter)
+
+Inside each channel, the phase splitter must drive the two output tubes equally and in
+opposite phase. An unbalanced splitter gives H2 in a push-pull amplifier, uneven clipping
+([7.7](#77-transfer-curve-crossover-and-clipping)) and less hum cancellation. **Bias & balance**
+tab, mode *Push-pull balance*.
+
+> The splitter's outputs sit at 100–300 V DC. Use **1:10 probes rated for B+**, connect them with
+> the amplifier off, and set both probe factors to 10×. The tab measures AC coupled.
+
+1. Generator to the amplifier input (0.1 V pk), dummy loads connected.
+2. CH1 and CH2 on the two output-tube grids (or the two splitter outputs before the coupling
+   capacitors), probe grounds to the amplifier ground.
+3. **Start sweep** (20 Hz … 100 kHz).
+
+- Within **±2 % and ±2°** from 100 Hz to 10 kHz is good. A constant imbalance: the splitter's
+  load resistors (a cathodyne's plate and cathode resistors, a long-tailed pair's plate
+  resistors) differ, or one tube is weak.
+- A phase error growing above 10–20 kHz is normal for a long-tailed pair (one side is driven
+  through the tail); it should stay below about 5° at 20 kHz.
+- Measured at the grids, a difference at low frequencies points to the coupling capacitors or
+  grid resistors.
+- The tab warns when the two signals are in phase: one probe is on the wrong point.
 
 ---
 
@@ -1047,8 +1167,12 @@ Reading it:
 | Bode *CH1 − CH2* outside ±0.5 dB at the ends only | Different output transformers, coupling capacitors or feedback compensation | [9](#9-channel-balance) difference view |
 | Hum-like bass or a narrow stereo image; one channel audible in the other | Crosstalk: shared B+ decoupling (low frequencies), wiring or ground return (high frequencies) | [9](#9-channel-balance) Crosstalk tab, both directions |
 | Left and right gain differ by more than 1 dB | Aged or mismatched tubes, drifted resistors, volume pot tracking | [9](#9-channel-balance) |
-| High H2 in a push-pull amplifier | Mismatched output tubes or bias, unbalanced phase splitter | [7.3](#73-reading-the-result), bias check |
-| THD rises at low level, kinks at the zero crossings | Crossover distortion: class AB bias too cold | [8.3](#83-reading-the-result) residual |
+| High H2 in a push-pull amplifier | Mismatched output tubes or bias, unbalanced phase splitter | [7.3](#73-reading-the-result), [3.5](#35-check-the-bias-cathode-currents) bias, [9.1](#91-push-pull-balance-phase-splitter) splitter |
+| One half of the sine clips earlier | Weak output tube, unbalanced splitter, driver grid current | [7.7](#77-transfer-curve-crossover-and-clipping) + / − peaks, [9.1](#91-push-pull-balance-phase-splitter) |
+| Output tubes run hot or wear quickly, or one glows more | Bias too hot or mismatched | [3.5](#35-check-the-bias-cathode-currents) |
+| Preamplifier sounds dull or loses level into this amplifier | Low or strongly capacitive input impedance | [6.6](#66-input-impedance) |
+| Little feedback margin, HF peak, after a transformer swap | Output transformer with a low primary resonance, wrong tap | [6.7](#67-output-transformer-unpowered) |
+| THD rises at low level, kinks at the zero crossings | Crossover distortion: class AB bias too cold | [7.7](#77-transfer-curve-crossover-and-clipping) at 0.5 W, [3.5](#35-check-the-bias-cathode-currents), [8.3](#83-reading-the-result) residual |
 | Sidebands at f ± 100 Hz around the test tone | B+ ripple modulates the signal | [7.3](#73-reading-the-result) |
 | THD+N much larger than THD | Hum, noise or out-of-band content | [7.3](#73-reading-the-result): low edge 400, bandwidth 20k; [4](#4-hum-measuring-and-hum-balancing), [5](#5-noise-and-signal-to-noise-ratio) |
 | THD at 43 Hz ≫ THD at 997 Hz (high power) | Output transformer saturation | [7.4](#74-thd-vs-output-power), frequencies `997, 43, 23` |
@@ -1082,7 +1206,13 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 | Power bandwidth at 1 % THD (half power) | 30 Hz – > 20 kHz | 50 Hz – 15…20 kHz | one end far narrower on one channel |
 | Gain dip after a +6 dB, 50 ms overload | < 1 dB, back within 20 ms | < 2 dB, back within 50 ms | several dB for > 100 ms |
 | Output impedance at 1 kHz (8 Ω tap) | 0.5–2 Ω (DF 4–16) | 2–8 Ω (DF 1–4) | channels differ > 20 %, sharp HF peak |
+| Idle current match of the two output tubes | within 2–5 % | – | > 10 %, or drifting after warm-up |
+| Idle plate dissipation (class AB) | 60–70 % of the rating | 70–90 % (class A) | > 100 % |
+| Phase splitter balance, 100 Hz – 10 kHz | ±2 %, ±2° | – | > 5 %, or > 5° at 20 kHz |
+| Gain around zero (XY transfer, 0.5 W) | 95–100 % | 95–100 % | below 90 %: crossover kink |
+| Input impedance at 1 kHz | 47 kΩ – 1 MΩ ∥ 50–300 pF | same | far below the volume pot's value |
+| Output transformer primary resonance | 40–100 kHz | 30–80 kHz | < 30 kHz, or > 15 dB high |
 
 The HS3's own limits for comparison: noise floor about 54 µV (unweighted) on the ±0.2 V range,
 single-channel THD about −70 dB, reference-mode floor about −80 dB THD
-([MANUAL: Measured performance of the HS3](MANUAL.md#20-measured-performance-of-the-hs3)).
+([MANUAL: Measured performance of the HS3](MANUAL.md#22-measured-performance-of-the-hs3)).

@@ -1,0 +1,978 @@
+"""
+Bias & balance tab: measurements inside a push-pull tube amplifier, and of its input and output
+transformer.
+
+  Bias (cathode currents)  live DC readout of CH1 and CH2 across the cathode (sense) resistors:
+                           current = V / R per tube, their match, the ripple at the mains
+                           frequency and its double, and (with the plate voltage) the dissipation
+  Push-pull balance        the two phase-splitter (or output-tube grid) signals against frequency:
+                           amplitude ratio CH2 / CH1 and the phase error from 180°. AC coupled
+                           (the plates sit at B+), normally with 1:10 probes rated for it. Also
+                           the two halves of an output transformer primary (amplifier off)
+  Input impedance          generator → CH1 and → series resistor Rs → amplifier input and CH2:
+                           Zin = Rs·H / (1 − H), H = CH2 / CH1, with the HS3's own input (1 MΩ ∥
+                           its capacitance, or a measured "open" calibration) taken out
+  Output transformer       amplifier off: generator on the secondary (CH1), CH2 on the primary:
+                           turns ratio, reflected impedance n²·R and its high-frequency resonance
+
+The sweeps use the Bode transfer measurement (bode_hs3.measure_point: sine fit with mains-hum
+terms); probe factors (1×, 10×, 100×) per channel scale the readings.
+"""
+
+import cmath
+import csv
+import math
+import os
+import time
+from collections import deque
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+import bode_hs3
+import theme
+from hs3_common import Aborted, driver_error, wait
+from impedance_tab import fmt_ohm, h_from_point, node_impedance
+from power_tab import LogAxis
+from si_units import fmt_freq, parse_freq
+from step_tab import SimStep, StepHS3, StepWorker
+from thd_tab import CH_COLORS
+
+OWNER = "Bias & balance"
+MODES = ["Bias (cathode currents)", "Push-pull balance", "Input impedance",
+         "Output transformer (unpowered)"]
+PROBES = (1, 10, 100)
+SCOPE_R = 1e6             # HS3 input resistance
+SCOPE_C = 40e-12          # … and capacitance (datasheet); the cable adds to it
+BIAS_FS = 97656.25        # 16 bit: 0.67 s records
+BIAS_N = 65536
+REF_COLOR = "#7f7f7f"
+NODE_MAX = 50.0           # |Z at CH2| above 50 × Rs: hardly any current, Zin reads open
+MIN_DC = 0.01             # below 10 mV across the resistor: no cathode current to speak of
+DEFAULTS = {               # per sweep mode: start, stop, generator V pk, CH1 / CH2 probe
+    1: ("20", "100k", 0.1, 1, 1),
+    2: ("20", "100k", 0.2, 1, 1),
+    3: ("20", "200k", 0.5, 1, 1),
+}
+
+
+def fmt_a(i):
+    return f"{i * 1e3:.3g} mA" if abs(i) >= 1e-3 else f"{i * 1e6:.3g} µA"
+
+
+def fmt_v(v):
+    return f"{v:.4g} V" if abs(v) >= 1 else f"{v * 1e3:.3g} mV"
+
+
+# --------------------------------------------------------------------------- #
+# Maths
+# --------------------------------------------------------------------------- #
+def balance(H):
+    """(ratio dB, phase error from 180° in degrees, imbalance %) of H = CH2 / CH1."""
+    H = complex(H)
+    return (20 * math.log10(max(abs(H), 1e-12)), math.degrees(cmath.phase(-H)),
+            (abs(H) - 1) * 100)
+
+
+def scope_admittance(f, c_in, open_cal=None):
+    """Admittance of what loads the amplifier input besides itself: the HS3 input (1 MΩ ∥
+    c_in), or the measured open calibration [(f, Y)] interpolated in log f."""
+    if open_cal:
+        fs = np.log10([p[0] for p in open_cal])
+        ys = [p[1] for p in open_cal]
+        lf = math.log10(f)
+        return complex(float(np.interp(lf, fs, [y.real for y in ys])),
+                       float(np.interp(lf, fs, [y.imag for y in ys])))
+    return 1 / SCOPE_R + 2j * math.pi * f * c_in
+
+
+def input_impedance(H, rs, y_scope):
+    """Amplifier input impedance from H = V2 / V1 and Rs, the scope's admittance removed.
+    None ("open") when the rest is too small to tell (above ~100 MΩ) or hardly any current
+    flows (the node more than 50 × Rs: no series resistor, or nothing connected)."""
+    zn = node_impedance(H, rs)
+    if zn is None or zn == 0:
+        return zn
+    if abs(zn) > NODE_MAX * rs:
+        return None
+    y = 1 / zn - y_scope
+    if abs(y) < 1e-8:
+        return None
+    return 1 / y
+
+
+def r_parallel_c(z, f):
+    """Equivalent R ∥ C of an impedance at f: (R Ω, C F)."""
+    y = 1 / z
+    r = 1 / y.real if y.real > 0 else float("inf")
+    return r, y.imag / (2 * math.pi * f)
+
+
+def interp_complex(points, f, key):
+    pts = sorted((p["freq"], p[key]) for p in points if p.get(key) is not None)
+    if len(pts) < 2 or not pts[0][0] * 0.98 <= f <= pts[-1][0] * 1.02:
+        return None
+    lf = np.log10([p[0] for p in pts])
+    v = [complex(p[1]) for p in pts]
+    x = math.log10(f)
+    return complex(float(np.interp(x, lf, [a.real for a in v])),
+                   float(np.interp(x, lf, [a.imag for a in v])))
+
+
+def bias_reading(x, fs, mains, r_ohm):
+    """DC, current and ripple of one cathode-resistor channel."""
+    x = np.asarray(x, float)
+    t = np.arange(len(x)) / fs
+    cols = [np.ones(len(x))]
+    for k in (1, 2, 3):                              # mains, its double (rectifier), triple
+        w = 2 * np.pi * k * mains * t
+        cols += [np.cos(w), np.sin(w)]
+    c, *_ = np.linalg.lstsq(np.column_stack(cols), x, rcond=None)
+    dc = float(c[0])
+    r1, r2 = (math.hypot(c[2 * k - 1], c[2 * k]) / math.sqrt(2) for k in (1, 2))
+    return dict(dc=dc, i=dc / r_ohm if r_ohm else None, ripple1=r1, ripple2=r2,
+                ripple=float(np.std(x)))
+
+
+# --------------------------------------------------------------------------- #
+# Instruments
+# --------------------------------------------------------------------------- #
+class BalanceHS3(bode_hs3.HS3):
+    def set_coupling(self, ac):
+        lt = self.lt
+        for ch in self.scp.channels:
+            ch.coupling = lt.CK_ACV if ac else lt.CK_DCV
+
+
+class SimBalance(bode_hs3.Simulated):
+    """Simulated: a phase splitter 4 % unbalanced with a little phase error rising at high
+    frequencies; an input of 100 kΩ ∥ 120 pF; a 25 : 1 output transformer with its primary
+    resonance at 45 kHz. The probe factors are applied as on the real instrument."""
+
+    def __init__(self, cfg):
+        super().__init__(noise=0.2e-3, resolution=cfg.resolution)
+        self.cfg = cfg
+
+    def set_coupling(self, ac):
+        pass
+
+    def transfer_h(self, f):
+        c = self.cfg
+        s = 1j * f
+        if c.mode == 1:
+            h = -1.04 * cmath.exp(-2j * math.pi * f * 0.25e-6) * (1 + 2 / s) / (1 + 2.4 / s)
+        elif c.mode == 2:
+            y_scope = 1 / SCOPE_R + 2j * math.pi * f * 100e-12
+            y = y_scope if c.calibrating else y_scope + 1 / 100e3 + 2j * math.pi * f * 120e-12
+            zn = 1 / y
+            h = zn / (c.rs + zn)
+        else:
+            u = f / 45e3
+            h = 25.0 / (1 - u * u + 1j * u / 2.5) * (s / 4) / (1 + s / 4)
+        return h * c.probe1 / c.probe2
+
+
+class SimBias(SimStep):
+    """Two output tubes on 10 Ω sense resistors: 35.2 and 38.1 mA, with 100 Hz ripple."""
+
+    def _channel(self, ch, fs, n, t0):
+        t = t0 + np.arange(n) / fs
+        mains = self.cfg.mains
+        dc = (0.352, 0.381)[ch] * (1 + 0.003 * math.sin(time.time() / 7))
+        return (dc + (2.0e-3, 3.1e-3)[ch] * np.sin(2 * np.pi * 2 * mains * t)
+                + 0.3e-3 * np.sin(2 * np.pi * mains * t)) / self.cfg.probes[ch]
+
+
+# --------------------------------------------------------------------------- #
+# Workers
+# --------------------------------------------------------------------------- #
+class BiasWorker(StepWorker):
+    reading = Signal(dict)
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            self.status.emit("Opening instrument…")
+            dev = SimBias(c) if c.simulate else StepHS3()
+            dev.should_stop = self._stopping
+            dev.set_resolution(16)
+            rng = [dev.set_range(ch, 8) for ch in (0, 1)]
+            self.status.emit("Reading… (Stop to end)")
+            while not self._stop:
+                fs, xs, clip = self._capture(dev, BIAS_FS, BIAS_N, rng)
+                out = {}
+                for ch in c.channels:
+                    x = xs[ch] * c.probes[ch]
+                    r = bias_reading(x, fs, c.mains, c.r_ohm[ch])
+                    r.update(clip=clip[ch], range=rng[ch] * c.probes[ch])
+                    out[ch] = r
+                self.reading.emit(dict(run=c.run, t=time.time(), chans=out))
+                if c.simulate:
+                    wait(0.3, self._stopping)
+            self.status.emit("Stopped")
+        except Aborted:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                dev.close()
+
+
+class SweepWorker(QThread):
+    point = Signal(dict)
+    progress = Signal(int, int)
+    status = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        stop = lambda: self._stop                     # noqa: E731
+        try:
+            self.status.emit("Opening instrument…")
+            dev = SimBalance(c) if c.simulate else BalanceHS3(c.resolution)
+            dev.should_stop = stop
+            dev.set_coupling(c.mode == 1)
+            rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
+            dev.set_generator_trigger(False)
+            dev.start_generator(c.freqs[0], c.amplitude)
+            if c.mode == 1:
+                wait(0.05 if c.simulate else 1.0, stop)   # AC coupling settles
+            self.status.emit("Calibrating (open)…" if c.calibrating else "Sweeping…")
+            k = c.probe2 / c.probe1
+            for i, f in enumerate(c.freqs):
+                if self._stop:
+                    break
+                f_act = dev.set_frequency(f)
+                wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
+                H, v1, v2, clip = 0j, 0.0, 0.0, False
+                for _ in range(c.averages):
+                    r = bode_hs3.measure_point(dev, f_act, c, rng)
+                    H += h_from_point(r)
+                    v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
+                    clip = clip or r["clip_ch1"] or r["clip_ch2"]
+                H = H / c.averages * k
+                p = dict(run=c.run, mode=c.mode, freq=f_act, H=H, clip=clip,
+                         v1=v1 / c.averages * c.probe1, v2=v2 / c.averages * c.probe2,
+                         calibrating=c.calibrating)
+                if c.mode == 2:
+                    zn = node_impedance(H, c.rs)
+                    p["y_open"] = (1 / zn) if zn else None
+                    if not c.calibrating:
+                        p["z"] = input_impedance(H, c.rs, scope_admittance(f_act, c.c_in,
+                                                                           c.open_cal))
+                self.point.emit(p)
+                self.progress.emit(i + 1, len(c.freqs))
+            self.status.emit("Stopped" if self._stop else
+                             ("Open calibration stored" if c.calibrating else "Done"))
+        except Aborted:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                dev.close()
+
+
+# --------------------------------------------------------------------------- #
+# Tab
+# --------------------------------------------------------------------------- #
+class BalanceTab(QWidget):
+    def __init__(self, busy=None):
+        super().__init__()
+        self.busy = busy
+        self.setup = None
+        self.worker = None
+        self._holding = False
+        self._run = 0
+        self.points = {1: [], 2: [], 3: []}
+        self.reference = {1: None, 2: None, 3: None}
+        self.open_cal = None
+        self.history = deque(maxlen=400)
+        self.last = None
+        self.avg = {0: deque(maxlen=20), 1: deque(maxlen=20)}
+        self.zero = {0: 0.0, 1: 0.0}
+        self._zero_next = False
+        self.open_timeout = 15.0
+        self.cfg = None
+
+        self.mode = QComboBox()
+        self.mode.addItems(MODES)
+        self.mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.mode.setMinimumContentsLength(10)
+        # bias
+        self.r1 = QDoubleSpinBox()
+        self.r2 = QDoubleSpinBox()
+        for w, ch in ((self.r1, 1), (self.r2, 2)):
+            w.setRange(0.1, 100e3)
+            w.setDecimals(1)
+            w.setValue(10.0)
+            w.setSuffix(" Ω")
+            w.setToolTip(f"Cathode (sense) resistor measured by CH{ch}: current = V / R.")
+        self.ua = QDoubleSpinBox()
+        self.ua.setRange(0, 2000)
+        self.ua.setDecimals(0)
+        self.ua.setSuffix(" V")
+        self.ua.setSpecialValueText("off")
+        self.ua.setToolTip("Plate-to-cathode voltage, to show the plate dissipation\n"
+                           "(V × I; the screen current is counted too, so it reads a little\n"
+                           "high for pentodes and beam tetrodes). 0 = off.")
+        self.pmax = QDoubleSpinBox()
+        self.pmax.setRange(1, 500)
+        self.pmax.setDecimals(1)
+        self.pmax.setValue(25.0)
+        self.pmax.setSuffix(" W")
+        self.pmax.setToolTip("Maximum plate dissipation of the tube (datasheet): the\n"
+                             "dissipation is shown as a % of it (class AB: often 60–70 %).")
+        self.smooth = QSpinBox()
+        self.smooth.setRange(1, 20)
+        self.smooth.setValue(4)
+        self.smooth.setToolTip("Readings averaged for the display (one every ~0.7 s).")
+        # sweeps
+        self.fstart = QLineEdit("20")
+        self.fstop = QLineEdit("100k")
+        self.ppd = QSpinBox()
+        self.ppd.setRange(2, 40)
+        self.ppd.setValue(6)
+        self.amplitude = QDoubleSpinBox()
+        self.amplitude.setRange(0.001, 12)
+        self.amplitude.setDecimals(3)
+        self.amplitude.setSuffix(" V pk")
+        self.rs = QDoubleSpinBox()
+        self.rs.setRange(100, 10e6)
+        self.rs.setDecimals(0)
+        self.rs.setValue(100e3)
+        self.rs.setSuffix(" Ω")
+        self.rs.setToolTip("Series resistor between the generator and the amplifier input.\n"
+                           "About the expected input impedance (47 k … 1 MΩ inputs: 100 kΩ).")
+        self.c_in = QDoubleSpinBox()
+        self.c_in.setRange(0, 2000)
+        self.c_in.setDecimals(0)
+        self.c_in.setValue(100)
+        self.c_in.setSuffix(" pF")
+        self.c_in.setToolTip("Capacitance of CH2's input and cable (HS3 40 pF + about 100 pF\n"
+                             "per metre of coax). Not used after 'Measure open'.")
+        self.probe1 = QComboBox()
+        self.probe2 = QComboBox()
+        for w in (self.probe1, self.probe2):
+            for p in PROBES:
+                w.addItem(f"{p}×", p)
+            w.setToolTip("Probe attenuation on this channel: the readings are scaled by it.\n"
+                         "Use probes rated for the voltage (B+) on anything inside the\n"
+                         "amplifier. The HS3 input takes at most 200 V (DC + AC peak).")
+        self.channel = QComboBox()
+        self.channel.addItems(["CH1 + CH2", "CH1", "CH2"])
+        self.averages = QSpinBox()
+        self.averages.setRange(1, 16)
+        self.averages.setValue(1)
+        self.resolution = QComboBox()
+        self.resolution.addItems(["12", "14", "16"])
+        self.resolution.setCurrentText("16")
+        self.resolution.setToolTip("Resolution of the sweep: 16 bit (up to 195 kSa/s) reaches\n"
+                                   "about 20 kHz well; 12 bit (10 MSa/s) for higher frequencies.")
+        self.simulate = QCheckBox("Simulate (no hardware)")
+        form = QFormLayout()
+        rows = [("Mode", self.mode), ("CH1 resistor", self.r1), ("CH2 resistor", self.r2),
+                ("Plate voltage", self.ua), ("Max. dissipation", self.pmax),
+                ("Display average", self.smooth), ("Channels", self.channel),
+                ("Start frequency", self.fstart), ("Stop frequency", self.fstop),
+                ("Points / decade", self.ppd), ("Generator", self.amplitude),
+                ("Series resistor", self.rs), ("CH2 capacitance", self.c_in),
+                ("CH1 probe", self.probe1), ("CH2 probe", self.probe2),
+                ("Averages", self.averages), ("Resolution", self.resolution)]
+        for label, w in rows:
+            form.addRow(label, w)
+        form.addRow(self.simulate)
+        self.form = form
+        box = QGroupBox("Measurement")
+        box.setLayout(form)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+
+        self.start_btn = QPushButton("Start")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.cal_btn = QPushButton("Measure open")
+        self.zero_btn = QPushButton("Zero (probe tips shorted)")
+        self.zero_btn.setToolTip("While reading: short each probe tip to its ground clip (or\n"
+                                 "connect it to the amplifier ground), then click. The next\n"
+                                 "reading is stored as the offset and taken off every later one\n"
+                                 "(the HS3 reads a few mV at 0 V). It is kept until you zero\n"
+                                 "again.")
+        self.zero_btn.setEnabled(False)
+        self.zero_btn.clicked.connect(self._zero_clicked)
+        self.cal_btn.setToolTip("Input impedance: sweep with the series resistor's far end and\n"
+                                "CH2 connected to nothing but each other (amplifier input\n"
+                                "unplugged). Stores what the HS3 input and cable load the node\n"
+                                "with, and takes it out of every later measurement.")
+        self.export_btn = QPushButton("Export CSV…")
+        self.export_btn.setEnabled(False)
+        self.ref_btn = QPushButton("Keep as reference")
+        self.ref_btn.setEnabled(False)
+        self.start_btn.clicked.connect(self.start)
+        self.stop_btn.clicked.connect(self.stop)
+        self.cal_btn.clicked.connect(lambda: self.start(calibrate=True))
+        self.export_btn.clicked.connect(self.export_csv)
+        self.ref_btn.clicked.connect(self._toggle_reference)
+        r1 = QHBoxLayout()
+        r1.addWidget(self.start_btn)
+        r1.addWidget(self.stop_btn)
+        r2 = QHBoxLayout()
+        r2.addWidget(self.export_btn)
+        r2.addWidget(self.ref_btn)
+        self.progress = QProgressBar()
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.cal_label = QLabel("")
+        self.cal_label.setWordWrap(True)
+        self.summary = QLabel("")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        sum_box = QGroupBox("Result")
+        QVBoxLayout(sum_box).addWidget(self.summary)
+        self.wiring = QLabel()
+        self.wiring.setWordWrap(True)
+        self.wiring.setTextFormat(Qt.RichText)
+        left = QVBoxLayout()
+        left.addWidget(self.wiring)
+        left.addWidget(box)
+        left.addLayout(r1)
+        left.addWidget(self.cal_btn)
+        left.addWidget(self.zero_btn)
+        left.addLayout(r2)
+        for w in (self.progress, self.status, self.cal_label, sum_box):
+            left.addWidget(w)
+        left.addStretch()
+        inner = QWidget()
+        inner.setLayout(left)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(300)
+
+        # ---- right: bias page (big readout + trend) / sweep page (two plots) ----
+        self.pages = QStackedWidget()
+        bias_page = QWidget()
+        bv = QVBoxLayout(bias_page)
+        bv.setContentsMargins(0, 0, 0, 0)
+        self.big = QLabel("")
+        self.big.setTextFormat(Qt.RichText)
+        self.big.setAlignment(Qt.AlignCenter)
+        f = QFont()
+        f.setPointSize(13)
+        self.big.setFont(f)
+        self.trend = pg.PlotWidget()
+        self.trend.showGrid(x=True, y=True, alpha=0.3)
+        self.trend.setLabel("bottom", "Time", units="s")
+        self.trend.setLabel("left", "Cathode current", units="A")
+        self.trend.getAxis("left").setWidth(70)
+        bv.addWidget(self.big, 2)
+        bv.addWidget(self.trend, 3)
+        self.pages.addWidget(bias_page)
+        sweep_page = QWidget()
+        sv = QVBoxLayout(sweep_page)
+        sv.setContentsMargins(0, 0, 0, 0)
+        self.top = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_freq)})
+        self.bot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_freq)})
+        for p in (self.top, self.bot):
+            p.setLogMode(x=True, y=False)
+            p.showGrid(x=True, y=True, alpha=0.3)
+            p.getAxis("left").setWidth(70)
+            p.setLabel("bottom", "Frequency")
+        sv.addWidget(self.top, 3)
+        sv.addWidget(self.bot, 2)
+        self.pages.addWidget(sweep_page)
+        self.items = []
+        self.key = QLabel(" ")
+        self.key.setTextFormat(Qt.RichText)
+        self.key.setWordWrap(True)
+        right = QVBoxLayout()
+        right.addWidget(self.pages, 1)
+        right.addWidget(self.key)
+        layout = QHBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addLayout(right, 1)
+        self._mode_changed()
+
+    # ------------------------------------------------------------------ setup
+    def _mains(self):
+        return self.setup.mains_hz() if self.setup is not None else 50.0
+
+    def _load(self):
+        return self.setup.load_ohm() if self.setup is not None else 8.0
+
+    def update_from_setup(self):
+        if self.mode.currentIndex() != 0:
+            self._redraw()
+
+    def _mode_changed(self, *_):
+        mode = self.mode.currentIndex()
+        bias = mode == 0
+        show = {self.r1: bias, self.r2: bias, self.ua: bias, self.pmax: bias, self.smooth: bias,
+                self.channel: bias, self.fstart: not bias, self.fstop: not bias,
+                self.ppd: not bias, self.amplitude: not bias, self.rs: mode == 2,
+                self.c_in: mode == 2, self.probe1: True, self.probe2: True,
+                self.averages: not bias, self.resolution: not bias}
+        for w, on in show.items():
+            w.setVisible(on)
+            self.form.labelForField(w).setVisible(on)
+        self.cal_btn.setVisible(mode == 2)
+        self.zero_btn.setVisible(bias)
+        self.cal_label.setVisible(mode == 2)
+        self.ref_btn.setVisible(not bias)
+        self.start_btn.setText("Start" if bias else "Start sweep")
+        if not bias and not self.is_running():
+            f0, f1, amp, p1, p2 = DEFAULTS[mode]
+            self.fstart.setText(f0)
+            self.fstop.setText(f1)
+            self.amplitude.setValue(amp)
+            self.probe1.setCurrentIndex(PROBES.index(p1))
+            self.probe2.setCurrentIndex(PROBES.index(p2))
+            self.resolution.setCurrentText("12" if mode == 3 else "16")
+        self.pages.setCurrentIndex(0 if bias else 1)
+        self.wiring.setText([
+            "<b>Wiring</b>: amplifier on, idle (input shorted, load connected). CH1 and CH2 "
+            "across the cathode (sense) resistors of the two output tubes; HS3 ground to the "
+            "amplifier ground. A cathode resistor carries the tube's whole current.",
+            "<b>Wiring</b>: generator to the amplifier input (load connected); CH1 and CH2 on "
+            "the two phase-splitter outputs (or the output-tube grids), <b>through 1:10 probes "
+            "rated for B+</b>; probe grounds to the amplifier ground. AC coupled. <br>Output "
+            "transformer halves: amplifier <b>off</b>, generator on the secondary, centre tap "
+            "to ground, CH1 / CH2 on the two plate ends.",
+            "<b>Wiring</b>: generator to CH1 and to a series resistor; its other end to the "
+            "amplifier input and CH2. Amplifier on, load connected, volume up. First "
+            "<i>Measure open</i> with the amplifier input unplugged.",
+            "<b>Wiring</b>: amplifier <b>off and unplugged</b>. Generator to the secondary "
+            "(the tap for the nominal load) and CH1; CH2 on the primary (plate to plate: one "
+            "plate end to ground, or one plate to the centre tap). The primary carries "
+            "n × the generator voltage (25 × 0.5 V = 12.5 V pk)."][mode])
+        self._redraw()
+
+    # ------------------------------------------------------------------ run
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def _freqs(self):
+        f0, f1 = parse_freq(self.fstart.text()), parse_freq(self.fstop.text())
+        if not 1 <= f0 < f1 <= 2e6:
+            raise ValueError("Need 1 Hz ≤ start < stop ≤ 2 MHz.")
+        n = max(2, int(round(math.log10(f1 / f0) * self.ppd.value())) + 1)
+        return list(np.geomspace(f0, f1, n))
+
+    def start(self, calibrate=False):
+        if self.is_running():
+            return
+        mode = self.mode.currentIndex()
+        self._run += 1
+        probes = [self.probe1.currentData(), self.probe2.currentData()]
+        if mode == 0:
+            chs = {0: [0, 1], 1: [0], 2: [1]}[self.channel.currentIndex()]
+            cfg = SimpleNamespace(run=self._run, mode=0, channels=chs, probes=probes,
+                                  r_ohm=[self.r1.value(), self.r2.value()],
+                                  mains=self._mains(), simulate=self.simulate.isChecked())
+            worker = BiasWorker(cfg)
+            worker.reading.connect(self._on_reading)
+            self.history.clear()
+            for q in self.avg.values():
+                q.clear()
+            self.last = None
+        else:
+            try:
+                freqs = self._freqs()
+            except ValueError as e:
+                QMessageBox.warning(self, "Invalid settings", str(e))
+                return
+            cfg = SimpleNamespace(
+                run=self._run, mode=mode, freqs=freqs, amplitude=self.amplitude.value(),
+                rs=self.rs.value(), c_in=self.c_in.value() * 1e-12,
+                open_cal=self.open_cal, calibrating=calibrate, probe1=probes[0],
+                probe2=probes[1], averages=self.averages.value(),
+                resolution=int(self.resolution.currentText()), mains=self._mains(),
+                simulate=self.simulate.isChecked(), record_length=10000, periods=20)
+            worker = SweepWorker(cfg)
+            worker.point.connect(self._on_point)
+            worker.progress.connect(lambda i, n: (self.progress.setRange(0, n),
+                                                  self.progress.setValue(i)))
+            if calibrate:
+                self._cal_points = []
+            else:
+                self.points[mode] = []
+        if not cfg.simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding = True
+        self.cfg = cfg
+        self.progress.setValue(0)
+        self._redraw()
+        self.worker = worker
+        worker.status.connect(self.status.setText)
+        worker.failed.connect(self._on_failed)
+        worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        worker.start()
+
+    def stop(self):
+        if self.is_running():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    request_stop = stop
+
+    def shutdown(self):
+        if self.is_running():
+            self.worker.stop()
+            if not self.worker.wait(15000):
+                return
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _set_running(self, running):
+        self.start_btn.setEnabled(not running)
+        self.cal_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        self.zero_btn.setEnabled(running and self.cfg is not None and self.cfg.mode == 0)
+        for w in (self.mode, self.r1, self.r2, self.channel, self.fstart, self.fstop, self.ppd,
+                  self.amplitude, self.rs, self.c_in, self.probe1, self.probe2, self.averages,
+                  self.resolution, self.simulate):
+            w.setEnabled(not running)
+
+    def _on_failed(self, msg):
+        self.status.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "Measurement failed", msg)
+
+    def _on_finished(self):
+        self._release()
+        self._set_running(False)
+        c = self.cfg
+        if c is not None and c.mode == 2 and c.calibrating:
+            pts = [(p["freq"], p["y_open"]) for p in self._cal_points if p["y_open"]]
+            drop = [abs(1 - p["H"]) for p in self._cal_points]
+            if drop and float(np.median(drop)) < 1e-3 and self.status.text() == \
+                    "Open calibration stored":
+                pts = []
+                self.status.setText("Calibration not stored: CH2 reads the same as CH1, so "
+                                    "no current flows into the HS3 input. Is the series "
+                                    "resistor between them?")
+            if len(pts) >= 2 and self.status.text() == "Open calibration stored":
+                self.open_cal = pts
+                y = scope_admittance(1e3, 0, pts)
+                self.cal_label.setText(f"Open calibration: {fmt_freq(pts[0][0])} … "
+                                       f"{fmt_freq(pts[-1][0])}, at 1 kHz "
+                                       f"{fmt_ohm(1 / y.real) if y.real > 0 else 'open'} ∥ "
+                                       f"{y.imag / (2 * math.pi * 1e3) * 1e12:.0f} pF")
+        has = any(self.points[m] for m in (1, 2, 3))
+        self.export_btn.setEnabled(has or bool(self.history))
+        mode = self.mode.currentIndex()
+        self.ref_btn.setEnabled(mode != 0 and (bool(self.points.get(mode)) or
+                                               self.reference.get(mode) is not None))
+        if self.status.text() == "Stopping…":
+            self.status.setText("Stopped")
+
+    # ------------------------------------------------------------------ bias
+    def _zero_clicked(self):
+        self._zero_next = True
+        self.status.setText("Zeroing at the next reading…")
+
+    def _on_reading(self, r):
+        if r["run"] != self._run:
+            return
+        if self._zero_next:
+            self._zero_next = False
+            for ch, d in r["chans"].items():
+                self.zero[ch] = d["dc"]
+            self.status.setText("Zeroed: offset " + ", ".join(
+                f"CH{ch + 1} {fmt_v(v)}" for ch, v in self.zero.items()) + ". Reading…")
+            for q in self.avg.values():
+                q.clear()
+            self.history.clear()
+            return
+        for ch, d in r["chans"].items():
+            d["dc"] -= self.zero[ch]
+            r_ohm = self.cfg.r_ohm[ch]
+            d["i"] = d["dc"] / r_ohm if r_ohm else None
+        self.history.append(r)
+        for ch, d in r["chans"].items():
+            self.avg[ch].append(d)
+        n = self.smooth.value()
+        mean = {}
+        for ch, q in self.avg.items():
+            last = list(q)[-n:]
+            if last:
+                mean[ch] = {k: float(np.mean([d[k] for d in last])) if last[0][k] is not None
+                            else None for k in ("dc", "i", "ripple1", "ripple2", "ripple")}
+                mean[ch]["clip"] = last[-1]["clip"]
+        self.last = mean
+        self._redraw()
+
+    def _bias_text(self):
+        m = self.last
+        if not m:
+            return "", ""
+        mains = self._mains()
+        cells, lines = [], []
+        for ch in sorted(m):
+            d = m[ch]
+            col = theme.map_color(CH_COLORS[ch])
+            s = (f"<span style='color:{col}; font-size:22pt; font-weight:bold'>"
+                 f"{fmt_a(d['i'])}</span><br><span style='color:{col}'>CH{ch + 1}: "
+                 f"{fmt_v(d['dc'])}</span>")
+            if self.ua.value() > 0:
+                p = self.ua.value() * d["i"]
+                s += (f"<br>{p:.3g} W = {p / self.pmax.value() * 100:.0f} % of "
+                      f"{self.pmax.value():g} W")
+            if d["clip"]:
+                s += "<br><b style='color:#d62728'>input clipped</b>"
+            cells.append(s)
+            lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> {fmt_a(d['i'])} ({fmt_v(d['dc'])})")
+            pct = (f" ({d['ripple2'] / abs(d['dc']) * 100:.2g} %)" if abs(d["dc"]) >= MIN_DC
+                   else "")
+            lines.append(f"&nbsp;&nbsp;ripple {fmt_freq(2 * mains)} {fmt_v(d['ripple2'])} rms"
+                         f"{pct}, {fmt_freq(mains)} {fmt_v(d['ripple1'])}")
+            if abs(d["dc"]) < MIN_DC:
+                lines.append("&nbsp;&nbsp;<b>hardly any DC</b>: not across a cathode resistor, "
+                             "or the amplifier is off")
+            lines.append(f"&nbsp;&nbsp;all AC {fmt_v(d['ripple'])} rms")
+        if (len(m) == 2 and m[0]["i"] and m[1]["i"]
+                and min(abs(m[0]["dc"]), abs(m[1]["dc"])) >= MIN_DC):
+            i0, i1 = m[0]["i"], m[1]["i"]
+            diff = (i1 - i0) / ((i0 + i1) / 2) * 100
+            verdict = ("well matched" if abs(diff) <= 2 else "matched" if abs(diff) <= 5
+                       else "mismatched")
+            cells.append(f"<span style='font-size:18pt'>{diff:+.1f} %</span><br>CH2 − CH1 "
+                         f"({verdict})<br>{fmt_a(i1 - i0)}")
+            lines.append(f"Difference CH2 − CH1: {fmt_a(i1 - i0)} ({diff:+.1f} %, {verdict})")
+        big = "<table width='100%'><tr>" + "".join(
+            f"<td align='center' style='padding:12px'>{c}</td>" for c in cells) + "</tr></table>"
+        return big, "<br>".join(lines)
+
+    # ------------------------------------------------------------------ sweeps
+    def _on_point(self, p):
+        if self.cfg is None or p["run"] != self._run:
+            return
+        if p["calibrating"]:
+            self._cal_points.append(p)
+        else:
+            self.points[p["mode"]].append(p)
+        self._redraw()
+
+    def _toggle_reference(self):
+        mode = self.mode.currentIndex()
+        if mode == 0:
+            return
+        if self.reference[mode] is not None:
+            self.reference[mode] = None
+            self.ref_btn.setText("Keep as reference")
+        elif self.points[mode]:
+            self.reference[mode] = list(self.points[mode])
+            self.ref_btn.setText("Clear reference")
+        self._redraw()
+
+    def _series(self, mode, pts):
+        """(x, top, bottom) arrays for a sweep."""
+        pts = [p for p in pts if not p["calibrating"]]
+        f = np.array([p["freq"] for p in pts])
+        if mode == 1:
+            b = [balance(p["H"]) for p in pts]
+            return f, np.array([v[2] for v in b]), np.array([v[1] for v in b])
+        if mode == 2:
+            z = [p.get("z") for p in pts]
+            ok = np.array([v is not None for v in z])
+            zz = np.array([v if v is not None else 1 for v in z], dtype=complex)
+            mag = np.where(ok, np.abs(zz), np.nan)
+            return f, mag, np.where(ok, np.degrees(np.angle(zz)), np.nan)
+        h = np.array([p["H"] for p in pts], dtype=complex)
+        return f, np.abs(h), np.degrees(np.angle(h))
+
+    def _clear(self):
+        for p, it in self.items:
+            p.removeItem(it)
+        self.items = []
+
+    def _add(self, plot, item):
+        plot.addItem(item)
+        self.items.append((plot, item))
+
+    def _redraw(self, *_):
+        self._clear()
+        mode = self.mode.currentIndex()
+        if mode == 0:
+            big, text = self._bias_text()
+            self.big.setText(big or "<span style='color:gray'>Start to read the cathode "
+                                    "currents</span>")
+            self.summary.setText(text)
+            if self.history:
+                t0 = self.history[0]["t"]
+                for ch in (0, 1):
+                    pts = [(r["t"] - t0, r["chans"][ch]["i"]) for r in self.history
+                           if ch in r["chans"] and r["chans"][ch]["i"] is not None]
+                    if pts:
+                        col = theme.map_color(CH_COLORS[ch])
+                        self._add(self.trend, pg.PlotDataItem(
+                            [a for a, _ in pts], [b for _, b in pts], pen=pg.mkPen(col, width=2)))
+            z = [f"CH{ch + 1} {fmt_v(v)}" for ch, v in self.zero.items() if v]
+            self.key.setText("Live: one reading every ~0.7 s (16 bit, DC coupled); trend of the "
+                             "last few minutes above" + (" · zero offset " + ", ".join(z)
+                                                         if z else " · not zeroed"))
+            return
+        labels = {1: (("Imbalance |CH2| / |CH1| − 1 (%)", None), ("Phase error from 180° (°)", None)),
+                  2: (("|Zin|", "Ω"), ("Phase of Zin (°)", None)),
+                  3: (("Turns ratio (CH2 / CH1)", None), ("Phase (°)", None))}[mode]
+        self.top.setLabel("left", labels[0][0], units=labels[0][1])
+        self.bot.setLabel("left", labels[1][0], units=labels[1][1])
+        for p in (self.top, self.bot):
+            p.getAxis("left").enableAutoSIPrefix(labels[0][1] is not None and p is self.top)
+        self.top.setLogMode(x=True, y=(mode == 2))
+        col = theme.map_color(CH_COLORS[1])
+        ref = self.reference[mode]
+        for pts, pen in ((ref, pg.mkPen(REF_COLOR, width=1.5, style=Qt.DashLine)),
+                         (self.points[mode], pg.mkPen(col, width=2))):
+            if not pts:
+                continue
+            f, a, b = self._series(mode, pts)
+            if not np.any(np.isfinite(a)):
+                continue
+            kw = dict(pen=pen, connect="finite")
+            if pts is self.points[mode]:
+                kw.update(symbol="o", symbolSize=5, symbolBrush=col, symbolPen=col)
+            self._add(self.top, pg.PlotDataItem(f, a, **kw))
+            self._add(self.bot, pg.PlotDataItem(f, b, **kw))
+        if mode == 1:
+            for p, v in ((self.top, 0.0), (self.bot, 0.0)):
+                self._add(p, pg.InfiniteLine(pos=v, angle=0, pen=pg.mkPen(
+                    REF_COLOR, width=1, style=Qt.DashLine)))
+        self.top.enableAutoRange()
+        self.bot.enableAutoRange()
+        key = [f"<span style='color:{col}'>■ measured</span>"]
+        if ref:
+            key.append(f"<span style='color:{REF_COLOR}'>– – reference</span>")
+        key.append({1: "0 % and 0° = perfectly balanced (CH2 = −CH1)",
+                    2: "the HS3's own input (" + ("open calibration" if self.open_cal else
+                                                 "1 MΩ ∥ CH2 capacitance") + ") taken out",
+                    3: f"reflected impedance = n² × {self._load():g} Ω (Amplifier tab load)"}[mode])
+        self.key.setText(" &nbsp;&nbsp; ".join(key))
+        self.summary.setText(self._sweep_summary(mode))
+
+    def _sweep_summary(self, mode):
+        pts = [p for p in self.points[mode] if not p["calibrating"]]
+        if not pts:
+            return ""
+        lines = []
+        f = [p["freq"] for p in pts]
+        clip = any(p["clip"] for p in pts)
+        if mode == 1:
+            for fr in (20.0, 1e3, 20e3):
+                h = interp_complex(pts, fr, "H")
+                if h is not None:
+                    db, ph, imb = balance(h)
+                    lines.append(f"{fmt_freq(fr)}: {imb:+.1f} % ({db:+.2f} dB), {ph:+.1f}°")
+            b = [balance(p["H"]) for p in pts]
+            i = int(np.argmax([abs(v[1]) for v in b]))
+            lines.append(f"largest phase error {b[i][1]:+.1f}° at {fmt_freq(f[i])}")
+            if np.median([abs(v[1]) for v in b]) > 90:
+                lines.append("<b>⚠ the two signals are in phase</b>: not the two sides of a "
+                             "push-pull stage (or one probe is on the wrong point)")
+            lines.append(f"levels at {fmt_freq(f[len(f) // 2])}: CH1 {fmt_v(pts[len(f) // 2]['v1'])} pk, "
+                         f"CH2 {fmt_v(pts[len(f) // 2]['v2'])} pk")
+            lines.append("<span style='color:gray'>rule of thumb: within ±2 % and ±2° from "
+                         "100 Hz to 10 kHz is well balanced</span>")
+        elif mode == 2:
+            for fr in (20.0, 1e3, 20e3):
+                z = interp_complex(pts, fr, "z")
+                if z is not None:
+                    r, cpar = r_parallel_c(z, fr)
+                    lines.append(f"{fmt_freq(fr)}: |Z| {fmt_ohm(abs(z))}, "
+                                 f"{math.degrees(cmath.phase(z)):+.1f}° → R {fmt_ohm(r)} ∥ "
+                                 f"C {cpar * 1e12:.0f} pF")
+            if all(p.get("z") is None for p in pts):
+                lines.append("<b>Zin reads open at every frequency</b>: hardly any current "
+                             "flows through the series resistor. Check that CH2 is on the "
+                             "amplifier side of the resistor and the input is connected.")
+            if not self.open_cal:
+                lines.append("<span style='color:gray'>no open calibration: the HS3 input is "
+                             f"taken as 1 MΩ ∥ {self.c_in.value():g} pF</span>")
+        else:
+            load = self._load()
+            h1 = interp_complex(pts, 1e3, "H")
+            if h1 is not None:
+                n = abs(h1)
+                lines.append(f"turns ratio at 1 kHz: {n:.3g} : 1")
+                lines.append(f"primary impedance: {fmt_ohm(n * n * load)} plate to plate on "
+                             f"{load:g} Ω")
+            mags = [abs(p["H"]) for p in pts]
+            i = int(np.argmax(mags))
+            if h1 is not None and mags[i] > abs(h1) * 1.12:
+                lines.append(f"resonance {fmt_freq(f[i])}, +{20 * math.log10(mags[i] / abs(h1)):.1f} dB")
+            h20 = interp_complex(pts, 20.0, "H")
+            if h20 is not None and h1 is not None:
+                lines.append(f"at 20 Hz {20 * math.log10(abs(h20) / abs(h1)):+.2f} dB re 1 kHz")
+        if clip:
+            lines.append("<b style='color:#d62728'>an input clipped at some points</b>")
+        return "<br>".join(lines)
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.PaletteChange and hasattr(self, "summary"):
+            self._redraw()
+        super().changeEvent(e)
+
+    # ------------------------------------------------------------------ export
+    def export_csv(self):
+        import settings_store
+        mode = self.mode.currentIndex()
+        name = ["bias.csv", "push_pull_balance.csv", "input_impedance.csv",
+                "output_transformer.csv"][mode]
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export", os.path.join(settings_store.default_folder(), name), "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["# " + MODES[mode], time.strftime("%Y-%m-%d %H:%M:%S")])
+                if mode == 0:
+                    w.writerow(["time_s", "channel", "dc_v", "current_a", "ripple_mains_v_rms",
+                                "ripple_2x_mains_v_rms", "ac_v_rms"])
+                    t0 = self.history[0]["t"] if self.history else 0
+                    for r in self.history:
+                        for ch, d in r["chans"].items():
+                            w.writerow([f"{r['t'] - t0:.2f}", f"CH{ch + 1}", d["dc"], d["i"],
+                                        d["ripple1"], d["ripple2"], d["ripple"]])
+                else:
+                    w.writerow(["freq_hz", "h_re", "h_im", "ch1_v_pk", "ch2_v_pk", "clipped"]
+                               + (["zin_re", "zin_im"] if mode == 2 else []))
+                    for p in self.points[mode]:
+                        row = [p["freq"], p["H"].real, p["H"].imag, p["v1"], p["v2"],
+                               "yes" if p["clip"] else "no"]
+                        if mode == 2:
+                            z = p.get("z")
+                            row += [z.real, z.imag] if z is not None else ["open", ""]
+                        w.writerow(row)
+        except OSError as e:
+            QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
+            return
+        self.status.setText(f"Saved {path}")

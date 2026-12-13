@@ -32,21 +32,23 @@ channel balance, oscillation) see the **[Amplifier testing guide](AMPLIFIER_TEST
 6. [Oscilloscope tab](#6-oscilloscope-tab)
 7. [Bode plot tab](#7-bode-plot-tab)
 8. [Square & stability tab](#8-square--stability-tab)
-9. [Output impedance tab](#9-output-impedance-tab)
-10. [Crosstalk tab](#10-crosstalk-tab)
-11. [FFT tab](#11-fft-tab)
-12. [THD vs power tab](#12-thd-vs-power-tab)
-13. [THD vs frequency tab](#13-thd-vs-frequency-tab)
-14. [IMD tab](#14-imd-tab)
-15. [Distortion tab](#15-distortion-tab)
-16. [Hum & noise tab](#16-hum--noise-tab)
-17. [Settings files (File menu)](#17-settings-files-file-menu)
-18. [Light and dark theme](#18-light-and-dark-theme)
-19. [Command-line Bode sweep](#19-command-line-bode-sweep)
-20. [Measured performance of the HS3](#20-measured-performance-of-the-hs3)
-21. [Troubleshooting](#21-troubleshooting)
-22. [Project structure](#22-project-structure)
-23. [Running the tests](#23-running-the-tests)
+9. [XY transfer tab](#9-xy-transfer-tab)
+10. [Bias & balance tab](#10-bias--balance-tab)
+11. [Output impedance tab](#11-output-impedance-tab)
+12. [Crosstalk tab](#12-crosstalk-tab)
+13. [FFT tab](#13-fft-tab)
+14. [THD vs power tab](#14-thd-vs-power-tab)
+15. [THD vs frequency tab](#15-thd-vs-frequency-tab)
+16. [IMD tab](#16-imd-tab)
+17. [Distortion tab](#17-distortion-tab)
+18. [Hum & noise tab](#18-hum--noise-tab)
+19. [Settings files (File menu)](#19-settings-files-file-menu)
+20. [Light and dark theme](#20-light-and-dark-theme)
+21. [Command-line Bode sweep](#21-command-line-bode-sweep)
+22. [Measured performance of the HS3](#22-measured-performance-of-the-hs3)
+23. [Troubleshooting](#23-troubleshooting)
+24. [Project structure](#24-project-structure)
+25. [Running the tests](#25-running-the-tests)
 
 ---
 
@@ -155,11 +157,12 @@ charger is unplugged, that is the measurement, not the amplifier.
   releases the HS3.
 - **Leaving a tab stops it.** Switching away from the Oscilloscope tab, from a continuous
   FFT / Distortion / Hum & noise measurement, a gain test, a THD vs power or THD vs frequency
-  sweep, an IMD measurement or the Square & stability tab stops the measurement and frees the
-  instrument. (Bode, Output impedance and Crosstalk sweeps run on.)
+  sweep, an IMD measurement, the Square & stability tab, the XY transfer tab or the bias readout
+  stops the measurement and frees the instrument. (Bode, Output impedance, Crosstalk and the Bias
+  & balance tab's sweeps run on.)
 - **The HS3 is released after each measurement**, so other programs (including TiePie's own
   software or a second copy of this program) can use it when this one is idle. While a program
-  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#21-troubleshooting).
+  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#23-troubleshooting).
 - **Frequency fields** accept engineering notation: `10`, `1k`, `2.5M`, `1e6`, `250 Hz`,
   `1.5 kHz`.
 - **Stop** takes effect at once, also in the middle of a long capture (a Bode point at 1 Hz,
@@ -167,7 +170,7 @@ charger is unplugged, that is the measurement, not the amplifier.
 - **Closing the window** stops every running measurement, waits ("stopping measurements…",
   normally a fraction of a second) until each one has switched the generator output off and
   released the HS3, and then closes. If you changed any setting, the program first offers to
-  save the settings (see [Settings files](#17-settings-files-file-menu)).
+  save the settings (see [Settings files](#19-settings-files-file-menu)).
 - **Help → About** shows the program name and version (currently 0.1).
 
 ## 5. Amplifier tab
@@ -522,7 +525,151 @@ tab to about the clipping power: if the amplifier does not clip there, the burst
 limit times the overdrive (+6 dB: 4×). The measurement stops when a burst exceeds twice the limit.
 On the HS3 in loop-back nothing clips: no dip, LF shift 2–3 mV. A measurement takes about 15 s.
 
-## 9. Output impedance tab
+## 9. XY transfer tab
+
+![XY transfer tab](screenshots/xy_transfer.png)
+
+*Screenshot: Simulate, both outputs at 6 W into 8 Ω. CH1 (left) has a small crossover kink and
+clips symmetrically; CH2 (right) flattens its positive peaks first.*
+
+The amplifier's transfer curve: output against input, as an oscilloscope in XY mode shows it,
+but with the linear part taken out. What is left is the curvature: a kink around zero is
+crossover distortion (class AB bias too cold), bending at the ends is compression or clipping,
+and a difference between the + and − ends is asymmetry, e.g. one side flattening early because
+the driver runs into grid current.
+
+| Wiring | What it compares |
+|---|---|
+| **Input (CH1) and output (CH2)** | Generator to the amplifier input **and** CH1 (T-piece); one channel's output on its load to CH2. The output against the input, lined up for the amplifier's phase shift and polarity |
+| **Both outputs (CH1, CH2)** | As for the gain test: generator to both inputs, each output on its load to CH1 / CH2. Each output against its own fundamental (the generator's distortion, about 0.03 %, is far below what this view shows) |
+
+### Settings
+| Setting | Meaning |
+|---|---|
+| Frequency | 20 Hz … 5 kHz (default 1 kHz: clear of the output transformer's low end and the HF roll-off) |
+| Output power | Sine power of the louder output into the Amplifier tab's load. Low (0.1–1 W) to look at the crossover region, near the rated power for clipping. The tab measures the gain with 50 mV pk first, then sets the generator (at most the generator limit) |
+| Averages | Records averaged |
+| Deviation in % of the peak | The lower plot in % of the output peak, or in volts |
+| Repeat until Stop | Measure again and again, e.g. while adjusting the bias. Leaving the tab stops it |
+
+### How it measures
+14 bit, up to 3.125 MSa/s, 131 072 points: at least 20 cycles per record. The generator and the
+sampling share a clock, so every cycle of a record is folded onto one exactly and averaged, and
+the records are averaged after lining up their phase. In *Input and output* mode the input is
+shifted by the amplifier's phase at the test frequency (and inverted if the amplifier inverts),
+so the curve closes into a line rather than an ellipse. A straight line is fitted over 20 … 60 %
+of the peak, clear of the crossover region and of compression; the lower plot is the output minus
+that line.
+
+### Results
+Per channel: the output peaks (+ and −), in *Input and output* mode the gain, polarity and phase,
+and three **incremental gains** relative to the fitted gain (100 % = linear):
+
+| Where | Reading |
+|---|---|
+| **+ peak / − peak** (top 10 % of each end) | ≥ 90 % linear · 20–90 % compressing · < 20 % hard clipping. Different values at the two ends: asymmetric clipping |
+| **Around zero** (±5 % of the peak) | Below 95 % is marked **⚠ crossover kink**: the gain drops where one output tube hands over to the other |
+
+Also the deviation at the two peaks and its rms over the cycle, in % of the peak. **Keep as
+reference** keeps the result (grey, dashed) to compare, for example, before and after adjusting
+the bias. On the HS3 in loop-back both modes read 100 % everywhere with a deviation of 0.02–0.06 %
+(1 and 4 W into 8 Ω, generator 4 and 8 V pk).
+
+## 10. Bias & balance tab
+
+![Bias & balance tab](screenshots/bias_balance.png)
+
+*Screenshot: Simulate, cathode currents of two output tubes on 10 Ω resistors with the plate
+voltage entered: 35 and 38 mA, 8 % apart.*
+
+Measurements inside a push-pull tube amplifier and of its input and output transformer.
+**These work on a powered tube amplifier: read the safety chapter of the
+[testing guide](AMPLIFIER_TESTING_GUIDE.md#1-safety-first) first.** The HS3's inputs take at most
+200 V (DC plus AC peak); anything that can be higher needs a probe rated for it.
+
+| Mode | What it does |
+|---|---|
+| **Bias (cathode currents)** | Live DC readout of CH1 and CH2 across the cathode (or sense) resistors of two output tubes: current, the difference between them, the ripple at the mains frequency and its double, and the plate dissipation |
+| **Push-pull balance** | The two phase-splitter outputs (or output-tube grids) against frequency: amplitude imbalance and the phase error from 180°. Also the two halves of an output transformer primary |
+| **Input impedance** | Input impedance against frequency through a series resistor |
+| **Output transformer (unpowered)** | Turns ratio, reflected impedance and the primary's high-frequency resonance, driven from the secondary |
+
+Probe factors (1×, 10×, 100×) per channel scale every reading.
+
+### Bias (cathode currents)
+Wiring: amplifier on and idle (input shorted, dummy loads connected). CH1 and CH2 across the
+cathode resistors (typically 1–10 Ω sense resistors), the HS3 ground on the amplifier ground.
+DC coupled, 16 bit at 97.7 kSa/s, one 0.67 s record about every 0.7 s.
+
+| Setting | Meaning |
+|---|---|
+| CH1 / CH2 resistor | The resistor each channel measures: current = voltage ÷ R |
+| Plate voltage | Plate-to-cathode voltage, to show the dissipation V × I (the screen current is counted too, so it reads a little high for pentodes and beam tetrodes). Off: no dissipation |
+| Max. dissipation | The tube's rated plate dissipation: the dissipation is shown in % of it |
+| Display average | Readings averaged for the display |
+| Channels | CH1 + CH2, CH1 or CH2 |
+
+The large figures show each current, its voltage and dissipation, and the difference CH2 − CH1:
+within 2 % *well matched*, within 5 % *matched*, else *mismatched*. Below that, the ripple at the
+mains frequency and twice it (fitted together, rms), and all AC. The plot is a trend of the
+readings, to watch the bias settle while warming up or while adjusting it. With under 10 mV
+across a resistor the tab says there is hardly any DC.
+
+**Zero (probe tips shorted)**: the HS3 reads a few mV at 0 V (+0.4 / −2.9 mV on the 2 V range in
+loop-back), up to 1 % of a 350 mV reading. While reading, short each probe tip to its ground clip
+and click: that reading is stored as the offset and taken off every later one until you zero
+again. Leaving the tab stops the readout.
+
+### Push-pull balance
+Wiring: generator to the amplifier input, dummy load connected; CH1 and CH2 on the two
+phase-splitter outputs or the two output-tube grids, **through 1:10 probes rated for B+**
+(a plate sits at 150–400 V DC). AC coupled (−3 dB at 1.5 Hz), so the DC does not count against the
+range, but the probe must still take it. Set both probe factors. The generator's default
+0.1 V pk is for a sensitive amplifier: the splitter's signal is then a few volts.
+
+Each point is the Bode transfer measurement H = CH2 / CH1 ([section 7](#7-bode-plot-tab)). The
+upper plot shows the imbalance |CH2| / |CH1| − 1 in %, the lower one the phase error from 180°.
+The Result box gives both at 20 Hz, 1 kHz and 20 kHz and the largest phase error. When the two
+signals are in phase (one probe on the wrong point, or not a push-pull pair) it says so.
+
+The same mode checks an **output transformer's primary halves**: amplifier off and unplugged, the
+generator on the secondary, the centre tap of the primary to ground, CH1 and CH2 on the two plate
+ends. Their imbalance and phase error show how well the two halves match.
+
+### Input impedance
+Wiring: generator to CH1 and to one end of a series resistor Rs; its other end to the amplifier
+input and CH2. Amplifier on, dummy load connected, volume up (the volume pot is part of the input).
+
+| Setting | Meaning |
+|---|---|
+| Series resistor | Rs, about the expected input impedance (100 kΩ for 47 k … 1 MΩ inputs). Measure it with a multimeter |
+| CH2 capacitance | The HS3 input (40 pF) and its cable (about 100 pF per metre of coax). Not used once *Measure open* has run |
+| Generator | 0.2 V pk by default |
+
+With H = CH2 / CH1, the node at CH2 has Z = Rs·H / (1 − H). That is the amplifier input in
+parallel with the HS3's own input, which is taken out: as 1 MΩ ∥ the CH2 capacitance, or, better,
+from **Measure open**: the same sweep with the amplifier input unplugged (the resistor's far end
+and CH2 connected to nothing else), which stores what the HS3 and the cable load the node with.
+A calibration where CH2 reads the same as CH1 is refused (no series resistor). |Zin| and its
+phase are plotted; the Result box gives |Z|, the phase and the equivalent R ∥ C at 20 Hz, 1 kHz and
+20 kHz. A node above 50 × Rs reads *open*.
+
+### Output transformer (unpowered)
+Wiring: amplifier **off and unplugged**. Generator to the secondary (the tap of the nominal load)
+and CH1; CH2 on the primary, plate to plate with one plate end to ground. The primary carries the
+turns ratio times the generator voltage: 25 × 0.5 V = 12.5 V pk, more at the resonance. 12 bit by
+default, 20 Hz … 200 kHz.
+
+The upper plot is |CH2 / CH1|, the turns ratio, the lower one its phase. The Result box gives the
+turns ratio at 1 kHz, the primary impedance it reflects (n² × the Amplifier tab's load), the
+primary's resonance with its height above the 1 kHz ratio, and the ratio at 20 Hz relative to
+1 kHz. A resonance below about 40–60 kHz, or a high one, limits the feedback a design can use.
+
+On the HS3 in loop-back (generator to CH1 and CH2): balance 0.0–0.1 % with the in-phase warning,
+turns ratio 1 : 1, flat; input impedance *open* and the calibration refused, as expected without
+a series resistor.
+
+## 11. Output impedance tab
 
 ![Output impedance tab](screenshots/output_impedance.png)
 
@@ -585,7 +732,7 @@ If every point reads open the status line says so.
 To check the set-up, measure a known resistor instead of the amplifier (for example 1 or 2.2 Ω,
 *Dummy load* 0): the reading should match its value. A sweep of 23 points takes about 15 s.
 
-## 10. Crosstalk tab
+## 12. Crosstalk tab
 
 ![Crosstalk tab](screenshots/crosstalk.png)
 
@@ -634,7 +781,7 @@ it is drawn as **▽**, an upper limit ("< −95 dB").
 The phase tells the path: near +90° capacitive coupling, near 0° or 180° a shared resistance
 (ground or supply). A sweep of 19 points with 4 averages takes about half a minute.
 
-## 11. FFT tab
+## 13. FFT tab
 
 ![THD](screenshots/thd.png)
 
@@ -713,7 +860,7 @@ DC within the analysis bandwidth. SNR excludes the harmonics.
 THD+N rises with frequency mostly because the analysis bandwidth grows; set a fixed THD+N
 bandwidth to compare like with like.
 
-## 12. THD vs power tab
+## 14. THD vs power tab
 
 ![THD vs power tab](screenshots/thd_vs_power.png)
 
@@ -738,7 +885,7 @@ to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier
 For each frequency it first measures the gain at 10 mV. Then it steps the **output power**: the
 generator level for each step is worked out from the gain at the previous one, so the steps stay
 even when the amplifier compresses. After every level change it waits 0.3 s plus 5 periods,
-ranges the inputs and analyses both channels (as in the [FFT tab](#11-fft-tab)). The x axis is
+ranges the inputs and analyses both channels (as in the [FFT tab](#13-fft-tab)). The x axis is
 each channel's own power, V<sub>rms</sub>² / R. A last step is aimed at the power limit itself.
 
 The sweep of a frequency ends at the first of:
@@ -765,7 +912,7 @@ their target and THD reads 0.02–0.05 % from 10 mW to the generator's 12 V pk (
 generator's own H2, the floor of this measurement. A sweep at 997 Hz with 6 steps per decade
 takes about half a minute.
 
-## 13. THD vs frequency tab
+## 15. THD vs frequency tab
 
 ![THD vs frequency tab](screenshots/thd_vs_frequency.png)
 
@@ -775,7 +922,7 @@ saturates below 60 Hz; at high frequencies THD rises as the feedback runs out.*
 Distortion across the audio band at one output power, or the **power bandwidth**: per frequency
 the largest power at a THD level. Wiring as for the gain test: generator to both inputs
 (T-piece), each output on its load to CH1 / CH2. The measurement is that of the [THD vs power
-tab](#12-thd-vs-power-tab).
+tab](#14-thd-vs-power-tab).
 
 ### Settings
 | Setting | Meaning |
@@ -815,7 +962,7 @@ On the HS3 in loop-back at 1 W the THD is 0.01–0.03 % (the generator) and the 
 at the generator limit (8.9 W into 8 Ω) everywhere, since THD never reaches 1 %; with 8 points
 it takes under 2 minutes.
 
-## 14. IMD tab
+## 16. IMD tab
 
 ![IMD tab](screenshots/imd.png)
 
@@ -889,7 +1036,7 @@ tone levels. **Save CSV…** writes every component and result.
 
 A measurement takes about 11 s with 4 averages.
 
-## 15. Distortion tab
+## 17. Distortion tab
 
 ![Distortion](screenshots/distortion.png)
 
@@ -954,7 +1101,7 @@ The floor of this mode is the mismatch between the two inputs: **about −80 dB 
 - The HS3 has no steep anti-alias filter at the slow 16-bit rates. Out-of-band content folding
   back raises THD+N, not THD. A 30–50 kHz RC low-pass on the generator output helps.
 
-## 16. Hum & noise tab
+## 18. Hum & noise tab
 
 ![Hum & noise tab](screenshots/hum.png)
 
@@ -1029,7 +1176,7 @@ an amplifier whose noise is close to it needs the instrument floor subtracted, o
 preamplifier in front of the HS3. A quiet tube power amplifier gives 0.1 … 1 mV hum + noise
 at its output (≈ 90 … 70 dB S/N re 1 W into 8 Ω).
 
-## 17. Settings files (File menu)
+## 19. Settings files (File menu)
 
 All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options,
 simulate boxes…) plus the open tab and window size can be stored in an **XML settings file**.
@@ -1053,13 +1200,13 @@ simulate boxes…) plus the open tab and window size can be stored in an **XML s
 - Not stored: measurement results and reference traces (save those with *Export CSV…*), and
   the theme, which the View menu remembers on its own.
 
-## 18. Light and dark theme
+## 20. Light and dark theme
 
 **View → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
 choice is remembered. In the dark theme CH1 / gain traces are yellow and CH2 / phase traces
 cyan, as on most bench oscilloscopes; panels are blue-grey, plot areas a shade darker.
 
-## 19. Command-line Bode sweep
+## 21. Command-line Bode sweep
 
 ```powershell
 python bode_hs3.py --fstart 10 --fstop 1e6 --points 60 --amplitude 1
@@ -1069,7 +1216,7 @@ python bode_hs3.py --help
 
 Writes `bode.csv` and `bode.png` (matplotlib). Points are spaced evenly on a log axis.
 
-## 20. Measured performance of the HS3
+## 22. Measured performance of the HS3
 
 Measured on an HS3-10 with python-libtiepie 1.5.7.
 
@@ -1097,7 +1244,7 @@ gives no higher rate or longer record. The datasheet's 256 k record at 8 bit doe
 here, because this unit has no 8-bit mode. The instrument also rounds requested sample rates
 *down*; the program compensates for that.
 
-## 21. Troubleshooting
+## 23. Troubleshooting
 
 | Problem | Cause and remedy |
 |---|---|
@@ -1106,13 +1253,16 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | Gain test or Bode stereo gain slightly low with a low-impedance input | The generator's 50 Ω output loads down into the input (0.7 dB into 600 Ω). Use Bode *Transfer* mode with CH1 on the amplifier input. |
 | Overload recovery stops: *the burst reached … more than twice the power limit* | The amplifier does not clip near the power limit of the Amplifier tab. Set that limit to about the clipping power, or lower the overdrive. |
 | Square & stability: *coarse: a sample every …* under the rise time | At 40–100 Hz the sample rate is lowered to fit 4 periods. Measure the edges at 1 kHz or 10 kHz. |
+| XY transfer: a crossover kink at 1 W that is gone at full power | Compression lowers the gain fitted over 20–60 % of the peak, so the region around zero reads steeper (above 100 %) and hides the kink. Judge the crossover at 0.1–1 W |
+| Bias & balance: a current of a few mA with the amplifier off | The HS3's own offset (a few mV). Short the probe tips and click *Zero* |
+| Bias & balance: *Calibration not stored* | CH2 reads the same as CH1: the series resistor is not between them |
 | *Instrument busy* | Another tab in this window is using the HS3. Stop it there (switching away from the scope tab stops it automatically). |
 | Bode gain not flat in loop-back | Up to ±0.12 dB / ±0.4° is the instrument's channel mismatch. More than that: check the cables and the T-piece. |
 | Scope shows nothing in *Normal* trigger mode | The trigger level is outside the signal. Drag the trigger line into the signal or use *Auto*. |
 | Distortion tab: high THD+N, normal THD | Aliased out-of-band content (generator images) or too large an input range; use a smaller range and/or an RC low-pass on the generator. |
 | Distortion tab: "upper limit" instead of a value | The harmonics are below the noise of the average. Increase the number of captures. |
 
-## 22. Project structure
+## 24. Project structure
 
 | File | Contents |
 |---|---|
@@ -1128,6 +1278,8 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `power_tab.py` | THD vs power tab (level-stepping sweep, simulated tube amplifier) |
 | `freq_tab.py` | THD vs frequency tab (fixed power or power bandwidth, mains-avoiding frequency grid) |
 | `step_tab.py`, `step_analysis.py` | Square & stability tab (square wave, oscillation check, overload recovery, simulated amplifier) and its analysis (period folding, rise time / overshoot / ringing / tilt, wideband lines, burst envelope) |
+| `xy_tab.py`, `xy_analysis.py` | XY transfer tab (simulated push-pull amplifier) and its analysis (cycle folding, phase alignment, linear fit, incremental gains) |
+| `balance_tab.py` | Bias & balance tab: cathode-current readout, push-pull balance, input impedance, output transformer (simulated backends) |
 | `impedance_tab.py` | Output impedance tab (current injection, damping factor, simulated amplifier) |
 | `crosstalk_tab.py` | Crosstalk tab (synchronous detection, noise-limit detection, simulated amplifier) |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab (arbitrary two-tone buffer, simulated amplifier) and its analysis (phase-aligned averaging, SMPTE / DIN / CCIF figures, reference subtraction) |
@@ -1139,13 +1291,13 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `si_units.py` | Frequency/time parsing and formatting |
 | `hs3_*.csv/png` | Example loop-back measurements of an HS3-10 |
 
-## 23. Running the tests
+## 25. Running the tests
 
 ```powershell
 python -m pytest tests diana/tests -q
 ```
 
-52 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+64 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -1156,10 +1308,13 @@ reference subtraction); the THD-vs-frequency helpers (frequency grid clear of th
 half-power edges of the power bandwidth); the square-wave and stability analysis (overshoot,
 ringing frequency and ζ of a 2nd-order system, tilt and f<sub>L</sub> of a high-pass, an
 oscillation on half the cycle found with its sidebands, the burst buffer, gain recovery with a
-known time constant); and the Bode response summary
+known time constant); the XY transfer analysis (gain and delay taken out, a crossover kink,
+asymmetric clipping of an inverting amplifier, self-referenced against the output's own
+fundamental); the bias and balance maths (imbalance and phase error, input impedance with the
+HS3's input taken out, the open calibration, ripple of a cathode current); and the Bode response summary
 (−1 / −3 dB points of a band-pass, a 2nd-order peak, polarity, CH1 − CH2 balance, clipped
 points left out).
 
-22 tests check the distortion engine against synthetic signals with known harmonics, noise and
+23 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel
 cancellation for normal and inverting devices).
