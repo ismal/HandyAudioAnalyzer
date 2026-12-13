@@ -1216,8 +1216,14 @@ tone levels. **Save CSV…** writes every component and result.
 |---|---|---|
 | SMPTE / DIN total | 0.10 % (−60 dB), mostly d2: the generator | 0.017 % (−75 dB) |
 | CCIF / DFD total | 0.016 % (−76 dB) | – |
+| Multitone TD (1 W) | 0.025–0.030 % (−71 dB), mostly even order: the generator; noise 0.04 % | – |
 
-A measurement takes about 11 s with 4 averages.
+A measurement takes about 11 s with 4 averages; a power sweep about 8 s per level.
+
+In a power sweep the floor depends on how full the HS3's input range is: in loop-back,
+SMPTE reads 0.15 % and multitone TD 0.05 % at 0.1–0.16 W (the signal near the top of the 2 V
+range), and 0.08 % and 0.03 % from 0.25 W on (4 V range). A step in an amplifier's curve where
+the range changes comes from the HS3.
 
 ### Multitone: how it works
 The buffer holds 27 tones of equal level, three per octave from 36 Hz to 20 kHz, with phases
@@ -1234,6 +1240,12 @@ The output power is still the equivalent sine of the same peak: with the higher 
 the tones then carry about 6.7 dB less power than that sine.
 
 ### IMD vs power
+
+![IMD vs power, multitone](screenshots/imd_sweep.png)
+
+*Screenshot: multitone swept from 0.1 to 15 W in Simulate (the simulated tube amplifier): total
+distortion against power for both channels, the last level's spectrum above.*
+
 With **Sweep the power** on, the tab measures at a series of powers from *Sweep from* to *Sweep
 to* (log-spaced, *Levels / decade*) and plots the main figure (SMPTE / DIN total, DFD total or
 multitone TD) of both channels against the power each channel actually delivered, measured from
