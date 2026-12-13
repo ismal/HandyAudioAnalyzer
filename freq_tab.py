@@ -175,6 +175,7 @@ class FreqSweepWorker(PowerSweepWorker):
                 vin = min(PROBE_VRMS, c.gen_limit / math.sqrt(2))
                 f_act = dev.start_gen("Sine", f, vin * math.sqrt(2))
                 wait(settle, self._stopping)
+                self._label = (i, "gain at a small level")
                 p = self._measure(dev, f_act, fs, rng, vin)
                 gain = max(p["v1"][ch] for ch in chs) / vin
                 check_probe_gain(gain)
@@ -185,6 +186,7 @@ class FreqSweepWorker(PowerSweepWorker):
                 self._set_amp(dev, vin * math.sqrt(2))
                 f_act = self._set_freq(dev, f)
                 wait(settle, self._stopping)
+                self._label = (i, "gain at half the level")
                 p = self._measure(dev, f_act, fs, rng, vin)
                 g = max(p["v1"][ch] for ch in chs) / vin
                 if g > 0:
@@ -200,6 +202,7 @@ class FreqSweepWorker(PowerSweepWorker):
                     vin = c.gen_limit / math.sqrt(2)
                 self._set_amp(dev, vin * math.sqrt(2))
                 wait(settle, self._stopping)
+                self._label = (i, f"levelling to {fmt_w(c.power)}, step {_step + 1}")
                 p = self._measure(dev, f_act, fs, rng, vin)
                 pw = max(p["power"][ch] for ch in chs)
                 g = max(p["v1"][ch] for ch in chs) / vin
@@ -233,7 +236,20 @@ class FreqSweepWorker(PowerSweepWorker):
         return f"{len(c.freqs)} frequencies at {fmt_w(c.power)}" + (
             f", {off} of them more than {100 * LEVEL_TOL:g} % off it" if off else "")
 
+    _label = None                  # (index, step) of the measurement in hand: status line
+
     def _measure(self, dev, f, fs, rng, vin):
+        """One status line when a measurement starts and one when it is done: at 20 Hz it
+        takes 10-20 s (2 s captures for the range and the averages), and the first
+        frequency also needs a gain measurement and a few levelling steps before its
+        point is plotted. Without them the status stood still for a minute or more."""
+        c = self.cfg
+        chs = list(c.channels)
+        where = fmt_freq(f)
+        if self._label is not None:
+            i, what = self._label
+            where = f"{where} ({i + 1} of {len(c.freqs)}), {what}"
+        self.status.emit(f"{where}: measuring…")
         p = super()._measure(dev, f, fs, rng, vin)
         if p is not None:
             # no harmonic inside the band: no THD. Harmonics all under the noise still give
@@ -242,6 +258,8 @@ class FreqSweepWorker(PowerSweepWorker):
             for ch in p["chs"]:
                 if not p["n_avail"][ch]:
                     p["thd"][ch] = float("nan")
+            self.status.emit(f"{where}: " + ", ".join(
+                f"CH{ch + 1} {fmt_w(p['power'][ch])} THD {p['thd'][ch]:.3g} %" for ch in chs))
         return p
 
     # ---- power bandwidth
@@ -471,6 +489,10 @@ class FreqTab(QWidget):
         layout.addLayout(right, 1)
         self._mode_changed()
         self.update_from_setup()
+        for w in (self.fstart, self.fstop):
+            w.editingFinished.connect(self._fit_empty)
+        self._fit_empty()
+        self._redraw()                          # axis title and key before a sweep
 
     # ------------------------------------------------------------------ setup
     def _limits(self):
@@ -486,6 +508,26 @@ class FreqTab(QWidget):
                             f"{max_p:g} W · max. THD {max_thd:g} % · generator ≤ {gen_lim:g} V pk"
                             "</span>")
 
+    def _fit_empty(self, f0=None, f1=None):
+        """Without measured points, show the sweep's frequencies (the default view of an
+        empty log plot is 1 ... 10 Hz) and a usual range of THD or power. A sweep keeps
+        the frequency range; the y range follows the data from its first point on."""
+        if f0 is None:
+            if self.points or self.is_running():
+                return
+            try:
+                f0, f1 = parse_freq(self.fstart.text()), parse_freq(self.fstop.text())
+            except ValueError:
+                return
+            if not 0 < f0 < f1:
+                return
+        self.plot.setXRange(math.log10(f0), math.log10(f1), padding=0.03)
+        if self.mode.currentIndex() == 0:
+            self.plot.setYRange(math.log10(0.01), math.log10(10), padding=0.03)
+        else:
+            self.plot.setYRange(math.log10(0.01), math.log10(max(0.1, self._limits()[1] * 2)),
+                                padding=0.03)
+
     def _mode_changed(self, *_):
         fixed = self.mode.currentIndex() == 0
         for w, on in ((self.power, fixed), (self.level, not fixed), (self.p_start, not fixed),
@@ -493,6 +535,8 @@ class FreqTab(QWidget):
             w.setVisible(on)
             self.form.labelForField(w).setVisible(on)
         self.show_box.setVisible(fixed)
+        if hasattr(self, "plot"):
+            self._fit_empty()
 
     # ------------------------------------------------------------------ run
     def is_running(self):
@@ -541,7 +585,9 @@ class FreqTab(QWidget):
         self.mode_of_points = mode
         self.progress.setRange(0, len(cfg.freqs))
         self.progress.setValue(0)
+        self.progress.setFormat("%v of %m frequencies")
         self._redraw()
+        self._fit_empty(cfg.freqs[0], cfg.freqs[-1])
         self.worker = FreqSweepWorker(cfg)
         self.worker.point.connect(lambda p, r=cfg.run: self._on_point(r, p))
         self.worker.status.connect(self.status.setText)
@@ -597,6 +643,8 @@ class FreqTab(QWidget):
         self.points.append(p)
         self.progress.setValue(len(self.points))
         self._redraw()
+        if len(self.points) == 1:                      # the y range from the data on
+            self.plot.enableAutoRange(axis="y")
 
     def _toggle_reference(self):
         if self.reference is not None:

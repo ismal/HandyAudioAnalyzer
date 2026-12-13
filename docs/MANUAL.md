@@ -1197,6 +1197,14 @@ Result box and the status line, and `off_target` in the CSV); THD, THD+N and the
 then measured. The sweep stops when an input clips, THD exceeds Max. THD (lower the power
 then), or the output is more than 5 % above **Max. output power** (Amplifier tab).
 
+**Progress.** A point is plotted only when its frequency is levelled, and at low frequencies
+that takes a while: at 20 Hz one capture lasts 2 s, so a measurement (range captures plus the
+averages) takes 10–20 s, and the first frequency needs the gain measurement and a few levelling
+steps — a minute or more before the first point. The status line says what is going on at every
+step (e.g. *20.4 Hz (1 of 19), levelling to 1 W, step 2: measuring…*, then the power and THD of
+each channel), and the progress bar counts the finished frequencies. Before a sweep the plot
+shows the start to stop frequencies.
+
 **Power bandwidth**: for each frequency a power ramp as on the THD vs power tab, from the ramp
 start power up until every channel has passed the THD level (or one is past Max. THD, or the
 power or generator limit is reached). The power where THD crosses the level is interpolated
@@ -1655,7 +1663,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-357 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+359 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
