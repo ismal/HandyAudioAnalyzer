@@ -156,7 +156,7 @@ amplifier does not produce. Therefore:
   there (see [MANUAL: General behaviour](MANUAL.md#4-general-behaviour)).
 - **File → Save settings as…** after you have set up a procedure (e.g. `hum_balance.xml`,
   `thd_1W.xml`). Next time you open it and start at once. See
-  [MANUAL: Settings files](MANUAL.md#13-settings-files-file-menu).
+  [MANUAL: Settings files](MANUAL.md#14-settings-files-file-menu).
 
 ### 3.3 Measure the HS3's own noise floor (once per session)
 The HS3's own noise (about 54 µV unweighted, 43 µV A-weighted on the ±0.2 V range in 20 Hz –
@@ -224,7 +224,7 @@ generator limit is too low for the 1 W step, it measures only the first level an
 Hum is the most common complaint about tube amplifiers. The **Hum & noise** tab measures the hum
 lines at 50, 100, 150 Hz … separately, per channel, and its **Continuous** mode turns the hum bars
 into a live meter for adjusting a hum-balance pot or heater elevation. For the tab's settings
-and results see [MANUAL: Hum & noise tab](MANUAL.md#12-hum--noise-tab).
+and results see [MANUAL: Hum & noise tab](MANUAL.md#13-hum--noise-tab).
 
 ![Hum & noise tab in Continuous mode](guide/hum_live.png)
 
@@ -617,7 +617,7 @@ Start the sweep (2 V pk is enough: a few millivolts at the output). Measure Left
 ## 7. THD at a fixed level
 
 The **FFT** tab measures THD, THD+N and the individual harmonics of both channels at once, at one
-frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#9-fft-tab).
+frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#10-fft-tab).
 
 ![FFT tab, 997 Hz, both channels](guide/fft_997.png)
 
@@ -676,7 +676,7 @@ result near that level is limited by the instrument: use [section 8](#8-low-leve
 
 The **THD vs power** tab steps the output power up and measures both channels at every step:
 the curve shows where the amplifier starts to compress and clip, and its power at 1, 3, 5 and
-10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#10-thd-vs-power-tab).
+10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#11-thd-vs-power-tab).
 
 ![THD vs power tab](screenshots/thd_vs_power.png)
 
@@ -733,7 +733,7 @@ HS3 generator's own distortion (H2 ≈ −70 dBc). The **Distortion** tab in **r
 measures the amplifier's input and output together and removes the part of the output's
 harmonics that came from the generator. Its floor is about −80 dB THD, and averaging many
 captures pulls harmonics far below the noise. Method and settings:
-[MANUAL: Distortion tab](MANUAL.md#11-distortion-tab).
+[MANUAL: Distortion tab](MANUAL.md#12-distortion-tab).
 
 ![Distortion tab, reference mode](guide/distortion_reference.png)
 
@@ -847,11 +847,19 @@ the two waveforms should be in phase. A channel 180° out of phase has its outpu
 (output transformer leads or speaker terminals). With global feedback taken from the
 secondary, a reversed output transformer would make that channel oscillate instead.
 
-**Crosstalk (quick check)**: drive only the left input (right input shorted), outputs on CH1 and
-CH2, FFT tab with *Channel* **CH1 + CH2**. The **Fundamental** tile's CH2 line is the signal that
-leaks into the right channel: crosstalk = 20·log<sub>10</sub>(V<sub>CH2</sub> ÷ V<sub>CH1</sub>).
-If CH2 is close to its noise floor in the spectrum, the reading is an upper limit. Tube
-amplifiers typically reach −50…−70 dB at 1 kHz, less at low frequencies (shared power supply).
+**Crosstalk**: the **Crosstalk** tab ([MANUAL: Crosstalk tab](MANUAL.md#9-crosstalk-tab)).
+1. Generator to the left input, the right input shorted, dummy loads on both outputs; the left
+   output to CH1, the right output to CH2. *Direction* Left → Right, *Output power* 1 W.
+2. Start the sweep, then swap everything round for Right → Left.
+3. Once per session: *HS3 floor* with the generator straight to CH1 and CH2 shorted, to see the
+   limit of the measurement.
+
+Tube amplifiers typically reach −50…−70 dB at 1 kHz. Worse below ~100 Hz: the channels share
+the power supply, so check the B+ decoupling capacitors between the channels. Worse towards
+20 kHz, rising 6 dB per octave: capacitive coupling between the channels' wiring (input leads,
+the volume pot, grid wiring); a phase near +90° confirms it. Very different values in the two
+directions point to one channel's layout or a shared ground return carrying one channel's
+output current.
 
 ---
 
@@ -951,6 +959,7 @@ sine: keep square-wave tests at low level.
 | Slow "putt-putt" | Motorboating: dried-out decoupling capacitors | [10.1](#101-at-rest-is-there-an-oscillation), 1–2 s span |
 | HF peak in the Bode plot (△, *HF peak* in the summary), ringing on square waves | Small stability margin in the feedback loop | [6.4](#64-reading-the-response), [10.3](#103-square-wave-and-capacitive-load-test-stability-margin) |
 | Bode *CH1 − CH2* outside ±0.5 dB at the ends only | Different output transformers, coupling capacitors or feedback compensation | [9](#9-channel-balance) difference view |
+| Hum-like bass or a narrow stereo image; one channel audible in the other | Crosstalk: shared B+ decoupling (low frequencies), wiring or ground return (high frequencies) | [9](#9-channel-balance) Crosstalk tab, both directions |
 | Left and right gain differ by more than 1 dB | Aged or mismatched tubes, drifted resistors, volume pot tracking | [9](#9-channel-balance) |
 | High H2 in a push-pull amplifier | Mismatched output tubes or bias, unbalanced phase splitter | [7.3](#73-reading-the-result), bias check |
 | THD rises at low level, kinks at the zero crossings | Crossover distortion: class AB bias too cold | [8.3](#83-reading-the-result) residual |
@@ -980,4 +989,4 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 
 The HS3's own limits for comparison: noise floor about 54 µV (unweighted) on the ±0.2 V range,
 single-channel THD about −70 dB, reference-mode floor about −80 dB THD
-([MANUAL: Measured performance of the HS3](MANUAL.md#16-measured-performance-of-the-hs3)).
+([MANUAL: Measured performance of the HS3](MANUAL.md#17-measured-performance-of-the-hs3)).

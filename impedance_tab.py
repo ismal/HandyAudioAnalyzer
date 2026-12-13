@@ -178,7 +178,7 @@ class ZoutWorker(QThread):
                 H, v1, v2 = H / c.averages, v1 / c.averages, v2 / c.averages
                 zn = node_impedance(H, c.rs)
                 self.point.emit(dict(
-                    ch=c.channel, run=id(c), freq=f_act, H=H, v1=v1, v2=v2, znode=zn,
+                    ch=c.channel, run=c.run, freq=f_act, H=H, v1=v1, v2=v2, znode=zn,
                     zout=output_impedance(H, c.rs, c.load), clip=clip, captures=caps,
                     range1=rng[0], range2=rng[1]))
                 self.progress.emit(i + 1, len(c.freqs))
@@ -202,6 +202,8 @@ class ZoutTab(QWidget):
         self.setup = None                 # the Amplifier tab, set by the main window
         self.worker = None
         self._holding = False
+        self._runs = {}                  # ch -> number of its latest sweep
+        self._run_count = 0
         self.data = {0: [], 1: []}        # channel -> points
         self.cfg = None
 
@@ -404,6 +406,8 @@ class ZoutTab(QWidget):
                 QMessageBox.warning(self, "Instrument busy", msg)
                 return
             self._holding = True
+        self._run_count += 1
+        cfg.run = self._runs[cfg.channel] = self._run_count
         self.cfg = cfg
         self.data[cfg.channel] = []
         self._redraw()
@@ -464,15 +468,16 @@ class ZoutTab(QWidget):
                                 "amplitude.")
 
     def clear(self):
+        self._runs = {}
         self.data = {0: [], 1: []}
         self._redraw()
         self.save_btn.setEnabled(False)
 
     # ------------------------------------------------------------------ results
     def _on_point(self, p):
-        # a point still queued from an earlier sweep (that channel was cleared or
-        # re-measured since) is dropped
-        if self.cfg is None or p["run"] != id(self.cfg):
+        # a point still queued from an earlier sweep of this channel (cleared or measured
+        # again since) is dropped; the last point of the previous channel is kept
+        if p["run"] != self._runs.get(p["ch"]):
             return
         self.data[p["ch"]].append(p)
         self._redraw()

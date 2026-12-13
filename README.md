@@ -39,6 +39,9 @@ light and dark themes.
 - **Output impedance** — Zout and damping factor of each channel from 20 Hz to 100 kHz by current
   injection (a series resistor into the output, no load switching), magnitude and phase, Left
   vs Right.
+- **Crosstalk** — leakage of one channel into the other against frequency, both directions, by
+  synchronous detection to about −100 dB, with the HS3's own floor; noise-limited points shown
+  as upper limits.
 - **Hum & noise** — the residual hum and noise of an amplifier at rest, both channels: hum lines
   at 50/100/150 Hz … (mains frequency measured) with their likely causes, noise without the
   hum lines, A-weighted (IEC 61672) and unweighted, S/N re a power into the load, live hum bars
@@ -59,6 +62,8 @@ light and dark themes.
 | ![Hum & noise](docs/screenshots/hum.png) | ![Amplifier](docs/screenshots/amplifier.png) |
 | **THD vs power** (simulated tube amplifier, 1 kHz and 30 Hz) | **Output impedance** (simulated, Left and Right) |
 | ![THD vs power](docs/screenshots/thd_vs_power.png) | ![Output impedance](docs/screenshots/output_impedance.png) |
+| **Crosstalk** (simulated, both directions and the HS3 floor) | |
+| ![Crosstalk](docs/screenshots/crosstalk.png) | |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
 inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
@@ -110,9 +115,10 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
 | `power_tab.py` | THD vs power tab |
 | `impedance_tab.py` | Output impedance tab |
+| `crosstalk_tab.py` | Crosstalk tab |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
-| `tests/` | Tests of the hum & noise analysis, the THD-vs-power helpers, the Bode summary and the output impedance |
+| `tests/` | Tests of the hum & noise analysis, the THD-vs-power helpers, the Bode summary, the output impedance and the crosstalk |
 | `theme.py` | Light/dark themes |
 | `docs/` | User manual, amplifier testing guide (Markdown + PDF; `docs/guide/` has its images and the scripts that rebuild them), screenshots |
 

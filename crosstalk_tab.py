@@ -1,0 +1,584 @@
+"""
+Crosstalk tab: how much of one channel leaks into the other, against frequency.
+
+Wiring (one direction at a time; amplifier on, dummy loads on both outputs):
+
+    AWG ─► driven channel's input          the other input shorted (or 0 Ω-terminated)
+    driven output    ─► CH1
+    undriven output  ─► CH2
+
+Crosstalk = V(CH2) / V(CH1), from the Bode transfer measurement (bode_hs3.measure_point:
+sine fit with the mains-hum terms fitted away), averaged as complex numbers. Fitting at the
+known frequency is synchronous detection, so the amplifier's own hum and noise at the
+undriven output average out and crosstalk reads down to about −100 dB. With several averages
+the scatter of the complex readings gives each point's noise floor: a point not clearly above
+it is drawn as an upper limit (▽ "below ...").
+
+Three stored curves: Left → Right, Right → Left, and the HS3's own floor (generator to CH1,
+CH2 shorted), which is the limit of the measurement.
+"""
+
+import cmath
+import csv
+import math
+import os
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSpinBox, QVBoxLayout, QWidget,
+)
+
+import bode_hs3
+import theme
+from hs3_common import Aborted, driver_error, wait
+from power_tab import LogAxis
+from scope_tab import CH_COLORS
+from si_units import fmt_freq, parse_freq
+
+OWNER = "Crosstalk"
+DIRECTIONS = ["Left → Right", "Right → Left", "HS3 floor"]
+FLOOR_COLOR = "#7f7f7f"
+GEN_FMIN, GEN_FMAX = 1.0, 2e6
+LEVEL_F = 1e3            # frequency of the gain measurement that sets the generator level
+LEVEL_PROBE_VPK = 0.05   # generator level for that measurement
+SIGNIFICANCE = 3.0       # |mean| must exceed this many standard errors to count as measured
+REPORT_FREQS = (100.0, 1e3, 10e3)
+
+
+def db(x):
+    return 20 * math.log10(max(abs(x), 1e-15))
+
+
+# --------------------------------------------------------------------------- #
+# Maths
+# --------------------------------------------------------------------------- #
+def average_complex(values):
+    """Mean of complex readings and its standard error (0 for a single reading)."""
+    v = np.asarray(values, dtype=complex)
+    m = complex(v.mean())
+    if len(v) < 2:
+        return m, 0.0
+    se = math.sqrt(float(np.sum(np.abs(v - m) ** 2)) / (len(v) - 1) / len(v))
+    return m, se
+
+
+def crosstalk_point(values):
+    """(dB, phase °, measured?) from complex CH2/CH1 readings. When the mean is not clearly
+    above its own scatter the value is noise: the result is the upper limit
+    SIGNIFICANCE × standard error and measured is False."""
+    m, se = average_complex(values)
+    if se > 0 and abs(m) < SIGNIFICANCE * se:
+        return db(SIGNIFICANCE * se), None, False
+    return db(m), math.degrees(cmath.phase(m)), True
+
+
+def generator_level(target_w, load, gain, gen_limit):
+    """Generator V pk for target_w into load at the driven output, given the gain
+    (output V pk / generator V pk). Returns (V pk, power actually reached)."""
+    vpk = math.sqrt(2 * target_w * load) / gain
+    if vpk > gen_limit:
+        vpk = gen_limit
+    return vpk, (vpk * gain) ** 2 / 2 / load
+
+
+def interp_db(points, f):
+    """Crosstalk in dB at f, linear in log f, from measured points; None outside."""
+    pts = sorted((p["freq"], p["db"]) for p in points if not p["clip"])
+    if len(pts) < 2 or not pts[0][0] * 0.98 <= f <= pts[-1][0] * 1.02:
+        return None
+    return float(np.interp(math.log10(f), [math.log10(p[0]) for p in pts],
+                           [p[1] for p in pts]))
+
+
+# --------------------------------------------------------------------------- #
+# Simulation: a stereo tube amplifier (26 dB gain) and the HS3 itself
+# --------------------------------------------------------------------------- #
+def sim_crosstalk(f, direction):
+    """Capacitive coupling rising 6 dB/octave (−80 dB at 1 kHz Left → Right, 4 dB worse
+    Right → Left) plus a shared power supply below ~40 Hz (−62 dB); the HS3 floor is
+    capacitive at −115 dB at 1 kHz."""
+    s = 1j * f / 1e3
+    if direction == 2:
+        return 10 ** (-115 / 20) * s
+    cap = 10 ** (-80 / 20) * s * (1.0 if direction == 0 else 1.6)
+    return cap + 10 ** (-62 / 20) / (1 + 1j * f / 40.0)
+
+
+class SimCrosstalk(bode_hs3.Simulated):
+    def __init__(self, direction):
+        super().__init__(noise=60e-6, hum=0.3e-3)
+        self.direction = direction
+        self.amp_gain = 1.0 if direction == 2 else 20.0
+
+    def transfer_h(self, f):
+        return sim_crosstalk(f, self.direction)
+
+    def start_generator(self, f, amplitude):
+        super().start_generator(f, amplitude * self.amp_gain)
+        return f
+
+    def set_amplitude(self, a):
+        self.amp = a * self.amp_gain
+        return a
+
+
+# --------------------------------------------------------------------------- #
+# Worker
+# --------------------------------------------------------------------------- #
+class CrosstalkWorker(QThread):
+    point = Signal(dict)
+    progress = Signal(int, int)
+    status = Signal(str)
+    level = Signal(float, float, float)       # generator V pk, gain, power at the output
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        stop = lambda: self._stop                     # noqa: E731
+        try:
+            self.status.emit("Opening instrument…")
+            dev = SimCrosstalk(c.direction) if c.simulate else bode_hs3.HS3(c.resolution)
+            dev.should_stop = stop
+            rng = [dev.set_range(0, 8), dev.set_range(1, 0.8)]
+            dev.set_generator_trigger(False)
+
+            # level: measure the gain at 1 kHz with a small signal, then aim at the power
+            self.status.emit("Measuring the gain…")
+            dev.start_generator(LEVEL_F, LEVEL_PROBE_VPK)
+            wait(0.03 if c.simulate else 0.3, stop)
+            r = bode_hs3.measure_point(dev, LEVEL_F, c, rng)
+            gain = r["vin_pk"] / LEVEL_PROBE_VPK
+            if gain < 0.1:
+                raise RuntimeError(
+                    f"Hardly any signal on CH1 ({r['vin_pk'] * 1e3:.1f} mV pk for "
+                    f"{LEVEL_PROBE_VPK * 1e3:.0f} mV pk from the generator). CH1 belongs on "
+                    "the driven output; is the amplifier on?")
+            vpk, p_act = generator_level(c.power, c.load, gain, c.gen_limit)
+            dev.set_amplitude(vpk)
+            self.level.emit(vpk, gain, p_act)
+
+            self.status.emit("Sweeping…")
+            for i, f in enumerate(c.freqs):
+                if self._stop:
+                    break
+                f_act = dev.set_frequency(f)
+                wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
+                hs, v1, clip, caps = [], 0.0, False, 0
+                for _ in range(c.averages):
+                    r = bode_hs3.measure_point(dev, f_act, c, rng)
+                    hs.append(10 ** (r["gain_db"] / 20)
+                              * cmath.exp(1j * math.radians(r["phase_deg"])))
+                    v1 += r["vin_pk"]
+                    clip = clip or r["clip_ch1"] or r["clip_ch2"]
+                    caps += r["captures"]
+                xt_db, phase, measured = crosstalk_point(hs)
+                m, se = average_complex(hs)
+                self.point.emit(dict(
+                    dir=c.direction, run=c.run, freq=f_act, db=xt_db, phase=phase,
+                    measured=measured, H=m, se=se, v1=v1 / c.averages, clip=clip,
+                    captures=caps, range1=rng[0], range2=rng[1]))
+                self.progress.emit(i + 1, len(c.freqs))
+            self.status.emit("Stopped" if self._stop else "Done")
+        except Aborted:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                dev.close()                         # ramps the generator down, output off
+
+
+# --------------------------------------------------------------------------- #
+# Tab
+# --------------------------------------------------------------------------- #
+class CrosstalkTab(QWidget):
+    def __init__(self, busy=None):
+        super().__init__()
+        self.busy = busy
+        self.setup = None                 # the Amplifier tab, set by the main window
+        self.worker = None
+        self._holding = False
+        self._runs = {}                  # dir -> number of its latest sweep
+        self._run_count = 0
+        self.data = {0: [], 1: [], 2: []}  # direction -> points
+        self.levels = {}                   # direction -> (gen V pk, gain, power)
+        self.cfg = None
+
+        # ---- settings ----
+        self.direction = QComboBox()
+        self.direction.addItems(DIRECTIONS)
+        self.direction.setToolTip(
+            "Left → Right: Left driven, CH1 on the Left output, CH2 on the Right output.\n"
+            "Right → Left: the other way round. HS3 floor: generator straight to CH1, CH2\n"
+            "shorted: the limit of the measurement. Each sweep replaces its own curve.")
+        self.power = QDoubleSpinBox()
+        self.power.setRange(0.01, 100)
+        self.power.setDecimals(2)
+        self.power.setValue(1.0)
+        self.power.setSuffix(" W")
+        self.power.setToolTip("Output power of the driven channel into its load. The generator\n"
+                              "level is set from a gain measurement at 1 kHz first. Limited by\n"
+                              "Max. output power and the generator limit (Amplifier tab).")
+        self.fstart = QLineEdit("20")
+        self.fstop = QLineEdit("20k")
+        for w in (self.fstart, self.fstop):
+            w.setToolTip("Hz, e.g. 20, 1k, 20k")
+        self.ppd = QSpinBox()
+        self.ppd.setRange(2, 30)
+        self.ppd.setValue(6)
+        self.ppd.setToolTip("Points per decade (log-even)")
+        self.averages = QSpinBox()
+        self.averages.setRange(1, 32)
+        self.averages.setValue(4)
+        self.averages.setToolTip("Measurements averaged per frequency (complex). Noise falls with\n"
+                                 "√averages; with 2 or more, points in the noise are shown as an\n"
+                                 "upper limit (▽).")
+        self.resolution = QComboBox()
+        self.resolution.addItems(["12", "14", "16"])
+        self.resolution.setCurrentText("14")
+        self.resolution.setToolTip("14 bit (max 3.125 MSa/s) suits 20 Hz – 100 kHz.")
+        self.simulate = QCheckBox("Simulate (tube amplifier, no hardware)")
+        form = QFormLayout()
+        form.addRow("Direction", self.direction)
+        form.addRow("Output power", self.power)
+        form.addRow("Start frequency", self.fstart)
+        form.addRow("Stop frequency", self.fstop)
+        form.addRow("Points / decade", self.ppd)
+        form.addRow("Averages", self.averages)
+        form.addRow("Resolution (bit)", self.resolution)
+        form.addRow(self.simulate)
+        box = QGroupBox("Sweep")
+        box.setLayout(form)
+
+        wiring = QLabel(
+            "<b>Wiring</b>: generator → the driven channel's input, the other input "
+            "<b>shorted</b>; dummy loads on both outputs.<br>Driven output → CH1, "
+            "the other output → CH2.")
+        wiring.setWordWrap(True)
+
+        self.start_btn = QPushButton("Start sweep")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.save_btn = QPushButton("Save CSV…")
+        self.save_btn.setEnabled(False)
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setToolTip("Remove all stored curves")
+        self.start_btn.clicked.connect(self.start)
+        self.stop_btn.clicked.connect(self.stop)
+        self.save_btn.clicked.connect(self.save_csv)
+        self.clear_btn.clicked.connect(self.clear)
+        row1 = QHBoxLayout()
+        row1.addWidget(self.start_btn)
+        row1.addWidget(self.stop_btn)
+        row2 = QHBoxLayout()
+        row2.addWidget(self.save_btn)
+        row2.addWidget(self.clear_btn)
+        self.progress = QProgressBar()
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.summary = QLabel("")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        sum_box = QGroupBox("Result")
+        QVBoxLayout(sum_box).addWidget(self.summary)
+
+        left = QVBoxLayout()
+        left.addWidget(wiring)
+        left.addWidget(box)
+        left.addLayout(row1)
+        left.addLayout(row2)
+        left.addWidget(self.progress)
+        left.addWidget(self.status)
+        left.addWidget(sum_box)
+        left.addStretch()
+        inner = QWidget()
+        inner.setLayout(left)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(300)
+
+        # ---- plot ----
+        self.plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_freq)})
+        self.plot.setLogMode(x=True, y=False)
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        self.plot.getAxis("left").setWidth(60)
+        self.plot.setLabel("left", "Crosstalk", units="dB")
+        self.plot.getAxis("left").enableAutoSIPrefix(False)
+        self.plot.setLabel("bottom", "Frequency")
+        colors = (CH_COLORS[0], CH_COLORS[1], FLOOR_COLOR)
+        self.curves, self.limits = {}, {}
+        for d in (0, 1, 2):
+            style = Qt.DashLine if d == 2 else Qt.SolidLine
+            pen = pg.mkPen(colors[d], width=2, style=style)
+            self.curves[d] = self.plot.plot(pen=pen, symbol="o", symbolSize=5,
+                                            symbolBrush=colors[d])
+            self.limits[d] = pg.ScatterPlotItem(symbol="t", size=9, pen=pg.mkPen(colors[d]),
+                                                brush=None)
+            self.plot.addItem(self.limits[d])
+        self.cursor = QLabel(" ")
+        self.cursor.setStyleSheet("font-family: Consolas, monospace;")
+        self.plot.scene().sigMouseMoved.connect(self._on_mouse)
+        right = QVBoxLayout()
+        right.addWidget(self.plot, 1)
+        self.key = QLabel()
+        self.key.setTextFormat(Qt.RichText)
+        right.addWidget(self.key)
+        right.addWidget(self.cursor)
+
+        layout = QHBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addLayout(right, 1)
+        self.update_from_setup()
+
+    # ------------------------------------------------------------------ setup
+    def _load(self):
+        return self.setup.load_ohm() if self.setup is not None else 8.0
+
+    def update_from_setup(self):
+        if self.setup is not None:
+            self.power.setMaximum(max(0.01, self.setup.max_power_w()))
+        self._update_summary()
+
+    # ------------------------------------------------------------------ run
+    def _freqs(self):
+        f0, f1 = parse_freq(self.fstart.text()), parse_freq(self.fstop.text())
+        if not GEN_FMIN <= f0 < f1 <= GEN_FMAX:
+            raise ValueError(f"Need {fmt_freq(GEN_FMIN)} ≤ start < stop ≤ {fmt_freq(GEN_FMAX)}.")
+        n = max(2, int(round(math.log10(f1 / f0) * self.ppd.value())) + 1)
+        return list(np.geomspace(f0, f1, n))
+
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def start(self):
+        if self.is_running():
+            return
+        try:
+            freqs = self._freqs()
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        s = self.setup
+        cfg = SimpleNamespace(
+            freqs=freqs, direction=self.direction.currentIndex(), power=self.power.value(),
+            load=self._load(), gen_limit=s.gen_limit_vpk() if s is not None else 12.0,
+            averages=self.averages.value(), resolution=int(self.resolution.currentText()),
+            simulate=self.simulate.isChecked(), mode="transfer",
+            mains=s.mains_hz() if s is not None else 50.0, record_length=10000, periods=20)
+        if not cfg.simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding = True
+        self._run_count += 1
+        cfg.run = self._runs[cfg.direction] = self._run_count
+        self.cfg = cfg
+        self.data[cfg.direction] = []
+        self.levels.pop(cfg.direction, None)
+        self._redraw()
+        self.progress.setRange(0, len(freqs))
+        self.progress.setValue(0)
+        self.worker = CrosstalkWorker(cfg)
+        self.worker.point.connect(self._on_point)
+        self.worker.level.connect(
+            lambda v, g, p, d=cfg.direction, r=cfg.run: self._on_level(d, r, v, g, p))
+        self.worker.progress.connect(lambda i, n: self.progress.setValue(i))
+        self.worker.status.connect(self.status.setText)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop(self):
+        if self.is_running():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    request_stop = stop
+
+    def shutdown(self):
+        if self.is_running():
+            self.worker.stop()
+            if not self.worker.wait(10000):
+                return
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _set_running(self, running):
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        self.clear_btn.setEnabled(not running)
+        for w in (self.direction, self.power, self.fstart, self.fstop, self.ppd,
+                  self.averages, self.resolution, self.simulate):
+            w.setEnabled(not running)
+
+    def _on_failed(self, msg):
+        self.status.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "Crosstalk sweep failed", msg)
+
+    def _on_finished(self):
+        self._release()
+        self._set_running(False)
+        self.save_btn.setEnabled(any(self.data.values()))
+        if self.status.text() == "Stopping…":
+            self.status.setText("Stopped")
+        pts = self.data[self.cfg.direction] if self.cfg else []
+        if any(p["clip"] for p in pts):
+            self.status.setText(self.status.text() + "  ⚠ some points clipped: lower the "
+                                "power.")
+
+    def clear(self):
+        self._runs = {}
+        self.data = {0: [], 1: [], 2: []}
+        self.levels = {}
+        self._redraw()
+        self.save_btn.setEnabled(False)
+
+    # ------------------------------------------------------------------ results
+    def _on_level(self, d, run, vpk, gain, p):
+        if run != self._runs.get(d):
+            return
+        self.levels[d] = (vpk, gain, p)
+        if p < self.power.value() * 0.98:
+            self.status.setText(f"Generator limit: {p:.3g} W instead of "
+                                f"{self.power.value():g} W. Sweeping…")
+        self._update_summary()
+
+    def _on_point(self, p):
+        # a point still queued from an earlier sweep of this direction (cleared or measured
+        # again since) is dropped; the last point of the previous direction is kept
+        if p["run"] != self._runs.get(p["dir"]):
+            return
+        self.data[p["dir"]].append(p)
+        self._redraw()
+
+    def _redraw(self):
+        for d in (0, 1, 2):
+            pts = [p for p in self.data[d] if not p["clip"]]
+            self.curves[d].setData([p["freq"] for p in pts], [p["db"] for p in pts])
+            lim = [p for p in pts if not p["measured"]]
+            self.limits[d].setData([math.log10(p["freq"]) for p in lim], [p["db"] for p in lim])
+        self._update_summary()
+
+    def _fmt_db(self, pts, f):
+        v = interp_db(pts, f)
+        if v is None:
+            return None
+        near = min(pts, key=lambda p: abs(math.log10(p["freq"] / f)))
+        return f"{'&lt; ' if not near['measured'] else ''}{v:.1f} dB"  # rich text
+
+    def _update_key(self):
+        colors = (CH_COLORS[0], CH_COLORS[1], FLOOR_COLOR)
+        self.key.setText("&nbsp;&nbsp;&nbsp;".join(
+            f"<span style='color:{theme.map_color(colors[d])}'>{'– – ' if d == 2 else '——'}"
+            f" {DIRECTIONS[d]}</span>" for d in (0, 1, 2)) + "&nbsp;&nbsp;&nbsp;▽ in the noise "
+            "(upper limit)")
+
+    def _update_summary(self):
+        if hasattr(self, "key"):
+            self._update_key()
+        lines = []
+        colors = (CH_COLORS[0], CH_COLORS[1], FLOOR_COLOR)
+        for d in (0, 1, 2):
+            pts = self.data[d]
+            if not pts:
+                continue
+            col = theme.map_color(colors[d])
+            head = f"<b style='color:{col}'>{DIRECTIONS[d]}</b>"
+            if d in self.levels:
+                vpk, gain, pw = self.levels[d]
+                head += (f" <span style='color:gray'>({pw:.3g} W" +
+                         (f", gain {db(gain):.1f} dB" if d != 2 else "") + ")</span>")
+            lines.append(head)
+            for f in REPORT_FREQS:
+                t = self._fmt_db(pts, f)
+                if t:
+                    lines.append(f"&nbsp;&nbsp;{fmt_freq(f)}: {t}")
+            band = [p for p in pts if not p["clip"] and p["measured"]
+                    and 20 * 0.98 <= p["freq"] <= 20e3 * 1.02]
+            if band and d != 2:
+                w = max(band, key=lambda p: p["db"])
+                lines.append(f"&nbsp;&nbsp;worst 20 Hz – 20 kHz: {w['db']:.1f} dB at "
+                             f"{fmt_freq(w['freq'])}")
+        floor = interp_db(self.data[2], 1e3)
+        for d in (0, 1):
+            v = interp_db(self.data[d], 1e3)
+            if v is not None and floor is not None and v - floor < 10:
+                lines.append(f"⚠ {DIRECTIONS[d]} is within 10 dB of the HS3 floor at 1 kHz: "
+                             "the real crosstalk may be lower.")
+        if any(not p["measured"] for d in (0, 1, 2) for p in self.data[d]):
+            lines.append("<span style='color:gray'>▽ / &lt; : in the noise, an upper limit</span>")
+        self.summary.setText("<br>".join(lines))
+
+    def _on_mouse(self, pos):
+        if not self.plot.sceneBoundingRect().contains(pos):
+            return
+        x = 10 ** self.plot.getPlotItem().vb.mapSceneToView(pos).x()
+        parts = []
+        for d in (0, 1, 2):
+            pts = self.data[d]
+            if not pts:
+                continue
+            p = min(pts, key=lambda p: abs(math.log10(p["freq"] / x)))
+            parts.append(f"{DIRECTIONS[d]} {fmt_freq(p['freq'])}: "
+                         f"{'< ' if not p['measured'] else ''}{p['db']:.1f} dB")
+        self.cursor.setText("   ".join(parts) or " ")
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.PaletteChange and hasattr(self, "summary"):
+            self._update_summary()
+        super().changeEvent(e)
+
+    # ------------------------------------------------------------------ export
+    def save_csv(self):
+        if not any(self.data.values()):
+            return
+        import settings_store
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save crosstalk", os.path.join(settings_store.default_folder(),
+                                                 "crosstalk.csv"), "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["# Crosstalk", time.strftime("%Y-%m-%d %H:%M:%S"),
+                            f"load {self._load():g} ohm"])
+                w.writerow(["direction", "power_w", "gen_vpk", "freq_hz", "crosstalk_db",
+                            "phase_deg", "measured", "std_error_db", "driven_vpk", "clipped"])
+                for d in (0, 1, 2):
+                    vpk, gain, pw = self.levels.get(d, (float("nan"),) * 3)
+                    for p in self.data[d]:
+                        w.writerow([DIRECTIONS[d].replace("→", "->"), pw, vpk, p["freq"],
+                                    p["db"], "" if p["phase"] is None else p["phase"],
+                                    "yes" if p["measured"] else "upper limit",
+                                    db(p["se"]) if p["se"] else "", p["v1"],
+                                    "yes" if p["clip"] else "no"])
+        except OSError as e:
+            QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
+            return
+        self.status.setText(f"Saved {path}")
