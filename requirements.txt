@@ -1,6 +1,6 @@
-python-libtiepie>=1.5
-numpy
-PySide6
-pyqtgraph
-matplotlib   # bode_hs3.py command-line plots
-pytest       # diana tests
+# Versions this program is tested with. theme.py adjusts some pyqtgraph internals, so
+# keep pyqtgraph at this version unless you test a newer one.
+python-libtiepie==1.5.7
+numpy==2.5.5
+PySide6==6.12.1
+pyqtgraph==0.14.0

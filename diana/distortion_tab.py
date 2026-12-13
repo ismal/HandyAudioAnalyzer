@@ -8,6 +8,7 @@ DistortionTab: DiAna-style averaging harmonic distortion analyzer for the HS3.
 """
 
 import math
+import os
 import re
 import threading
 import time
@@ -15,7 +16,7 @@ from dataclasses import replace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
@@ -32,6 +33,18 @@ except ImportError:                     # diana used on its own
     def _driver_error(e):
         return None
 from .scope import FakeScope, HS3Scope
+
+try:                                    # light / dark theme of the main program
+    from theme import map_color as _map_color
+except ImportError:                     # diana used on its own
+    def _map_color(c):
+        return c
+
+try:
+    from settings_store import default_folder as _default_folder
+except ImportError:
+    def _default_folder():
+        return os.getcwd()
 
 OWNER = "Distortion"
 _SI = {"": 1, "k": 1e3, "K": 1e3, "M": 1e6}
@@ -89,8 +102,9 @@ class DianaWorker(QThread):
             name = scope.open()
             run = Runner(scope)
             run.stop_flag = lambda: self._stop         # Stop also interrupts auto range
+            run.progress = lambda text: self.status.emit(f"{name}: {text}")
             self.status.emit(f"{name}: setting up (auto range)…")
-            run.begin(self.settings)
+            run.begin(self.settings)                    # reference mode: device gain too
             self.status.emit(f"{name}: measuring")
             scope.start()
             last = 0.0
@@ -101,6 +115,13 @@ class DianaWorker(QThread):
                 with self._lock:
                     pend, self._pending = self._pending, None
                     rst, self._reset = self._reset, False
+                if run.need_gains:
+                    # nothing in flight: measure the device gain again (range changed)
+                    msg = run.pending_setup()
+                    if msg:
+                        self.status.emit(f"{name}: {msg}")
+                    scope.start()
+                    continue
                 if pend is not None or rst:
                     # nothing is in flight here, so the scope can be reconfigured safely
                     if pend is not None:
@@ -176,13 +197,25 @@ class DistortionTab(QWidget):
         self.reference = QCheckBox("Reference mode (other channel = device input)")
         self.reference.setToolTip("Two-channel mode: the other channel measures the device's\n"
                                   "input, so the generator's own distortion is cancelled.")
+        self.measure_gains = QCheckBox("Measure device gain at the harmonics")
+        self.measure_gains.setChecked(True)
+        self.measure_gains.setToolTip(
+            "Reference mode: before averaging, the generator is stepped to f, 2f … Kf (at a\n"
+            "quarter of the amplitude) and the device's gain and phase are measured at each\n"
+            "harmonic. The input's harmonics are then removed with the device's real response.\n"
+            "Off: a flat gain with a pure delay is assumed, which shows false harmonics when\n"
+            "the response is not flat there (coupling capacitors, output transformers, HF\n"
+            "roll-off). Takes a few seconds; the status line shows the progress.")
         self.polarity = QComboBox()
         self.polarity.addItems(["auto", "normal", "inverting"])
+        self.polarity.setToolTip("Used without the measured gain (with it, the polarity is\n"
+                                 "part of the measured gain).")
         self.range = QComboBox()
         self.range.addItems(["Auto"] + [f"±{r:g} V" for r in config.RANGES_V])
         inp = QFormLayout()
         inp.addRow("Channel", self.channel)
         inp.addRow(self.reference)
+        inp.addRow(self.measure_gains)
         inp.addRow("Polarity", self.polarity)
         inp.addRow("Range", self.range)
         inp_box = QGroupBox("Input")
@@ -238,6 +271,7 @@ class DistortionTab(QWidget):
         self.status.setWordWrap(True)
         # result tiles across the top (as on the THD tab) and a details line below them
         self.tiles = {}
+        self.tile_titles = {}
         self.tiles_row = QHBoxLayout()
         self.tiles_row.setSpacing(6)
         self.tile_frames = {}
@@ -283,8 +317,9 @@ class DistortionTab(QWidget):
         self.bar_found = pg.BarGraphItem(x=[], height=[], width=0.6, brush="#1f77b4", pen=None)
         self.bar_lim = pg.BarGraphItem(x=[], height=[], width=0.6, brush="#d5dde6",
                                        pen=pg.mkPen("#aab4c0"))
-        self.noise_marks = pg.ScatterPlotItem(symbol="_", size=18, pen=pg.mkPen("#d62728", width=2),
-                                              brush=None)
+        # a ScatterPlotItem is not followed by the theme hooks: recoloured in _theme_items()
+        self.noise_marks = pg.ScatterPlotItem(symbol="_", size=18, brush=None)
+        self._theme_items()
         for it in (self.bar_out, self.bar_lim, self.bar_found, self.noise_marks):
             self.hplot.addItem(it)
         leg.addItem(self.bar_found, "found")
@@ -320,8 +355,11 @@ class DistortionTab(QWidget):
             w.valueChanged.connect(self._settings_changed)
         for w in (self.channel, self.polarity, self.range, self.N, self.res):
             w.currentIndexChanged.connect(self._settings_changed)
-        for w in (self.gen_on, self.coherent, self.reference):
+        for w in (self.gen_on, self.coherent, self.reference, self.measure_gains):
             w.toggled.connect(self._settings_changed)
+        self.reference.toggled.connect(self._ref_toggled)
+        self.measure_gains.toggled.connect(self._ref_toggled)
+        self._ref_toggled()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._redraw)
@@ -338,12 +376,18 @@ class DistortionTab(QWidget):
         return AnaSettings(
             channel=self.channel.currentIndex(), reference=self.reference.isChecked(),
             polarity=self.polarity.currentText(), K=self.K.value(),
+            measure_gains=self.measure_gains.isChecked(),
             captures=self.captures.value(), band=band, auto_range=(rng == "Auto"),
             range_v=2.0 if rng == "Auto" else float(rng.lstrip("±").split()[0]),
             N=int(self.N.currentText()),
             res_choice=0 if self.res.currentIndex() == 0 else int(self.res.currentText().split()[0]),
             gen_on=self.gen_on.isChecked(), gen_freq=f,
             gen_amp=self.amp.value(), coherent=self.coherent.isChecked())
+
+    def _ref_toggled(self, *_):
+        on = self.reference.isChecked()
+        self.measure_gains.setEnabled(on)
+        self.polarity.setEnabled(on and not self.measure_gains.isChecked())
 
     def _settings_changed(self, *_):
         if self.is_running():
@@ -367,7 +411,10 @@ class DistortionTab(QWidget):
         sim = self.simulate.isChecked()
         if not sim and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
-                QMessageBox.information(self, "Instrument busy", "Instrument in use by another tab")
+                msg = (f"The HS3 is in use by the {getattr(self.busy, 'owner', None) or 'another tab'}. "
+                       "Stop it there first.")
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
                 return
             self._holding = True
         self.latest = None
@@ -423,18 +470,51 @@ class DistortionTab(QWidget):
         self.save_btn.setEnabled(True)
 
     def export(self):
-        if not self.latest:
+        if not self.latest:                     # nothing measured yet (button disabled too)
+            self.save_btn.setEnabled(False)
             return
+        folder = getattr(self, "_export_dir", None) or _default_folder()
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            folder = os.path.expanduser("~")
         path, _ = QFileDialog.getSaveFileName(self, "Export distortion analysis",
-                                              "distortion.csv", "CSV (*.csv)")
-        if path:
+                                              os.path.join(folder, "distortion.csv"),
+                                              "CSV (*.csv)")
+        if not path:
+            return
+        self._export_dir = os.path.dirname(path)
+        try:
             try:
-                export_csv(self.latest, path)
-                self.status.setText(f"Saved {path}")
-            except Exception as e:
-                QMessageBox.warning(self, "Export failed", str(e))
+                from dut_info import dut_rows       # part of the main program
+            except ImportError:                     # diana on its own
+                def dut_rows(_):
+                    return []
+            export_csv(self.latest, path, dut_rows(self.setup))
+            self.status.setText(f"Saved {path}")
+        except PermissionError:
+            QMessageBox.warning(self, "Export failed",
+                                f"Could not write\n{path}\n\nThe file is probably open in another "
+                                "program (e.g. Excel), or the folder is read-only. Close it and "
+                                "export again, or choose another name.")
+        except Exception as e:
+            QMessageBox.warning(self, "Export failed", f"{type(e).__name__}: {e}")
 
     # ---- display ------------------------------------------------------------- #
+    NOISE_COLOR = "#d62728"             # light-theme colour; the dark theme maps it (review C6)
+
+    def _theme_items(self):
+        self.noise_marks.setPen(pg.mkPen(_map_color(self.NOISE_COLOR), width=2))
+        if hasattr(self, "hplot"):
+            leg = self.hplot.plotItem.legend
+            if leg is not None:
+                leg.update()
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.PaletteChange and hasattr(self, "noise_marks"):
+            self._theme_items()
+        super().changeEvent(e)
+
     def _make_tile(self, key, title):
         f = QFrame()
         f.setFrameShape(QFrame.StyledPanel)
@@ -445,6 +525,8 @@ class DistortionTab(QWidget):
         v.setSpacing(0)
         t = QLabel(title)
         t.setStyleSheet("color: #555; font-size: 11px;")
+        t.setWordWrap(True)
+        self.tile_titles[key] = t
         val = QLabel("–")
         font = QFont()
         font.setPointSize(16)
@@ -458,6 +540,20 @@ class DistortionTab(QWidget):
         v.addStretch()
         self.tiles[key] = (val, sub)
         return f
+
+    TITLES = {False: {"thd": "THD", "thdn": "THD+N", "noise": "Noise", "f0": "Fundamental",
+                      "largest": "Largest harmonics"},
+              # reference mode: the THD and harmonics are the device's own (output minus gain x
+              # input); THD+N and noise are those of the whole output signal, source included
+              True: {"thd": "Device THD (output − gain × input)",
+                     "thdn": "THD+N at the output (total)",
+                     "noise": "Noise at the output (total)", "f0": "Fundamental (output)",
+                     "largest": "Device harmonics"}}
+
+    def _set_titles(self, ref):
+        for key, title in self.TITLES[bool(ref)].items():
+            if self.tile_titles[key].text() != title:
+                self.tile_titles[key].setText(title)
 
     def _set_tile(self, key, value, sub=" "):
         val, s = self.tiles[key]
@@ -507,22 +603,36 @@ class DistortionTab(QWidget):
 
         hw = r["hw"]
         self.res_used.setText(f"Used: {hw['res']} bit, {hw['fs'] / 1e3:.4g} kSa/s")
-        thd = E.fmt_db(r["thd_db"], r["thd_is_limit"])
-        thd_pct = f"{'< ' if r['thd_is_limit'] else ''}{100 * r['thd']:.4g} %"
-        self._set_tile("thd", thd, thd_pct + ("  (noise unknown)" if r["noise_unknown"] else ""))
+        self._set_titles(ref)
+        tested = r["n"] >= 2
+        if not tested:
+            # one capture: the noise is unknown, so no harmonic can be tested (review B14)
+            self._set_tile("thd", "unknown", f"1 capture: harmonics + noise ≈ "
+                                             f"{E.fmt_db(r['thd_db'])}; needs ≥ 2 captures")
+        else:
+            thd = E.fmt_db(r["thd_db"], r["thd_is_limit"])
+            thd_pct = f"{'< ' if r['thd_is_limit'] else ''}{100 * r['thd']:.4g} %"
+            if ref:
+                thd_pct += " · device only"
+            self._set_tile("thd", thd, thd_pct)
         if single.get("thdn_band") is not None:
             band = f"in band: {E.fmt_db(E.limit_db(single['thdn_band']))}"
         elif single.get("band_ignored"):
             band = "band ignored (< H2)"
         else:
             band = "full bandwidth"
+        if ref:
+            band += " · incl. source"
         self._set_tile("thdn", E.fmt_db(single["thdn_db"]), band)
-        self._set_tile("noise", E.fmt_db(single["noise_db"]), "re fundamental")
+        self._set_tile("noise", E.fmt_db(single["noise_db"]),
+                       "re fundamental" + (" · incl. source" if ref else ""))
         std = f"± {r['freq_std']:.2g} Hz" if math.isfinite(r["freq_std"]) else "± –"
         power = f" · {self.setup.power_text(single['fund_vrms'])}" if self.setup else ""
         self._set_tile("f0", fmt_hz(r["freq"]), f"{std} · {single['fund_vrms']:.5f} V rms{power}")
         top = sorted((x for x in h if x["found"]), key=lambda x: -x["level_db"])[:6]
-        if top:
+        if not tested:
+            self._set_tile("largest", "not tested", "needs ≥ 2 captures")
+        elif top:
             self._set_tile("largest", f"H{top[0]['k']} {top[0]['level_db']:.1f} dB",
                            ", ".join(f"H{x['k']} {x['level_db']:.1f}" for x in top[1:]) or " ")
         else:
@@ -530,8 +640,9 @@ class DistortionTab(QWidget):
         self.tile_frames["gain"].setVisible(bool(ref))
         if ref:
             pol = "inverting" if r["polarity"] == -1 else "normal"
+            basis = "gain measured at the harmonics" if r["basis"] == "measured" else r["basis"]
             self._set_tile("gain", f"{r['gain_db']:+.3f} dB",
-                           f"{r['gain']:.5f} · {r['phase_deg']:+.2f}° · {pol} ({r['basis']})")
+                           f"{r['gain']:.5f} · {r['phase_deg']:+.2f}° · {pol} ({basis})")
         self.details.setText(
             f"Captures: {r['n']} used, {r['dropped']} dropped, {r['skipped_n']} skipped, "
             f"{r['clipped_n']} clipped, {r['restarts']} restarts  ·  path {r['path']}  ·  "

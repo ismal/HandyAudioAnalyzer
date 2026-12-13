@@ -12,14 +12,20 @@ light and dark themes.
 
 - **Amplifier setup** — the amplifier under test set once for all tabs: load, rated power,
   mains frequency, a generator amplitude limit, power and THD limits, generator ramp-down; a
-  **gain test** (gain, polarity, channel balance, input for 1 W and rated power); and a red
-  **Stop all · generator off** button (F12) that stops every measurement at once.
+  **gain test** (gain, polarity, channel balance, input for 1 W and rated power); the device
+  name and notes, written into every export; and a red **Stop all** button (F12) that stops
+  every measurement at once and switches the generator off.
+- **Test sequence** — gain → frequency response → THD vs frequency → THD vs power → IMD →
+  square wave → XY → hum & noise → crosstalk both ways → output impedance of both channels, one
+  after another with a prompt at every change of wiring, into **one report** (HTML and PDF with
+  a picture of every result, a CSV per step and a summary CSV); and a **power-up thump**
+  recorder.
 - **Oscilloscope** — 2 channels, ±0.2 … ±80 V, AC/DC, 12/14/16 bit, each on its own voltage
   axis, with a reference waveform per channel; edge trigger (auto/normal) with draggable level;
   run/single; Vpp, Vrms, mean and frequency per channel; full control of
   the built-in generator (sine, square, triangle, DC, noise; up to 2 MHz, ±12 V) with live
   changes.
-- **Bode plot** — stepped-sine gain/phase from 0.1 Hz to 2 MHz with automatic ranging, points
+- **Bode plot** — stepped-sine gain/phase from 1 Hz to 2 MHz with automatic ranging, points
   per decade (round 1-2-3…9 × 10ⁿ or log-even), CH2/CH1 measurement that cancels generator and
   cable effects, or a stereo mode that measures both channels of a stereo device at once
   (each on its own axis) with a stored loop-back calibration; −1 / −3 dB points, peaking,
@@ -84,6 +90,8 @@ light and dark themes.
 | ![THD vs frequency](docs/screenshots/thd_vs_frequency.png) | ![Square & stability](docs/screenshots/square_stability.png) |
 | **XY transfer** (simulated push-pull amplifier, 6 W) | **Bias & balance** (cathode currents, simulated) |
 | ![XY transfer](docs/screenshots/xy_transfer.png) | ![Bias & balance](docs/screenshots/bias_balance.png) |
+| **Test sequence** (simulated, all steps done) | |
+| ![Test sequence](docs/screenshots/sequence.png) | |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
 inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
@@ -99,6 +107,8 @@ response summary.
    pip install -r requirements.txt
    python tiepie_gui.py
    ```
+   or double-click `HandyAudioAnalyzer.pyw` (no console window; start-up errors are shown and
+   logged). For the tests: `pip install -r requirements-dev.txt`.
 
 Full instructions, wiring, every control and troubleshooting: **[User manual](docs/MANUAL.md)**.
 Step-by-step procedures for testing and debugging (tube) amplifiers — safety, hum balancing,

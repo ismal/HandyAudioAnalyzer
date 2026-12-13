@@ -29,26 +29,27 @@ channel balance, oscillation) see the **[Amplifier testing guide](AMPLIFIER_TEST
 3. [Wiring](#3-wiring)
 4. [General behaviour](#4-general-behaviour)
 5. [Amplifier tab](#5-amplifier-tab)
-6. [Oscilloscope tab](#6-oscilloscope-tab)
-7. [Bode plot tab](#7-bode-plot-tab)
-8. [Square & stability tab](#8-square--stability-tab)
-9. [XY transfer tab](#9-xy-transfer-tab)
-10. [Bias & balance tab](#10-bias--balance-tab)
-11. [Output impedance tab](#11-output-impedance-tab)
-12. [Crosstalk tab](#12-crosstalk-tab)
-13. [FFT tab](#13-fft-tab)
-14. [THD vs power tab](#14-thd-vs-power-tab)
-15. [THD vs frequency tab](#15-thd-vs-frequency-tab)
-16. [IMD tab](#16-imd-tab)
-17. [Distortion tab](#17-distortion-tab)
-18. [Hum & noise tab](#18-hum--noise-tab)
-19. [Settings files (File menu)](#19-settings-files-file-menu)
-20. [Light and dark theme](#20-light-and-dark-theme)
-21. [Command-line Bode sweep](#21-command-line-bode-sweep)
-22. [Measured performance of the HS3](#22-measured-performance-of-the-hs3)
-23. [Troubleshooting](#23-troubleshooting)
-24. [Project structure](#24-project-structure)
-25. [Running the tests](#25-running-the-tests)
+6. [Test sequence tab](#6-test-sequence-tab)
+7. [Oscilloscope tab](#7-oscilloscope-tab)
+8. [Bode plot tab](#8-bode-plot-tab)
+9. [Square & stability tab](#9-square--stability-tab)
+10. [XY transfer tab](#10-xy-transfer-tab)
+11. [Bias & balance tab](#11-bias--balance-tab)
+12. [Output impedance tab](#12-output-impedance-tab)
+13. [Crosstalk tab](#13-crosstalk-tab)
+14. [FFT tab](#14-fft-tab)
+15. [THD vs power tab](#15-thd-vs-power-tab)
+16. [THD vs frequency tab](#16-thd-vs-frequency-tab)
+17. [IMD tab](#17-imd-tab)
+18. [Distortion tab](#18-distortion-tab)
+19. [Hum & noise tab](#19-hum--noise-tab)
+20. [Settings files (File menu)](#20-settings-files-file-menu)
+21. [Light and dark theme](#21-light-and-dark-theme)
+22. [Command-line Bode sweep](#22-command-line-bode-sweep)
+23. [Measured performance of the HS3](#23-measured-performance-of-the-hs3)
+24. [Troubleshooting](#24-troubleshooting)
+25. [Project structure](#25-project-structure)
+26. [Running the tests](#26-running-the-tests)
 
 ---
 
@@ -71,9 +72,11 @@ channel balance, oscillation) see the **[Amplifier testing guide](AMPLIFIER_TEST
    pip install -r requirements.txt
    ```
 
-   This installs `python-libtiepie` (TiePie's official bindings for the [libtiepie-hw SDK](https://www.tiepie.com/en/libtiepie-hw-sdk), which bring
-   the DLLs with them), `numpy`, `PySide6`, `pyqtgraph`, `matplotlib` (command-line plots) and
-   `pytest` (tests).
+   This installs the tested versions of `python-libtiepie` (TiePie's official bindings for the
+   [libtiepie-hw SDK](https://www.tiepie.com/en/libtiepie-hw-sdk), which bring the DLLs with
+   them), `numpy`, `PySide6` and `pyqtgraph`. For the tests and the command-line plots also
+   `pip install -r requirements-dev.txt` (`pytest`, `matplotlib`). The versions are pinned
+   because the program adjusts some pyqtgraph internals for the dark theme.
 
 ## 2. Starting the program
 
@@ -81,8 +84,15 @@ channel balance, oscillation) see the **[Amplifier testing guide](AMPLIFIER_TEST
 python tiepie_gui.py
 ```
 
+or double-click **`HandyAudioAnalyzer.pyw`** (no console window). Errors at start-up are then
+shown in a message box and written to `Documents\HandyAudioAnalyzer\HandyAudioAnalyzer.log`.
+
 The window opens on the **Bode plot** tab. Every tab has a **Simulate** checkbox, so the whole
-program can be explored without an instrument connected.
+program can be explored without an instrument connected. Simulate is never saved: the program
+always starts measuring for real.
+
+`Documents` is the folder Windows calls Documents, also when it has moved to OneDrive or another
+drive. Settings files, calibrations, exports and reports go to `Documents\HandyAudioAnalyzer`.
 
 ## 3. Wiring
 
@@ -152,17 +162,18 @@ charger is unplugged, that is the measurement, not the amplifier.
 
 - **One user of the HS3 at a time.** The tabs share the instrument through a lock. If you start
   a measurement while another tab is using the HS3, you get an *Instrument busy* message.
-- **Stop all · generator off** (red button at the top right, or **F12** from anywhere) stops
-  every running measurement on every tab: each ramps the generator down, switches it off and
-  releases the HS3.
-- **Leaving a tab stops it.** Switching away from the Oscilloscope tab, from a continuous
-  FFT / Distortion / Hum & noise measurement, a gain test, a THD vs power or THD vs frequency
+- **Stop all** (red button at the top right, or **F12** from anywhere) stops every running
+  measurement on every tab and the test sequence: each ramps the generator down, switches it
+  off and releases the HS3.
+- **Leaving a tab stops it.** Switching away from the Oscilloscope tab, the Distortion tab, a
+  *continuous* FFT or Hum & noise measurement (a single one, however many averages, finishes),
+  a gain test, a THD vs power or THD vs frequency
   sweep, an IMD measurement, the Square & stability tab, the XY transfer tab or the bias readout
   stops the measurement and frees the instrument. (Bode, Output impedance, Crosstalk and the Bias
   & balance tab's sweeps run on.)
 - **The HS3 is released after each measurement**, so other programs (including TiePie's own
   software or a second copy of this program) can use it when this one is idle. While a program
-  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#23-troubleshooting).
+  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#24-troubleshooting).
 - **Frequency fields** accept engineering notation: `10`, `1k`, `2.5M`, `1e6`, `250 Hz`,
   `1.5 kHz`.
 - **Stop** takes effect at once, also in the middle of a long capture (a Bode point at 1 Hz,
@@ -170,7 +181,7 @@ charger is unplugged, that is the measurement, not the amplifier.
 - **Closing the window** stops every running measurement, waits ("stopping measurements…",
   normally a fraction of a second) until each one has switched the generator output off and
   released the HS3, and then closes. If you changed any setting, the program first offers to
-  save the settings (see [Settings files](#19-settings-files-file-menu)).
+  save the settings (see [Settings files](#20-settings-files-file-menu)).
 - **Help → About** shows the program name and version (currently 0.1).
 
 ## 5. Amplifier tab
@@ -178,6 +189,11 @@ charger is unplugged, that is the measurement, not the amplifier.
 ![Amplifier tab](screenshots/amplifier.png)
 
 Describes the amplifier under test once, for all tabs, and measures its gain.
+
+### Device under test
+**Device** (e.g. "Mullard 5-10, serial 123") and **Notes** (e.g. "after recapping, new
+EL84s") head every CSV export of every tab (as `# Device` and `# Notes` lines) and the test
+sequence's report. Leave them empty to leave them out.
 
 ### Amplifier and limits
 | Setting | Meaning | Used by |
@@ -224,7 +240,65 @@ The gain test stops at once when an output exceeds the max. output power or an i
 Accuracy: the gain is the output over the generator's *set* level; in loop-back (generator
 straight to CH1/CH2) it reads −0.10 dB at 100 mV and −0.03 dB at 2.8 V, i.e. ±0.1 dB.
 
-## 6. Oscilloscope tab
+## 6. Test sequence tab
+
+![Test sequence tab](screenshots/sequence.png)
+
+*Screenshot: Simulate, all twelve steps done and a power-up thump recorded (the plot).*
+
+Runs the measurements of the other tabs one after another and writes **one report** of the
+amplifier: an HTML page and a PDF with every step's result and a picture of its tab, plus a CSV
+per step and a summary CSV. Fill in the **Device** and **Notes** fields on the Amplifier tab
+first: they head the report and every CSV.
+
+| Step | Tab | Wiring |
+|---|---|---|
+| 1 Gain, balance and polarity | Amplifier (gain test, then 1 W) | **A** |
+| 2 Frequency response | Bode plot, stereo mode, the generator set for the test power from the gain of step 1 | **A** |
+| 3 THD vs frequency at the test power | THD vs frequency | **A** |
+| 4 THD vs power | THD vs power | **A** |
+| 5 IMD (SMPTE) at the test power | IMD | **A** |
+| 6 Square wave 1 kHz | Square & stability | **A** |
+| 7 XY transfer at the test power | XY transfer, both outputs | **A** |
+| 8 Hum and noise | Hum & noise | **B** |
+| 9, 10 Crosstalk left → right, right → left | Crosstalk | **C**, **D** |
+| 11, 12 Output impedance, left and right | Output impedance | **E** (per channel) |
+
+Wiring **A**: generator through a T-piece to both inputs, each output on its dummy load to CH1
+(left) and CH2 (right), volume fully up — as for the gain test. **B**: both inputs shorted, the
+generator disconnected. **C / D**: the generator to one input, the other input shorted.
+**E**: the channel's input shorted, the generator through the series resistor to its output
+(see [Output impedance tab](#12-output-impedance-tab)). Before every change of wiring the
+sequence stops and shows what to connect: **Continue**, **Skip these steps** or
+**Stop sequence**.
+
+| Setting | Meaning |
+|---|---|
+| Steps | Tick the steps to run (**All** / **None**). The order is fixed |
+| Test power | Output power for the steps at a fixed level: frequency response, THD vs frequency, IMD, XY transfer and crosstalk. 1 W is the usual reference; at most the Amplifier tab's max. output power |
+| Simulate | Runs every step in its tab's Simulate mode (to try the sequence without an amplifier) |
+
+Every step uses **the settings on its own tab** (frequency range, averages, limits): set them
+there once. The sequence only sets what the step needs — the mode, the test power, the
+direction or channel — and puts those back after the step. While a step runs its tab is shown,
+so you can watch it. **Stop** (or **F12**) stops the running step and ends the sequence; the
+report then holds the steps done so far.
+
+**The report** goes to `Documents\HandyAudioAnalyzer\reports\<date>_<time>_<device>\`:
+`report.html`, `report.pdf`, `summary.csv` (step, result, status, time, file names) and per
+step `NN_<step>.csv` and `NN_<step>.png`. **Open report** and **Open folder** open them. A step
+whose status reports a problem (stopped, clipped, limit reached early) is marked *check* in the
+summary; read its section.
+
+### Power-up thump
+Records both outputs for 10.7 s while you switch the amplifier on: the turn-on thump that a
+loudspeaker would get. Wiring: amplifier **off**, input shorted, dummy loads on both outputs to
+CH1 / CH2. Click **Record power-up thump…**, confirm, and switch the amplifier on within a
+second or two. Per channel: the largest swing from the starting level and when it happened, the
+peak power into the load and the DC left at the end. Choose the **Range** large enough: a
+clipped record says "≥". The picture is added to the next report.
+
+## 7. Oscilloscope tab
 
 ![Oscilloscope](screenshots/oscilloscope.png)
 
@@ -241,7 +315,8 @@ DC/AC coupling. At least one channel stays enabled.
 
 **Trigger**
 - **Source**: CH1, CH2 or *Free run*. **Edge**: rising or falling. **Level** in volts (also
-  draggable as the dashed line in the plot).
+  draggable as the dashed line in the plot), limited to ± the source channel's input range:
+  changing the range or the source moves a level outside it to the edge.
 - **Mode**: *Auto* shows a capture even without a trigger (after a short timeout);
   *Normal* waits for a trigger.
 - The trigger point is in the middle of the screen (t = 0, dotted line). The indicator at the
@@ -274,7 +349,7 @@ relative to the trigger point, so you can compare a new signal with an earlier o
 **Generator**
 - **Start Generator / Stop Generator** button (green while the generator runs). Starting the generator while the scope is
   stopped also starts the scope, so you see the signal at once.
-- **Waveform**: Sine, Square, Triangle, DC, Noise. **Frequency** (up to 2 MHz).
+- **Waveform**: Sine, Square, Triangle, DC, Noise. **Frequency** 1 Hz … 2 MHz.
 - **Amplitude**: a slider from 0 V up to the generator's maximum (12 V peak on the HS3), in
   10 mV steps, with the value shown next to it. Arrow keys move it by 10 mV, Page Up / Page
   Down by 1 V; double-click the value to return to 1 V.
@@ -285,7 +360,14 @@ relative to the trigger point, so you can compare a new signal with an earlier o
 - Changes apply **live** while the generator runs.
 
 **Measurements** (below the plot, per enabled channel): Vpp, Vrms (AC), mean (DC) and
-frequency ("–" when there is no clean periodic signal), plus an *OVER RANGE* warning.
+frequency, plus an *OVER RANGE* warning.
+- **Vrms (AC)** and **mean (DC)** are taken over **whole periods** (from the first to the last
+  rising crossing), so they don't depend on where the trace starts. With less than one period
+  on screen they are over the whole trace, shown grey with "*", and the frequency column says
+  "* < 1 period": choose a longer time span. A flat (DC) or noise trace uses the whole trace.
+- **Frequency** is a least-squares fit over all rising and falling crossings of the mean level
+  (hysteresis 20 % of the peak, so noise and ripple don't add crossings). It needs at least two
+  whole periods; "–" when there is no clean periodic signal.
 
 **Simulate** feeds the generator signal to CH1 and the same signal through a simulated 10 kHz
 RC low-pass to CH2.
@@ -293,7 +375,7 @@ RC low-pass to CH2.
 > With the generator output switched **off**, an open, T-connected line reads about +1.6 V on
 > both inputs. That is the floating line, not a fault.
 
-## 7. Bode plot tab
+## 8. Bode plot tab
 
 ![Bode plot](screenshots/bode.png)
 
@@ -304,7 +386,7 @@ CH2 on the right), with the −3 dB points (▽), CH2's peak (△) and the respo
 | Setting | Meaning |
 |---|---|
 | Mode | **Transfer: CH2 / CH1** — generator to CH1 and the DUT input, DUT output to CH2 (one result). **Stereo: CH1 and CH2 vs generator** — generator to both inputs of a stereo DUT, its outputs to CH1 and CH2 (two results, see *Wiring*) |
-| Start / Stop frequency | Sweep range, 0.1 Hz … 2 MHz |
+| Start / Stop frequency | Sweep range, 1 Hz … 2 MHz |
 | Points / decade | Number of frequencies per decade |
 | Spacing | **Round**: 1, 2, 3 … 9 × 10ⁿ (with 9 points/decade: 10, 20 … 90, 100, 200 …). **Even on log axis**: 10^(k/N), equal gaps on the plot — better for narrow resonances |
 | Total points | Resulting number of measurement points (start and stop are always included) |
@@ -340,7 +422,9 @@ a generator period (the HS3's *Generator new period* trigger), so the phase is m
 the generator itself. Above 20 kHz several captures are averaged (4; 16 above 100 kHz, 32
 above 500 kHz, 64 above 1.5 MHz), because the trigger jitters by a fraction of a sample; at
 14/16 bit (lower sample rate) more are averaged where a sample is a larger part of a period
-(up to 64).
+(up to 64). If that trigger times out (generator off, amplitude 0), the capture starts at a
+random point of the period and its phase means nothing: the point is then marked "⚠ trigger
+timed out" in the readout and the status line.
 
 ### Reading the plots
 - Gain in dB (top) and phase in degrees (bottom) on a log frequency axis labelled in Hz /
@@ -391,13 +475,16 @@ mode are corrected by it (gain in dB and phase subtracted, interpolated over fre
 
 | Control | Function |
 |---|---|
-| Text | The stored calibration of the current mode: points, frequency range, amplitude, resolution, date. A ⚠ note appears when the amplitude now differs from the calibration's (the generator may then use another output range) |
+| Text | The stored calibration of the current mode: points, frequency range, amplitude, resolution, date. ⚠ notes appear when the amplitude or resolution now differ from the calibration's, when points of the last sweep lay outside the calibrated frequencies, and when points were measured on other input ranges than the calibration (tube-amplifier outputs on the 20–80 V ranges against a calibration on ±2 V: up to about ±0.1 dB) |
 | **Measure calibration…** | Asks you to connect the loop-back, then sweeps with the current settings and stores the result |
 | **Clear** | Deletes the calibration of this mode |
 | **Apply to the results** | Correct the results with it (on by default). Switching it re-draws the last sweep, so you can compare corrected and raw |
 
 Calibrate with the same frequencies, amplitude and resolution you measure with; points outside
-the calibrated range stay uncorrected. Each mode has its own calibration. Real calibrations are
+the calibrated range stay uncorrected and are drawn **hollow**. Between the calibration's
+frequencies the gain is interpolated on the log frequency axis; the phase is split into a delay
+(a straight line in f, which is what a delay is) and a remainder, so a coarse calibration still
+corrects the phase at the top of the range exactly. Each mode has its own calibration. Real calibrations are
 saved in `Documents\HandyAudioAnalyzer\bode_calibration_stereo.csv` (and `…_transfer.csv`) and
 loaded again at the next start; calibrations made in Simulate mode are kept only until you close
 the program. Right after a calibration sweep the result is shown corrected — a flat line at
@@ -416,8 +503,10 @@ Four slots above the plots let you compare measurements:
 Reference traces are drawn dashed in their slot colour behind the live measurement; a stereo
 reference also has a dotted CH2 trace on the right axes. *Load CSV* accepts this program's
 files (also stereo ones) and those of other tools: comma,
-semicolon or tab separated, with headers such as `Frequency (Hz);Gain (dB);Phase (deg)`, or no
-header at all (then the first three columns are frequency, gain, phase).
+semicolon or tab separated, also with a decimal comma (`1000;-0,52;12,5`), with headers such as
+`Frequency (Hz);Gain (dB);Phase (deg)`, or no header at all (then the first three columns are
+frequency, gain, phase). Lines starting with `#` are skipped. A file with only frequency and
+gain gives a gain trace without phase.
 
 ### Accuracy
 A loop-back sweep (both channels on the generator, 2 V range) reads flat within
@@ -435,7 +524,7 @@ roll-off and a fixed delay of a few tens of ns between generator and trigger).
 100 kHz**, 0.03 dB / ±1–3° from 500 kHz to 1 MHz and −0.17 dB / −2.6° at 2 MHz. What remains
 above 100 kHz is trigger jitter, which varies from sweep to sweep and cannot be calibrated away.
 
-## 8. Square & stability tab
+## 9. Square & stability tab
 
 ![Square & stability tab](screenshots/square_stability.png)
 
@@ -525,7 +614,7 @@ tab to about the clipping power: if the amplifier does not clip there, the burst
 limit times the overdrive (+6 dB: 4×). The measurement stops when a burst exceeds twice the limit.
 On the HS3 in loop-back nothing clips: no dip, LF shift 2–3 mV. A measurement takes about 15 s.
 
-## 9. XY transfer tab
+## 10. XY transfer tab
 
 ![XY transfer tab](screenshots/xy_transfer.png)
 
@@ -575,7 +664,7 @@ reference** keeps the result (grey, dashed) to compare, for example, before and 
 the bias. On the HS3 in loop-back both modes read 100 % everywhere with a deviation of 0.02–0.06 %
 (1 and 4 W into 8 Ω, generator 4 and 8 V pk).
 
-## 10. Bias & balance tab
+## 11. Bias & balance tab
 
 ![Bias & balance tab](screenshots/bias_balance.png)
 
@@ -627,7 +716,7 @@ phase-splitter outputs or the two output-tube grids, **through 1:10 probes rated
 range, but the probe must still take it. Set both probe factors. The generator's default
 0.1 V pk is for a sensitive amplifier: the splitter's signal is then a few volts.
 
-Each point is the Bode transfer measurement H = CH2 / CH1 ([section 7](#7-bode-plot-tab)). The
+Each point is the Bode transfer measurement H = CH2 / CH1 ([section 7](#8-bode-plot-tab)). The
 upper plot shows the imbalance |CH2| / |CH1| − 1 in %, the lower one the phase error from 180°.
 The Result box gives both at 20 Hz, 1 kHz and 20 kHz and the largest phase error. When the two
 signals are in phase (one probe on the wrong point, or not a push-pull pair) it says so.
@@ -669,7 +758,7 @@ On the HS3 in loop-back (generator to CH1 and CH2): balance 0.0–0.1 % with the
 turns ratio 1 : 1, flat; input impedance *open* and the calibration refused, as expected without
 a series resistor.
 
-## 11. Output impedance tab
+## 12. Output impedance tab
 
 ![Output impedance tab](screenshots/output_impedance.png)
 
@@ -710,7 +799,7 @@ The generator pushes a small current through Rs into the output: 2 V pk through 
 | Resolution | 14 bit (default) up to 3.125 MSa/s |
 
 ### How it measures
-At each frequency the Bode transfer measurement ([section 7](#7-bode-plot-tab)) gives H = V2 / V1
+At each frequency the Bode transfer measurement ([section 7](#8-bode-plot-tab)) gives H = V2 / V1
 as a complex number, with the mains-hum terms fitted away. The current into the output is
 (V1 − V2) / Rs, so the impedance at the output node is Z = Rs·H / (1 − H): the amplifier's Zout
 in parallel with the load. Taking the load out, Zout = 1 / (1/Z − 1/R<sub>load</sub>). Zout is
@@ -732,7 +821,7 @@ If every point reads open the status line says so.
 To check the set-up, measure a known resistor instead of the amplifier (for example 1 or 2.2 Ω,
 *Dummy load* 0): the reading should match its value. A sweep of 23 points takes about 15 s.
 
-## 12. Crosstalk tab
+## 13. Crosstalk tab
 
 ![Crosstalk tab](screenshots/crosstalk.png)
 
@@ -763,7 +852,7 @@ frequencies it is capacitive (wiring, volume pot, shared ground).
 | Resolution | 14 bit (default) up to 3.125 MSa/s |
 
 ### How it measures
-At each frequency the Bode transfer measurement ([section 7](#7-bode-plot-tab)) gives
+At each frequency the Bode transfer measurement ([section 7](#8-bode-plot-tab)) gives
 V(CH2) / V(CH1) as a complex number: a sine fit at the test frequency, with the mains-hum lines
 fitted away. That is synchronous detection, so the hum and noise of the undriven channel, which
 are far larger than the crosstalk, average out. The readings of a point are averaged as complex
@@ -781,7 +870,7 @@ it is drawn as **▽**, an upper limit ("< −95 dB").
 The phase tells the path: near +90° capacitive coupling, near 0° or 180° a shared resistance
 (ground or supply). A sweep of 19 points with 4 averages takes about half a minute.
 
-## 13. FFT tab
+## 14. FFT tab
 
 ![THD](screenshots/thd.png)
 
@@ -796,16 +885,27 @@ The phase tells the path: near +90° capacitive coupling, near 0° or 180° a sh
   optional THD+N bandwidth (e.g. `20k`) and **THD+N low edge** (default 20 Hz). With 20 Hz,
   mains hum (50 / 100 Hz) counts in THD+N and SNR; set `400` to leave hum out (the classic
   400 Hz high-pass). The THD+N tile shows the band actually used; a short record can't reach a
-  low edge of 20 Hz (then the tile says so).
+  low edge of 20 Hz (then the tile says so). The bandwidth must lie above the fundamental and
+  the low edge below it, otherwise you get a message.
+- **Window**: only Blackman-Harris 7-term reaches the HS3's dynamic range. With 4-term
+  (about −100 dB) or Hann (about −55 dB) the window's own leakage can dominate the noise: THD+N
+  is then shown grey as "< x" and SINAD, ENOB and SNR as "> x" (limits), with a note in the
+  status line. THD is not affected.
 - The default test frequency is **997 Hz**, not 1 kHz: 1 kHz is a multiple of 50 Hz, so
   rectifier buzz (100, 200 … Hz) would land on the fundamental and harmonics.
 - **Sampling**: *Automatic* chooses the highest resolution whose sample rate keeps the top
-  harmonic below 80 % of Nyquist (16 bit for low frequencies, 14 or 12 bit higher up). The
-  chosen resolution and rate are shown; you can override them.
+  harmonic below 80 % of Nyquist (16 bit for low frequencies, 14 or 12 bit higher up), and
+  makes the record longer than set (up to 128 k points) until the bins are at most 2 Hz wide.
+  The chosen resolution, rate, points and bin width are shown; you can override them. A ⚠
+  appears when the part counted as each tone (about ±8 bins with Blackman-Harris 7) is wider
+  than ±40 Hz: mains sidebands at ±50 / 100 Hz would then count as part of the fundamental or
+  harmonic. Use a longer record or a lower rate.
 
 ### Buttons
 **Measure** (one averaged measurement), **Continuous** (repeat until stopped), **Stop**,
-**Export CSV…** (summary and harmonics table).
+**Export CSV…** (summary and harmonics table, with the settings the result was measured with
+and which readings are limits; in `Documents\HandyAudioAnalyzer` the first time, then the last
+folder used).
 
 ### Results
 - Tiles: **THD** (% and dB, with the estimated noise floor), **THD+N** (with its bandwidth),
@@ -817,8 +917,14 @@ The phase tells the path: near +90° capacitive coupling, near 0° or 180° a sh
 - Spectrum in dBV or dBc, linear or log frequency axis, harmonics marked and numbered.
 - Harmonics bar chart (dBc; two channels side by side per order), table (channel, order,
   frequency, V rms, dBc, %; with two channels the rows alternate per order: CH1 fund., CH2
-  fund., CH1 H2, CH2 H2, CH1 H3 …) and a time view of four periods. Harmonics close to the noise floor
-  are shown grey.
+  fund., CH1 H2, CH2 H2, CH1 H3 …) and a time view of four periods.
+- **Harmonics and THD are noise-corrected**: the noise expected within each harmonic's lobe
+  (from the noise density next to it) is subtracted. A harmonic not clearly (3 σ) above the
+  noise is shown grey as "< value", an upper limit; so is THD when it rests on such harmonics.
+  The THD tile names the harmonics actually included, e.g. "H2–H4 of H10".
+- A harmonic counts whole in THD and THD+N when its centre lies at or below the bandwidth's
+  upper edge, and not at all when above it; harmonics above Nyquist are reported as
+  unavailable, never aliased.
 
 ### Two channels: two level axes
 With **CH1 + CH2**, CH1 uses the **left** level axis and CH2 the **right** one, each in its
@@ -842,10 +948,11 @@ Above the spectrum there is one reference slot per channel:
 
 References are drawn dashed, behind the live spectrum, on their channel's axis. They follow the
 dBV / dBc and log-axis settings (dBc is relative to the reference's own fundamental), so you
-can compare a new measurement with an earlier one directly.
-- Harmonics above Nyquist (or the THD+N band) are reported as unavailable, never aliased.
+can compare a new measurement with an earlier one directly. A reference stored with another
+bin width or window gets "⚠ floor ±x dB" in its label (details in the tooltip): its tones still
+compare directly, its noise floor does not.
 
-Definitions: THD = √(V₂² + … + V_N²) / V₁. THD+N includes everything except the fundamental and
+Definitions: THD = √(V₂² + … + V_N²) / V₁, with noise-corrected harmonics. THD+N includes everything except the fundamental and
 DC within the analysis bandwidth. SNR excludes the harmonics.
 
 ### Typical results (generator → CH1 directly, 1 V peak, 4 averages)
@@ -857,10 +964,12 @@ DC within the analysis bandwidth. SNR excludes the harmonics.
 | 1 kHz square | 42.80 % (theory 42.88 % for H2–H10) | |
 | 1 kHz triangle | 12.04 % (theory 12.05 %) | |
 
+(Measured before the noise correction; near the floor THD now reads slightly lower.)
+
 THD+N rises with frequency mostly because the analysis bandwidth grows; set a fixed THD+N
 bandwidth to compare like with like.
 
-## 14. THD vs power tab
+## 15. THD vs power tab
 
 ![THD vs power tab](screenshots/thd_vs_power.png)
 
@@ -885,7 +994,7 @@ to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier
 For each frequency it first measures the gain at 10 mV. Then it steps the **output power**: the
 generator level for each step is worked out from the gain at the previous one, so the steps stay
 even when the amplifier compresses. After every level change it waits 0.3 s plus 5 periods,
-ranges the inputs and analyses both channels (as in the [FFT tab](#13-fft-tab)). The x axis is
+ranges the inputs and analyses both channels (as in the [FFT tab](#14-fft-tab)). The x axis is
 each channel's own power, V<sub>rms</sub>² / R. A last step is aimed at the power limit itself.
 
 The sweep of a frequency ends at the first of:
@@ -912,7 +1021,7 @@ their target and THD reads 0.02–0.05 % from 10 mW to the generator's 12 V pk (
 generator's own H2, the floor of this measurement. A sweep at 997 Hz with 6 steps per decade
 takes about half a minute.
 
-## 15. THD vs frequency tab
+## 16. THD vs frequency tab
 
 ![THD vs frequency tab](screenshots/thd_vs_frequency.png)
 
@@ -922,7 +1031,7 @@ saturates below 60 Hz; at high frequencies THD rises as the feedback runs out.*
 Distortion across the audio band at one output power, or the **power bandwidth**: per frequency
 the largest power at a THD level. Wiring as for the gain test: generator to both inputs
 (T-piece), each output on its load to CH1 / CH2. The measurement is that of the [THD vs power
-tab](#14-thd-vs-power-tab).
+tab](#15-thd-vs-power-tab).
 
 ### Settings
 | Setting | Meaning |
@@ -962,7 +1071,7 @@ On the HS3 in loop-back at 1 W the THD is 0.01–0.03 % (the generator) and the 
 at the generator limit (8.9 W into 8 Ω) everywhere, since THD never reaches 1 %; with 8 points
 it takes under 2 minutes.
 
-## 16. IMD tab
+## 17. IMD tab
 
 ![IMD tab](screenshots/imd.png)
 
@@ -1036,7 +1145,7 @@ tone levels. **Save CSV…** writes every component and result.
 
 A measurement takes about 11 s with 4 averages.
 
-## 17. Distortion tab
+## 18. Distortion tab
 
 ![Distortion](screenshots/distortion.png)
 
@@ -1052,7 +1161,9 @@ by 18 dB.
   clock, so the program picks the nearest frequency with a whole number of periods per record
   (1 kHz becomes 998.38 Hz) and analyses it exactly with a plain FFT. Off (or with an external
   signal), a windowed per-capture analysis is used instead.
-- **Input**: channel; **Reference mode** (see below); polarity (*auto*, *normal*, *inverting*);
+- **Input**: channel; **Reference mode** (see below) with **Measure device gain at the
+  harmonics** (on by default); polarity (*auto*, *normal*, *inverting*; used only when the gain
+  is not measured at the harmonics);
   range (*Auto* keeps the peak ≤ 60 % of full scale, because the converter distorts near full
   scale; or a fixed ±0.2 … ±80 V).
 - **Analysis**: number of harmonics K (default 23), number of captures (0 = until Stop), record
@@ -1061,22 +1172,30 @@ by 18 dB.
   harmonics, otherwise 14 bit, then 12 bit. Or fix 16, 14 or 12 bit: the slowest rate of that
   resolution that covers the harmonics is used (harmonics above half its maximum rate are
   reported as unavailable). Rates are always the maximum ÷ 2ⁿ, so the generator can stay locked
-  to the sample clock. The line below shows the resolution and rate actually used.
+  to the sample clock. A record lasts at most about 2 s (below 5 Hz: 10–20 periods), so low
+  frequencies don't take minutes per capture. The line below shows the resolution and rate
+  actually used.
 
 **Start / Stop / Reset / Export CSV…** — settings changed while running restart the average.
+*Export CSV…* starts in `Documents\HandyAudioAnalyzer` and then remembers the folder; a file
+that is open in Excel gives a message instead of an error. Untested harmonics are marked "?".
 
 ### Results
 - **Bar chart** of H2 … HK in dB relative to the fundamental. Solid bars are harmonics that are
-  really there; a red mark shows the *noise of the average* for each harmonic.
-  A harmonic only counts as **found** when it is significantly above that noise (noise alone
-  passes once in 1000 cases); otherwise it is drawn pale at its **upper limit**. If nothing is
-  found, THD is shown as an upper limit, e.g. "< −95 dB" — never as a value made of noise.
+  really there; a mark (red in the light theme, cyan in the dark one) shows the *noise of the
+  average* for each harmonic. A harmonic only counts as **found** when it is significantly
+  above that noise: at most 1 update in 1000 shows any false harmonic among H2 … HK. Otherwise
+  it is drawn pale at its **upper limit**. If nothing is found, THD is shown as an upper limit,
+  e.g. "< −95 dB" — never as a value made of noise. With a single capture there is nothing to
+  test against: THD is "unknown" and the harmonics "not tested" until the second capture.
 - **Residual**: the distortion waveform over one period of the fundamental (with the noise
   averaged away), with the fundamental's shape dashed behind it for orientation.
 - **Result tiles** across the top (as on the FFT tab): **THD** (dB and %), **THD+N**,
   **Noise**, **Fundamental** (frequency ± its spread, V rms, power into the load) and the
   **Largest harmonics**; in
-  reference mode also **Gain** (dB, factor, phase, polarity). The line below the tiles gives
+  reference mode also **Gain** (dB, factor, phase, polarity). In reference mode the tiles say
+  what they show: **Device THD** (output − gain × input), **THD+N** and **Noise at the output**
+  (total, including the source's), **Fundamental (output)** and **Device harmonics**. The line below the tiles gives
   the captures used / dropped / skipped / clipped, the analysis path, sample rate and
   resolution, record length and input ranges.
 - Hints appear for a range that is too large, too few periods, harmonics above Nyquist, clipping
@@ -1086,8 +1205,18 @@ by 18 dB.
 Put the **other** channel on the DUT's **input** and the selected channel on its **output**
 (see [Wiring](#3-wiring)). The program measures the gain and phase at the fundamental and
 removes the part of the output's harmonics that the input's harmonics explain. What remains is
-the DUT's own distortion. Polarity (inverting or not) is decided automatically from the phase
-and, when that is ambiguous, from the even harmonics; the basis of the decision is shown, and you
+the DUT's own distortion.
+
+**Device gain at the harmonics.** An amplifier's gain at 2f, 3f … is not the gain at f: coupling
+capacitors, the output transformer and the HF roll-off change it, and a flat model then leaves
+false harmonics (a 20 Hz high-pass gave a false H2 near −90 dB at 250 Hz). So before averaging,
+the generator is stepped to f, 2f … Kf at a quarter of the amplitude and the device's gain and
+phase are measured at each (the status line shows the progress; about 1.5 s at 1 kHz with
+K = 23, 6 s at 20 Hz, longer below 5 Hz). The input's harmonics are then removed with the real
+response. It is measured again when the range or the settings change; the hint line reads e.g.
+"device gain measured at H1–H23: up to x dB / y° from flat". With the option off, a flat gain
+with a pure delay is assumed and the polarity (inverting or not) is decided from the phase and,
+when that is ambiguous, from the even harmonics; the basis of the decision is shown, and you
 can set it by hand.
 
 The floor of this mode is the mismatch between the two inputs: **about −80 dB THD** on the HS3
@@ -1101,7 +1230,7 @@ The floor of this mode is the mismatch between the two inputs: **about −80 dB 
 - The HS3 has no steep anti-alias filter at the slow 16-bit rates. Out-of-band content folding
   back raises THD+N, not THD. A 30–50 kHz RC low-pass on the generator output helps.
 
-## 18. Hum & noise tab
+## 19. Hum & noise tab
 
 ![Hum & noise tab](screenshots/hum.png)
 
@@ -1176,14 +1305,16 @@ an amplifier whose noise is close to it needs the instrument floor subtracted, o
 preamplifier in front of the HS3. A quiet tube power amplifier gives 0.1 … 1 mV hum + noise
 at its output (≈ 90 … 70 dB S/N re 1 W into 8 Ω).
 
-## 19. Settings files (File menu)
+## 20. Settings files (File menu)
 
-All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options,
-simulate boxes…) plus the open tab and window size can be stored in an **XML settings file**.
+All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options, the
+device name and notes…) plus the open tab and window size can be stored in an **XML settings
+file**. The **Simulate** boxes are not stored: a run that starts simulated would give results
+that look real.
 
 | File menu | Function |
 |---|---|
-| **Open settings…** (Ctrl+O) | Load a settings file. Entries that do not exist (e.g. from an older version) are ignored |
+| **Open settings…** (Ctrl+O) | Load a settings file. Entries that do not exist (e.g. from an older version) are ignored. Values that cannot be applied as saved — outside the allowed range (then set to the nearest limit) or no longer one of the choices — are listed afterwards (at start-up in the status bar) |
 | **Save settings** (Ctrl+S) | Save to the current file (asks for a name the first time) |
 | **Save settings as…** (Ctrl+Shift+S) | Save under a new name; a dated name such as `settings_2026-12-13_1530.xml` is proposed |
 | **Reset all settings to defaults** | Every parameter back to its starting value (asks first) |
@@ -1200,13 +1331,13 @@ simulate boxes…) plus the open tab and window size can be stored in an **XML s
 - Not stored: measurement results and reference traces (save those with *Export CSV…*), and
   the theme, which the View menu remembers on its own.
 
-## 20. Light and dark theme
+## 21. Light and dark theme
 
 **View → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
 choice is remembered. In the dark theme CH1 / gain traces are yellow and CH2 / phase traces
 cyan, as on most bench oscilloscopes; panels are blue-grey, plot areas a shade darker.
 
-## 21. Command-line Bode sweep
+## 22. Command-line Bode sweep
 
 ```powershell
 python bode_hs3.py --fstart 10 --fstop 1e6 --points 60 --amplitude 1
@@ -1216,7 +1347,7 @@ python bode_hs3.py --help
 
 Writes `bode.csv` and `bode.png` (matplotlib). Points are spaced evenly on a log axis.
 
-## 22. Measured performance of the HS3
+## 23. Measured performance of the HS3
 
 Measured on an HS3-10 with python-libtiepie 1.5.7.
 
@@ -1244,7 +1375,7 @@ gives no higher rate or longer record. The datasheet's 256 k record at 8 bit doe
 here, because this unit has no 8-bit mode. The instrument also rounds requested sample rates
 *down*; the program compensates for that.
 
-## 23. Troubleshooting
+## 24. Troubleshooting
 
 | Problem | Cause and remedy |
 |---|---|
@@ -1262,12 +1393,15 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | Distortion tab: high THD+N, normal THD | Aliased out-of-band content (generator images) or too large an input range; use a smaller range and/or an RC low-pass on the generator. |
 | Distortion tab: "upper limit" instead of a value | The harmonics are below the noise of the average. Increase the number of captures. |
 
-## 24. Project structure
+## 25. Project structure
 
 | File | Contents |
 |---|---|
 | `tiepie_gui.py` | Main window (Stop all, tab management), Bode tab, frequency axis |
+| `HandyAudioAnalyzer.pyw` | Start without a console window; start-up errors to a message box and a log file |
 | `amp_tab.py` | Amplifier tab: setup shared by all tabs, limits, gain test |
+| `sequence_tab.py` | Test sequence tab: runs the other tabs' measurements in turn, wiring prompts, HTML/PDF report, power-up thump recorder |
+| `dut_info.py` | The device name and notes as `#` lines for every CSV export |
 | `bode_hs3.py` | Bode measurement core (HS3 + simulated backend, sine fit) and command-line tool |
 | `bode_balance.py` | Bode response summary: −1 / −3 dB points, peaking, polarity, CH1 − CH2 balance |
 | `bode_refs.py` | Bode reference-trace slots and CSV import/export |
@@ -1290,14 +1424,15 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `app_info.py` | Program name and version |
 | `si_units.py` | Frequency/time parsing and formatting |
 | `hs3_*.csv/png` | Example loop-back measurements of an HS3-10 |
+| `requirements.txt`, `requirements-dev.txt` | Tested package versions; tools for the tests and plots |
 
-## 25. Running the tests
+## 26. Running the tests
 
 ```powershell
 python -m pytest tests diana/tests -q
 ```
 
-64 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+155 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -1311,10 +1446,17 @@ oscillation on half the cycle found with its sidebands, the burst buffer, gain r
 known time constant); the XY transfer analysis (gain and delay taken out, a crossover kink,
 asymmetric clipping of an inverting amplifier, self-referenced against the output's own
 fundamental); the bias and balance maths (imbalance and phase error, input impedance with the
-HS3's input taken out, the open calibration, ripple of a cathode current); and the Bode response summary
+HS3's input taken out, the open calibration, ripple of a cathode current); the Bode response summary
 (−1 / −3 dB points of a band-pass, a 2nd-order peak, polarity, CH1 − CH2 balance, clipped
-points left out).
+points left out); the FFT analysis (lobes of mains sidebands, harmonics at the band edge, window
+leakage flagged, noise-corrected harmonics and upper limits); the oscilloscope readout (Vrms and
+mean over whole periods, frequency with ripple and noise, fewer than one period); the Bode
+calibration (a delay interpolated exactly, other input ranges flagged) and the reference CSV
+reader (decimal comma, `#` lines, gain-only files); and the test sequence's report helpers
+(tables, CSV with the device lines, power-up thump figures).
 
-23 tests check the distortion engine against synthetic signals with known harmonics, noise and
+39 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel
-cancellation for normal and inverting devices).
+cancellation for normal and inverting devices, with a flat or a measured device gain at the
+harmonics), the record length at low frequencies, the single-capture case, and the tab offscreen
+(theme colours, export).

@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 import bode_hs3
 import imd_analysis as ia
 import theme
+from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import LogAxis
 from scope_tab import CH_COLORS
@@ -645,6 +646,7 @@ class ImdTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
+                w.writerows(dut_rows(getattr(self, "setup", None)))
                 lvl = r.get("level") or (float("nan"),) * 3
                 w.writerow(["# IMD", ia.METHODS[r["method"]][0], time.strftime("%Y-%m-%d %H:%M:%S"),
                             "reference" if r["reference"] else "stereo",

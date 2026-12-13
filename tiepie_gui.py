@@ -52,9 +52,11 @@ from freq_tab import FreqTab
 from step_tab import StepTab
 from xy_tab import XYTab
 from balance_tab import BalanceTab
+from sequence_tab import SequenceTab
+from dut_info import dut_rows
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
 
-GEN_FMIN = 0.1      # Hz
+GEN_FMIN = 1.0      # Hz: as on the other tabs (one capture below 1 Hz takes minutes)
 GEN_FMAX = 2e6      # HS3 AWG limit
 
 
@@ -204,6 +206,7 @@ class BodeTab(QWidget):
         self.cal_folder = settings_store.default_folder()
         self._calibrating = False
         self._cfg = None
+        self._base_brush = {}                  # curve id -> its own symbol brush
         self._running = False
 
         # ---- settings panel ----
@@ -564,7 +567,7 @@ class BodeTab(QWidget):
             "CSV (*.csv)")
         if path:
             try:
-                bode_hs3.save_csv(self.results, path)
+                bode_hs3.save_csv(self.results, path, dut_rows(getattr(self, "setup", None)))
             except OSError as e:
                 QMessageBox.warning(self, "Save failed",
                                     f"Could not write {path}:\n{e}\n\n"
@@ -580,6 +583,12 @@ class BodeTab(QWidget):
         self.save_btn.setEnabled(True)
         r = self.results[-1]
         cal = "cal     applied" if r.get("calibrated") else "cal     not applied"
+        if r.get("trigger_timeouts"):
+            self.status.setText(
+                f"⚠ the generator-period trigger timed out at {fmt_freq(r['freq_hz'])} "
+                f"({r['trigger_timeouts']} of {r['captures']} captures): the phase there is "
+                "not valid. Check that the generator is on and the sweep's amplitude is not 0.")
+            cal += "\n⚠ trigger timed out"
         clipped = [f"CH{i + 1}" for i in (0, 1) if r.get(f"clip_ch{i + 1}")]
         if clipped:
             self.status.setText(
@@ -629,8 +638,14 @@ class BodeTab(QWidget):
             s = self._summ[side]
             off = s.gain_db if (view == VIEW_NORM and s is not None) else 0.0
             g = [v - off for v in g]
-            g_curve.setData(f, g)
-            p_curve.setData(f, p)
+            # points a calibration in use did not correct (outside its frequencies): hollow
+            gk = ("gain_db", "gain2_db")[side]
+            uncal = [not r.get("calibrated") for r in self.results if gk in r]
+            hollow = self.apply_cal.isChecked() and any(uncal) and not all(uncal)
+            for curve, ys in ((g_curve, g), (p_curve, p)):
+                base = self._base_brush.setdefault(id(curve), curve.opts.get("symbolBrush"))
+                curve.setData(f, ys, symbolBrush=([None if u else base for u in uncal]
+                                                  if hollow else base))
             if view == VIEW_ABS or side == 0:      # clip marks: on the trace's own axes
                 lf = [math.log10(x) for x, b in zip(f, bad) if b]
                 self.clip_marks[self.gain_plot, side].setData(
@@ -929,6 +944,19 @@ class BodeTab(QWidget):
         if abs(cal.amplitude - self.amplitude.value()) > 1e-6:
             text += (f"\n⚠ made at {cal.amplitude:g} V pk; at another amplitude the "
                      "generator may use another output range.")
+        if cal.resolution != int(self.resolution.currentText()):
+            text += (f"\n⚠ made at {cal.resolution} bit; at "
+                     f"{self.resolution.currentText()} bit the sample rates and so the "
+                     "correction differ. Calibrate again at this resolution.")
+        if self.apply_cal.isChecked() and self.results and not self._calibrating:
+            outside = sum(1 for r in self.results if not r.get("calibrated"))
+            ranges = sum(1 for r in self.results if r.get("cal_range_differs"))
+            if outside:
+                text += (f"\n⚠ {outside} point(s) outside the calibrated frequencies: shown "
+                         "uncorrected (hollow).")
+            if ranges:
+                text += (f"\n⚠ {ranges} point(s) on other input ranges than the calibration: "
+                         "the correction may be off by up to ±0.1 dB there.")
         self.cal_label.setText(text)
 
     def _busy_sweep(self):
@@ -1020,11 +1048,17 @@ class PlaceholderTab(QWidget):
         QVBoxLayout(self).addWidget(lbl)
 
 
+def _continuous(tab):
+    """A tab's running worker measures continuously (until stopped)."""
+    cfg = getattr(getattr(tab, "worker", None), "cfg", None)
+    return bool(getattr(cfg, "continuous", True))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{app_info.NAME} {app_info.VERSION}")
-        self.resize(1250, 800)
+        self.resize(1400, 860)          # all tabs and Stop all fit in one row
         tabs = QTabWidget()
         self.guard = DeviceGuard()          # only one tab may hold the HS3 at a time
         self.scope = ScopeTab(self.guard)
@@ -1041,7 +1075,9 @@ class MainWindow(QMainWindow):
         self.step = StepTab(self.guard)
         self.xy = XYTab(self.guard)
         self.balance = BalanceTab(self.guard)
+        self.seq = SequenceTab(self, self.guard)
         tabs.addTab(self.amp, "Amplifier")
+        tabs.addTab(self.seq, "Sequence")
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
         tabs.addTab(self.step, "Square && stability")
@@ -1060,9 +1096,10 @@ class MainWindow(QMainWindow):
         tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs = tabs
         # one button, always visible: stop every measurement, generator off (ramped down)
-        self.stop_all_btn = QPushButton("■ Stop all · generator off  (F12)")
+        self.stop_all_btn = QPushButton("■ Stop all  (F12)")
         self.stop_all_btn.setToolTip(
-            "Stops every running measurement on every tab. Each one ramps the generator\n"
+            "Stops every running measurement on every tab and the test sequence, and switches\n"
+            "the generator off: each one ramps the generator\n"
             "down, switches it off and releases the HS3. Shortcut F12, from anywhere.")
         self.stop_all_btn.setStyleSheet(
             "QPushButton { background: #b42318; color: white; font-weight: bold; "
@@ -1071,7 +1108,7 @@ class MainWindow(QMainWindow):
         tabs.setCornerWidget(self.stop_all_btn, Qt.TopRightCorner)
         QShortcut(QKeySequence("F12"), self, self.stop_all, context=Qt.ApplicationShortcut)
         # the Amplifier tab's setup is used by the others
-        for t in (self.bode, self.step, self.xy, self.balance, self.zout, self.xtalk, self.imd, self.freq, self.thd,
+        for t in (self.seq, self.bode, self.step, self.xy, self.balance, self.zout, self.xtalk, self.imd, self.freq, self.thd,
                   self.power, self.dist, self.hum):
             t.setup = self.amp
         self.amp.changed.connect(self._apply_setup)
@@ -1110,7 +1147,7 @@ class MainWindow(QMainWindow):
         return self._values(settings_store.snapshot(self)) != self._values(self._saved)
 
     def _measuring_tabs(self):
-        return (self.amp, self.scope, self.bode, self.step, self.xy, self.balance, self.zout, self.xtalk, self.thd,
+        return (self.amp, self.seq, self.scope, self.bode, self.step, self.xy, self.balance, self.zout, self.xtalk, self.thd,
                 self.power, self.freq, self.imd, self.dist, self.hum)
 
     def _busy(self):
@@ -1134,6 +1171,7 @@ class MainWindow(QMainWindow):
         self.step.stop()
         self.xy.stop()
         self.balance.stop()
+        self.seq.stop()
         self.statusBar().showMessage(
             "Stop all: stopping " + ", ".join(self.tabs.tabText(self.tabs.indexOf(t))
                                               .replace("&&", "&") for t in running) if running else
@@ -1155,6 +1193,7 @@ class MainWindow(QMainWindow):
         self.step.update_from_setup()
         self.xy.update_from_setup()
         self.balance.update_from_setup()
+        self.seq.update_from_setup()
 
     def _refuse_if_busy(self):
         if self._busy():
@@ -1179,8 +1218,13 @@ class MainWindow(QMainWindow):
             return False
         self._remember(path)
         if problems and not quiet:
-            QMessageBox.information(self, "Some settings not applied",
-                                    "These values could not be applied:\n" + "\n".join(problems))
+            QMessageBox.information(self, "Some settings not applied as saved",
+                                    "These values were not applied as saved:\n"
+                                    + "\n".join(problems))
+        elif problems:                       # at start-up: no dialog, but don't hide it
+            self.statusBar().showMessage(
+                f"{os.path.basename(path)}: {len(problems)} value(s) not applied as saved "
+                f"({problems[0]}{' …' if len(problems) > 1 else ''})", 30000)
         return True
 
     def restore_last_settings(self):
@@ -1261,11 +1305,13 @@ class MainWindow(QMainWindow):
         w = self.tabs.widget(i)
         if w is not self.scope:
             self.scope.stop_acquisition(wait=True)
-        if w is not self.thd and self.thd.is_running():
+        # FFT and Hum & noise: only a continuous measurement stops (a single one, however
+        # many averages, finishes); the Distortion tab always runs until stopped
+        if w is not self.thd and self.thd.is_running() and _continuous(self.thd):
             self.thd.stop()
         if w is not self.dist and self.dist.is_running():
             self.dist.stop_measurement()
-        if w is not self.hum and self.hum.is_running():
+        if w is not self.hum and self.hum.is_running() and _continuous(self.hum):
             self.hum.stop()
         if w is not self.amp and self.amp.is_running():
             self.amp.stop()

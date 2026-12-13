@@ -16,12 +16,23 @@ Method
 * The fundamental is the largest peak (near the hint, if given). Its frequency
   is refined with the power-weighted centroid of the main lobe, which is accurate
   to a small fraction of a bin for these windows.
-* Harmonic n is the main-lobe power around n*f0. Harmonics whose lobe would
-  reach past Nyquist (or the analysis bandwidth) are reported as unavailable;
-  they are never folded back.
+* Harmonic n is the main-lobe power around n*f0. Each lobe is a unit: a harmonic
+  whose centre lies at or below the bandwidth's upper edge counts whole (in THD
+  and THD+N, even the bins just above the edge); one above the edge counts in
+  neither THD nor THD+N / noise. Harmonics whose lobe would reach past Nyquist
+  are reported as unavailable; they are never folded back.
+* Harmonics are noise-corrected: the noise power expected in the lobe (local
+  noise density x lobe width) is subtracted. A harmonic that is not clearly
+  (3 sigma) above that noise is reported as an upper limit, and so is THD.
+* The window's own leakage is checked: the spectrum of a pure tone at f0 with
+  V1 through the same window is computed, and where its skirt is more than a
+  tenth of the measured THD+N or noise power, THD+N / SINAD / ENOB (resp. SNR)
+  are flagged as limited by the window (the reading is then an upper limit for
+  THD+N and a lower limit for SNR). Only Blackman-Harris 7-term reaches the
+  HS3's dynamic range; Hann (~ -55 dB) and BH4 (~ -100 dB) do not.
 
 Definitions (V1 = fundamental rms, Vn = harmonic rms, all within the bandwidth)
-    THD    = sqrt(sum Vn², n = 2..N) / V1
+    THD    = sqrt(sum Vn², n = 2..N) / V1      (noise-corrected Vn)
     THD+N  = sqrt(all power except DC and fundamental) / V1
     SINAD  = -20 log10(THD+N)
     SNR    = 10 log10(V1² / noise), noise = everything except DC, fundamental
@@ -62,16 +73,30 @@ def lobe_halfwidth(name):
     return len(WINDOWS[name])
 
 
+def lobe_hz(window, df, lobe_extra=1):
+    """Half-width (Hz) of the band summed around each component: everything within
+    +/- this of the fundamental or a harmonic is counted as part of it (e.g. mains
+    sidebands at +/- 50 / 100 Hz when this is wider than that)."""
+    return (lobe_halfwidth(window) + int(lobe_extra)) * df
+
+
+DF_TARGET = 2.0           # Hz: bin width that keeps a BH7 lobe within +/- 16 Hz
+LOBE_WARN_HZ = 40.0       # warn when a lobe swallows +/- 50 Hz mains sidebands
+
+
 @dataclass
 class Harmonic:
     order: int
     freq: float
     available: bool
-    vrms: float = float("nan")
+    vrms: float = float("nan")     # noise-corrected; the upper limit if upper_limit
     dbc: float = float("nan")
     pct: float = float("nan")      # Vn / V1 in %
-    near_noise: bool = False       # lobe power < 3x the noise expected in it
+    near_noise: bool = False       # not clearly above the noise in its lobe
     note: str = ""
+    upper_limit: bool = False      # vrms is a 3-sigma upper limit, not a measured value
+    vrms_raw: float = float("nan")     # lobe power as measured (harmonic + noise)
+    noise_vrms: float = float("nan")   # noise expected in the lobe (subtracted)
 
 
 @dataclass
@@ -96,8 +121,35 @@ class ThdResult:
     full_scale: float = None
     freqs: np.ndarray = field(default=None, repr=False)
     spectrum_vrms: np.ndarray = field(default=None, repr=False)  # tone-calibrated, V rms
+    n_requested: int = 0           # harmonics asked for (THD over H2..H<n_requested>)
+    thd_upper_limit: bool = False  # THD not above the noise: thd_ratio is an upper limit
+    thdn_window_limited: bool = False  # THD+N / SINAD / ENOB limited by window leakage
+    snr_window_limited: bool = False   # SNR limited by window leakage
+    window_leak_db: float = float("-inf")  # window leakage of the fundamental, dBc
+    lobe_hz: float = float("nan")  # +/- Hz summed around each component
 
     # derived quantities
+    @property
+    def harmonics_in_thd(self):
+        """Orders actually included in THD (within the band and below Nyquist)."""
+        return [h.order for h in self.harmonics if h.available]
+
+    @property
+    def harmonics_label(self):
+        """'H2–H10', or 'H2–H3 of H10' when fewer than requested fit in the band."""
+        orders = self.harmonics_in_thd
+        req = self.n_requested or max((h.order for h in self.harmonics), default=1)
+        if not orders:
+            return f"no harmonic in the band (of H{req})"
+        txt = f"H2–H{max(orders)}" if max(orders) > 2 else "H2"
+        if max(orders) < req:
+            txt += f" of H{req}"
+        return txt
+
+    @property
+    def window_limited(self):
+        return self.thdn_window_limited or self.snr_window_limited
+
     @property
     def thd_pct(self):
         return 100 * self.thd_ratio
@@ -142,6 +194,7 @@ class ThdResult:
 
     def summary(self):
         """Ordered (name, value, unit) rows, e.g. for CSV export."""
+        win = "limited by window leakage (upper limit)"
         return [
             ("Fundamental frequency", self.f0, "Hz"),
             ("Fundamental", self.v1_rms, "V rms"),
@@ -149,21 +202,29 @@ class ThdResult:
             ("DC", self.dc, "V"),
             ("THD", self.thd_pct, "%"),
             ("THD", self.thd_db, "dB"),
+            ("THD reading", "upper limit (below the noise)" if self.thd_upper_limit
+             else "measured (noise-corrected)", ""),
+            ("Harmonics in THD", self.harmonics_label, ""),
+            ("Harmonics requested", self.n_requested, ""),
             ("THD+N", self.thdn_pct, "%"),
             ("THD+N", self.thdn_db, "dB"),
+            ("THD+N reading", win if self.thdn_window_limited else "measured", ""),
             ("SINAD", self.sinad_db, "dB"),
             ("SNR", self.snr_db, "dB"),
+            ("SNR reading", "limited by window leakage (lower limit)"
+             if self.snr_window_limited else "measured", ""),
             ("ENOB", self.enob, "bit"),
             ("ENOB (full scale)", self.enob_fs, "bit"),
             ("Noise (excl. harmonics)", self.noise_rms, "V rms"),
             ("THD noise floor", self.thd_floor_pct, "%"),
-            ("Harmonics analysed", max((h.order for h in self.harmonics), default=1), ""),
+            ("Window leakage", self.window_leak_db, "dBc"),
             ("Bandwidth low", self.f_low, "Hz"),
             ("Bandwidth high", self.f_high, "Hz"),
             ("Sample rate", self.fs, "Sa/s"),
             ("Record length", self.n_samples, "samples"),
             ("Averages", self.n_averages, ""),
             ("Bin width", self.df, "Hz"),
+            ("Lobe half-width", self.lobe_hz, "Hz"),
             ("Window", WINDOW_NAMES.get(self.window, self.window), ""),
         ]
 
@@ -197,7 +258,7 @@ def power_spectrum(x, window="bh7"):
 
 
 def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
-            f_low=0.0, lobe_extra=1, hint_tol=0.1, full_scale=None):
+            f_low=0.0, lobe_extra=1, hint_tol=0.1, full_scale=None, noise_correct=True):
     """Distortion analysis of one capture or the power average of several.
 
     x            1-D array, or 2-D array / list of equal-length captures (V).
@@ -209,6 +270,8 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     f_low        lower analysis frequency (bins below are ignored for THD+N/SNR).
     lobe_extra   extra bins summed on each side of a component's main lobe.
     full_scale   input range (V peak) for ENOB referred to full scale.
+    noise_correct  subtract the expected noise from each harmonic lobe (default);
+                 False gives the raw lobe power (as before).
     """
     raw = np.atleast_2d(np.asarray(x, dtype=float))
     dc = float(raw.mean())
@@ -244,59 +307,117 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     p1 = float(pbin[c1 - L:c1 + L + 1].sum())
     v1 = math.sqrt(p1)
 
-    used = np.zeros(nb, bool)
-    used[:L + 1] = True                   # DC lobe
     fund = np.zeros(nb, bool)
     fund[c1 - L:c1 + L + 1] = True
     band = np.zeros(nb, bool)
     band[k_lo:k_hi + 1] = True
+    lobe_bins = 2 * L + 1
 
     # ---- harmonics ----
-    harmonics = []
-    harm = np.zeros(nb, bool)
-    for order in range(2, int(n_harmonics) + 1):
-        fn = order * f0
-        cn = int(round(fn / df))
-        if cn + L > nb - 1:
-            harmonics.append(Harmonic(order, fn, False, note="above Nyquist"))
-            continue
-        if cn + L > k_hi:
-            harmonics.append(Harmonic(order, fn, False, note="above bandwidth"))
-            continue
-        sl = slice(cn - L, cn + L + 1)
-        pn = float(pbin[sl].sum())
-        harm[sl] = True
-        harmonics.append(Harmonic(order, fn, True, math.sqrt(pn)))
+    # Every harmonic lobe up to Nyquist is a unit (B3): centre <= f_high -> the whole
+    # lobe is in the band, centre above -> none of it (neither THD nor noise).
+    harmonics, lobes = [], {}
+    harm = np.zeros(nb, bool)          # lobes of H2..HN in THD
+    spur = np.zeros(nb, bool)          # lobes of all harmonics (kept out of the noise density)
+    order = 2
+    while True:
+        cn = int(round(order * f0 / df))
+        if cn - L > nb - 1:
+            break
+        lo, hi = cn - L, min(cn + L, nb - 1)
+        spur[lo:hi + 1] = True
+        # centre within the band (half a bin of slack: a harmonic exactly at the edge,
+        # e.g. H10 of 2 kHz at 20 kHz, counts even if its bin rounds up)
+        whole = order * f0 <= f_high + 0.5 * df and cn + L <= nb - 1
+        if whole:
+            band[max(lo, k_lo):hi + 1] = True
+        else:
+            band[lo:hi + 1] = False
+        if order <= n_harmonics:
+            fn = order * f0
+            if cn + L > nb - 1:
+                harmonics.append(Harmonic(order, fn, False, note="above Nyquist"))
+            elif not whole:
+                harmonics.append(Harmonic(order, fn, False, note="above bandwidth"))
+            else:
+                harm[lo:hi + 1] = True
+                lobes[order] = (lo, hi + 1)
+                harmonics.append(Harmonic(order, fn, True))
+        order += 1
+    for order in range(order, int(n_harmonics) + 1):          # lobe entirely past Nyquist
+        harmonics.append(Harmonic(order, order * f0, False, note="above Nyquist"))
 
     # ---- noise ----
     rest = band & ~fund
     noise_bins = rest & ~harm
     p_rest = float(pbin[rest].sum())
+    # Robust noise density: median of the averaged power, corrected to the mean of a
+    # Gamma(n_avg) distribution (Wilson-Hilferty approximation of its median). The
+    # harmonic lobes (all orders) are left out so they don't bias it.
+    wh = (1 - 1 / (9 * n_avg)) ** 3
+    quiet = ~spur & ~fund
+    quiet[:L + 1] = False                                     # DC lobe
+    dens_bins = rest & ~spur if (rest & ~spur).any() else noise_bins
     if noise_bins.any():
-        nb_p = pbin[noise_bins]
-        noise_mean = float(nb_p.mean())
-        # Robust noise density (ignores spurs and harmonics above N): median of the
-        # averaged power, corrected to the mean of a Gamma(n_avg) distribution
-        # (Wilson-Hilferty approximation of its median).
-        noise_density = float(np.median(nb_p)) / (1 - 1 / (9 * n_avg)) ** 3
+        noise_mean = float(pbin[noise_bins].mean())
+        noise_density = float(np.median(pbin[dens_bins])) / wh
     else:
         noise_mean = noise_density = 0.0
     p_noise = noise_mean * int(rest.sum())
-    p_harm = 0.0
-    floor_p = 0.0
-    lobe_bins = 2 * L + 1
+
+    # ---- harmonic levels, noise-corrected (B15) ----
+    # Expected noise in a lobe: local density x lobe width. Its scatter: the lobe sum
+    # has about n_avg * lobe_bins / enbw independent (chi-square 2) terms.
+    enbw = n * s2 / s1 ** 2
+    rel_sigma = 1 / math.sqrt(max(1.0, n_avg * lobe_bins / enbw))
+    halfwin = max(256, 8 * lobe_bins)
+    p_harm = floor_p = var_tot = 0.0
     for h in harmonics:
-        if h.available:
-            p_harm += h.vrms ** 2
-            floor_p += noise_density * lobe_bins
-            h.dbc = _db(h.vrms / v1)
-            h.pct = 100 * h.vrms / v1
-            h.near_noise = h.vrms ** 2 < 3 * noise_density * lobe_bins
+        if not h.available:
+            continue
+        lo, hi = lobes[h.order]
+        pn = float(pbin[lo:hi].sum())
+        a, b = max(0, lo - halfwin), min(nb, hi + halfwin)
+        local = pbin[a:b][quiet[a:b]]
+        dens = float(np.median(local)) / wh if len(local) >= 32 else noise_density
+        e = dens * lobe_bins
+        sig = rel_sigma * e
+        floor_p += e
+        h.vrms_raw, h.noise_vrms = math.sqrt(pn), math.sqrt(e)
+        if not noise_correct:
+            h.vrms = math.sqrt(pn)
+            h.near_noise = pn < 3 * e
+            p_harm += pn
+        else:
+            pc = pn - e
+            var_tot += sig ** 2
+            p_harm += max(pc, 0.0)
+            if pc > 3 * sig:
+                h.vrms = math.sqrt(pc)
+            else:                                  # not clearly above the noise
+                h.vrms = math.sqrt(max(pc, 0.0) + 3 * sig)
+                h.upper_limit = h.near_noise = True
+        h.dbc = _db(h.vrms / v1)
+        h.pct = 100 * h.vrms / v1
+    thd_upper = False
+    if noise_correct and lobes and p_harm <= 3 * math.sqrt(var_tot):
+        thd_upper = True
+        p_harm += 3 * math.sqrt(var_tot)
+
+    # ---- window leakage (B4) ----
+    # A pure tone at f0 / V1 through the same window: the skirt that lands in the noise
+    # bins is the window's own floor. Two phases, as the capture's phase is random.
+    t = 2 * np.pi * (f0 / fs) * np.arange(n)
+    a1 = math.sqrt(2) * v1
+    pleak = 0.5 * (power_spectrum(a1 * np.sin(t), window)[0] +
+                   power_spectrum(a1 * np.cos(t), window)[0])
+    leak_rest = float(pleak[rest].sum())
+    leak_noise = float(pleak[noise_bins].mean()) * int(rest.sum()) if noise_bins.any() else 0.0
 
     freqs = np.arange(nb) * df
     return ThdResult(
         fs=float(fs), n_samples=n, n_averages=n_avg, window=window, df=df,
-        enbw_bins=n * s2 / s1 ** 2, f_low=k_lo * df, f_high=k_hi * df,
+        enbw_bins=enbw, f_low=k_lo * df, f_high=k_hi * df,
         f0=f0, v1_rms=v1, dc=dc, harmonics=harmonics,
         thd_ratio=math.sqrt(p_harm) / v1,
         thdn_ratio=math.sqrt(p_rest) / v1,
@@ -304,7 +425,26 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
         noise_rms=math.sqrt(p_noise),
         thd_floor_ratio=math.sqrt(floor_p) / v1,
         full_scale=full_scale, freqs=freqs, spectrum_vrms=tone,
+        n_requested=int(n_harmonics), thd_upper_limit=thd_upper,
+        thdn_window_limited=leak_rest > LEAK_LIMIT * p_rest,
+        snr_window_limited=leak_noise > LEAK_LIMIT * p_noise,
+        window_leak_db=10 * math.log10(leak_rest / p1) if leak_rest > 0 else float("-inf"),
+        lobe_hz=L * df,
     )
+
+
+LEAK_LIMIT = 0.1          # window leakage above 10 % of the measured power (0.4 dB): flagged
+
+
+def choose_record(fs, record_length, n_max, df_target=DF_TARGET):
+    """Record length for automatic acquisition (B2): at least `record_length`, doubled
+    until the bin width fs/n is at most df_target, but not above n_max (the instrument's
+    longest record). Narrow bins keep mains sidebands (f0 +/- 50 / 100 Hz) out of the
+    fundamental and harmonic lobes."""
+    n = int(record_length)
+    while fs / n > df_target and n * 2 <= n_max:
+        n *= 2
+    return min(n, int(n_max))
 
 
 # --------------------------------------------------------------------------- #
@@ -312,7 +452,7 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
 # --------------------------------------------------------------------------- #
 def choose_acquisition(f0, n_harmonics, record_length, max_rates, nyq_margin=1.25,
                        t_target=0.5, min_bins=40):
-    """Pick (resolution, sample_rate) for a THD measurement.
+    """Pick (resolution, sample_rate) for a distortion (FFT) measurement.
 
     max_rates   {resolution_bits: max sample rate} as read from the instrument.
     The highest harmonic must sit at or below Nyquist / nyq_margin, i.e.

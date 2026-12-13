@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 import theme
+from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import (CHANNEL_CHOICES, PROBE_VRMS, QUANTITIES, LogAxis, PowerSweepWorker,
                        SimAmp, fmt_pct_axis, fmt_w, power_at_thd)
@@ -691,6 +692,7 @@ class FreqTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
+                w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# " + MODES[self.mode_of_points], time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"load {c.load:g} ohm",
                             f"power {c.power:g} W" if self.mode_of_points == 0

@@ -6,7 +6,10 @@ It records everything between the generator and the readings that is not the dev
 stereo mode the generator's own roll-off and the small delay between the generator and the
 trigger, in transfer mode the small CH1/CH2 front-end mismatch. Later sweeps in the same mode
 are corrected by subtracting it (gain in dB and phase in degrees), interpolated on a log
-frequency axis. Points outside the calibrated range are left as measured.
+frequency axis. The phase's straight-line part in f (a delay: −360·f·τ) is taken out before
+interpolating and added back exactly, since a delay is linear in f, not in log f. Points
+outside the calibrated range are left as measured; points measured on other input ranges than
+the calibration are flagged ('cal_range_differs').
 """
 
 import csv
@@ -38,13 +41,18 @@ class Calibration:
         self.resolution = int(resolution)
         self.created = created or datetime.datetime.now()
         self.simulated = simulated
-        self._lf = np.log10([p["freq_hz"] for p in self.points])
+        f = np.array([p["freq_hz"] for p in self.points], float)
+        self._lf = np.log10(f)
         self._curves = {}
+        self._line = {}
         for g, ph in CHANNEL_KEYS:
             if all(g in p and ph in p for p in self.points):
                 phase = np.degrees(np.unwrap(np.radians([p[ph] for p in self.points])))
+                (a, b), *_ = np.linalg.lstsq(np.column_stack([np.ones_like(f), f]), phase,
+                                             rcond=None)
                 self._curves[g] = np.array([p[g] for p in self.points])
-                self._curves[ph] = phase
+                self._curves[ph] = phase - (a + b * f)       # what is left after the delay
+                self._line[ph] = (float(a), float(b))
 
     @property
     def fmin(self):
@@ -63,11 +71,17 @@ class Calibration:
         if result_mode(r) != self.mode or not self.covers(r["freq_hz"]):
             out["calibrated"] = False
             return out
-        lf = math.log10(r["freq_hz"])
+        f = r["freq_hz"]
+        lf = math.log10(f)
         for g, ph in CHANNEL_KEYS:
             if g in r and g in self._curves:
+                a, b = self._line[ph]
                 out[g] = r[g] - float(np.interp(lf, self._lf, self._curves[g]))
-                out[ph] = r[ph] - float(np.interp(lf, self._lf, self._curves[ph]))
+                out[ph] = r[ph] - (float(np.interp(lf, self._lf, self._curves[ph])) + a + b * f)
+        near = self.points[int(np.argmin(np.abs(self._lf - lf)))]
+        out["cal_range_differs"] = any(
+            k in r and k in near and abs(float(r[k]) - float(near[k])) > 1e-9
+            for k in ("range_ch1", "range_ch2"))
         out["calibrated"] = True
         return out
 

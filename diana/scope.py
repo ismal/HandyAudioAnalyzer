@@ -83,9 +83,18 @@ def grid_rate(fs_max, need):
     return fs
 
 
+def min_rate(f, N):
+    """Lower limit of the auto rate (review B12): a record of N samples lasts at most
+    RECORD_MAX_S, or, below about 5 Hz, AUTO_MIN_PERIODS ... 2 x AUTO_MIN_PERIODS periods
+    (the slowest 2^k rate above this limit lasts between half and all of it)."""
+    t_max = max(config.RECORD_MAX_S, 2.0 * config.AUTO_MIN_PERIODS / max(f, 1e-6))
+    return N / t_max
+
+
 def choose_rate(f, K, N, fs_max=None, res=None):
-    """Slowest (resolution, fs) whose band (Nyquist minus 2 bins) covers K harmonics of f
-    with >= 10 periods per record. Returns (resolution, fs_request).
+    """Slowest (resolution, fs) whose band (Nyquist minus 2 bins) covers K harmonics of f,
+    but not slower than min_rate(f, N): at low frequencies a record lasts 1-2 s instead of
+    up to minutes (20 Hz, K = 5: 43 s before; review B12). Returns (resolution, fs_request).
     Auto: 16 bit if its maximum rate covers the harmonics, else 14 bit, else 12 bit.
     res: force this resolution (12/14/16); the rate is then the slowest one at that
     resolution that covers the harmonics, or its maximum if none does (the analysis then
@@ -94,7 +103,7 @@ def choose_rate(f, K, N, fs_max=None, res=None):
     binary grid, so a coherent generator frequency (path A) can be found; other dividers
     rarely allow one (review B11)."""
     fs_max = fs_max or config.SAMPLE_RATE_MAX
-    need = 2.0 * K * f / (1 - 4.0 / N) * 1.02
+    need = max(2.0 * K * f / (1 - 4.0 / N) * 1.02, min_rate(f, N))
     if res not in (12, 14, 16):
         res = 16 if need <= fs_max[16] else 14 if need <= fs_max[14] else 12
     return res, grid_rate(fs_max[res], need)
@@ -276,7 +285,11 @@ class FakeScope(_Base):
 
     def __init__(self, device=None, seed=None):
         self.rng = np.random.default_rng(seed)
-        self.device = device           # None (loop-back) or dict(G=, lag_deg=, sign=, harm={k:(db,psi)})
+        # None (loop-back) or dict(G=, lag_deg=, lag_ref_hz=, sign=, harm={k: (db, psi)},
+        # hp_hz=, lp_hz=): lag_deg = phase lag of a pure delay at lag_ref_hz (default 1 kHz);
+        # hp_hz / lp_hz add a first-order high-pass / low-pass (coupling capacitor, output
+        # transformer, HF roll-off), so the gain is not flat at the harmonics (review B10)
+        self.device = device
         self.name = "FakeScope (simulated HS3)"
         self.cur = None
         self._t0 = 0.0
@@ -328,17 +341,21 @@ class FakeScope(_Base):
         amp = c["amp"] if c["on"] else 0.0
         w = 2 * math.pi * f
 
-        def src(tt):
+        comps = [(1, 1.0, 0.0)] + [(k, 10 ** (d / 20), p) for k, (d, p) in self.SRC_HARM.items()]
+
+        def src(tt, resp=lambda fk: 1.0):
             ph = w * tt + th
-            x = np.cos(ph)
-            for k, (d, p) in self.SRC_HARM.items():
-                x = x + 10 ** (d / 20) * np.cos(k * ph + p)
+            x = np.zeros(len(tt))
+            for k, r, p in comps:
+                h = resp(k * f)
+                x = x + r * abs(h) * np.cos(k * ph + p + np.angle(h))
             return amp * x
         a = src(t)
         if self.device:
             dv = self.device
-            tau = math.radians(dv.get("lag_deg", 0.0)) / w
-            b = dv.get("sign", 1) * dv.get("G", 1.0) * src(t - tau)
+            # a pure delay: lag_deg is the phase lag at lag_ref_hz (default 1 kHz)
+            tau = math.radians(dv.get("lag_deg", 0.0)) / (2 * math.pi * dv.get("lag_ref_hz", 1000.0))
+            b = dv.get("sign", 1) * dv.get("G", 1.0) * src(t - tau, self.response)
             for k, (d, p) in dv.get("harm", {}).items():
                 b = b + dv.get("G", 1.0) * amp * 10 ** (d / 20) * np.cos(k * (w * (t - tau) + th) + p)
         else:
@@ -362,6 +379,17 @@ class FakeScope(_Base):
                      lsb=tuple(r / 2 ** (bits - 1) for r in c["ranges"]), clip_lo=lo, clip_hi=hi,
                      clip_margin=m, ranges=c["ranges"], resolution=bits, gen_freq=c["gf"],
                      M=c["M"], key=c["key"])
+
+    def response(self, f):
+        """Simulated device's frequency response besides G, delay and sign (1 if flat)."""
+        dv = self.device or {}
+        h = 1.0 + 0j
+        if dv.get("hp_hz"):
+            u = 1j * f / dv["hp_hz"]
+            h *= u / (1 + u)
+        if dv.get("lp_hz"):
+            h /= 1 + 1j * f / dv["lp_hz"]
+        return h
 
     def close(self):
         pass

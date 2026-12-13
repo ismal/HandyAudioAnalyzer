@@ -49,7 +49,10 @@ MAX_FPS = 30
 # gen.signal_types (same values as libtiepie's ST_* constants, checked on the HS3).
 WAVEFORMS = [("Sine", "ST_SINE", 1), ("Square", "ST_SQUARE", 4),
              ("Triangle", "ST_TRIANGLE", 2), ("DC", "ST_DC", 8), ("Noise", "ST_NOISE", 16)]
-GEN_DEFAULT_LIMITS = dict(freq_min=1e-3, freq_max=2e6, amp_min=0.0, amp_max=12.0,
+# lowest generator frequency the GUI offers: 1 Hz, as on the other tabs (the
+# HS3's own reported minimum is used when it is higher)
+GEN_FMIN = 1.0
+GEN_DEFAULT_LIMITS = dict(freq_min=GEN_FMIN, freq_max=2e6, amp_min=0.0, amp_max=12.0,
                           offset_min=-12.0, offset_max=12.0)
 
 # Simulated HS3 limits (12/14/16 bit), as read from the HS3-10 with both channels on
@@ -132,39 +135,113 @@ def schmitt_rising(x, lo, hi):
     return np.flatnonzero((st[1:] == 1) & (st[:-1] == -1)) + 1
 
 
-def measure_frequency(x, fs, lsb):
-    """Frequency from interpolated rising zero (mean) crossings with hysteresis.
-    Returns None if there is no clear periodic signal (fewer than 2 full periods,
-    signal too small, or irregular periods)."""
-    if len(x) < 8:
-        return None
-    a = x - x.mean()
-    pk = (a.max() - a.min()) / 2
-    if pk < 4 * lsb:
-        return None
-    h = 0.2 * pk
+HYSTERESIS = 0.2          # crossing hysteresis, fraction of the peak (half the swing)
+MIN_SWING_LSB = 4         # below this peak (in LSB) the trace counts as flat
+PERIOD_SPREAD_MAX = 0.05  # periods more irregular than this (std / mean): no frequency
+
+
+def rising_crossings(a, h):
+    """Interpolated (fractional) sample indices where `a` rises through 0, with
+    hysteresis: a crossing counts only once `a` reaches +h after having been
+    below -h, so noise and ripple near 0 don't add false crossings. The time is
+    that of the last 0 crossing before the +h point (linear interpolation)."""
+    a = np.asarray(a, dtype=np.float64)
     k = schmitt_rising(a, -h, h)
-    if len(k) < 3:
-        return None
+    if not len(k):
+        return np.zeros(0)
     last_le = np.where(a <= 0, np.arange(len(a)), -1)
     np.maximum.accumulate(last_le, out=last_le)
     j = last_le[k - 1]
     j = j[(j >= 0) & (j + 1 < len(a))]
-    if len(j) < 3:
+    denom = a[j + 1] - a[j]                       # > 0: a[j] <= 0 < a[j + 1]
+    return j + np.where(denom != 0, -a[j] / np.where(denom != 0, denom, 1), 0)
+
+
+def edge_crossings(x, lsb):
+    """(rising, falling) fractional crossing indices of the mean level, with a
+    hysteresis of HYSTERESIS x the peak; None if the trace is flat (peak below
+    MIN_SWING_LSB) or too short."""
+    x = np.asarray(x, dtype=np.float64)
+    if len(x) < 8:
         return None
-    denom = a[j + 1] - a[j]
-    tc = j + np.where(denom != 0, -a[j] / np.where(denom != 0, denom, 1), 0)
-    periods = np.diff(tc)
-    if periods.mean() <= 0 or periods.std() > 0.05 * periods.mean():
+    a = x - x.mean()
+    pk = (a.max() - a.min()) / 2
+    if pk < MIN_SWING_LSB * lsb:
         return None
-    return fs * (len(tc) - 1) / (tc[-1] - tc[0])
+    h = HYSTERESIS * pk
+    return rising_crossings(a, h), rising_crossings(-a, h)
+
+
+def _lsq_period(tc):
+    """Period (in samples) as the least-squares slope of crossing time against
+    crossing number, over all crossings; None if fewer than two."""
+    if len(tc) < 2:
+        return None
+    k = np.arange(len(tc), dtype=np.float64)
+    k -= k.mean()
+    return float(np.dot(k, tc - tc.mean()) / np.dot(k, k))
+
+
+def period_from_crossings(rising, falling):
+    """Period in samples, or None if there is no clear periodic signal (fewer
+    than 2 full periods, or irregular periods).
+
+    Least-squares fit over all rising crossings, and over all falling crossings
+    when there are enough, averaged: a slow ripple or drift on the signal delays
+    the rising crossings while it advances the falling ones (and the other way
+    round), so the average cancels most of its effect on the period."""
+    if rising is None or len(rising) < 3:
+        return None
+    d = np.diff(rising)
+    if d.mean() <= 0 or d.std() > PERIOD_SPREAD_MAX * d.mean():
+        return None
+    t = _lsq_period(rising)
+    if falling is not None and len(falling) >= 3:
+        df = np.diff(falling)
+        tf = _lsq_period(falling)
+        if df.std() <= PERIOD_SPREAD_MAX * df.mean() and abs(tf - t) <= PERIOD_SPREAD_MAX * t:
+            t = (t + tf) / 2
+    return t
+
+
+def measure_frequency(x, fs, lsb):
+    """Frequency from the interpolated mean-level crossings (see
+    period_from_crossings); None if there is no clear periodic signal (fewer
+    than 2 full periods, signal too small, or irregular periods)."""
+    c = edge_crossings(x, lsb)
+    if c is None:
+        return None
+    t = period_from_crossings(*c)
+    return None if t is None or t <= 0 else fs / t
+
+
+def whole_period_window(rising):
+    """Sample slice [i0, i1) from the first to the last rising crossing, i.e. a
+    whole number of periods; None if there isn't one full period."""
+    if rising is None or len(rising) < 2:
+        return None
+    i0, i1 = int(round(rising[0])), int(round(rising[-1]))
+    return (i0, i1) if i1 - i0 >= 2 else None
 
 
 def measure(x, fs, rng, bits):
+    """Readout values for one trace.
+
+    vrms (AC) and mean (DC) are taken over whole periods, between the first and
+    the last rising crossing, so a few periods on screen don't bias them. A trace
+    that swings but holds less than one full period gets them over the whole
+    trace with partial=True (they then depend on where the trace starts); a flat
+    trace (DC) or one without a period (noise) gets the whole trace, partial=False."""
     x = np.asarray(x, dtype=np.float64)
     lsb = 2 * rng / 2 ** bits
-    return dict(vpp=float(np.ptp(x)), vrms=float(x.std()), mean=float(x.mean()),
-                freq=measure_frequency(x, fs, lsb),
+    c = edge_crossings(x, lsb)
+    rising, falling = c if c is not None else (None, None)
+    win = whole_period_window(rising)
+    seg = x[win[0]:win[1]] if win else x
+    t = period_from_crossings(rising, falling)
+    return dict(vpp=float(np.ptp(x)), vrms=float(seg.std()), mean=float(seg.mean()),
+                freq=fs / t if t else None,
+                partial=bool(c is not None and win is None),
                 over=bool(np.max(np.abs(x)) >= 0.995 * rng))
 
 
@@ -729,7 +806,7 @@ class ScopeTab(QWidget):
         self.trig_edge = QComboBox()
         self.trig_edge.addItems(["Rising", "Falling"])
         self.trig_level = QDoubleSpinBox()
-        self.trig_level.setRange(-80, 80)
+        self.trig_level.setRange(-8, 8)          # ± the source's range (_update_trig_level_range)
         self.trig_level.setDecimals(3)
         self.trig_level.setSingleStep(0.1)
         self.trig_level.setSuffix(" V")
@@ -774,8 +851,7 @@ class ScopeTab(QWidget):
         self.gen_wave = QComboBox()
         self.gen_wave.addItems([w[0] for w in WAVEFORMS])
         self.gen_wave.currentIndexChanged.connect(self._on_gen_wave_changed)
-        self.gen_freq = QLineEdit("1k")
-        self.gen_freq.setToolTip("Hz. Accepts 10, 1k, 2.5M, 1e6 …  (HS3 generator: up to 2 MHz)")
+        self.gen_freq = QLineEdit("1 kHz")       # as the field rewrites it
         self.gen_freq.editingFinished.connect(self._on_gen_freq_edited)
         self.gen_amp = ValueSlider(0.0, GEN_DEFAULT_LIMITS["amp_max"], fmt="{:.2f} V pk",
                                    reset=1.0, tick=2.0)
@@ -1007,6 +1083,7 @@ class ScopeTab(QWidget):
 
     def _on_range_changed(self, *_):
         self._update_y_range()
+        self._update_trigger_line()          # level clamped to the (new) source range
         self._push()
 
     def _on_span_edited(self):
@@ -1066,6 +1143,8 @@ class ScopeTab(QWidget):
 
     def _apply_gen_limits(self):
         g = self.gen_limits
+        self.gen_freq.setToolTip(f"Hz. Accepts 10, 1k, 2.5M, 1e6 …  (generator: "
+                                 f"{fmt_freq(g['freq_min'])} … {fmt_freq(g['freq_max'])})")
         amp_max = min(g["amp_max"], self.gen_amp_limit)   # instrument and Amplifier tab limit
         self.gen_amp.blockSignals(True)
         self.gen_amp.setRange(0.0, amp_max)
@@ -1085,7 +1164,21 @@ class ScopeTab(QWidget):
             "value for 0 V).\nWith a waveform the HS3 accepts up to ±11.5 V, and amplitude + "
             "offset should stay within 12 V or the output clips.")
 
+    def _update_trig_level_range(self):
+        """Trigger level limited to ± the source channel's input range (the line on
+        each channel axis to that channel's range); a level outside it is clamped."""
+        for i, ln in enumerate(self.trig_lines):
+            r = self.ch_range[i].currentData() or 8.0
+            ln.setBounds((-r, r))
+        src = self.trig_source.currentIndex()
+        if src in (0, 1):
+            r = self.ch_range[src].currentData() or 8.0
+            self.trig_level.blockSignals(True)        # callers push the new settings
+            self.trig_level.setRange(-r, r)
+            self.trig_level.blockSignals(False)
+
     def _update_trigger_line(self):
+        self._update_trig_level_range()
         src = self.trig_source.currentIndex()
         free = src == 2
         for i, ln in enumerate(self.trig_lines):
@@ -1225,9 +1318,11 @@ class ScopeTab(QWidget):
         self.gen_wave.setCurrentText(cur if cur in info["waveforms"] else info["waveforms"][0])
         self.gen_wave.blockSignals(False)
         self.gen_limits = {k: info[k] for k in GEN_DEFAULT_LIMITS}
+        self.gen_limits["freq_min"] = max(GEN_FMIN, self.gen_limits["freq_min"])
         self._apply_gen_limits()
         self._update_gen_fields()
         self._update_y_range()
+        self._update_trigger_line()
         self._set_status(f"Opened {info['name']}")
         self._push()
 
@@ -1282,6 +1377,7 @@ class ScopeTab(QWidget):
                 "<th align=right>&nbsp;Mean (DC)</th><th align=right>&nbsp;Frequency</th>"
                 "<th></th></tr>")
         rows = []
+        partial = False
         for i in range(2):
             if not self.ch_en[i].isChecked():
                 continue
@@ -1293,9 +1389,23 @@ class ScopeTab(QWidget):
                 f = fmt_freq(m["freq"]) if m["freq"] else "–"
                 warn = "<td style='color:#c00'>&nbsp;&nbsp;OVER RANGE</td>" if m["over"] \
                     else "<td></td>"
+                # less than one period on screen: Vrms / mean over the whole trace, greyed
+                # + '*', and the (empty) frequency cell says why
+                if m.get("partial"):
+                    partial = True
+                    pa, pz = "<span style='color:#999'>", "*</span>"
+                    if not m["freq"]:
+                        f = "<span style='color:#999'>* &lt; 1 period</span>"
+                else:
+                    pa, pz = "", "&nbsp;"
                 cells = (f"<td align=right>&nbsp;&nbsp;{m['vpp']:.4f} V</td>"
-                         f"<td align=right>&nbsp;&nbsp;{m['vrms']:.4f} V</td>"
-                         f"<td align=right>&nbsp;&nbsp;{m['mean']:+.4f} V</td>"
+                         f"<td align=right>&nbsp;&nbsp;{pa}{m['vrms']:.4f} V{pz}</td>"
+                         f"<td align=right>&nbsp;&nbsp;{pa}{m['mean']:+.4f} V{pz}</td>"
                          f"<td align=right>&nbsp;&nbsp;{f}</td>{warn}")
             rows.append(f"<tr>{name}{cells}</tr>")
         self.meas.setText(f"<table cellspacing=4>{head}{''.join(rows)}</table>")
+        self.meas.setToolTip(
+            "Vrms (AC) and mean (DC) are taken over whole periods (first to last rising "
+            "crossing);\nfrequency is a least-squares fit over all crossings (needs 2 periods)."
+            + ("\n* Less than one full period on screen: Vrms and mean are over the whole "
+               "trace\n  and depend on where it starts; use a longer time span." if partial else ""))

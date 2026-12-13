@@ -5,6 +5,11 @@ Runner turns analyzer settings into scope settings (auto sample rate / resolutio
 coherent generator frequency, auto range), and processes frames: settings-tag check,
 drop-after-change, clip check on A/D codes, analysis (path A or B), signal-change
 restart, accumulation. export_csv() writes the brief's CSV layout.
+
+Reference mode measures the device's gain at the harmonic frequencies first (generator
+stepped to f, 2f ... Kf; measure_gains), so a device whose response is not flat there
+(coupling high-pass, output transformer, HF roll-off) is not credited with the source's
+harmonics as its own distortion (review B10).
 """
 
 import math
@@ -28,7 +33,8 @@ AUTO_RANGE_FILL = 0.6        # aim for a peak at most 60 % of full scale (see HA
 class AnaSettings:
     channel: int = 0             # measured channel (device output B in reference mode)
     reference: bool = False      # two-channel mode: the other channel is the device input A
-    polarity: str = "auto"       # auto | normal | inverting
+    polarity: str = "auto"       # auto | normal | inverting (used without measured gains)
+    measure_gains: bool = True   # reference mode: measure the device gain at the harmonics
     K: int = config.DEFAULT_HARMONICS
     captures: int = 0            # 0 = until Stop
     band: float = None           # THD+N band in Hz, None = none
@@ -51,7 +57,10 @@ class AnaSettings:
                 self.K if self.auto_rate else None)
 
     def ana_part(self):
-        return (self.channel, self.reference, self.K, self.band)
+        return (self.channel, self.reference, self.K, self.band, self.measure_gains)
+
+    def wants_gains(self):
+        return self.reference and self.measure_gains and self.gen_on
 
 
 class Aborted(Exception):
@@ -66,6 +75,10 @@ class Runner:
         self.hw = None
         self.cur = None
         self.acc = None
+        self.progress = lambda text: None       # set by the worker: shows the gain steps
+        self.gains = None                       # measured G(kf) / G(f), k = 1..K (nan: unknown)
+        self.gain_info = None
+        self.need_gains = False                 # re-measure at the next safe point
         self.reset_counters()
 
     # ---- setup ------------------------------------------------------------ #
@@ -95,12 +108,17 @@ class Runner:
                           gen_freq=f, gen_amp=s.gen_amp, coherent=s.coherent and s.gen_on)
 
     def begin(self, s: AnaSettings):
-        """Configure the scope (incl. auto range) and start a fresh average."""
+        """Configure the scope (incl. auto range), measure the device gain at the harmonics
+        in reference mode, and start a fresh average."""
         self.s = s
         self.hw = self.hw_settings(s)
         self.cur = self.scope.configure(self.hw)
         if s.auto_range:
             self.autorange()
+        self.gains = self.gain_info = None
+        self.need_gains = False
+        if s.wants_gains():
+            self.measure_gains()
         self.new_average()
         self.drop = config.DROP_AFTER_CHANGE
         self.reset_counters()
@@ -138,19 +156,129 @@ class Runner:
             self.cur = self.scope.configure(self.hw)
         return ranges
 
+    # ---- device gain at the harmonics (reference mode, review B10) --------------- #
+    def gain_K(self):
+        """Harmonics the main capture can analyse (k = 1..K)."""
+        c = self.cur
+        f0 = c.get("gf")
+        if not f0:
+            return 0
+        return int(min(self.s.K, E.kmax(E.TWO_PI * f0 / c["fs"], c["N"])))
+
+    def measure_gains(self):
+        """Step the generator to k f0 (k = 1..K, f0 = the test frequency actually set, so the
+        harmonics' exact frequencies), keep sample rate, resolution and ranges, and measure
+        G(k f0) = output / input with the known frequency. Stored relative to G(f0):
+        H_k = G(k f0) / G(f0); the analysis uses each capture's own G1 times H_k.
+        A step whose input tone is too small, or which still clips at 1/8 of the level, is
+        left nan (flat-gain model for that harmonic). Leaves the scope on the main settings."""
+        s, main_hw, main = self.s, self.hw, self.cur
+        K = self.gain_K()
+        if K < 2:
+            self.gains = None
+            return None
+        a, b = self.channels()
+        fs, f0 = main["fs"], main["gf"]
+        H = np.full(K, np.nan, complex)
+        t0 = time.time()
+        level_cut = clipped_steps = 0
+        f_err = 0.0
+        completed = False
+        try:
+            for k in range(1, K + 1):
+                fk = k * f0
+                if fk > config.GEN_FREQ_MAX:
+                    break
+                n_rec = config.GAIN_STEP_PERIODS * fs / fk
+                N = max(config.GAIN_STEP_MIN_N, 2 ** int(math.ceil(math.log2(max(n_rec, 2)))))
+                N = min(N, main["N"])
+                self.progress(f"measuring the device gain at the harmonics: H{k} "
+                              f"({fk:.6g} Hz), {k}/{K}…")
+                amp = s.gen_amp * config.GAIN_STEP_LEVEL
+                for _try in range(3):
+                    hw = replace(main_hw, N=N, gen_freq=fk, gen_amp=amp, coherent=False)
+                    cur = self.scope.configure(hw)
+                    G, ok = self._gain_step(cur, a, b)
+                    if ok != "clipped":
+                        break
+                    amp /= 2
+                    level_cut += 1
+                else:
+                    clipped_steps += 1
+                    continue
+                if ok == "ok":
+                    H[k - 1] = G
+                    f_err = max(f_err, abs(cur["gf"] - fk) / fk)
+            completed = True
+        finally:
+            self.hw = main_hw
+            self.drop = config.DROP_AFTER_CHANGE
+            try:
+                self.cur = self.scope.configure(main_hw)
+            except Exception:
+                if completed:
+                    raise
+                # Stop pressed (Aborted) or a driver error: report that one, not this
+        if not np.isfinite(H[0]) or H[0] == 0:
+            self.gains = None
+            self.gain_info = dict(ok=False, K=K, secs=time.time() - t0,
+                                  msg="device gain at the fundamental could not be measured: "
+                                      "flat-gain model used")
+            return None
+        # deviation from the flat-gain model (gain, polarity and a pure delay from G(f0))
+        flat, _ = E.model_gains(complex(H[0]), K)
+        ok = np.isfinite(H)
+        dev = np.full(K, np.nan, complex)
+        dev[ok] = H[ok] / flat[ok]
+        H = H / H[0]
+        self.gains = H
+        self.gain_info = dict(ok=True, K=K, n_measured=int(ok.sum()), secs=time.time() - t0,
+                              level_cut=level_cut, clipped=clipped_steps, f_err=f_err,
+                              dev_db=float(np.nanmax(np.abs(20 * np.log10(np.abs(dev[ok])))))
+                              if ok.any() else 0.0,
+                              dev_deg=float(np.nanmax(np.abs(np.degrees(np.angle(dev[ok])))))
+                              if ok.any() else 0.0)
+        return H
+
+    def _gain_step(self, cur, a, b):
+        """Captures at one stepped tone: at least GAIN_STEP_CAPTURES, more (up to
+        GAIN_STEP_MAX_CAPTURES) while the last two still disagree by more than GAIN_STEP_TOL
+        (the device is still settling after the frequency step); the last ones are averaged.
+        -> (G, 'ok' | 'clipped' | 'small')"""
+        w = E.TWO_PI * cur["gf"] / cur["fs"]
+        gs = []
+        for i in range(config.GAIN_STEP_MAX_CAPTURES):
+            fr = self._grab()
+            if fr.clipped(a) or fr.clipped(b):
+                return None, "clipped"
+            cA, cB = E.tone_pair(fr.volts[a], fr.volts[b], w)
+            if abs(cA) < config.MIN_FUND_LSB * fr.lsb[a]:
+                return None, "small"
+            gs.append(cB / cA)
+            if len(gs) >= config.GAIN_STEP_CAPTURES and \
+                    abs(gs[-1] - gs[-2]) <= config.GAIN_STEP_TOL * max(abs(gs[-1]), 1e-12):
+                break
+        n_use = min(len(gs), config.GAIN_STEP_CAPTURES)
+        return complex(np.mean(gs[-n_use:])), "ok"
+
     def new_average(self):
         self.acc = E.PairAccumulator() if self.s.reference else E.Accumulator()
 
     def update_settings(self, s: AnaSettings):
         """Apply new analyzer settings between captures (nothing in flight).
         Hardware change -> reconfigure, restart average, drop the next captures.
-        Analysis-only change -> restart average, keep the drop counter."""
+        Analysis-only change -> restart average, keep the drop counter (but re-measure the
+        device gain when reference mode now needs it for more harmonics than measured)."""
         old = self.s
         self.s = s
         if s.hw_part() != old.hw_part():
             self.begin(s)
             return "settings changed: average restarted"
         if s.ana_part() != old.ana_part():
+            if s.wants_gains() and (self.gains is None or s.channel != old.channel
+                                    or len(self.gains) < self.gain_K()):
+                self.begin(s)
+                return "settings changed: device gain measured again, average restarted"
             self.new_average()
             return "analysis settings changed: average restarted"
         return ""        # e.g. polarity / capture count: no restart needed
@@ -186,6 +314,9 @@ class Runner:
                         self.new_average()
                         self.drop = config.DROP_AFTER_CHANGE
                         self.restart_reason = f"CH{ch + 1} clipped: range raised to {bigger[0]:g} V"
+                        # the gain at the harmonics includes the input ranges: measure again
+                        # when nothing is in flight (the worker calls pending_setup)
+                        self.need_gains = s.wants_gains()
                         self._clip_run[ch] = 0
                 return False
             self._clip_run[ch] = 0
@@ -194,7 +325,8 @@ class Runner:
             if s.reference:
                 a, b = chans
                 cap = E.analyse_pair(fr.volts[a], fr.volts[b], K=s.K, fs=fr.fs, band=s.band,
-                                     lsbA=fr.lsb[a], lsbB=fr.lsb[b], M=M)
+                                     lsbA=fr.lsb[a], lsbB=fr.lsb[b], M=M,
+                                     rel_gains=self.gains if s.wants_gains() else None)
             elif M:
                 ch = chans[0]
                 cap = E.analyse_coherent(fr.volts[ch], M, K=s.K, fs=fr.fs, band=s.band,
@@ -216,13 +348,25 @@ class Runner:
         self.last_frame = fr
         return True
 
+    def pending_setup(self):
+        """Work that needs the scope idle (called by the worker with nothing in flight).
+        Returns a status message or ''."""
+        if self.need_gains:
+            self.need_gains = False
+            self.measure_gains()
+            self.new_average()
+            return "device gain measured again (range changed), average restarted"
+        return ""
+
     def done(self):
         return bool(self.s.captures) and self.acc.n >= self.s.captures
 
     # ---- results ------------------------------------------------------------ #
     def results(self):
         s = self.s
-        r = self.acc.results(s.polarity) if s.reference else self.acc.results()
+        use_gains = s.reference and s.wants_gains() and self.gains is not None
+        r = self.acc.results("measured" if use_gains else s.polarity) if s.reference \
+            else self.acc.results()
         if r is None:
             return None
         cur = self.cur
@@ -242,6 +386,8 @@ class Runner:
                                  "and up use the attenuated input (about 12 dB more noise)")
         if s.gen_on and s.coherent and not cur.get("M"):
             hints.append("no coherent generator frequency found: using path B (windowed)")
+        if s.reference:
+            hints += self._gain_hints(use_gains)
         if self.last_hint:
             hints.append(self.last_hint)
         if self.clip_msg and self.clipped:
@@ -249,11 +395,46 @@ class Runner:
         if self.restart_reason:
             hints.append(self.restart_reason)
         r = dict(r)
+        if s.reference:
+            r["device_gains"] = self._device_gains(r, use_gains)
+            r["gains_measured"] = use_gains
+            r["gain_info"] = dict(self.gain_info) if self.gain_info else None
         r.update(hints=hints, dropped=self.dropped, skipped_n=self.skipped,
                  clipped_n=self.clipped, restarts=self.restarts,
                  path="A (coherent)" if (s.coherent and cur.get("M")) else "B (windowed)",
                  hw=dict(cur), settings=s)
         return r
+
+
+    def _gain_hints(self, use_gains):
+        s, gi = self.s, self.gain_info
+        if not s.measure_gains:
+            return ["device gain at the harmonics not measured (option off): the flat-gain "
+                    "model can show false harmonics if the device's response is not flat there"]
+        if not s.gen_on:
+            return ["device gain at the harmonics needs the HS3 generator: flat-gain model used"]
+        if gi is None:
+            return []
+        if not gi["ok"]:
+            return [gi["msg"]]
+        out = [f"device gain measured at H1-H{gi['K']} in {gi['secs']:.1f} s: up to "
+               f"{gi['dev_db']:.2f} dB / {gi['dev_deg']:.1f}° from flat"]
+        if gi["n_measured"] < gi["K"]:
+            out.append(f"device gain known at {gi['n_measured']} of {gi['K']} harmonics "
+                       "(tone too small, clipped or above 2 MHz): flat-gain model for the rest")
+        if gi["level_cut"]:
+            out.append("the device clipped at some harmonic frequencies: their gain was "
+                       "measured at a lower level")
+        return out
+
+    def _device_gains(self, r, use_gains):
+        """Per harmonic: the gain used to predict the output from the input (dB, degrees)."""
+        K = r["K"]
+        G1 = r["gain"] * np.exp(1j * math.radians(r["phase_deg"]))
+        gk, meas = E.model_gains(G1, K, self.gains[:K] if use_gains else None)
+        return [{"k": k + 1, "gain_db": E.limit_db(abs(gk[k])),
+                 "phase_deg": math.degrees(np.angle(gk[k])), "measured": bool(meas[k])}
+                for k in range(K)]
 
 
 # --------------------------------------------------------------------------- #
@@ -265,15 +446,24 @@ def _f(v, fmt="{:.6g}"):
     return fmt.format(v)
 
 
-def export_csv(r, path):
+def export_csv(r, path, comments=()):
     """Header block, one row per harmonic, then the residual per phase bin.
-    Decimal points; the file is written in one go (no half-written file on error)."""
+    Decimal points; the file is written in one go (no half-written file on error).
+    found: 1 / 0, or ? when not tested (one capture). Reference mode adds the gain used per
+    harmonic (measured or flat model). `comments`: extra rows (lists of strings) written right
+    after the first line, e.g. ['# Device', name]."""
+    if not r or not r.get("n"):
+        raise ValueError("nothing measured yet")
     s = r["settings"]
     hw = r["hw"]
     ref = s.reference
     single = r["output"] if ref else r
     freq = r["freq"]
-    lines = ["# DiAna-style distortion analysis, TiePie HS3",
+    import csv as _csv
+    import io as _io
+    buf = _io.StringIO()
+    _csv.writer(buf, lineterminator="\n").writerows(comments)
+    lines = ["# DiAna-style distortion analysis, TiePie HS3", *buf.getvalue().splitlines(),
              f"date,{time.strftime('%Y-%m-%d %H:%M:%S')}",
              f"channel,CH{s.channel + 1}",
              f"reference_channel,{'CH%d' % (2 - s.channel) if ref else 'none'}",
@@ -286,8 +476,11 @@ def export_csv(r, path):
              f"frequency_std_Hz,{_f(r['freq_std'])}",
              f"fundamental_Vrms,{_f(single['fund_vrms'])}",
              f"THD_dB,{'<' if r['thd_is_limit'] else ''}{_f(r['thd_db'], '{:.2f}')}",
-             f"THD+N_dB,{_f(single['thdn_db'], '{:.2f}')}",
-             f"noise_dB,{_f(single['noise_db'], '{:.2f}')}"]
+             f"THD_basis,{'device only (output - gain x input)' if ref else 'channel'}"
+             f"{'' if r['n'] >= 2 else '; 1 capture: harmonics not tested, value includes noise'}",
+             f"significance,p={config.FOUND_P:g} for any false harmonic among H2-H{r['K']}",
+             f"THD+N_dB{'_output_total' if ref else ''},{_f(single['thdn_db'], '{:.2f}')}",
+             f"noise_dB{'_output_total' if ref else ''},{_f(single['noise_db'], '{:.2f}')}"]
     if single.get("thdn_band") is not None:
         lines.append(f"THD+N_band_dB,{_f(E.limit_db(single['thdn_band']), '{:.2f}')}")
         lines.append(f"band_Hz,{_f(s.band)}")
@@ -295,12 +488,15 @@ def export_csv(r, path):
         lines += [f"gain,{_f(r['gain'])}", f"gain_dB,{_f(r['gain_db'], '{:.4f}')}",
                   f"phase_deg,{_f(r['phase_deg'], '{:.4f}')}",
                   f"polarity,{'inverting' if r['polarity'] == -1 else 'normal'}",
-                  f"polarity_basis,{r['basis']}"]
+                  f"polarity_basis,{r['basis']}",
+                  f"gain_at_harmonics,{'measured' if r.get('gains_measured') else 'flat model'}"]
     lines.append("")
     if ref:
-        lines.append("harmonic,frequency_Hz,device_dB,noise_dB,output_dB,input_dB,phase_deg,found")
+        lines.append("harmonic,frequency_Hz,device_dB,noise_dB,output_dB,input_dB,phase_deg,found,"
+                     "gain_used_dB,gain_used_phase_deg,gain_source")
         out = r["output"]["harmonics"]
         src = r["source"]["harmonics"]
+        dg = r.get("device_gains") or []
     else:
         lines.append("harmonic,frequency_Hz,level_dB,noise_dB,power_avg_dB,phase_deg,found")
     for i, h in enumerate(r["harmonics"]):
@@ -311,7 +507,12 @@ def export_csv(r, path):
             row += [_f(out[i]["level_db"], "{:.2f}"), _f(src[i]["level_db"], "{:.2f}")]
         else:
             row += [_f(h["power_avg_db"], "{:.2f}")]
-        row += [_f(h["phase_deg"], "{:.2f}"), "1" if h["found"] else "0"]
+        row += [_f(h["phase_deg"], "{:.2f}"),
+                "1" if h["found"] else ("0" if h.get("tested", True) else "?")]
+        if ref:
+            g = dg[i] if i < len(dg) else None
+            row += ([_f(g["gain_db"], "{:.4f}"), _f(g["phase_deg"], "{:.3f}"),
+                     "measured" if g["measured"] else "flat"] if g else ["", "", ""])
         lines.append(",".join(row))
     lines.append("")
     lines.append("phase_bin,phase_deg,residual_V")
@@ -320,6 +521,6 @@ def export_csv(r, path):
     for b in range(FB):
         lines.append(f"{b},{(b + 0.5) * 360 / FB:.4f},{_f(float(res[b]), '{:.6e}')}")
     text = "\n".join(lines) + "\n"
-    with open(path, "w", newline="") as fh:
+    with open(path, "w", newline="", encoding="utf-8") as fh:
         fh.write(text)
     return len(lines)

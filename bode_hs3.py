@@ -220,6 +220,10 @@ class HS3:
                 halt(scp)
                 raise Aborted
             time.sleep(0.005)
+        # a trigger that timed out starts the record anywhere in the generator's period:
+        # its phase is not valid in stereo mode (measure_point counts these)
+        self.last_timeout = bool(getattr(scp, "is_timeout_triggered", False)) and any(
+            t.enabled for t in scp.trigger_inputs)
         data = scp.get_data()
         return fs, np.asarray(data[0]), np.asarray(data[1])
 
@@ -384,8 +388,10 @@ def measure_point(dev, f, args, rng_state):
                     1 if f < 20e3 else 4 if f < 100e3 else 16 if f < 500e3
                     else 32 if f < 1.5e6 else 64)
         n_avg = min(n_avg, 64)
+        timeouts = int(getattr(dev, "last_timeout", False))
         for _ in range(n_avg - 1):
             fs_act, x1, x2 = _acquire(dev, fs, n)
+            timeouts += int(getattr(dev, "last_timeout", False))
             check_clip(x1, x2)
             p1 += sine_fit(x1, fs_act, f, hum)
             p2 += sine_fit(x2, fs_act, f, hum)
@@ -407,6 +413,7 @@ def measure_point(dev, f, args, rng_state):
             "captures": n_avg,
             "clip_ch1": clip[0],
             "clip_ch2": clip[1],
+            "trigger_timeouts": timeouts,
         }
 
     def ratio(p1, p2):
@@ -464,9 +471,15 @@ def sweep(dev, args):
     return results
 
 
-def save_csv(results, path):
-    with open(path, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(results[0]))
+def save_csv(results, path, comments=()):
+    """Results as CSV; `comments`: rows written first ('# Device', …). The columns are every
+    key that occurs in any result (calibrated or stereo points carry extra ones)."""
+    keys = []
+    for r in results:
+        keys += [k for k in r if k not in keys]
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        csv.writer(fh).writerows(comments)
+        w = csv.DictWriter(fh, fieldnames=keys, restval="")
         w.writeheader()
         w.writerows(results)
     print(f"Saved {path}")

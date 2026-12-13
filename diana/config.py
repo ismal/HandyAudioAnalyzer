@@ -29,3 +29,19 @@ MIN_FUND_LSB = 4.0         # refuse a fundamental smaller than this many A/D ste
 RESTART_FREQ_REL = 0.01    # restart average if frequency moves > 1 %
 RESTART_AMPL_REL = 0.10    # ... or fundamental amplitude > 10 %
 FLOOR_DB = -200.0          # what a ratio of 0 is shown as
+FOUND_P = 0.001            # chance that noise alone makes one update report a false harmonic;
+                           # shared by all harmonics tested (Bonferroni, review B14)
+
+# --- automatic sample rate (review B12) ---
+RECORD_MAX_S = 2.0         # the auto rate keeps a record at most this long (1-2 s on the 2^k grid)
+AUTO_MIN_PERIODS = 10.0    # ... but with at least this many periods (below ~5 Hz the record
+                           # is longer: 10-20 periods)
+
+# --- reference mode: device gain at the harmonics (review B10) ---
+GAIN_STEP_LEVEL = 0.25     # generator amplitude for the stepped tones, re the test amplitude
+                           # (a linear measurement; keeps HF power in Zobel networks low)
+GAIN_STEP_PERIODS = 8      # periods of the stepped tone per record (record is a power of 2)
+GAIN_STEP_MIN_N = 1024     # shortest record for a step
+GAIN_STEP_CAPTURES = 2     # captures per step (at least; averaged)
+GAIN_STEP_MAX_CAPTURES = 5  # take more while consecutive captures still disagree (settling)
+GAIN_STEP_TOL = 1e-3       # relative agreement of two consecutive captures

@@ -27,30 +27,45 @@ _GAIN_COLS = ("gain_db", "gain", "magnitude_db", "mag_db", "db")
 _PHASE_COLS = ("phase_deg", "phase", "phase_degrees", "deg")
 
 
+def _number(s, comma_decimal):
+    s = s.strip().replace("\u2212", "-")
+    if comma_decimal:
+        s = s.replace(".", "").replace(",", ".") if s.count(",") == 1 and "." in s else \
+            s.replace(",", ".")
+    return float(s)
+
+
 def load_bode_csv(path):
-    """Read a Bode CSV. Uses named columns (freq/gain/phase) when present,
-    otherwise the first three numeric columns. Returns a list of dicts."""
+    """Read a Bode CSV. Uses named columns (freq/gain/phase) when present, otherwise the
+    first numeric columns. Lines starting with '#' are comments (this program writes the
+    device name and notes there). Accepts ',', ';' or tab separators and a decimal comma
+    (European spreadsheets: '1,5;-3,2'). A file with only frequency and gain gives a gain
+    curve without phase. Returns a list of dicts (phase_deg None when there is none)."""
     with open(path, newline="", encoding="utf-8-sig") as fh:
-        sample = fh.read(4096)
-        fh.seek(0)
-        try:
-            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
-        except csv.Error:
-            dialect = csv.excel
-        rows = list(csv.reader(fh, dialect))
-    rows = [r for r in rows if r and any(c.strip() for c in r)]
-    if not rows:
+        lines = [ln for ln in fh.read().splitlines() if ln.strip() and
+                 not ln.lstrip().startswith("#")]
+    if not lines:
         raise ValueError("File is empty.")
+    sample = "\n".join(lines[:50])
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+        if ";" in sample:
+            dialect.delimiter = ";"
+    rows = [r for r in csv.reader(lines, dialect) if r and any(c.strip() for c in r)]
+    comma_decimal = dialect.delimiter != "," and any("," in c for r in rows[1:6] for c in r)
 
     def is_num(s):
         try:
-            float(s)
+            _number(s, comma_decimal)
             return True
         except ValueError:
             return False
 
     header = None if all(is_num(c) for c in rows[0]) else [c.strip().lower() for c in rows[0]]
     data = rows[1:] if header else rows
+    n_cols = max(len(r) for r in data) if data else 0
 
     def pick(names, fallback):
         if header:
@@ -60,31 +75,44 @@ def load_bode_csv(path):
             for i, h in enumerate(header):           # e.g. "Frequency (Hz)"
                 if any(h.startswith(n) for n in names):
                     return i
-        return fallback
+            return None
+        return fallback if fallback < n_cols else None
 
     fi, gi, pi = pick(_FREQ_COLS, 0), pick(_GAIN_COLS, 1), pick(_PHASE_COLS, 2)
+    if fi is None or gi is None:
+        raise ValueError("No frequency and gain columns found.")
     # a stereo measurement of this program also has CH2 columns
     g2 = header.index("gain2_db") if header and "gain2_db" in header else None
     p2 = header.index("phase2_deg") if header and "phase2_deg" in header else None
     out = []
     for r in data:
         try:
-            d = {"freq_hz": float(r[fi]), "gain_db": float(r[gi]), "phase_deg": float(r[pi])}
+            d = {"freq_hz": _number(r[fi], comma_decimal), "gain_db": _number(r[gi], comma_decimal),
+                 "phase_deg": None}
+            if pi is not None:
+                try:
+                    d["phase_deg"] = _number(r[pi], comma_decimal)
+                except (ValueError, IndexError):
+                    pass
             if g2 is not None and p2 is not None:
-                d["gain2_db"], d["phase2_deg"] = float(r[g2]), float(r[p2])
-            out.append(d)
+                d["gain2_db"] = _number(r[g2], comma_decimal)
+                d["phase2_deg"] = _number(r[p2], comma_decimal)
+            if d["freq_hz"] > 0:
+                out.append(d)
         except (ValueError, IndexError):
             continue                                  # skip malformed lines
     if not out:
-        raise ValueError("No numeric frequency / gain / phase rows found.")
+        raise ValueError("No numeric frequency / gain rows found.")
     out.sort(key=lambda d: d["freq_hz"])
     return out
 
 
 def save_bode_csv(points, path):
-    keys = list(points[0])
-    with open(path, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=keys)
+    keys = []
+    for p in points:
+        keys += [k for k in p if k not in keys]
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=keys, restval="")
         w.writeheader()
         w.writerows(points)
 
@@ -184,10 +212,17 @@ class RefSlot(QFrame):
     def export_csv(self):
         if not self.points:
             return
-        path, _ = QFileDialog.getSaveFileName(self, f"Export reference {self.index + 1}",
-                                              f"reference_{self.index + 1}.csv", "CSV (*.csv)")
+        import settings_store
+        path, _ = QFileDialog.getSaveFileName(
+            self, f"Export reference {self.index + 1}",
+            os.path.join(settings_store.default_folder(), f"reference_{self.index + 1}.csv"),
+            "CSV (*.csv)")
         if path:
-            save_bode_csv(self.points, path)
+            try:
+                save_bode_csv(self.points, path)
+            except OSError as e:
+                QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}\n\n"
+                                    "Is the file open in another program?")
 
     def clear(self):
         self.points = []

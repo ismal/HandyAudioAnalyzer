@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 
 import bode_hs3
 import theme
+from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import LogAxis
 from scope_tab import CH_COLORS
@@ -552,6 +553,7 @@ class ZoutTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
+                w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# Output impedance (injection)", time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"Rs {self.rs.value():g} ohm", f"load {self.load.value():g} ohm",
                             f"nominal {nom:g} ohm"])

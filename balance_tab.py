@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 
 import bode_hs3
 import theme
+from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from impedance_tab import fmt_ohm, h_from_point, node_impedance
 from power_tab import LogAxis
@@ -953,6 +954,7 @@ class BalanceTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
+                w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# " + MODES[mode], time.strftime("%Y-%m-%d %H:%M:%S")])
                 if mode == 0:
                     w.writerow(["time_s", "channel", "dc_v", "current_a", "ripple_mains_v_rms",

@@ -2,6 +2,8 @@
 import os
 from dataclasses import replace
 
+import pytest
+
 from diana import runner as R
 from diana.scope import FakeScope
 
@@ -28,11 +30,12 @@ def test_loopback_single_channel_path_a():
     assert abs(r["fund_vrms"] - 0.7071) < 0.01
 
 
-def test_reference_mode_with_device():
+@pytest.mark.parametrize("measure_gains,basis", [(False, "phase"), (True, "measured")])
+def test_reference_mode_with_device(measure_gains, basis):
     dev = dict(G=2.0, lag_deg=30.0, harm={3: (-80.0, 0.2)})
-    s = R.AnaSettings(K=9, N=8192, reference=True, channel=1)
+    s = R.AnaSettings(K=9, N=8192, reference=True, channel=1, measure_gains=measure_gains)
     run, r = _run(FakeScope(device=dev, seed=2), s, 16)
-    assert abs(r["gain"] - 2.0) < 0.01 and r["polarity"] == +1 and r["basis"] == "phase"
+    assert abs(r["gain"] - 2.0) < 0.01 and r["polarity"] == +1 and r["basis"] == basis
     assert abs(r["harmonics"][2]["level_db"] - (-80)) < 1.0, r["harmonics"][2]["level_db"]
     # the source's H2 (-72 dBc) is cancelled in the device column
     assert r["harmonics"][1]["level_db"] < -84, r["harmonics"][1]["level_db"]

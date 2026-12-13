@@ -1,0 +1,4 @@
+# For the tests and for bode_hs3.py's command-line plots
+-r requirements.txt
+pytest==9.2.0
+matplotlib==3.11.2

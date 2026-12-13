@@ -21,6 +21,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+from dut_info import dut_rows
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, Qt, QThread, Signal
 from PySide6.QtGui import QColor
@@ -744,6 +745,7 @@ class PowerTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
+                w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# THD vs power", time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"load {c.load:g} ohm", f"harmonics H2-H{c.n_harm}",
                             f"THD+N band high {c.bandwidth:g} Hz"])

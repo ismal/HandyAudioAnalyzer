@@ -68,11 +68,15 @@ def kmax(w, N):
     return int(math.floor((math.pi - 2.0 * TWO_PI / N) / w))
 
 
-def margin(n):
-    """Significance margin: noise alone passes once in 1000 (noise estimated from n captures)."""
+def margin(n, tests=1, p=config.FOUND_P):
+    """Significance margin for |mean|^2 / var(mean) with the variance estimated from n captures:
+    noise alone passes with probability p / tests per harmonic, i.e. with probability <= p that
+    any of `tests` harmonics is a false find (Bonferroni, review B14). For a complex Gaussian
+    mean, P(|m|^2 > t var) = (1 + t / (n - 1))^-(n - 1)."""
     if n < 2:
         return float("inf")
-    return (n - 1) * (1000.0 ** (1.0 / (n - 1)) - 1.0)
+    q = max(1, int(tests)) / p
+    return (n - 1) * (q ** (1.0 / (n - 1)) - 1.0)
 
 
 def limit_db(ratio):
@@ -337,14 +341,16 @@ def coherence_error_bins(x, M):
 # averaging
 # --------------------------------------------------------------------------- #
 def harmonic_stats(sa, sp, n, ref):
-    """Mean, variance of the mean, levels and 'found' for summed aligned amplitudes."""
+    """Mean, variance of the mean, levels and 'found' for summed aligned amplitudes.
+    H2..HK are tested together (margin with Bonferroni over K-1 tests). With one capture the
+    noise is unknown: no harmonic is 'found', each is marked tested=False (review B14)."""
     m = sa / n
     P = sp / n
     if n >= 2:
         var = np.maximum(0.0, (P - np.abs(m) ** 2) * n / (n - 1)) / n
     else:
         var = np.full(len(m), np.nan)
-    mg = margin(n)
+    mg = margin(n, len(m) - 1)
     out = []
     for i in range(len(m)):
         k = i + 1
@@ -355,16 +361,17 @@ def harmonic_stats(sa, sp, n, ref):
             found = bool(mag ** 2 > mg * var[i]) if k > 1 else True
             lim = ndb + 10 * math.log10(mg)
         else:
-            ndb, found, lim = float("nan"), True, float("nan")
+            ndb, found, lim = float("nan"), k == 1, float("nan")
         out.append({"k": k, "mean": m[i], "var": float(var[i]), "level_db": lvl,
-                    "noise_db": ndb, "limit_db": lim, "found": found,
+                    "noise_db": ndb, "limit_db": lim, "found": found, "tested": n >= 2,
                     "phase_deg": math.degrees(np.angle(m[i])),
                     "power_avg_db": limit_db(math.sqrt(P[i]) / ref) if ref > 0 else float("nan")})
     return out
 
 
 def thd_from_stats(h, n, ref):
-    """THD from found harmonics with their noise power removed; else an upper limit."""
+    """THD from found harmonics with their noise power removed; else an upper limit.
+    One capture: the sum of all harmonic bins, noise included (noise_unknown = True)."""
     if n < 2:
         tot = sum(abs(x["mean"]) ** 2 for x in h[1:])
         return math.sqrt(tot) / ref, False, True            # value, is_limit, noise_unknown
@@ -372,7 +379,7 @@ def thd_from_stats(h, n, ref):
     if found:
         tot = sum(max(0.0, abs(x["mean"]) ** 2 - x["var"]) for x in found)
         return math.sqrt(tot) / ref, False, False
-    mg = margin(n)
+    mg = margin(n, len(h) - 1)
     tot = sum(mg * x["var"] for x in h[1:])
     return math.sqrt(tot) / ref, True, False
 
@@ -468,7 +475,7 @@ class Accumulator:
             "thdn_band": self.s_thdn_b / self.n_band if self.n_band else None,
             "noise_band": self.s_noise_b / self.n_band if self.n_band else None,
             "band_ignored": self.band_ignored,
-            "harmonics": h, "margin": margin(n), "residual": resid,
+            "harmonics": h, "margin": margin(n, self.K - 1), "residual": resid,
             "hints": self.hints,
         }
 
@@ -484,6 +491,38 @@ def flat_gains(G1, K, polarity):
     return -abs(G1) * np.exp(1j * k * np.angle(-G1))
 
 
+def tone_pair(xA, xB, w):
+    """Complex amplitudes (peak) of one tone of known frequency w (rad/sample) in two
+    simultaneous records: DC removed, 4-term Blackman-Harris window (any w, any N).
+    Used for the device gain at the harmonic frequencies (review B10)."""
+    out = []
+    for x in (xA, xB):
+        x = np.asarray(x, dtype=np.float64)
+        N = len(x)
+        g, S, _ = bh4(N)
+        xd = (x - np.dot(g, x) / S) * g
+        n = np.arange(N, dtype=np.float64)
+        out.append(complex(2.0 * np.dot(xd, np.exp(-1j * w * n)) / S))
+    return out[0], out[1]
+
+
+def model_gains(G1, K, rel_gains=None):
+    """Gains G_k (k = 1..K) used to predict the output's harmonics from the input's:
+    G1 times the measured relative gain H_k = G(k f) / G(f) where it is known (finite), else the
+    flat-gain model with the polarity from G1's phase. Returns (gains, measured mask)."""
+    pol = +1 if abs(np.angle(G1)) <= math.pi / 2 else -1
+    gk = flat_gains(G1, K, pol)
+    meas = np.zeros(K, bool)
+    if rel_gains is not None:
+        rg = np.asarray(rel_gains, complex)[:K]
+        ok = np.isfinite(rg)
+        idx = np.nonzero(ok)[0]
+        gk[idx] = G1 * rg[idx]
+        meas[idx] = True
+    gk[0] = G1
+    return gk, meas
+
+
 @dataclass
 class PairCapture:
     A: Capture
@@ -495,9 +534,11 @@ class PairCapture:
 
 
 def analyse_pair(xA, xB, K=config.DEFAULT_HARMONICS, fs=None, band=None,
-                 lsbA=None, lsbB=None, gains=None, M=None):
+                 lsbA=None, lsbB=None, gains=None, M=None, rel_gains=None):
     """A = device input, B = device output. B is measured at A's frequency and rotated
     by A's fundamental phase. gains: optional measured complex G_k (k = 1..K).
+    rel_gains: optional measured G(k f) / G(f) (k = 1..K, nan = unknown): d['set'] then uses
+    this capture's own G1 times them (model_gains), so a slow gain drift is followed.
     M: coherent periods per record (path A) or None (path B)."""
     if M:
         A = analyse_coherent(xA, M, K=K, fs=fs, band=band, lsb=lsbA)
@@ -511,7 +552,10 @@ def analyse_pair(xA, xB, K=config.DEFAULT_HARMONICS, fs=None, band=None,
     aB = (B.c[:K] * np.exp(-1j * k * A.phi1))
     G1 = complex(B.c[0] / A.c[0])
     d = {p: aB - flat_gains(G1, K, p) * aA for p in (+1, -1)}
-    if gains is not None:
+    if rel_gains is not None:
+        gk, _ = model_gains(G1, K, rel_gains)
+        d["set"] = aB - gk * aA
+    elif gains is not None:
         gk = np.asarray(gains, complex)[:K]
         d["set"] = aB - gk * aA
     return PairCapture(A=A, B=B, aA=aA, aB=aB, G1=G1, d=d)
@@ -599,8 +643,10 @@ class PairAccumulator:
             clear = n > 2 and dP * dP > 2 * margin(n) * varP and ratio_ok
             lean1 = ratio_ok and dP * dP > varP
             info.update(dP=dP, varP=varP, rp_plus=rpp, rp_minus=rpm, even_says=even_says)
-        if polarity in ("normal", "inverting", "measured"):
-            p = {"normal": +1, "inverting": -1, "measured": "set"}[polarity]
+        if polarity == "measured" and "set" in self.sd:
+            return "set", "measured", info
+        if polarity in ("normal", "inverting"):
+            p = {"normal": +1, "inverting": -1}[polarity]
             return p, "set", info
         if ang <= 45:
             return +1, ("conflict" if clear and even_says == -1 else "phase"), info
@@ -626,9 +672,10 @@ class PairAccumulator:
         h[0].update(mean=self.accB.sa[0] / n, level_db=0.0, found=True)
         thd, is_lim, unknown = thd_from_stats(h, n, refB)
         G = self.sG / n
+        pol = p if p in (+1, -1) else (+1 if abs(np.angle(G)) <= math.pi / 2 else -1)
         return {
-            "n": n, "K": K, "polarity": p, "basis": basis,
-            "decided": basis in ("set", "phase", "even"), "info": info,
+            "n": n, "K": K, "polarity": pol, "basis": basis,
+            "decided": basis in ("set", "phase", "even", "measured"), "info": info,
             "gain": abs(G), "gain_db": limit_db(abs(G)), "phase_deg": math.degrees(np.angle(G)),
             "harmonics": h, "thd": thd, "thd_db": limit_db(thd), "thd_is_limit": is_lim,
             "noise_unknown": unknown,

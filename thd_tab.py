@@ -1,5 +1,5 @@
 """
-THD analysis tab for the HS3 analyzer GUI.
+FFT tab (harmonic distortion, THD+N, SNR, spectrum) for the HS3 analyzer GUI.
 
     tab = ThdTab(busy=guard)      # guard: try_acquire(owner) -> bool, release(owner)
     ...
@@ -14,6 +14,7 @@ Run standalone for testing:  python thd_tab.py
 
 import csv
 import math
+import os
 import time
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 import thd_analysis as ta
+from dut_info import dut_rows
 from hs3_common import HS3_FS_MAX, HS3_RECORD_MAX, close_instrument, driver_error, real_limits
 
 try:                                   # shared helpers (no Qt, no circular import)
@@ -114,6 +116,17 @@ def fmt_pct(p):
     return f"{p:#.4g} %" if p >= 1e-4 else f"{p:.3e} %"
 
 
+def check_band(f0, f_low, bandwidth):
+    """The fundamental must lie inside the THD+N band; otherwise THD+N / SNR are
+    meaningless. Raises ValueError with a message for the user."""
+    if bandwidth is not None and f0 >= bandwidth:
+        raise ValueError(f"The THD+N bandwidth ({fmt_freq(bandwidth)}) must be above the "
+                         f"fundamental ({fmt_freq(f0)}). Leave it empty for Nyquist.")
+    if f_low and f0 <= f_low:
+        raise ValueError(f"The THD+N low edge ({fmt_freq(f_low)}) must be below the "
+                         f"fundamental ({fmt_freq(f0)}).")
+
+
 def pick_range(ranges, peak, current, clipped):
     """Auto range: one step up when clipping, else the smallest range with headroom."""
     if clipped:
@@ -160,7 +173,7 @@ class HzAxis(pg.AxisItem):
 # Instrument back-ends
 # --------------------------------------------------------------------------- #
 class Hs3Backend:
-    """HS3 scope + generator, configured for THD capture on one or both channels."""
+    """HS3 scope + generator, configured for FFT / distortion capture on one or both channels."""
 
     def __init__(self, channels, coupling_ac, timeout=15.0, should_stop=None, status=None):
         import libtiepie
@@ -397,13 +410,21 @@ class ThdWorker(QThread):
                     bits = b
                     if fs_min is None or fs_act >= fs_min * 0.999:
                         break
+                # Bins of <= ~2 Hz (longer record, up to the instrument's maximum), so
+                # mains sidebands (f0 +/- 50 / 100 Hz) stay outside the component lobes.
+                n_want = ta.choose_record(fs_act, n_act, rates[bits][1])
+                if n_want > n_act:
+                    fs_act, n_act = dev.configure(bits, fs_act, n_want, fs_min=fs_min)
             else:
                 bits, fs = c.bits, c.fs
                 n = min(c.record_length, rates[bits][1])
                 fs_act, n_act = dev.configure(bits, fs, n)
-            acq = SimpleNamespace(bits=bits, fs=fs_act, n=n_act, f_gen=f_gen)
-            self.info.emit(f"{bits} bit · {fmt_rate(fs_act)} · {n_act} pts "
-                           f"({n_act / fs_act * 1e3:.4g} ms) · bin {fs_act / n_act:.4g} Hz")
+            info = (f"{bits} bit · {fmt_rate(fs_act)} · {n_act} pts "
+                    f"({n_act / fs_act * 1e3:.4g} ms) · bin {fs_act / n_act:.4g} Hz")
+            lobe = ta.lobe_hz(c.window, fs_act / n_act)
+            if lobe > ta.LOBE_WARN_HZ:
+                info += f" · ⚠ lobe ±{lobe:.0f} Hz"
+            self.info.emit(info)
 
             if c.range is None:
                 self.status.emit("Auto ranging…")
@@ -440,12 +461,14 @@ class ThdWorker(QThread):
                     res = ta.analyze(xi, fs_act, f0_hint=f0, n_harmonics=c.n_harm,
                                      window=c.window, bandwidth=c.bandwidth, f_low=c.f_low,
                                      full_scale=rng[i])
+                    check_band(res.f0, c.f_low, c.bandwidth)
                     per.append(dict(ch=ch, res=res, x=xi[-1], range=rng[i],
                                     clipped=clipped[i]))
                 if c.source == "ext":
                     f0 = per[0]["res"].f0             # track a drifting external source
+                # the result carries its own settings (the tab's may change meanwhile)
                 self.result.emit(dict(chans=per, fs=fs_act, bits=bits, f_gen=f_gen,
-                                      first=first, n_avg=len(caps)))
+                                      first=first, n_avg=len(caps), n=n_act, cfg=c))
                 first = False
                 if c.range is None:                    # down-range if the signal shrank
                     for i, ch in enumerate(chs):
@@ -512,7 +535,7 @@ class ThdWorker(QThread):
 
 
 # --------------------------------------------------------------------------- #
-# THD tab
+# FFT tab
 # --------------------------------------------------------------------------- #
 class ThdTab(QWidget):
     def __init__(self, busy=None):
@@ -526,6 +549,7 @@ class ThdTab(QWidget):
         self.open_timeout = 15.0      # s to keep retrying if the instrument is busy
         self._rates = dict(NOMINAL_RATES)
         self._labels = []
+        self._export_dir = None       # folder of the last export (default: Documents)
 
         # ---- signal source ----
         self.source = QComboBox()
@@ -595,7 +619,11 @@ class ThdTab(QWidget):
         self.window = QComboBox()
         for key in ("bh7", "bh4", "hann"):
             self.window.addItem(ta.WINDOW_NAMES[key], key)
-        self.window.setToolTip("7-term Blackman-Harris: sidelobes below -180 dB (recommended).")
+        self.window.setToolTip(
+            "7-term Blackman-Harris: sidelobes below -180 dB (recommended).\n"
+            "4-term Blackman-Harris (leakage about -100 dB) and Hann (about -55 dB) leak part\n"
+            "of the fundamental into the noise: when that matters, THD+N, SINAD, ENOB and SNR\n"
+            "are shown grey as limits (< / >). THD is not affected.")
         self.bandwidth = QLineEdit()
         self.bandwidth.setPlaceholderText("Nyquist")
         self.bandwidth.setToolTip("Upper analysis frequency for THD+N / SNR, e.g. 20k or 80k.\n"
@@ -620,7 +648,10 @@ class ThdTab(QWidget):
         self.auto_acq = QCheckBox("Automatic")
         self.auto_acq.setChecked(True)
         self.auto_acq.setToolTip("Highest resolution whose sample rate keeps the highest "
-                                 "harmonic below 80 % of Nyquist.")
+                                 "harmonic below 80 % of Nyquist.\nThe record is made longer "
+                                 "than set (up to 128 k points) where needed for bins of\n"
+                                 "≤ 2 Hz, so mains sidebands (f0 ± 50 / 100 Hz) are not counted "
+                                 "as part of the fundamental or a harmonic.")
         self.resolution = QComboBox()
         self.resolution.addItems(["16", "14", "12"])
         self.fs_edit = QLineEdit("97.65625k")
@@ -918,10 +949,13 @@ class ThdTab(QWidget):
             bits, fs, ok = ta.choose_acquisition(
                 f0, self.n_harm.value(), self.record_length.currentData(),
                 {b: v[0] for b, v in self._rates.items()})
-            txt = f"Planned: {bits} bit, ≈{fmt_rate(fs)}"
+            n = ta.choose_record(fs, self.record_length.currentData(), self._rates[bits][1])
+            txt = f"Planned: {bits} bit, ≈{fmt_rate(fs)}, {n // 1024} k points " \
+                  f"(bin ≈{fs / n:.2g} Hz)"
             if not ok:
                 txt += f"\nH{self.n_harm.value()} is above what the instrument can sample; " \
                        "higher harmonics will be skipped."
+            txt += self._lobe_warning(fs / n)
             self.acq_label.setText(txt)
         else:
             try:
@@ -938,9 +972,21 @@ class ThdTab(QWidget):
                     if bins < need:
                         txt += (f"\n⚠ Fundamental only {bins:.0f} bins from DC (need "
                                 f"{need}): use a longer record or a lower rate.")
+                n = min(self.record_length.currentData(), self._rates[bits][1])
+                txt += self._lobe_warning(min(fs, fmax) / n)
                 self.acq_label.setText(txt)
             except ValueError:
                 self.acq_label.setText("Invalid sample rate")
+
+    def _lobe_warning(self, df, window=None):
+        """'' or a warning line when the band summed around each component is wider
+        than about +/- 40 Hz (it then swallows mains sidebands at +/- 50 / 100 Hz)."""
+        lobe = ta.lobe_hz(window or self.window.currentData(), df)
+        if lobe <= ta.LOBE_WARN_HZ:
+            return ""
+        return (f"\n⚠ Bins of {df:.3g} Hz: ±{lobe:.0f} Hz around the fundamental and each "
+                "harmonic count as that tone, so mains sidebands (±50 / 100 Hz) are hidden. "
+                "Use a longer record or a lower sample rate.")
 
     # ------------------------------------------------------------------ actions
     def _read_settings(self, continuous):
@@ -955,6 +1001,9 @@ class ThdTab(QWidget):
         f_low = parse_freq(self.band_low.text()) if self.band_low.text().strip() else 0.0
         if bw is not None and f_low >= bw:
             raise ValueError("The THD+N low edge must be below the bandwidth.")
+        f0_known = freq if gen else hint
+        if f0_known:
+            check_band(f0_known, f_low, bw)
         fs = parse_freq(self.fs_edit.text()) if not self.auto_acq.isChecked() else None
         sim_harm = []
         if self.sim_harm.text().strip():
@@ -987,9 +1036,9 @@ class ThdTab(QWidget):
             return
         if not cfg.simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
-                self.status.setText("Instrument in use by another tab")
-                QMessageBox.information(self, "Instrument busy",
-                                        "Instrument in use by another tab. Stop it there first.")
+                msg = f"The HS3 is in use by the {getattr(self.busy, 'owner', None) or 'another tab'}. Stop it there first."
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
                 return
             self._holding = True
         self.last_cfg = cfg
@@ -1056,38 +1105,65 @@ class ThdTab(QWidget):
 
     def _on_result(self, d):
         self.last = d
-        cfg = self.last_cfg
+        cfg = d.get("cfg") or self.last_cfg       # the settings this result was measured with
         chans = d["chans"]
         rngs = ", ".join(f"CH{c['ch'] + 1} ±{c['range']:g} V" for c in chans) \
             if len(chans) > 1 else f"±{chans[0]['range']:g} V"
+        res0 = chans[0]["res"]
+        lobe_warn = self._lobe_warning(res0.df, res0.window)
         self.acq_label.setText(f"Used: {d['bits']} bit, {fmt_rate(d['fs'])}, "
-                               f"range {rngs}")
+                               f"{res0.n_samples // 1024} k points (bin {res0.df:.3g} Hz), "
+                               f"range {rngs}" + lobe_warn)
         self.export_btn.setEnabled(True)
         for slot in self.ref_slots:
             slot.store_btn.setEnabled(any(c["ch"] == slot.ch for c in chans))
 
-        # tiles: one line per channel
+        # tiles: one line per channel. Readings that are only limits (THD below the noise,
+        # THD+N / SNR limited by the window's leakage) are grey with < / >.
         tile = {k: ([], []) for k in self.tiles}
+        tips = {k: [] for k in self.tiles}
         for c in chans:
             res, ch = c["res"], c["ch"]
+            name = f"CH{ch + 1}: " if len(chans) > 1 else ""
             enob_fs = "" if res.enob_fs != res.enob_fs else f" ({res.enob_fs:.2f} FS)"
             warn = "⚠ " if c["clipped"] else ""
             band = f"BW {fmt_freq(res.f_low)}–{fmt_freq(res.f_high)}"
             if cfg is not None and cfg.f_low and res.f_low > 1.2 * cfg.f_low:
                 band += " ⚠ record too short for the low edge"
+            win = ta.WINDOW_NAMES.get(res.window, res.window)
+            thd = warn + _limit(fmt_pct(res.thd_pct), "<", res.thd_upper_limit)
+            thd_sub = ("CLIPPED: not valid" if warn else
+                       f"{'<' if res.thd_upper_limit else ''}{res.thd_db:.2f} dB · "
+                       f"{res.harmonics_label}   (floor {fmt_pct(res.thd_floor_pct)})")
+            if res.thd_upper_limit:
+                tips["thd"].append(f"{name}THD is not above the noise in the harmonic lobes: "
+                                   "the value is an upper limit (3 σ).")
+            if len(res.harmonics_in_thd) < res.n_requested - 1:
+                tips["thd"].append(f"{name}THD covers {res.harmonics_label} only: the higher "
+                                   "harmonics are above the bandwidth or Nyquist.")
+            wl, sl = res.thdn_window_limited, res.snr_window_limited
+            if wl or sl:
+                why = (f"{name}limited by the {win} window's leakage of the fundamental "
+                       f"({res.window_leak_db:.0f} dBc) into the noise. Use Blackman-Harris "
+                       "7-term for low-noise measurements.")
+                for key, on in (("thdn", wl), ("sinad", wl), ("snr", sl)):
+                    if on:
+                        tips[key].append(why)
+            enob = f"ENOB {'>' if wl else ''}{res.enob:.2f} bit{enob_fs}"
             for key, v, sb in (
-                    ("thd", warn + fmt_pct(res.thd_pct),
-                     "CLIPPED: not valid" if warn else
-                     f"{res.thd_db:.2f} dB   (floor {fmt_pct(res.thd_floor_pct)})"),
-                    ("thdn", warn + fmt_pct(res.thdn_pct), f"{res.thdn_db:.2f} dB   {band}"),
-                    ("sinad", f"{res.sinad_db:.2f} dB", f"ENOB {res.enob:.2f} bit{enob_fs}"),
-                    ("snr", f"{res.snr_db:.2f} dB", f"noise {fmt_volt(res.noise_rms)} rms"),
+                    ("thd", thd, thd_sub),
+                    ("thdn", warn + _limit(fmt_pct(res.thdn_pct), "<", wl),
+                     f"{'<' if wl else ''}{res.thdn_db:.2f} dB   {band}"),
+                    ("sinad", _limit(f"{res.sinad_db:.2f} dB", ">", wl), enob),
+                    ("snr", _limit(f"{res.snr_db:.2f} dB", ">", sl),
+                     f"noise {'<' if sl else ''}{fmt_volt(res.noise_rms)} rms"),
                     ("f0", fmt_freq_precise(res.f0), f"{fmt_volt(res.v1_rms)} rms   ({res.v1_dbv:.2f} dBV)"
                      + (f" · {self.setup.power_text(res.v1_rms)}" if self.setup else ""))):
                 tile[key][0].append((ch, v))
                 tile[key][1].append((ch, sb))
         for key, (v, sb) in tile.items():
             self._set_tile(key, v, sb)
+            self.tiles[key][0].setToolTip("\n".join(tips[key]))
 
         # table: channels interleaved per order (CH1 fund., CH2 fund., CH1 H2, CH2 H2 …)
         rows = []
@@ -1100,8 +1176,9 @@ class ThdTab(QWidget):
         grey = QColor("#888")
         for i, (ch, h) in enumerate(rows):
             if h.available:
+                lt = "< " if h.upper_limit else ""
                 cells = [str(h.order) if h.order > 1 else "1 (fund.)", fmt_freq(h.freq),
-                         fmt_volt(h.vrms), f"{h.dbc:.2f}", fmt_pct(h.pct)]
+                         lt + fmt_volt(h.vrms), f"{lt}{h.dbc:.2f}", lt + fmt_pct(h.pct)]
             else:
                 cells = [str(h.order), fmt_freq(h.freq), h.note, "–", "–"]
             for j, text in enumerate([f"CH{ch + 1}"] + cells):
@@ -1112,8 +1189,13 @@ class ThdTab(QWidget):
                     it.setForeground(QColor(theme_color(CH_COLORS[ch])))
                 elif not h.available or h.near_noise:
                     it.setForeground(grey)
-                    it.setToolTip("Not measured: " + h.note if not h.available else
-                                  "Close to the noise floor: value is mostly noise.")
+                    it.setToolTip(
+                        "Not measured: " + h.note if not h.available else
+                        "Not above the noise in its lobe: upper limit (3 σ).\nMeasured lobe "
+                        f"{fmt_volt(h.vrms_raw)}, expected noise in it {fmt_volt(h.noise_vrms)}.")
+                elif h.order > 1:
+                    it.setToolTip("Noise-corrected: the noise expected in the lobe "
+                                  f"({fmt_volt(h.noise_vrms)}) is subtracted.")
                 self.table.setItem(i, j, it)
 
         # status line
@@ -1128,8 +1210,14 @@ class ThdTab(QWidget):
                 if self.setup.power(res.v1_rms) > self.setup.max_power_w():
                     msg += (f"  ⚠ {name} output {self.setup.power_text(res.v1_rms)} is above "
                             f"the power limit ({self.setup.max_power_w():g} W)")
-                if res.thd_pct > self.setup.max_thd_pct():
+                if not res.thd_upper_limit and res.thd_pct > self.setup.max_thd_pct():
                     msg += f"  ⚠ {name} THD above the limit ({self.setup.max_thd_pct():g} %)"
+        if lobe_warn:
+            msg += (f"  ⚠ bins {res0.df:.3g} Hz: ±{res0.lobe_hz:.0f} Hz around each tone counted "
+                    "as that tone (mains sidebands hidden)")
+        if any(c["res"].window_limited for c in chans):
+            msg += f"  · {ta.WINDOW_NAMES.get(res0.window, res0.window)} window limits " \
+                   "THD+N / SNR (grey)"
         mains = (self.setup.mains_hz(),) if self.setup else (50.0, 60.0)
         if d["f_gen"] is not None:
             msg += f"  · generator {fmt_freq(d['f_gen'])}"
@@ -1140,12 +1228,13 @@ class ThdTab(QWidget):
         self._redraw(first=d["first"])
 
     def changeEvent(self, e):
-        # theme switch: recolour the channel names in the table
-        if e.type() == QEvent.PaletteChange:
+        # theme switch: recolour the channel names in the table and the level axes
+        if e.type() == QEvent.PaletteChange and hasattr(self, "table"):
             for i in range(self.table.rowCount()):
                 it = self.table.item(i, 0)
                 if it is not None and it.data(Qt.UserRole) is not None:
                     it.setForeground(QColor(theme_color(CH_COLORS[it.data(Qt.UserRole)])))
+            self._color_axes()
         super().changeEvent(e)
 
     # ------------------------------------------------------------------ plotting
@@ -1155,6 +1244,21 @@ class ThdTab(QWidget):
         self.spec_plot.setLabel("left", "Level", units=self.units.currentText())
         for slot in self.ref_slots:
             slot.store_btn.setEnabled(False)
+
+    def _color_axes(self):
+        """Two channels: each level axis (numbers and label) in its channel's colour, as
+        the theme shows it; one channel: the normal axis colour. _theme_text_color lets
+        theme.apply() keep the colours on a theme switch."""
+        pi = self.spec_plot.getPlotItem()
+        left, right = pi.getAxis("left"), pi.getAxis("right")
+        if self._dual():
+            for ax, ch in ((left, 0), (right, 1)):
+                ax._theme_text_color = CH_COLORS[ch]
+                ax.setTextPen(theme_color(CH_COLORS[ch]))
+        else:
+            for ax in (left, right):
+                ax._theme_text_color = None
+                ax.setTextPen()                 # the current foreground (theme axis colour)
 
     def _sync_vb2(self):
         self.spec_vb2.setGeometry(self.spec_vb.sceneBoundingRect())
@@ -1195,9 +1299,34 @@ class ThdTab(QWidget):
         res = c["res"]
         with np.errstate(divide="ignore"):
             dbv = 20 * np.log10(np.maximum(res.spectrum_vrms[1:], 1e-15))
+        # the acquisition is stored too: the noise floor per bin depends on it
         self.ref_slots[ch].set_data(dict(f=np.array(res.freqs[1:]), dbv=dbv,
                                          v1_dbv=res.v1_dbv, f0=res.f0,
+                                         fs=res.fs, n=res.n_samples, window=res.window,
+                                         df=res.df, enbw=res.enbw_bins,
                                          name=time.strftime("%H:%M:%S")))
+
+    def _ref_mismatch(self, ch):
+        """None, or (short text, details) when the channel's reference was taken with
+        another bin width or window than the current result: tones still compare, but
+        the noise floor (power per bin) is shifted by 10 log10(df·ENBW ratio)."""
+        r = self.ref_slots[ch].data
+        cur = next((c["res"] for c in (self.last or {}).get("chans", []) if c["ch"] == ch),
+                   None)
+        if r is None or cur is None or "df" not in r:
+            return None
+        same_df = abs(r["df"] / cur.df - 1) < 1e-6
+        if same_df and r["window"] == cur.window:
+            return None
+        shift = 10 * math.log10(r["df"] * r["enbw"] / (cur.df * cur.enbw_bins))
+        wn = ta.WINDOW_NAMES
+        details = (f"Reference: {fmt_rate(r['fs'])}, {r['n']} points (bin {r['df']:.3g} Hz), "
+                   f"{wn.get(r['window'], r['window'])}.\n"
+                   f"Now: {fmt_rate(cur.fs)}, {cur.n_samples} points (bin {cur.df:.3g} Hz), "
+                   f"{wn.get(cur.window, cur.window)}.\n"
+                   f"Tones compare directly, but the reference's noise floor is {shift:+.1f} dB "
+                   "off because of the different bin width / window.")
+        return f"⚠ floor {shift:+.1f} dB (other bin/window)", details
 
     def _redraw_refs(self):
         logx = self.logx.isChecked()
@@ -1207,6 +1336,14 @@ class ThdTab(QWidget):
             curve = self._item("ref", ch)
             curve.setLogMode(logx, False)
             curve.setPen(pg.mkPen(slot.color, width=1, style=Qt.DashLine))
+            # key: warn when the reference was measured differently (B15)
+            if slot.data is not None:
+                mm = self._ref_mismatch(ch)
+                slot.show_box.setText(f"Ref CH{ch + 1} · {slot.data['name']}"
+                                      + (f"  {mm[0]}" if mm else ""))
+                slot.show_box.setToolTip(mm[1] if mm else "")
+            else:
+                slot.show_box.setToolTip("")
             if not slot.visible():
                 curve.setData([], [])
                 continue
@@ -1230,6 +1367,7 @@ class ThdTab(QWidget):
             pi.hideAxis("right")
             name = f"CH{d['chans'][0]['ch'] + 1} level" if d else "Level"
             self.spec_plot.setLabel("left", name, units=units)
+        self._color_axes()
         self._redraw_refs()
         logx = self.logx.isChecked()
         for vb, t in self._labels:
@@ -1257,13 +1395,14 @@ class ThdTab(QWidget):
             self._item("spec", ch).setData(f, np.maximum(db, floor))
             hs = [h for h in res.harmonics if h.available]
             self._item("fund", ch).setData([res.f0], [res.v1_dbv - ref])
+            # markers where the harmonic shows in the spectrum (lobe as measured)
             self._item("harm", ch).setData([h.freq for h in hs],
-                                           [_db(h.vrms) - ref for h in hs])
+                                           [_db(_shown_v(h)) - ref for h in hs])
             vb = self._vb_for(ch)
             for h in [ta.Harmonic(1, res.f0, True, res.v1_rms)] + hs:
                 t = pg.TextItem("F" if h.order == 1 else str(h.order), anchor=(0.5, 1.15),
                                 color="#2ca02c" if h.order == 1 else CH_COLORS[ch])
-                t.setPos(math.log10(h.freq) if logx else h.freq, _db(h.vrms) - ref)
+                t.setPos(math.log10(h.freq) if logx else h.freq, _db(_shown_v(h)) - ref)
                 vb.addItem(t)
                 self._labels.append((vb, t))
 
@@ -1347,21 +1486,38 @@ class ThdTab(QWidget):
     # ------------------------------------------------------------------ export
     def export_csv(self):
         if self.last is None:
+            QMessageBox.information(self, "Nothing to export", "Measure first, then export.")
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Export THD result", "thd.csv",
-                                              "CSV (*.csv)")
-        if path:
-            try:
-                self.write_csv(path)
-                self.status.setText(f"Saved {path}")
-            except OSError as e:
-                QMessageBox.critical(self, "Export failed", str(e))
+        import settings_store
+        folder = self._export_dir or settings_store.default_folder()
+        path, _ = QFileDialog.getSaveFileName(self, "Export FFT result",
+                                              os.path.join(folder, "fft.csv"), "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            self.write_csv(path)
+        except PermissionError as e:
+            QMessageBox.warning(self, "Export failed",
+                                f"Could not write {path}:\nthe file is open in another program "
+                                f"(e.g. Excel) or write-protected. Close it and try again.\n\n{e}")
+            return
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}")
+            return
+        self._export_dir = os.path.dirname(path)
+        self.status.setText(f"Saved {path}")
 
     def write_csv(self, path):
-        d, c = self.last, self.last_cfg
+        """Write the last result with the settings it was measured with (not the tab's
+        current ones, which may have been changed since)."""
+        d = self.last
+        if d is None:
+            raise ValueError("No result yet: measure first.")
+        c = d.get("cfg") or self.last_cfg
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
-            w.writerow(["# THD analysis", time.strftime("%Y-%m-%d %H:%M:%S")])
+            w.writerow(["# FFT analysis", time.strftime("%Y-%m-%d %H:%M:%S")])
+            w.writerows(dut_rows(getattr(self, "setup", None)))
             w.writerow(["parameter", "value", "unit"])
             if c is not None:
                 if c.source == "gen":
@@ -1371,6 +1527,10 @@ class ThdTab(QWidget):
                 else:
                     w.writerow(["Source", "external", ""])
                 w.writerow(["Coupling", "AC" if c.coupling_ac else "DC", ""])
+                w.writerow(["Acquisition", "automatic" if c.auto_acq else "manual", ""])
+                w.writerow(["THD+N bandwidth (set)", c.bandwidth if c.bandwidth else "Nyquist",
+                            "Hz" if c.bandwidth else ""])
+                w.writerow(["THD+N low edge (set)", c.f_low, "Hz"])
                 w.writerow(["Simulated", "yes" if c.simulate else "no", ""])
             w.writerow(["Resolution", d["bits"], "bit"])
             w.writerow(["Sample rate", d["fs"], "Sa/s"])
@@ -1382,21 +1542,35 @@ class ThdTab(QWidget):
                 w.writerow(["Input clipped", "yes" if ch["clipped"] else "no", ""])
                 for pname, val, unit in res.summary():
                     w.writerow([pname, f"{val:.10g}" if isinstance(val, float) else val, unit])
+                # vrms_v / dbc / percent: noise-corrected; an upper limit where status says so
                 w.writerow(["channel", "order", "frequency_hz", "vrms_v", "dbc", "percent",
-                            "status"])
+                            "status", "lobe_vrms_v", "lobe_noise_vrms_v"])
                 w.writerow([name, 1, f"{res.f0:.10g}", f"{res.v1_rms:.10g}", "0", "100",
-                            "fundamental"])
+                            "fundamental", "", ""])
                 for h in res.harmonics:
                     if h.available:
                         w.writerow([name, h.order, f"{h.freq:.10g}", f"{h.vrms:.10g}",
                                     f"{h.dbc:.4f}", f"{h.pct:.6g}",
-                                    "near noise floor" if h.near_noise else "ok"])
+                                    "upper limit (not above noise)" if h.upper_limit
+                                    else "near noise floor" if h.near_noise else "ok",
+                                    f"{h.vrms_raw:.10g}", f"{h.noise_vrms:.10g}"])
                     else:
-                        w.writerow([name, h.order, f"{h.freq:.10g}", "", "", "", h.note])
+                        w.writerow([name, h.order, f"{h.freq:.10g}", "", "", "", h.note,
+                                    "", ""])
 
 
 def _db(v):
     return 20 * math.log10(v) if v > 0 else -300.0
+
+
+def _shown_v(h):
+    """Level of a component as it shows in the spectrum (raw lobe power)."""
+    return h.vrms_raw if h.vrms_raw == h.vrms_raw else h.vrms
+
+
+def _limit(text, sign, on):
+    """A tile value that is only a limit: grey, with '<' or '>'."""
+    return f'<span style="color:#888888">{sign} {text}</span>' if on else text
 
 
 def theme_color(c):
@@ -1414,7 +1588,7 @@ def main():
     pg.setConfigOptions(antialias=True, background="w", foreground="k")
     app = QApplication(sys.argv)
     win = QMainWindow()
-    win.setWindowTitle("HS3 THD analysis")
+    win.setWindowTitle("HS3 FFT analysis")
     tab = ThdTab()
     win.setCentralWidget(tab)
     win.resize(1250, 780)

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 import bode_hs3
 import hs3_common
+from dut_info import dut_rows  # noqa: F401  (re-exported)
 from hs3_common import Aborted, driver_error, wait
 from si_units import fmt_freq, parse_freq
 
@@ -281,8 +282,24 @@ class AmpTab(QWidget):
         self.status = QLabel("Ready")
         self.status.setWordWrap(True)
 
+        # ---- device under test: in every CSV export and the test report ----
+        self.dut = QLineEdit()
+        self.dut.setPlaceholderText("e.g. EL84 push-pull, serial 1234")
+        self.dut.setToolTip("Name of the amplifier being tested. Written at the top of every\n"
+                            "CSV export and in the test report.")
+        self.notes = QLineEdit()
+        self.notes.setPlaceholderText("e.g. new filter caps, bias 32 mA")
+        self.notes.setToolTip("Notes on this test (what was changed, conditions). Written at the\n"
+                              "top of every CSV export and in the test report.")
+        dut_form = QFormLayout()
+        dut_form.addRow("Device", self.dut)
+        dut_form.addRow("Notes", self.notes)
+        self.dut.textChanged.connect(lambda *_: self.changed.emit())
+        dut_box = QGroupBox("Device under test")
+        dut_box.setLayout(dut_form)
+
         left = QVBoxLayout()
-        for w in (amp_box, lim_box, self.summary, g_box):
+        for w in (dut_box, amp_box, lim_box, self.summary, g_box):
             left.addWidget(w)
         left.addWidget(self.status)
         left.addStretch()
@@ -342,6 +359,12 @@ class AmpTab(QWidget):
 
     def max_thd_pct(self):
         return self.max_thd.value()
+
+    def dut_name(self):
+        return self.dut.text().strip()
+
+    def dut_notes(self):
+        return self.notes.text().strip()
 
     def power(self, vrms):
         """Power of `vrms` into the load."""

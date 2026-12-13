@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 import bode_hs3
 import step_analysis as sa
 import theme
+from dut_info import dut_rows
 from hs3_common import HS3_FS_MAX, Aborted, driver_error, wait
 from power_tab import CHANNEL_CHOICES, LogAxis, fmt_w
 from si_units import fmt_freq, parse_freq
@@ -1067,6 +1068,7 @@ class StepTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
+                w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# " + MODES[r["mode"]], time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"{r['f']:.6g} Hz", f"load {r['load']}",
                             f"generator {r['amp']:.4g} V pk", f"gain {r['gain']:.4g}"])

@@ -31,6 +31,10 @@ except ImportError:                                  # pragma: no cover
     OffsetSlider = ()
 
 
+# never saved or restored: a run that starts simulated would give results that look real
+NOT_SAVED = {"simulate"}
+
+
 def _kind(w):
     if isinstance(w, OffsetSlider) if OffsetSlider else False:
         return "float"
@@ -61,7 +65,7 @@ def _widgets(tab):
             out.append((name, w, k))
 
     for name, w in vars(tab).items():
-        if name.startswith("_"):
+        if name.startswith("_") or name in NOT_SAVED:
             continue
         if isinstance(w, (list, tuple)):              # e.g. per-channel widgets: ch_range[0]
             for i, item in enumerate(w):
@@ -82,6 +86,8 @@ def _get(w, kind):
 
 
 def _set(w, kind, text):
+    """Apply one value. Returns None, or a note when the value could not be applied as it
+    is (not in the list, or outside the allowed range and so limited)."""
     if kind == "bool":
         w.setChecked(text.strip().lower() in ("1", "true", "yes"))
     elif kind == "choice":
@@ -90,10 +96,18 @@ def _set(w, kind, text):
             i = w.findText("±" + text)           # older files: ranges written without ±
         if i >= 0:
             w.setCurrentIndex(i)
-    elif kind == "int":
-        w.setValue(int(float(text)))
-    elif kind == "float":
-        w.setValue(float(text))
+        elif w.isEditable():                     # a value typed by hand (time span, load)
+            w.setCurrentText(text)
+            le = w.lineEdit()
+            if le is not None:
+                le.editingFinished.emit()
+        else:
+            return f"“{text}” is not one of the choices; kept “{w.currentText()}”"
+    elif kind in ("int", "float"):
+        want = int(float(text)) if kind == "int" else float(text)
+        w.setValue(want)
+        if abs(w.value() - want) > 1e-9 * max(1.0, abs(want)):
+            return f"{want:g} is outside {w.minimum():g} … {w.maximum():g}; set to {w.value():g}"
     else:
         w.setText(text)
         try:
@@ -152,9 +166,12 @@ def load(window, path):
                 continue
             w, kind = widgets[name]
             try:
-                _set(w, kind, p.text or "")
+                note = _set(w, kind, p.text or "")
             except (ValueError, TypeError):
-                problems.append(f"{el.get('name')} / {name}")
+                problems.append(f"{el.get('name')} / {name}: “{p.text}” is not a valid value")
+                continue
+            if note:
+                problems.append(f"{el.get('name')} / {name}: {note}")
     win = root.find("window")
     if win is not None:
         titles = [t for t, _ in _tabs(window)]
@@ -182,9 +199,23 @@ def apply_snapshot(window, snap):
                 _set(w, kind, ("true" if v else "false") if kind == "bool" else str(v))
 
 
-def default_folder():
+def _documents():
+    """The user's Documents folder, also when Windows has moved it (to OneDrive, or another
+    drive): Qt asks Windows for the known folder. Falls back to ~/Documents, then ~."""
+    try:
+        from PySide6.QtCore import QStandardPaths
+        docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+        if docs and os.path.isdir(docs):
+            docs = os.path.normpath(docs)
+            return docs
+    except Exception:
+        pass
     docs = os.path.join(os.path.expanduser("~"), "Documents")
-    return os.path.join(docs if os.path.isdir(docs) else os.path.expanduser("~"), app_info.NAME)
+    return docs if os.path.isdir(docs) else os.path.expanduser("~")
+
+
+def default_folder():
+    return os.path.join(_documents(), app_info.NAME)
 
 
 def suggested_name():

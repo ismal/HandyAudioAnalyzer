@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 import step_analysis as sa
 import theme
+from dut_info import dut_rows
 import xy_analysis as xa
 from hs3_common import Aborted, driver_error
 from power_tab import fmt_w
@@ -513,6 +514,7 @@ class XYTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
+                w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# XY transfer", time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"{r['f']:.6g} Hz", MODES[r["mode"]], f"{r['power']:g} W",
                             f"load {r['load']:g} ohm"])

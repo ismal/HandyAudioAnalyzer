@@ -1,0 +1,829 @@
+"""
+Test sequence tab: runs the measurements of the other tabs one after another, asks for the
+wiring whenever it changes, and writes one report (HTML and PDF) with a CSV per step.
+
+  Gain → frequency response → THD vs frequency at the test power → THD vs power → IMD (SMPTE)
+  → square wave → XY transfer        (generator to both inputs, outputs to CH1 / CH2)
+  → hum & noise                      (inputs shorted)
+  → crosstalk L → R, R → L           (one input driven, the other shorted)
+  → output impedance Left, Right     (input shorted, injection through Rs)
+
+Every step uses the settings on its own tab; the sequence only sets what the step needs (the
+mode, the test power, Simulate) and puts those back afterwards. While a step runs its tab is
+shown. Stop (or F12) ends the sequence after stopping the running step; the report then holds
+the steps done so far.
+
+Power-up thump: a 10.7 s record of both outputs while the amplifier is switched on: the
+largest swing of each output, when it happens, the peak power into the load and the DC left
+at the end.
+"""
+
+import csv
+import datetime
+import html
+import math
+import os
+import re
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QMarginsF, QSizeF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QImage, QPageLayout, QPageSize, QPdfWriter, QTextDocument
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget,
+    QTextBrowser, QVBoxLayout, QWidget,
+)
+
+import settings_store
+import theme
+from dut_info import dut_rows
+from hs3_common import Aborted, driver_error
+from power_tab import fmt_w
+from thd_tab import CH_COLORS
+
+OWNER = "Test sequence"
+
+WIRING = {
+    "stereo": "Generator through a T-piece to <b>both</b> amplifier inputs; each output on its "
+              "dummy load to CH1 (left) and CH2 (right). Volume control fully up.",
+    "shorted": "<b>Both inputs shorted</b> (shorting plugs), the generator disconnected; the "
+               "outputs on their dummy loads to CH1 (left) and CH2 (right).",
+    "xt_lr": "Generator to the <b>left</b> input, the right input <b>shorted</b>; dummy loads on "
+             "both outputs. Left output → CH1, right output → CH2.",
+    "xt_rl": "Generator to the <b>right</b> input, the left input <b>shorted</b>; dummy loads on "
+             "both outputs. Right output → CH1, left output → CH2.",
+    "zout_l": "<b>Left</b> channel: its input shorted, dummy load on its output. Generator → CH1, "
+              "and through the series resistor Rs (Output impedance tab) to the left output (+); "
+              "the left output also → CH2.",
+    "zout_r": "<b>Right</b> channel: its input shorted, dummy load on its output. Generator → CH1, "
+              "and through the series resistor Rs (Output impedance tab) to the right output (+); "
+              "the right output also → CH2.",
+}
+
+# key, title, wiring group, tab attribute on the main window, result widgets for the report
+STEPS = [
+    ("gain", "Gain, balance and polarity", "stereo", "amp", ("table", "note")),
+    ("bode", "Frequency response (Bode, stereo)", "stereo", "bode", ("summary",)),
+    ("thd_f", "THD vs frequency at the test power", "stereo", "freq", ("summary",)),
+    ("thd_p", "THD vs power", "stereo", "power", ("summary",)),
+    ("imd", "IMD (SMPTE) at the test power", "stereo", "imd", ("table",)),
+    ("square", "Square wave 1 kHz", "stereo", "step", ("summary",)),
+    ("xy", "XY transfer at the test power", "stereo", "xy", ("summary",)),
+    ("hum", "Hum and noise", "shorted", "hum", ("table",)),
+    ("xt_lr", "Crosstalk left → right", "xt_lr", "xtalk", ("summary",)),
+    ("xt_rl", "Crosstalk right → left", "xt_rl", "xtalk", ("summary",)),
+    ("zout_l", "Output impedance, left", "zout_l", "zout", ("summary",)),
+    ("zout_r", "Output impedance, right", "zout_r", "zout", ("summary",)),
+]
+MAX_TABLE_ROWS = 40
+THUMP_FS = 195312.5 / 16          # 16 bit, 12.2 kSa/s: 131 072 points = 10.7 s
+THUMP_N = 131072
+THUMP_RANGES = ["8", "20", "40", "80"]
+
+
+def slug(text):
+    return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")[:40] or "amplifier"
+
+
+def label_html(lbl):
+    t = lbl.text()
+    if not t.strip():
+        return ""
+    if lbl.textFormat() == Qt.RichText or re.search(r"<[a-zA-Z/][^>]*>", t):
+        return t
+    return html.escape(t).replace("\n", "<br>")
+
+
+def table_html(tw):
+    if tw.rowCount() == 0:
+        return ""
+    heads = [(tw.horizontalHeaderItem(c).text() if tw.horizontalHeaderItem(c) else "")
+             for c in range(tw.columnCount())]
+    out = ["<table border='1' cellspacing='0' cellpadding='3'>",
+           "<tr>" + "".join(f"<th>{html.escape(h)}</th>" for h in heads) + "</tr>"]
+    for r in range(min(tw.rowCount(), MAX_TABLE_ROWS)):
+        cells = []
+        for c in range(tw.columnCount()):
+            it = tw.item(r, c)
+            cells.append(f"<td>{html.escape(it.text()) if it else ''}</td>")
+        out.append("<tr>" + "".join(cells) + "</tr>")
+    if tw.rowCount() > MAX_TABLE_ROWS:
+        out.append(f"<tr><td colspan='{tw.columnCount()}'>… {tw.rowCount() - MAX_TABLE_ROWS} "
+                   "more rows in the CSV</td></tr>")
+    out.append("</table>")
+    return "".join(out)
+
+
+def table_csv(tw, path, extra_rows=()):
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerows(extra_rows)
+        w.writerow([(tw.horizontalHeaderItem(c).text() if tw.horizontalHeaderItem(c) else "")
+                    for c in range(tw.columnCount())])
+        for r in range(tw.rowCount()):
+            w.writerow([(tw.item(r, c).text() if tw.item(r, c) else "")
+                        for c in range(tw.columnCount())])
+
+
+def step_ok(status):
+    s = status.lower()
+    return not any(k in s for k in ("stop", "error", "fail", "busy", "invalid", "hardly any"))
+
+
+def thump_metrics(xs, fs, load, rng):
+    """Per channel: largest swing from the starting level, when, the peak power into the
+    load, the DC at the end and whether the input clipped."""
+    out = []
+    for x, r in zip(xs, rng):
+        x = np.asarray(x, float)
+        n0 = max(1, int(0.2 * fs))
+        base = float(np.median(x[:n0]))
+        d = x - base
+        i = int(np.argmax(np.abs(d)))
+        peak = float(d[i])
+        out.append(dict(peak=peak, t=i / fs, p_peak=peak * peak / load if load else None,
+                        dc_end=float(np.mean(x[-int(0.5 * fs):])),
+                        clip=bool(np.max(np.abs(x)) >= 0.99 * r)))
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Power-up thump recorder
+# --------------------------------------------------------------------------- #
+class SimThump:
+    """Simulated: each output jumps when the B+ comes up (a 1.5 Hz damped swing), then
+    settles with a little hum."""
+
+    def __init__(self):
+        self.rng_v = [8.0, 8.0]
+        self.should_stop = None
+
+    def set_resolution(self, bits):
+        return 195312.5
+
+    def set_range(self, ch, r):
+        self.rng_v[ch] = float(r)
+        return self.rng_v[ch]
+
+    def acquire(self, fs, n):
+        if self.should_stop is not None and self.should_stop():
+            raise Aborted
+        time.sleep(0.3)
+        t = np.arange(n) / fs
+        out = []
+        for ch, (a, t0) in enumerate(((3.2, 2.1), (2.4, 2.3))):
+            u = np.clip(t - t0, 0, None)
+            y = np.where(t > t0, a * np.exp(-u / 0.25) * np.sin(2 * np.pi * 1.5 * u), 0.0)
+            y += np.where(t > t0, 2e-3 * np.sin(2 * np.pi * 100 * t), 0.0) + 5e-3 * ch
+            y += np.random.default_rng(ch).normal(0, 0.5e-3, n)
+            out.append(np.clip(y, -self.rng_v[ch], self.rng_v[ch]))
+        return fs, out[0], out[1]
+
+    def close(self):
+        pass
+
+
+class ThumpWorker(QThread):
+    result = Signal(dict)
+    status = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            if c.simulate:
+                dev = SimThump()
+            else:
+                from step_tab import StepHS3
+                dev = StepHS3()
+            dev.should_stop = lambda: self._stop
+            dev.set_resolution(16)
+            rng = [dev.set_range(ch, c.range) for ch in (0, 1)]
+            self.status.emit("Recording 10.7 s: switch the amplifier on now…")
+            fs, x1, x2 = dev.acquire(THUMP_FS, THUMP_N)
+            self.result.emit(dict(run=c.run, fs=fs, x=[np.asarray(x1), np.asarray(x2)],
+                                  m=thump_metrics((x1, x2), fs, c.load, rng), load=c.load,
+                                  range=rng))
+            self.status.emit("Done")
+        except Aborted:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                dev.close()
+
+
+# --------------------------------------------------------------------------- #
+# Tab
+# --------------------------------------------------------------------------- #
+class SequenceTab(QWidget):
+    def __init__(self, main, busy=None):
+        super().__init__()
+        self.main = main
+        self.busy = busy
+        self.setup = None
+        self._holding = False
+        self._run = 0
+        self._active = False
+        self._stopping = False
+        self._queue = []
+        self._i = 0
+        self._group = None
+        self._restore = []
+        self._records = []
+        self._t_step = 0.0
+        self.folder = None
+        self.report_path = None
+        self.thump = None
+        self.thump_worker = None
+
+        self.steps = []
+        steps_box = QGroupBox("Steps")
+        sv = QVBoxLayout(steps_box)
+        for key, title, *_ in STEPS:
+            cb = QCheckBox(title)
+            cb.setChecked(True)
+            self.steps.append(cb)
+            sv.addWidget(cb)
+        all_row = QHBoxLayout()
+        b_all, b_none = QPushButton("All"), QPushButton("None")
+        b_all.clicked.connect(lambda: [c.setChecked(True) for c in self.steps])
+        b_none.clicked.connect(lambda: [c.setChecked(False) for c in self.steps])
+        all_row.addWidget(b_all)
+        all_row.addWidget(b_none)
+        sv.addLayout(all_row)
+
+        self.power = QDoubleSpinBox()
+        self.power.setRange(0.01, 100)
+        self.power.setDecimals(2)
+        self.power.setValue(1.0)
+        self.power.setSuffix(" W")
+        self.power.setToolTip("Output power for the steps at a fixed level (frequency response,\n"
+                              "THD vs frequency, IMD, XY transfer, crosstalk). 1 W is the usual\n"
+                              "reference. At most the Amplifier tab's max. output power.")
+        self.simulate = QCheckBox("Simulate (no hardware)")
+        self.simulate.setToolTip("Runs every step in its tab's Simulate mode.")
+        form = QFormLayout()
+        form.addRow("Test power", self.power)
+        form.addRow(self.simulate)
+        opt_box = QGroupBox("Settings")
+        opt_box.setLayout(form)
+
+        self.start_btn = QPushButton("Start sequence")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.start_btn.clicked.connect(self.start)
+        self.stop_btn.clicked.connect(self.stop)
+        r1 = QHBoxLayout()
+        r1.addWidget(self.start_btn)
+        r1.addWidget(self.stop_btn)
+        self.open_btn = QPushButton("Open report")
+        self.open_btn.setEnabled(False)
+        self.open_btn.clicked.connect(lambda: self.report_path and QDesktopServices.openUrl(
+            QUrl.fromLocalFile(self.report_path)))
+        self.folder_btn = QPushButton("Open folder")
+        self.folder_btn.setEnabled(False)
+        self.folder_btn.clicked.connect(lambda: self.folder and QDesktopServices.openUrl(
+            QUrl.fromLocalFile(self.folder)))
+        r2 = QHBoxLayout()
+        r2.addWidget(self.open_btn)
+        r2.addWidget(self.folder_btn)
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.dut_label = QLabel()
+        self.dut_label.setWordWrap(True)
+
+        self.thump_range = QComboBox()
+        self.thump_range.addItems(THUMP_RANGES)
+        self.thump_range.setCurrentText("20")
+        self.thump_range.setToolTip("Input range (V) for the record. Too small clips the thump;\n"
+                                    "the result then says 'at least'.")
+        self.thump_btn = QPushButton("Record power-up thump…")
+        self.thump_btn.setToolTip(
+            "Amplifier off, input shorted, dummy loads on both outputs → CH1 / CH2.\n"
+            "Click, then switch the amplifier on: records 10.7 s of both outputs.")
+        self.thump_btn.clicked.connect(self.record_thump)
+        th_form = QFormLayout()
+        th_form.addRow("Range (V)", self.thump_range)
+        th_form.addRow(self.thump_btn)
+        th_box = QGroupBox("Power-up thump")
+        th_box.setLayout(th_form)
+
+        left = QVBoxLayout()
+        for w in (self.dut_label, steps_box, opt_box):
+            left.addWidget(w)
+        left.addLayout(r1)
+        left.addLayout(r2)
+        left.addWidget(self.status)
+        left.addWidget(th_box)
+        left.addStretch()
+        inner = QWidget()
+        inner.setLayout(left)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(300)
+
+        self.log = QTextBrowser()
+        self.log.setOpenExternalLinks(True)
+        self.plot = pg.PlotWidget()
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        self.plot.setLabel("bottom", "Time", units="s")
+        self.plot.setLabel("left", "Output", units="V")
+        self.plot.getAxis("left").setWidth(60)
+        self.plot.setVisible(False)
+        right = QVBoxLayout()
+        right.addWidget(self.log, 3)
+        right.addWidget(self.plot, 2)
+        layout = QHBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addLayout(right, 1)
+
+        self._poll = QTimer(self)
+        self._poll.setInterval(200)
+        self._poll.timeout.connect(self._poll_step)
+        self._intro()
+        self.update_from_setup()
+
+    # ------------------------------------------------------------------ setup
+    def update_from_setup(self):
+        s = self.setup
+        if s is None:
+            return
+        self.power.setMaximum(max(0.01, s.max_power_w()))
+        name = s.dut_name() or "<i>no name</i>"
+        self.dut_label.setText(f"<b>Device</b>: {name}<br><span style='color:gray'>Load "
+                               f"{s.load_ohm():g} Ω, rated {s.rated_w():g} W, max. "
+                               f"{s.max_power_w():g} W, generator ≤ {s.gen_limit_vpk():g} V pk "
+                               "(Amplifier tab)</span>")
+
+    def _intro(self):
+        self.log.setHtml(
+            "<h3>Test sequence</h3><p>Runs the ticked steps one after another, each with the "
+            "settings on its own tab. Before each change of wiring it shows what to connect. "
+            "At the end it writes a report (HTML and PDF), a CSV per step and a summary CSV "
+            "into a new folder under <code>"
+            + html.escape(os.path.join(settings_store.default_folder(), "reports"))
+            + "</code>.</p><p>First set the <b>Amplifier</b> tab: device name, load, rated "
+            "power and the limits. Dummy loads on both outputs throughout.</p>")
+
+    # ------------------------------------------------------------------ helpers
+    def _tab(self, attr):
+        return getattr(self.main, attr)
+
+    def _set(self, w, value):
+        """Set a widget for a step and remember its value to put back afterwards."""
+        if isinstance(w, QCheckBox):
+            self._restore.append((w, w.isChecked()))
+            w.setChecked(bool(value))
+        elif isinstance(w, QComboBox):
+            self._restore.append((w, w.currentIndex()))
+            if isinstance(value, int):
+                w.setCurrentIndex(value)
+            else:
+                w.setCurrentText(value)
+        else:
+            self._restore.append((w, w.value()))
+            w.setValue(value)
+
+    def _restore_settings(self):
+        for w, v in reversed(self._restore):
+            if isinstance(w, QCheckBox):
+                w.setChecked(v)
+            elif isinstance(w, QComboBox):
+                w.setCurrentIndex(v)
+            else:
+                w.setValue(v)
+        self._restore = []
+
+    def _ask_wiring(self, title, text):
+        """'continue', 'skip' or 'stop'. Replaced in the tests."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Wiring")
+        box.setTextFormat(Qt.RichText)
+        box.setText(f"<b>Next: {html.escape(title)}</b><br><br>{text}<br><br>"
+                    "Connect this, then click Continue.")
+        cont = box.addButton("Continue", QMessageBox.AcceptRole)
+        skip = box.addButton("Skip these steps", QMessageBox.ActionRole)
+        box.addButton("Stop sequence", QMessageBox.RejectRole)
+        box.exec()
+        b = box.clickedButton()
+        return "continue" if b is cont else "skip" if b is skip else "stop"
+
+    def _log(self, text):
+        self.log.append(text)
+
+    # ------------------------------------------------------------------ sequence
+    def is_running(self):
+        return self._active or (self.thump_worker is not None and self.thump_worker.isRunning())
+
+    def start(self):
+        if self.is_running():
+            return
+        queue = [s for s, cb in zip(STEPS, self.steps) if cb.isChecked()]
+        if not queue:
+            QMessageBox.information(self, "Test sequence", "Tick at least one step.")
+            return
+        others = [t for t in self.main._measuring_tabs() if t is not self and t.is_running()]
+        if others:
+            QMessageBox.warning(self, "Instrument busy", "Another measurement is running. Stop "
+                                "it first (Stop all, F12).")
+            return
+        name = self.setup.dut_name() if self.setup else ""
+        stamp = datetime.datetime.now()
+        self.folder = os.path.join(settings_store.default_folder(), "reports",
+                                   f"{stamp:%Y-%m-%d_%H%M%S}_{slug(name)}")
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, "Test sequence", f"Cannot create {self.folder}:\n{e}")
+            return
+        self._run += 1
+        self._stamp = stamp
+        self._queue, self._i, self._group = queue, 0, None
+        self._records = []
+        self._active, self._stopping = True, False
+        self._sim = self.simulate.isChecked()
+        self._test_power = min(self.power.value(),
+                               self.setup.max_power_w() if self.setup else self.power.value())
+        self.report_path = None
+        self.open_btn.setEnabled(False)
+        self.folder_btn.setEnabled(True)
+        self._set_running(True)
+        self.log.clear()
+        self._log(f"<b>Test sequence</b> {stamp:%Y-%m-%d %H:%M} · {len(queue)} steps · "
+                  f"{fmt_w(self._test_power)}" + (" · <b>simulated</b>" if self._sim else ""))
+        QTimer.singleShot(0, self._next)
+
+    def stop(self):
+        if self._active:
+            self._stopping = True
+            self.status.setText("Stopping…")
+            for t in self.main._measuring_tabs():
+                if t is not self and t.is_running():
+                    getattr(t, "request_stop", t.stop)()
+            if not self._poll.isActive():
+                QTimer.singleShot(0, self._next)
+        if self.thump_worker is not None and self.thump_worker.isRunning():
+            self.thump_worker.stop()
+
+    request_stop = stop
+
+    def shutdown(self):
+        self.stop()
+        if self.thump_worker is not None and self.thump_worker.isRunning():
+            self.thump_worker.wait(15000)
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _set_running(self, running):
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        self.thump_btn.setEnabled(not running)
+        for w in (*self.steps, self.power, self.simulate, self.thump_range):
+            w.setEnabled(not running)
+
+    def _next(self):
+        if not self._active:
+            return
+        while not self._stopping and self._i < len(self._queue):
+            key, title, group, attr, _ = self._queue[self._i]
+            if group != self._group:
+                self.main.tabs.setCurrentWidget(self)
+                ans = self._ask_wiring(title, WIRING[group])
+                if ans == "stop":
+                    self._stopping = True
+                    break
+                if ans == "skip":
+                    while self._i < len(self._queue) and self._queue[self._i][2] == group:
+                        self._record(self._queue[self._i], "skipped", "skipped by you", 0.0)
+                        self._i += 1
+                    continue
+                self._group = group
+            tab = self._tab(attr)
+            try:
+                note = self._configure(key, tab)
+            except Exception as e:                      # a step's settings are wrong
+                self._record(self._queue[self._i], "failed", str(e), 0.0)
+                self._i += 1
+                continue
+            self.main.tabs.setCurrentWidget(tab)
+            self.status.setText(f"Step {self._i + 1}/{len(self._queue)}: {title}…")
+            self.main.statusBar().showMessage(
+                f"Test sequence: step {self._i + 1} of {len(self._queue)}, {title}"
+                " (F12 stops it)")
+            self._t_step = time.monotonic()
+            self._note = note
+            if tab is self.main.bode:
+                tab.start_sweep()
+            else:
+                tab.start()
+            if not tab.is_running():
+                st = tab.status.text() if hasattr(tab, "status") else ""
+                self._record(self._queue[self._i], "failed",
+                             st or "did not start (see the message)", 0.0)
+                self._restore_settings()
+                self._i += 1
+                continue
+            self._poll.start()
+            return
+        self._finish()
+
+    def _configure(self, key, tab):
+        """Set what the step needs on its tab; returns a note for the report."""
+        sim = self._sim
+        if hasattr(tab, "simulate"):
+            self._set(tab.simulate, sim)
+        P = self._test_power
+        if key == "gain":
+            self._set(tab.at_1w, True)
+        elif key == "bode":
+            import tiepie_gui
+            self._set(tab.mode, tiepie_gui.MODE_STEREO)
+            amp = self.main.amp
+            if amp.results:
+                g = max(amp.results[-1]["gain"])
+                vin = math.sqrt(2 * P * self.setup.load_ohm()) / max(g, 1e-6)
+                self._set(tab.amplitude, min(vin, tab.amplitude.maximum()))
+                return f"generator {tab.amplitude.value():.3g} V pk for {fmt_w(P)}"
+            return (f"generator {tab.amplitude.value():.3g} V pk as set on the Bode tab (no gain "
+                    "measured in this sequence)")
+        elif key == "thd_f":
+            self._set(tab.mode, 0)
+            self._set(tab.power, P)
+        elif key == "imd":
+            self._set(tab.method, 0)
+            self._set(tab.mode, 0)
+            self._set(tab.power, P)
+            self._set(tab.repeat, False)
+        elif key == "square":
+            self._set(tab.mode, 0)
+            self._set(tab.freq, "1k")
+            self._set(tab.repeat, False)
+        elif key == "xy":
+            self._set(tab.mode, 1)
+            self._set(tab.power, P)
+            self._set(tab.repeat, False)
+        elif key in ("xt_lr", "xt_rl"):
+            self._set(tab.direction, 0 if key == "xt_lr" else 1)
+            self._set(tab.power, P)
+        elif key in ("zout_l", "zout_r"):
+            self._set(tab.channel, 0 if key == "zout_l" else 1)
+        return ""
+
+    def _poll_step(self):
+        key, title, group, attr, _ = self._queue[self._i]
+        tab = self._tab(attr)
+        if tab.is_running():
+            return
+        self._poll.stop()
+        dt = time.monotonic() - self._t_step
+        st = tab.status.text() if hasattr(tab, "status") else ""
+        if self._stopping:
+            state = "stopped"
+        else:
+            state = "done" if step_ok(st) else "check"
+        try:
+            self._record(self._queue[self._i], state, st, dt, tab)
+        except Exception as e:                    # the report must never stall the sequence
+            self._log(f"✗ {html.escape(title)}: result not stored ({html.escape(str(e))})")
+        self._restore_settings()
+        self._i += 1
+        QTimer.singleShot(300, self._next)
+
+    def _record(self, step, state, status, dt, tab=None):
+        key, title, group, attr, widgets = step
+        rec = dict(key=key, title=title, group=group, state=state, status=status, dt=dt,
+                   note=getattr(self, "_note", "") if tab is not None else "", html="",
+                   image=None, csv=None)
+        self._note = ""
+        if tab is not None:
+            parts = []
+            for name in widgets:
+                w = getattr(tab, name, None)
+                if isinstance(w, QLabel):
+                    parts.append(label_html(w))
+                elif isinstance(w, QTableWidget):
+                    parts.append(table_html(w))
+            rec["html"] = "<br>".join(p for p in parts if p)
+            img = f"{len(self._records) + 1:02d}_{key}.png"
+            if tab.grab().save(os.path.join(self.folder, img)):
+                rec["image"] = img
+            rec["csv"] = self._export(tab, key, f"{len(self._records) + 1:02d}_{key}.csv")
+        self._records.append(rec)
+        mark = {"done": "✓", "check": "⚠", "failed": "✗", "skipped": "–", "stopped": "■"}[state]
+        self._log(f"{mark} <b>{html.escape(title)}</b> · {state}"
+                  + (f" · {dt:.0f} s" if dt else "")
+                  + (f" · <span style='color:gray'>{html.escape(status)}</span>"
+                     if status and state != "done" else ""))
+
+    def _export(self, tab, key, name):
+        """The step's CSV: the tab's own export with the file dialog answered, or its tables."""
+        path = os.path.join(self.folder, name)
+        export = getattr(tab, "export_csv", None) or getattr(tab, "save_csv", None)
+        if export is None:
+            tables = [getattr(tab, n) for n in ("table",) if isinstance(getattr(tab, n, None),
+                                                                       QTableWidget)]
+            if not tables:
+                return None
+            try:
+                table_csv(tables[0], path, dut_rows(self.setup))
+            except OSError:
+                return None
+            return name
+        orig = QFileDialog.getSaveFileName
+        QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (path, "CSV (*.csv)"))
+        try:
+            export()
+        except Exception:
+            return None
+        finally:
+            QFileDialog.getSaveFileName = orig
+        return name if os.path.exists(path) else None
+
+    def _finish(self):
+        self._poll.stop()
+        self._restore_settings()
+        was_stopped = self._stopping
+        self._active = False
+        self._stopping = False
+        self._set_running(False)
+        self.main.tabs.setCurrentWidget(self)
+        try:
+            self.report_path = self._write_report()
+        except Exception as e:
+            self.report_path = None
+            self._log(f"✗ report not written: {html.escape(str(e))}")
+        n_ok = sum(r["state"] == "done" for r in self._records)
+        msg = (("Stopped" if was_stopped else "Done") + f": {n_ok} of {len(self._queue)} steps "
+               "done.")
+        if self.report_path:
+            msg += " Report written."
+            self._log(f"Report: <a href='{QUrl.fromLocalFile(self.report_path).toString()}'>"
+                      f"{html.escape(self.report_path)}</a>")
+        self.status.setText(msg)
+        self.main.statusBar().showMessage("Test sequence: " + msg, 8000)
+        self.open_btn.setEnabled(self.report_path is not None)
+
+    # ------------------------------------------------------------------ report
+    def _report_html(self, for_pdf=False):
+        s = self.setup
+        name = (s.dut_name() if s else "") or "(no name)"
+        notes = s.dut_notes() if s else ""
+        e = html.escape
+        h = [f"<html><head><meta charset='utf-8'><title>Test report – {e(name)}</title>"
+             "<style>body{font-family:'Segoe UI',Arial,sans-serif;font-size:10pt;"
+             "max-width:1100px;margin:20px} th,td{text-align:left;vertical-align:top}"
+             "table{border-collapse:collapse} h2{margin-top:28px}"
+             "img{max-width:100%;border:1px solid #ccc}</style></head><body>",
+             f"<h1>Test report: {e(name)}</h1>",
+             f"<p>{self._stamp:%Y-%m-%d %H:%M}" + (" · <b>simulated</b>" if self._sim else "")
+             + (f"<br>Notes: {e(notes)}" if notes else "") + "</p>"]
+        if s:
+            h.append(f"<p>Load {s.load_ohm():g} Ω · rated {s.rated_w():g} W · mains "
+                     f"{s.mains_hz():g} Hz · max. output power {s.max_power_w():g} W · generator "
+                     f"limit {s.gen_limit_vpk():g} V pk · test power {self._test_power:g} W</p>")
+        h.append("<table border='1' cellspacing='0' cellpadding='3'><tr><th>#</th><th>Step</th>"
+                 "<th>Result</th><th>Time</th><th>CSV</th></tr>")
+        for i, r in enumerate(self._records, 1):
+            link = (f"<a href='{e(r['csv'])}'>{e(r['csv'])}</a>" if r["csv"] and not for_pdf
+                    else e(r["csv"] or "–"))
+            h.append(f"<tr><td>{i}</td><td>{e(r['title'])}</td><td>{e(r['state'])}</td>"
+                     f"<td>{r['dt']:.0f} s</td><td>{link}</td></tr>")
+        h.append("</table>")
+        if self.thump is not None:
+            h.append(self._thump_html())
+        for i, r in enumerate(self._records, 1):
+            h.append(f"<h2>{i}. {e(r['title'])}</h2>")
+            h.append(f"<p><i>Wiring</i>: {WIRING[r['group']]}</p>")
+            h.append(f"<p><i>Status</i>: {e(r['state'])}" + (f" – {e(r['status'])}" if r["status"]
+                                                               else "") + "</p>")
+            if r["note"]:
+                h.append(f"<p>{e(r['note'])}</p>")
+            if r["html"]:
+                h.append(f"<div>{r['html']}</div>")
+            if r["image"]:
+                h.append(f"<p><img src='{e(r['image'])}' width='{640 if for_pdf else 1100}'></p>")
+        h.append("</body></html>")
+        return "".join(h)
+
+    def _thump_html(self):
+        th = self.thump
+        rows = []
+        for ch, m in enumerate(th["m"]):
+            rows.append(f"<tr><td>CH{ch + 1}</td><td>{'≥ ' if m['clip'] else ''}{m['peak']:+.3g} V"
+                        f"</td><td>{m['t']:.2f} s</td><td>{fmt_w(m['p_peak'])}</td>"
+                        f"<td>{m['dc_end'] * 1e3:+.1f} mV</td></tr>")
+        return ("<h2>Power-up thump</h2><table border='1' cellspacing='0' cellpadding='3'>"
+                "<tr><th></th><th>Largest swing</th><th>at</th><th>Peak power</th>"
+                "<th>DC after 10 s</th></tr>" + "".join(rows) + "</table>"
+                + (f"<p><img src='{th['image']}' width='640'></p>" if th.get("image") else ""))
+
+    def _write_report(self):
+        if not self._records and self.thump is None:
+            return None
+        base = os.path.join(self.folder, "report")
+        if self.thump is not None and self.plot.isVisible():
+            ok = self.plot.grab().save(os.path.join(self.folder, "thump.png"))
+            self.thump["image"] = "thump.png" if ok else None
+        with open(base + ".html", "w", encoding="utf-8") as fh:
+            fh.write(self._report_html())
+        with open(os.path.join(self.folder, "summary.csv"), "w", newline="",
+                  encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerows(dut_rows(self.setup))
+            w.writerow(["step", "title", "result", "status", "seconds", "csv", "image"])
+            for r in self._records:
+                w.writerow([r["key"], r["title"], r["state"], r["status"], f"{r['dt']:.1f}",
+                            r["csv"] or "", r["image"] or ""])
+        doc = QTextDocument()
+        for r in self._records:
+            if r["image"]:
+                doc.addResource(QTextDocument.ImageResource, QUrl(r["image"]),
+                                QImage(os.path.join(self.folder, r["image"])))
+        if self.thump is not None and self.thump.get("image"):
+            doc.addResource(QTextDocument.ImageResource, QUrl(self.thump["image"]),
+                            QImage(os.path.join(self.folder, self.thump["image"])))
+        doc.setHtml(self._report_html(for_pdf=True))
+        writer = QPdfWriter(base + ".pdf")
+        writer.setPageLayout(QPageLayout(QPageSize(QPageSize.A4), QPageLayout.Portrait,
+                                         QMarginsF(15, 15, 15, 15), QPageLayout.Millimeter))
+        writer.setResolution(96)
+        doc.setPageSize(QSizeF(writer.width(), writer.height()))
+        doc.print_(writer)
+        return base + ".html"
+
+    # ------------------------------------------------------------------ thump
+    def record_thump(self):
+        if self.is_running():
+            return
+        sim = self.simulate.isChecked()
+        if not sim:
+            box = QMessageBox(self)
+            box.setWindowTitle("Power-up thump")
+            box.setText("Amplifier <b>off</b>, input shorted, dummy loads on both outputs, the "
+                        "outputs to CH1 / CH2.<br><br>Click OK, then switch the amplifier on "
+                        "within 2 s. The record lasts 10.7 s.")
+            box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+            if box.exec() != QMessageBox.Ok:
+                return
+            if self.busy is not None and not self.busy.try_acquire(OWNER):
+                QMessageBox.warning(self, "Instrument busy",
+                                    f"The HS3 is in use by the {self.busy.owner}. Stop it there first.")
+                return
+            self._holding = True
+        self._run += 1
+        cfg = SimpleNamespace(run=self._run, simulate=sim, range=float(self.thump_range.currentText()),
+                              load=self.setup.load_ohm() if self.setup else 8.0)
+        self.thump_worker = ThumpWorker(cfg)
+        self.thump_worker.result.connect(self._on_thump)
+        self.thump_worker.status.connect(self.status.setText)
+        self.thump_worker.failed.connect(lambda m: QMessageBox.critical(self, "Thump failed", m))
+        self.thump_worker.finished.connect(self._thump_finished)
+        self._set_running(True)
+        self.stop_btn.setEnabled(True)
+        self.thump_worker.start()
+
+    def _thump_finished(self):
+        self._release()
+        self._set_running(False)
+
+    def _on_thump(self, r):
+        if r["run"] != self._run:
+            return
+        self.plot.setVisible(True)
+        self.plot.clear()
+        t = np.arange(len(r["x"][0])) / r["fs"]
+        step = max(1, len(t) // 20000)
+        for ch in (0, 1):
+            self.plot.plot(t[::step], r["x"][ch][::step],
+                           pen=pg.mkPen(theme.map_color(CH_COLORS[ch]), width=1.5),
+                           name=f"CH{ch + 1}")
+        lines = []
+        for ch, m in enumerate(r["m"]):
+            lines.append(f"CH{ch + 1}: largest swing {'≥ ' if m['clip'] else ''}"
+                         f"{m['peak']:+.3g} V at {m['t']:.2f} s, peak {fmt_w(m['p_peak'])} into "
+                         f"{r['load']:g} Ω, DC after 10 s {m['dc_end'] * 1e3:+.1f} mV"
+                         + (" (clipped: use a larger range)" if m["clip"] else ""))
+        self._log("<b>Power-up thump</b><br>" + "<br>".join(lines))
+        r["image"] = None
+        self.thump = r

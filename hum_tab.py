@@ -19,6 +19,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+from dut_info import dut_rows
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QFont
@@ -818,6 +819,7 @@ class HumTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
+                w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# Hum and noise", time.strftime("%Y-%m-%d %H:%M:%S")])
                 w.writerow(["Load", c.load, "ohm"])
                 w.writerow(["Reference power", c.ref_power, "W"])
