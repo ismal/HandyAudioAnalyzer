@@ -37,7 +37,7 @@ from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import (CHANNEL_CHOICES, MAX_STEP, PROBE_VRMS, check_probe_gain, QUANTITIES, LogAxis, PowerSweepWorker,
-                       SimAmp, fmt_pct_axis, fmt_w, power_at_thd)
+                       SimAmp, finite_max, fmt_pct_axis, fmt_w, power_at_thd)
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, Hs3Backend
 
@@ -45,7 +45,8 @@ OWNER = "THD vs frequency"
 MODES = ["THD at fixed power", "Power bandwidth"]
 THD_LEVELS = (1.0, 3.0, 5.0, 10.0)
 LEVEL_TOL = 0.03          # re-level until within 3 % of the target power
-LEVEL_TRIES = 4
+LEVEL_TRIES = 4           # corrections at the target (steps held back by MAX_STEP don't count)
+LEVEL_STEPS_MAX = 12      # all levelling steps of a frequency (10 mV to 12 V pk takes 6)
 REPORT_FREQS = (20.0, 1e3, 20e3)
 REF_COLOR = "#7f7f7f"
 
@@ -88,16 +89,21 @@ def freq_grid(f0, f1, ppd, mains):
 def bandwidth_edges(points, ch, ref_f=1e3, drop=0.5):
     """Lowest and highest frequency where the power at the THD level is still `drop` (−3 dB)
     of its value at ref_f (interpolated in log-log). Returns (p_ref, f_lo, f_hi); f_lo / f_hi
-    None when the power does not fall that far inside the sweep."""
-    pts = sorted((p["freq"], p["pmax"][ch]) for p in points
-                 if p["pmax"][ch] is not None and p["pmax"][ch] > 0)
-    if len(pts) < 2:
+    None when the power does not fall that far inside the sweep.
+    A frequency whose THD was above the level from the ramp's first point (p["below"]: the
+    power at the level is below that) counts when that bound is already under the −3 dB
+    power: the edge then lies before it (review DPF-3); a higher bound says nothing."""
+    real = sorted((p["freq"], p["pmax"][ch]) for p in points
+                  if p["pmax"][ch] is not None and p["pmax"][ch] > 0)
+    if len(real) < 2 or not real[0][0] <= ref_f <= real[-1][0]:
         return None, None, None
+    p_ref = 10 ** float(np.interp(math.log10(ref_f), np.log10([p[0] for p in real]),
+                                  np.log10([p[1] for p in real])))
+    bounds = [(p["freq"], _below(p, ch)) for p in points
+              if p["pmax"][ch] is None and _below(p, ch) and _below(p, ch) <= p_ref * drop]
+    pts = sorted(real + bounds)
     lf = np.log10([p[0] for p in pts])
     lp = np.log10([p[1] for p in pts])
-    if not pts[0][0] <= ref_f <= pts[-1][0]:
-        return None, None, None
-    p_ref = 10 ** float(np.interp(math.log10(ref_f), lf, lp))
     target = math.log10(p_ref * drop)
 
     def cross(seq):
@@ -110,6 +116,12 @@ def bandwidth_edges(points, ch, ref_f=1e3, drop=0.5):
     up = list(zip(lf[i_ref:], lp[i_ref:]))
     down = list(zip(lf[:i_ref + 1][::-1], lp[:i_ref + 1][::-1]))
     return p_ref, cross(down), cross(up)
+
+
+def _below(p, ch):
+    """Power bandwidth point: THD above the level from the ramp's first point on -> that
+    point's power (the power at the level is below it), else None."""
+    return (p.get("below") or (None, None))[ch]
 
 
 # --------------------------------------------------------------------------- #
@@ -151,6 +163,7 @@ class FreqSweepWorker(PowerSweepWorker):
         c = self.cfg
         chs = list(c.channels)
         gain = None
+        off = 0                                         # points still off the set power
         vin = PROBE_VRMS
         rng = [dev.set_range(0.8, ch) for ch in chs]   # kept from frequency to frequency
         for i, f in enumerate(c.freqs):
@@ -177,8 +190,11 @@ class FreqSweepWorker(PowerSweepWorker):
                 if g > 0:
                     gain = g
             limited = False
-            for attempt in range(LEVEL_TRIES):
-                vin = min(math.sqrt(c.power * c.load) / gain, vin * MAX_STEP)
+            tries = 0
+            for _step in range(LEVEL_STEPS_MAX):
+                want = math.sqrt(c.power * c.load) / gain
+                vin = min(want, vin * MAX_STEP)
+                held = vin < want * 0.999          # held back by MAX_STEP: a step on the way
                 limited = vin * math.sqrt(2) > c.gen_limit
                 if limited:
                     vin = c.gen_limit / math.sqrt(2)
@@ -193,39 +209,58 @@ class FreqSweepWorker(PowerSweepWorker):
                     break
                 if pw > c.max_power * 1.05:
                     break
+                # only real tries at the target count: from the 10 mV probe the steps held
+                # back by MAX_STEP used up all tries, and the first frequency of a high
+                # power ended 12-18 % low (review DPF-4)
+                if not held:
+                    tries += 1
+                    if tries >= LEVEL_TRIES:
+                        break
             p["target"] = c.power
             p["gen_limited"] = limited
+            p["power_ratio"] = pw / c.power
+            p["off_target"] = not limited and abs(pw / c.power - 1) > LEVEL_TOL
+            off += p["off_target"]
             self.point.emit(p)
             if pw > c.max_power * 1.05:
                 return (f"{fmt_freq(f_act)}: output {fmt_w(pw)} above the max. output power "
                         f"{fmt_w(c.max_power)} (Amplifier tab)")
             if any(p["clip"]):
                 return f"{fmt_freq(f_act)}: an input clipped"
-            if max(p["thd"][ch] for ch in chs) > c.max_thd:
+            if finite_max(p["thd"][ch] for ch in chs) > c.max_thd:
                 return (f"{fmt_freq(f_act)}: THD above the {c.max_thd:g} % limit (Amplifier "
                         "tab): lower the power")
-        return f"{len(c.freqs)} frequencies at {fmt_w(c.power)}"
+        return f"{len(c.freqs)} frequencies at {fmt_w(c.power)}" + (
+            f", {off} of them more than {100 * LEVEL_TOL:g} % off it" if off else "")
 
     def _measure(self, dev, f, fs, rng, vin):
         p = super()._measure(dev, f, fs, rng, vin)
         if p is not None:
-            for ch in p["chs"]:                    # no harmonic inside the band: no THD
-                if not any(np.isfinite(v) for v in p["h"][ch].values()):
+            # no harmonic inside the band: no THD. Harmonics all under the noise still give
+            # a THD, as an upper limit (thd_limit); the plotted harmonics are NaN then, so
+            # they can't tell the two apart (review DPF-2)
+            for ch in p["chs"]:
+                if not p["n_avail"][ch]:
                     p["thd"][ch] = float("nan")
         return p
 
     # ---- power bandwidth
     def _thd_done(self, p, chs):
         """The ramp of a frequency ends when every channel is past the THD level, or one is
-        past Max. THD of the Amplifier tab."""
+        past Max. THD of the Amplifier tab. Channels without a THD (no harmonic in the band)
+        are left out. Returns the reason, '' to go on."""
         c = self.cfg
-        thd = [p["thd"][ch] for ch in chs]
-        return min(thd) > c.level or max(thd) > c.max_thd
+        thd = [t for t in (p["thd"][ch] for ch in chs) if t == t]
+        if thd and max(thd) > c.max_thd:
+            return f"THD limit {c.max_thd:g} % reached"
+        if thd and min(thd) > c.level:
+            return f"THD level {c.level:g} % reached"
+        return ""
 
     def _on_step(self, p):
-        self._ramp.append(p)
+        self._ramp.append(p)                       # levelling steps too: real measurements
         self.status.emit(f"{fmt_freq(p['freq'])}: {fmt_w(max(p['power'][ch] for ch in p['chs']))}"
-                         f", THD {max(p['thd'][ch] for ch in p['chs']):.3g} %")
+                         f", THD {finite_max(p['thd'][ch] for ch in p['chs']):.3g} %")
 
     def _power_bandwidth(self, dev, rates):
         c = self.cfg
@@ -236,12 +271,17 @@ class FreqSweepWorker(PowerSweepWorker):
                 return "stopped"
             self._ramp = []
             reason = self._sweep(dev, rates, 0 if i == 0 else 1, f)
-            pmax = [None, None]
+            pmax, below = [None, None], [None, None]
+            first = self._ramp[0] if self._ramp else None
             for ch in chs:
                 pmax[ch] = power_at_thd(self._ramp, ch, c.level)
+                if pmax[ch] is None and first is not None and first["thd"][ch] >= c.level:
+                    # above the level from the first point on: the power at the level is
+                    # below the lowest one measured, not "not reached" (review DPF-3)
+                    below[ch] = first["power"][ch]
             last = self._ramp[-1] if self._ramp else None
-            self.point.emit(dict(freq=last["freq"] if last else f, pmax=pmax, chs=chs,
-                                 reason=reason, ramp=self._ramp,
+            self.point.emit(dict(freq=last["freq"] if last else f, pmax=pmax, below=below,
+                                 chs=chs, reason=reason, ramp=self._ramp,
                                  reached=[max((q["power"][ch] for q in self._ramp), default=0)
                                           if ch in chs else None for ch in (0, 1)]))
             reasons.append(reason)
@@ -569,7 +609,7 @@ class FreqTab(QWidget):
         self._redraw()
 
     def _series(self, mode, points):
-        """[(ch, key, xs, ys)] for the plot."""
+        """[(ch, key, xs, ys, lims)] for the plot; lims: THD point is an upper limit."""
         out = []
         chs = sorted({ch for p in points for ch in p["chs"]})
         for ch in chs:
@@ -577,17 +617,19 @@ class FreqTab(QWidget):
                 for key, _, _ in QUANTITIES:
                     if not self.show_q[key].isChecked():
                         continue
-                    xs, ys = [], []
+                    xs, ys, lims = [], [], []
                     for p in points:
                         v = (p[key][ch] if key in ("thd", "thdn")
                              else p["h"][ch].get(int(key[1])))
                         if v is not None and np.isfinite(v) and v > 0:
                             xs.append(p["freq"])
                             ys.append(v)
-                    out.append((ch, key, xs, ys))
+                            lims.append(key == "thd" and bool(p.get("thd_limit", [0, 0])[ch]))
+                    out.append((ch, key, xs, ys, lims))
             else:
                 pts = [(p["freq"], p["pmax"][ch]) for p in points if p["pmax"][ch]]
-                out.append((ch, "pmax", [a for a, _ in pts], [b for _, b in pts]))
+                out.append((ch, "pmax", [a for a, _ in pts], [b for _, b in pts],
+                            [False] * len(pts)))
         return out
 
     def _redraw(self, *_):
@@ -601,16 +643,19 @@ class FreqTab(QWidget):
         styles = {k: s for k, _, s in QUANTITIES}
         styles["pmax"] = Qt.SolidLine
         if self.reference is not None and self.reference[0] == mode:
-            for ch, key, xs, ys in self._series(mode, self.reference[1]):
+            for ch, key, xs, ys, _ in self._series(mode, self.reference[1]):
                 c = self.plot.plot(xs, ys, pen=pg.mkPen(REF_COLOR, width=1.5,
                                                         style=Qt.DashLine))
                 self.curves.append(c)
-        for ch, key, xs, ys in self._series(mode, self.points):
+        for ch, key, xs, ys, lims in self._series(mode, self.points):
             col = theme.map_color(CH_COLORS[ch])
             width = 2.5 if key in ("thd", "pmax") else 1.5
+            # hollow: THD below the noise, an upper limit
             c = self.plot.plot(xs, ys, pen=pg.mkPen(col, width=width, style=styles[key]),
                                symbol="o" if key in ("thd", "pmax") else None, symbolSize=5,
-                               symbolBrush=col, symbolPen=col)
+                               symbolBrush=[pg.mkBrush(None) if lim else pg.mkBrush(col)
+                                            for lim in lims],
+                               symbolPen=col)
             self.curves.append(c)
         self._update_key()
         self._update_summary()
@@ -641,18 +686,24 @@ class FreqTab(QWidget):
             col = theme.map_color(CH_COLORS[ch])
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b>")
             if mode == 0:
-                pts = [(p["freq"], p["thd"][ch]) for p in self.points
-                       if np.isfinite(p["thd"][ch]) and p["thd"][ch] > 0]
-                xs, ys = [a for a, _ in pts], [b for _, b in pts]
+                pts = [(p["freq"], p["thd"][ch], bool(p.get("thd_limit", [0, 0])[ch]))
+                       for p in self.points if np.isfinite(p["thd"][ch]) and p["thd"][ch] > 0]
+                xs, ys = [a for a, _, _ in pts], [b for _, b, _ in pts]
                 for f in REPORT_FREQS:
                     v = self._interp(xs, ys, f)
                     if v is not None:
-                        lines.append(f"&nbsp;&nbsp;THD at {fmt_freq(f)}: {v:.3g} %")
+                        lim = min(pts, key=lambda q: abs(math.log(q[0] / f)))[2]
+                        lines.append(f"&nbsp;&nbsp;THD at {fmt_freq(f)}: "
+                                     f"{'< ' if lim else ''}{v:.3g} %")
                 if any(not np.isfinite(p["thd"][ch]) for p in self.points):
                     lines.append("&nbsp;&nbsp;(no THD where no harmonic is in the band)")
+                if any(lim for _, _, lim in pts):
+                    lines.append("&nbsp;&nbsp;(hollow / &lt;: THD below the noise, an upper "
+                                 "limit)")
                 if pts:
-                    fw, vw = max(pts, key=lambda q: q[1])
-                    lines.append(f"&nbsp;&nbsp;highest: {vw:.3g} % at {fmt_freq(fw)}")
+                    fw, vw, lw = max(pts, key=lambda q: q[1])
+                    lines.append(f"&nbsp;&nbsp;highest: {'< ' if lw else ''}{vw:.3g} % at "
+                                 f"{fmt_freq(fw)}")
                     pw = [p["power"][ch] for p in self.points if np.isfinite(p["power"][ch])]
                     lines.append(f"&nbsp;&nbsp;power {fmt_w(min(pw))} … {fmt_w(max(pw))}")
             else:
@@ -663,13 +714,25 @@ class FreqTab(QWidget):
                     lines.append("&nbsp;&nbsp;−3 dB (half power): "
                                  f"{fmt_freq(lo) if lo else '< ' + fmt_freq(self.points[0]['freq'])}"
                                  f" … {fmt_freq(hi) if hi else '> ' + fmt_freq(self.points[-1]['freq'])}")
-                miss = [p["freq"] for p in self.points if p["pmax"][ch] is None]
+                low = [p for p in self.points if _below(p, ch)]
+                if low:
+                    lines.append(f"&nbsp;&nbsp;above {c_level:g} % from the ramp start at "
+                                 f"{len(low)} frequencies ("
+                                 + ", ".join(f"{fmt_freq(p['freq'])} &lt; {fmt_w(_below(p, ch))}"
+                                             for p in low[:4]) + (" …" if len(low) > 4 else "")
+                                 + "): lower the ramp start power")
+                miss = [p for p in self.points if p["pmax"][ch] is None and not _below(p, ch)]
                 if miss:
-                    top = max(p["reached"][ch] or 0 for p in self.points if p["pmax"][ch] is None)
+                    top = max(p["reached"][ch] or 0 for p in miss)
                     lines.append(f"&nbsp;&nbsp;{c_level:g} % not reached at {len(miss)} "
                                  f"frequencies (up to {fmt_w(top)}: power or generator limit)")
         if mode == 0 and any(p.get("gen_limited") for p in self.points):
             lines.append("⚠ generator limit: some frequencies below the set power")
+        off = [p for p in self.points if p.get("off_target")] if mode == 0 else []
+        if off:
+            lines.append(f"⚠ not levelled to within {100 * LEVEL_TOL:g} % of the set power: "
+                         + ", ".join(f"{fmt_freq(p['freq'])} ({100 * (p['power_ratio'] - 1):+.0f} %)"
+                                     for p in off[:4]) + (" …" if len(off) > 4 else ""))
         self.summary.setText("<br>".join(lines))
 
     def _on_mouse(self, pos):
@@ -681,12 +744,13 @@ class FreqTab(QWidget):
         for ch in p["chs"]:
             if self.mode_of_points == 0:
                 h = p["h"][ch]
-                parts.append(f"CH{ch + 1} {fmt_w(p['power'][ch])} THD {p['thd'][ch]:.3g} % "
+                lim = "< " if p.get("thd_limit", [0, 0])[ch] else ""
+                parts.append(f"CH{ch + 1} {fmt_w(p['power'][ch])} THD {lim}{p['thd'][ch]:.3g} % "
                              f"THD+N {p['thdn'][ch]:.3g} % H2 {h.get(2, float('nan')):.3g} % "
                              f"H3 {h.get(3, float('nan')):.3g} %")
             else:
-                v = p["pmax"][ch]
-                parts.append(f"CH{ch + 1} " + (fmt_w(v) if v else
+                v, b = p["pmax"][ch], _below(p, ch)
+                parts.append(f"CH{ch + 1} " + (fmt_w(v) if v else f"< {fmt_w(b)}" if b else
                                                f"> {fmt_w(p['reached'][ch] or 0)}"))
         self.cursor.setText("   ".join(parts))
 
@@ -717,7 +781,7 @@ class FreqTab(QWidget):
                 if self.mode_of_points == 0:
                     w.writerow(["freq_hz", "channel", "vin_rms", "vout_rms", "power_w",
                                 "thd_pct", "thdn_pct", "h2_pct", "h3_pct", "h4_pct", "h5_pct",
-                                "clipped", "gen_limited", "thd_upper_limit"])
+                                "clipped", "gen_limited", "off_target", "thd_upper_limit"])
                     for p in self.points:
                         for ch in p["chs"]:
                             h = p["h"][ch]
@@ -726,15 +790,18 @@ class FreqTab(QWidget):
                                         *(h.get(k, "") for k in (2, 3, 4, 5)),
                                         "yes" if p["clip"][ch] else "no",
                                         "yes" if p.get("gen_limited") else "no",
+                                        "yes" if p.get("off_target") else "no",
                                         "yes" if p.get("thd_limit", [0, 0])[ch] else "no"])
                 else:
-                    w.writerow(["freq_hz", "channel", "power_at_level_w", "highest_power_w",
-                                "ramp_end"])
+                    # level_below_w: THD above the level from the ramp's first point on; the
+                    # power at the level is below this
+                    w.writerow(["freq_hz", "channel", "power_at_level_w", "level_below_w",
+                                "highest_power_w", "ramp_end"])
                     for p in self.points:
                         for ch in p["chs"]:
                             w.writerow([p["freq"], f"CH{ch + 1}",
                                         p["pmax"][ch] if p["pmax"][ch] else "",
-                                        p["reached"][ch], p["reason"]])
+                                        _below(p, ch) or "", p["reached"][ch], p["reason"]])
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return

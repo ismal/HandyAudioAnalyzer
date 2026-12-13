@@ -37,7 +37,8 @@ import time
 
 import numpy as np
 
-from hs3_common import HS3_FS_MAX, Aborted, close_instrument, halt, probe_factors, real_limits
+from hs3_common import (HS3_FS_MAX, Aborted, close_instrument, halt, hw_range, probe_factors,
+                        real_limits)
 
 
 # --------------------------------------------------------------------------- #
@@ -181,7 +182,8 @@ class HS3:
         return sorted(r * self.k[ch] for r in self.scp.channels[ch].ranges)
 
     def set_range(self, ch, r):
-        self.scp.channels[ch].range = r / self.k[ch]
+        c = self.scp.channels[ch]
+        c.range = hw_range(c.ranges, r, self.k[ch])
         return self.scp.channels[ch].range * self.k[ch]
 
     def start_generator(self, f, amplitude):

@@ -149,13 +149,27 @@ def average(aligned):
     return m, se
 
 
-def magnitudes(mean, se):
+FALSE_MEASURED = 0.00135     # share of pure-noise products that may read "measured"
+
+
+def significance(n):
+    """Standard errors a product must exceed with n captures averaged. The scatter comes from
+    the same n captures, so for noise |mean|²/SE² follows F(2, 2(n−1)), not χ²: a fixed 3 SE
+    let 1.6 % of noise products through at n = 4 (about 1 IMD result in 4 then showed a
+    false "measured" product). k = 27 at n = 2, 4.9 at 4, 3.3 at 8, 2.6 for many captures.
+    As crosstalk_tab.significance."""
+    return math.sqrt((n - 1) * (FALSE_MEASURED ** (-1 / (n - 1)) - 1))
+
+
+def magnitudes(mean, se, n=None):
     """|value| per component, and whether it is clearly above its noise. A component in the
-    noise gets SIGNIFICANCE × standard error: an upper limit."""
+    noise gets k × standard error, an upper limit: k = significance(n) for n captures, or
+    SIGNIFICANCE when n is not given."""
+    k = significance(n) if n and n > 1 else SIGNIFICANCE
     mags, ok = [], []
     for m, s in zip(mean, se):
-        if s > 0 and abs(m) < SIGNIFICANCE * s:
-            mags.append(SIGNIFICANCE * s)
+        if s > 0 and abs(m) < k * s:
+            mags.append(k * s)
             ok.append(False)
         else:
             mags.append(abs(m))
@@ -188,9 +202,11 @@ def results(method, comps, mags, ok):
             d = (lo[0] + hi[0]) / v2
             out[f"d{n + 1}"] = (d, lo[1] and hi[1])
             orders.append(d)
-        measured = [out[f"d{n + 1}"][1] for n in range(1, 5)]
-        out["total"] = (math.sqrt(sum(d * d for d in orders)), any(measured))
-        out["arith"] = (sum(orders), any(measured))
+        # an order in the noise enters the sums at its upper limit, so the sums are upper
+        # limits too unless every order is measured
+        measured = all(out[f"d{n + 1}"][1] for n in range(1, 5))
+        out["total"] = (math.sqrt(sum(d * d for d in orders)), measured)
+        out["arith"] = (sum(orders), measured)
         v1 = m["f1"][0]
         out["2f1"] = (m["2·f1"][0] / v1, m["2·f1"][1])
         out["3f1"] = (m["3·f1"][0] / v1, m["3·f1"][1])
@@ -203,7 +219,7 @@ def results(method, comps, mags, ok):
         out["d3"] = (d3[0] / ref, d3[1])
         out["d5"] = (d5[0] / ref, d5[1])
         tot = math.sqrt(d2[0] ** 2 + d3[0] ** 2 + d5[0] ** 2) / ref
-        out["total"] = (tot, d2[1] or d3[1] or d5[1])
+        out["total"] = (tot, d2[1] and d3[1] and d5[1])     # upper limit as for SMPTE
         out["ccif_d2"] = (2 * d2[0] / ref, d2[1])  # re one tone: 6.02 dB higher
     return out
 

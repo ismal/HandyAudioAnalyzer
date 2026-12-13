@@ -643,8 +643,11 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     # ---- mains: hum lines and supply sidebands (F1) ----
     m_found, m_meas, m_lines = False, float("nan"), []
     if mains:
+        # scatter of a full mains lobe, on its own: the harmonic loop's last value may be
+        # missing (no harmonic in the band) or belong to a lobe cut at Nyquist
+        rel_sigma_m = lobe_rel_sigma(window, n, lobe_bins, n_avg)
         m_found, m_meas, m_lines = _mains_lines(
-            pbin, df, L, f0, f_high, fund, spur, quiet, rel_sigma, halfwin, noise_density,
+            pbin, df, L, f0, f_high, fund, spur, quiet, rel_sigma_m, halfwin, noise_density,
             wh, float(mains), int(n_mains), int(n_sidebands), enbw, n_avg)
 
     freqs = np.arange(nb) * df

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 try:
-    from hs3_common import generator_off, probe_factors
+    from hs3_common import generator_off, hw_range, probe_factors
 except ImportError:                     # diana used on its own
     def probe_factors():
         return (1.0, 1.0)
@@ -28,6 +28,10 @@ except ImportError:                     # diana used on its own
                 step()
             except Exception:
                 pass
+
+    def hw_range(ranges, r, k):         # as hs3_common.hw_range (k is 1 here)
+        x = r / k * (1 - 1e-9)
+        return next((h for h in sorted(ranges) if h >= x), max(ranges))
 
 try:
     from . import config
@@ -186,6 +190,12 @@ class HS3Scope(_Base):
             cache[res] = float(scp.sample_rate)
         return cache[res]
 
+    def range_list(self, ch):
+        """Ranges of channel ch in V at the probe tip: the HS3's ranges × its probe factor
+        (Amplifier tab), as configure() reads the factors (review DPF-1)."""
+        k = probe_factors()[ch]
+        return [r * k for r in config.RANGES_V]
+
     def configure(self, s: HwSettings):
         scp, gen = self.scp, self.gen
         fmax = self.fs_max(s.resolution)
@@ -202,7 +212,7 @@ class HS3Scope(_Base):
         # probe / divider factors (Amplifier tab): ranges and data in volts at the tip
         self.k = k = probe_factors()
         for ch, r, ki in zip(scp.channels, s.ranges, k):
-            ch.range = r / ki
+            ch.range = hw_range(ch.ranges, r, ki)
         fs, N = scp.sample_rate, scp.record_length
         ranges = tuple(ch.range * ki for ch, ki in zip(scp.channels, k))
         M = None
@@ -224,11 +234,9 @@ class HS3Scope(_Base):
             if not gen.is_running:
                 gen.start()
         else:
-            try:
-                gen.stop()
-            except Exception:
-                pass
-            gen.output_enable = False
+            # ramp down first, as close() does: unticking the generator during a run must
+            # not stop a full-power sine abruptly (click into the speaker, review DPF-8)
+            generator_off(gen)
             self._amp_on = None
         self.cur = dict(fs=fs, N=N, ranges=ranges, res=s.resolution, gf=gf, M=M, key=s.key())
         return self.cur
@@ -263,12 +271,23 @@ class HS3Scope(_Base):
 
     def start(self):
         self.scp.start()
+        c = getattr(self, "cur", None) or {}
+        rec = c["N"] / c["fs"] if c.get("fs") else 0.0
+        self._deadline = time.monotonic() + rec + config.FETCH_TIMEOUT_S
 
     def fetch(self, stop_flag=lambda: False):
         scp = self.scp
+        deadline = getattr(self, "_deadline", None)
         while not scp.is_data_ready:
             if stop_flag():
                 return None
+            # the HS3 may abort a running block (e.g. on a settings change): don't wait
+            # forever with "measuring" on screen (review DPF-7)
+            if deadline is not None and time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"The HS3 delivered no data {config.FETCH_TIMEOUT_S:g} s after the end of "
+                    "the record (measurement aborted, or the instrument stopped responding). "
+                    "Start again; if it persists, unplug and reconnect the HS3.")
             time.sleep(0.001)
         d = scp.get_data()
         k = getattr(self, "k", (1.0, 1.0))
@@ -336,6 +355,9 @@ class FakeScope(_Base):
 
     def fs_max(self, res):
         return config.SAMPLE_RATE_MAX[res]
+
+    def range_list(self, ch):
+        return list(config.RANGES_V)        # simulators ignore the probe factors
 
     def _grid(self, f):
         # mimic the HS3: frequencies are multiples of 10 MHz / 2^24 near 1 kHz, finer below

@@ -70,11 +70,15 @@ class ImdHS3(bode_hs3.HS3):
 
     def __init__(self):
         super().__init__(RESOLUTION)
-        lt = self.lt
-        self.gen.signal_type = lt.ST_ARBITRARY
-        self.gen.frequency_mode = lt.FM_SAMPLERATE
-        self.gen.frequency = FA
-        self.fa = self.gen.frequency
+        try:
+            lt = self.lt
+            self.gen.signal_type = lt.ST_ARBITRARY
+            self.gen.frequency_mode = lt.FM_SAMPLERATE
+            self.gen.frequency = FA
+            self.fa = self.gen.frequency
+        except Exception:
+            self.close()            # the worker never gets dev to close: don't leave it claimed
+            raise
 
     def load(self, buf):
         self.gen.set_data(array.array("f", np.asarray(buf, dtype=np.float32)))
@@ -286,7 +290,7 @@ class ImdWorker(QThread):
                             chans[1].update(mean=m, se=se)
                         for ch in (0, 1):
                             cc = chans[ch]
-                            mags, ok = ia.magnitudes(cc["mean"], cc["se"])
+                            mags, ok = ia.magnitudes(cc["mean"], cc["se"], c.averages)
                             v2 = abs(cc["raw_mean"][1])
                             cc.update(mags=mags, ok=ok, ref_amp=v2,
                                       res=ia.results(c.method, comps, mags, ok),
@@ -733,8 +737,6 @@ class ImdTab(QWidget):
         if ia.kind(r["method"]) == "multitone":
             self._draw_multitone()
             return
-        for ch in (0, 1):
-            self.fmarks[ch].setData([])
         self.zoom.setLabel("left", "dB re f2")
         self.full.setLabel("left", "dB re f2")
         f = r["spec_f"]
@@ -751,14 +753,21 @@ class ImdTab(QWidget):
             self.curves[ch].setData(f[sel], spec_db[sel])
             pos = f > 0
             self.fcurves[ch].setData(f[pos], spec_db[pos])
-            pts = []
+            # products outside the zoom (CCIF's d2 at f2 − f1, SMPTE's 2·f1 and 3·f1) are
+            # marked on the full plot (log x)
+            pts, fpts = [], []
             for i, ((lab, a, b), fr) in enumerate(zip(r["comps"], r["freqs"])):
-                if i < 2 or not lo <= fr <= hi:
+                if i < 2:
                     continue
-                pts.append(dict(pos=(fr, ia.db(c["mags"][i] / ref)),
-                                symbol="o" if c["ok"][i] else "t1"))
+                y, sym = ia.db(c["mags"][i] / ref), "o" if c["ok"][i] else "t1"
+                if lo <= fr <= hi:
+                    pts.append(dict(pos=(fr, y), symbol=sym))
+                elif fr > 0:
+                    fpts.append(dict(pos=(math.log10(fr), y), symbol=sym))
             self.marks[ch].setData(pts, pen=pg.mkPen(theme.map_color(CH_COLORS[ch]), width=1.5),
                                    brush=None)
+            self.fmarks[ch].setData(fpts, pen=pg.mkPen(theme.map_color(CH_COLORS[ch]),
+                                                       width=1.2), brush=None)
         self.zoom.setXRange(lo, hi, padding=0.02)
         self.full.setXRange(math.log10(20), math.log10(r["fs"] / 2), padding=0.01)
         self.zoom.setYRange(-130, 5, padding=0)

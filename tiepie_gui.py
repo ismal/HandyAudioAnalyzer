@@ -1221,6 +1221,7 @@ class MainWindow(QMainWindow):
             spin.setToolTip(f"Peak amplitude, at most {lim:g} V (generator limit, Amplifier tab).")
         self.scope.set_gen_amp_limit(lim)
         self.scope.set_probe_factors(self.amp.probe_factors())
+        self.dist.set_probe_factors(self.amp.probe_factors())
         self.hum.update_from_setup()
         self.power.update_from_setup()
         self.zout.update_from_setup()

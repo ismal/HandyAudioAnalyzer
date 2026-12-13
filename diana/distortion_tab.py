@@ -28,10 +28,13 @@ from . import engine as E
 from .runner import Aborted, AnaSettings, Runner, export_csv
 
 try:
-    from hs3_common import driver_error as _driver_error
+    from hs3_common import driver_error as _driver_error, probe_factors as _probe_factors
 except ImportError:                     # diana used on its own
     def _driver_error(e):
         return None
+
+    def _probe_factors():
+        return (1.0, 1.0)
 from .scope import FakeScope, HS3Scope
 
 try:                                    # light / dark theme of the main program
@@ -107,6 +110,7 @@ class DianaWorker(QThread):
             self.status.emit("Opening instrument…")
             name = scope.open()
             run = Runner(scope)
+            run.overlap = True                          # the next capture runs during process()
             run.stop_flag = lambda: self._stop         # Stop also interrupts auto range
             run.progress = lambda text: self.status.emit(f"{name}: {text}")
             self.status.emit(f"{name}: setting up (auto range)…")
@@ -121,8 +125,9 @@ class DianaWorker(QThread):
                 with self._lock:
                     pend, self._pending = self._pending, None
                     rst, self._reset = self._reset, False
-                if run.need_gains:
-                    # nothing in flight: measure the device gain again (range changed). A
+                if run.setup_pending():
+                    # nothing in flight: raise the range after clipping, measure the device
+                    # gain again. The capture just fetched was taken before: left out. A
                     # settings change or Reset that came in meanwhile is kept for the next turn
                     if pend is not None or rst:
                         with self._lock:
@@ -223,7 +228,12 @@ class DistortionTab(QWidget):
         self.polarity.setToolTip("Used without the measured gain (with it, the polarity is\n"
                                  "part of the measured gain).")
         self.range = QComboBox()
-        self.range.addItems(["Auto"] + [f"±{r:g} V" for r in config.RANGES_V])
+        self._probe_k = tuple(_probe_factors())
+        self._fill_ranges()
+        self.range.setToolTip("Input range in volts at the probe tip: the HS3's ranges × the probe\n"
+                              "factor of the Amplifier tab (CH1 / CH2 when they differ).\n"
+                              "Auto: smallest range with the peak below 60 % of full scale;\n"
+                              "raised when captures clip.")
         inp = QFormLayout()
         inp.addRow("Channel", self.channel)
         inp.addRow(self.reference)
@@ -373,6 +383,7 @@ class DistortionTab(QWidget):
             w.toggled.connect(self._settings_changed)
         self.reference.toggled.connect(self._ref_toggled)
         self.measure_gains.toggled.connect(self._ref_toggled)
+        self.simulate.toggled.connect(self._fill_ranges)     # the simulator has no probes
         self._ref_toggled()
 
         self.timer = QTimer(self)
@@ -386,17 +397,45 @@ class DistortionTab(QWidget):
             raise ValueError("Frequency must be between 1 Hz and 2 MHz.")
         bt = self.band.text().strip()
         band = parse_freq(bt) if bt else None
-        rng = self.range.currentText()
+        rng = self.range.currentData()          # None = Auto, else the HS3 range
         return AnaSettings(
             channel=self.channel.currentIndex(), reference=self.reference.isChecked(),
             polarity=self.polarity.currentText(), K=self.K.value(),
             measure_gains=self.measure_gains.isChecked(),
-            captures=self.captures.value(), band=band, auto_range=(rng == "Auto"),
-            range_v=2.0 if rng == "Auto" else float(rng.lstrip("±").split()[0]),
+            captures=self.captures.value(), band=band, auto_range=rng is None,
+            range_v=2.0 if rng is None else float(rng),
             N=int(self.N.currentText()),
             res_choice=0 if self.res.currentIndex() == 0 else int(self.res.currentText().split()[0]),
             gen_on=self.gen_on.isChecked(), gen_freq=f,
             gen_amp=self.amp.value(), coherent=self.coherent.isChecked())
+
+    def _fill_ranges(self, *_):
+        """Range list in V at the tip: the HS3's ranges × the probe factors (review DPF-1);
+        the item data is the HS3 range, so the choice survives a factor change."""
+        sim = getattr(self, "simulate", None)           # built after the range list
+        k = (1.0, 1.0) if sim is not None and sim.isChecked() else self._probe_k
+        idx = max(self.range.currentIndex(), 0)
+        self.range.blockSignals(True)
+        self.range.clear()
+        self.range.addItem("Auto", None)
+        for r in config.RANGES_V:
+            a, b = r * k[0], r * k[1]
+            self.range.addItem(f"±{a:g} V" if abs(a / b - 1) < 1e-9 else
+                               f"±{a:g} / {b:g} V", r)
+        self.range.setCurrentIndex(min(idx, self.range.count() - 1))
+        self.range.blockSignals(False)
+
+    def set_probe_factors(self, k):
+        """Amplifier tab: probe / divider factor per channel (CH1, CH2). Relabels the range
+        list; the driver reads the factors itself when it configures the HS3."""
+        k = tuple(float(x) for x in k)
+        if k != self._probe_k:
+            self._probe_k = k
+            self._fill_ranges()
+
+    def showEvent(self, e):
+        self.set_probe_factors(_probe_factors())        # also without the main window's hook
+        super().showEvent(e)
 
     def _ref_toggled(self, *_):
         on = self.reference.isChecked()

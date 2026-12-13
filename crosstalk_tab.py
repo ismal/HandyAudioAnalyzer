@@ -49,7 +49,7 @@ FLOOR_COLOR = "#7f7f7f"
 GEN_FMIN, GEN_FMAX = 1.0, 2e6
 LEVEL_F = 1e3            # frequency of the gain measurement that sets the generator level
 LEVEL_PROBE_VPK = 0.05   # generator level for that measurement
-SIGNIFICANCE = 3.0       # |mean| must exceed this many standard errors to count as measured
+FALSE_MEASURED = 0.00135  # chance that a point of pure noise is called measured (as the FFT tab)
 REPORT_FREQS = (100.0, 1e3, 10e3)
 
 
@@ -70,13 +70,25 @@ def average_complex(values):
     return m, se
 
 
+def significance(n):
+    """Standard errors |mean| must exceed, with n readings, to count as measured. The scatter
+    is estimated from the same n readings, so for noise |mean|²/SE² follows F(2, 2(n−1)), not
+    χ²: P(> k²) = (1 + k²/(n−1))^−(n−1). A fixed 3 SE called 10 % of noise points measured
+    at n = 2 and 1.6 % at 4; this gives FALSE_MEASURED: k = 27 at n = 2, 4.9 at 4, 3.3 at 8,
+    2.6 for many readings."""
+    return math.sqrt((n - 1) * (FALSE_MEASURED ** (-1 / (n - 1)) - 1))
+
+
 def crosstalk_point(values):
     """(dB, phase °, measured?) from complex CH2/CH1 readings. When the mean is not clearly
     above its own scatter the value is noise: the result is the upper limit
-    SIGNIFICANCE × standard error and measured is False."""
+    significance(n) × standard error and measured is False. A single reading has no scatter
+    to judge it by and counts as measured."""
     m, se = average_complex(values)
-    if se > 0 and abs(m) < SIGNIFICANCE * se:
-        return db(SIGNIFICANCE * se), None, False
+    if se > 0:
+        k = significance(len(values))
+        if abs(m) < k * se:
+            return db(k * se), None, False
     return db(m), math.degrees(cmath.phase(m)), True
 
 
@@ -492,9 +504,17 @@ class CrosstalkTab(QWidget):
             self.status.setText(self.status.text() + "  ⚠ some points clipped: lower the "
                                 "power.")
         elif self.cfg and self.cfg.direction != 2:
-            low = [p for p in pts if p.get("power") and
-                   p["power"] < self.levels.get(self.cfg.direction, (0, 0, 0))[2] * 10 ** -0.1]
-            if low:
+            # against the power asked for, not the one the generator limit allowed: the
+            # worker's "Sweeping…" / "Done" overwrote _on_level's warning, so a capped sweep
+            # ended "Done" and the sequence marked the step done at the wrong power
+            want = self.cfg.power
+            got = self.levels.get(self.cfg.direction, (0, 0, want))[2]
+            low = [p for p in pts if p.get("power") and p["power"] < want * 10 ** -0.1]
+            if got < want * 0.98:
+                self.status.setText(
+                    self.status.text() + f"  ⚠ generator limit: {got:.3g} W instead of "
+                    f"{want:g} W: raise the generator limit or lower the power.")
+            elif low:
                 self.status.setText(
                     self.status.text() + f"  ⚠ {len(low)} point(s) more than 1 dB below the "
                     "power (generator limit where the gain falls): raise the generator limit "

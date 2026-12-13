@@ -161,6 +161,10 @@ def _remember(item, key, value):
 
 
 def _mapped(key, value):
+    # one pen / brush per point (e.g. hollow symbols for upper limits): map each. A tuple
+    # stays one colour, (r, g, b)
+    if isinstance(value, list) and key in _PEN_KEYS + _BRUSH_KEYS:
+        return [_mapped(key, v) for v in value]
     if key in _PEN_KEYS or key == "pens":
         return [map_pen(v) for v in value] if key == "pens" else map_pen(value)
     if key == "brushes":

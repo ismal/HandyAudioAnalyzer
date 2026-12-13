@@ -16,11 +16,15 @@ Oscillation check
              spectrum of a wideband capture (BH4 window, V rms per line); the largest line in
              20 kHz … 5 MHz that is not a harmonic of the test tone, the rms of that band without
              the harmonics, and the band-passed residual in time (where in the cycle it happens).
-             An oscillation on part of the cycle is spread into sidebands spaced by the tone:
-             their sum (±3 tone spacings) is the level that is judged.
+             Only harmonics up to 100 kHz that stand above the noise are masked (their main
+             lobe), at the generator's frequency. An oscillation on part of the cycle is spread
+             into sidebands spaced by the tone: their sum (±3 tone spacings) is the level that is
+             judged. Below 763 Hz (10 periods per record) the records are analysed in overlapping
+             quarter-length segments, and several records cover more of the cycle.
 
 Overload recovery
-  envelope() amplitude and mean of the test tone in short windows (2 cycles, every 0.5 ms)
+  envelope() amplitude and mean of the test tone in short windows (4 cycles, every 0.5 ms);
+             envelope_guard() is how long a window reaches across a burst edge
   recovery() the gain after the end of an overload burst, relative to the small-signal gain:
              the dip, the time back to within 1 dB and 0.2 dB, and the LF shift ("thump").
 """
@@ -153,6 +157,8 @@ def _ringing(r, noise):
 
 
 GUARD_S = 3.5e-3          # envelope window (4 cycles Hann at 1 kHz) clear of a burst edge
+ENV_CYCLES = 4            # envelope(): window length in cycles of the tone
+ENV_STEP = 5e-4           # envelope(): s between windows
 TILT_MAX_F = 1000.0       # tilt is reported up to this square-wave frequency
 
 
@@ -242,67 +248,140 @@ def bh4(n):
             - 0.01168 * np.cos(6 * np.pi * k))
 
 
-def harmonic_fit(x, fs, f0, f_max):
-    """Least-squares fit of the tone f0 and its harmonics up to f_max (plus DC)."""
-    n = len(x)
-    t = np.arange(n) / fs
-    cols = [np.ones(n)]
-    for k in range(1, int(f_max // f0) + 1):
-        w = 2 * np.pi * k * f0 * t
-        cols += [np.cos(w), np.sin(w)]
-    a = np.column_stack(cols)
-    coef, *_ = np.linalg.lstsq(a, x, rcond=None)
-    return a @ coef
+BH4_LOBE = 4.0            # BH4 main lobe half width, bins (sidelobes below −92 dB)
+HARM_SNR = 4.0            # a harmonic is masked when it stands this far above the floor
+HARM_TOL = 0.5            # bins: a peak this close to k·f0 (plus CLOCK_PPM) is a harmonic
+CLOCK_PPM = 100e-6        # generator against scope clock
+HARM_MAX_F = 100e3        # harmonics are masked up to here (see harmonic_mask)
 
 
-def tone_freq(x, fs, f_hint):
-    """Frequency of the strongest tone near f_hint (parabolic peak of a windowed spectrum)."""
-    n = len(x)
-    sp = np.abs(np.fft.rfft((x - x.mean()) * bh4(n)))
-    k0 = int(round(f_hint * n / fs))
-    lo, hi = max(1, k0 - 5), min(len(sp) - 2, k0 + 5)
-    k = lo + int(np.argmax(sp[lo:hi + 1]))
-    a, b, c = np.log(sp[k - 1:k + 2] + 1e-30)
-    d = 0.5 * (a - c) / (a - 2 * b + c) if (a - 2 * b + c) != 0 else 0.0
-    return (k + d) * fs / n
+def _peak_pos(spec, m):
+    """Fractional bin of the peaks at bins m (parabola through the log spectrum)."""
+    a, b, c = (np.log(spec[m + s] + 1e-30) for s in (-1, 0, 1))
+    den = a - 2 * b + c
+    return m + np.where(den < 0, 0.5 * (a - c) / np.where(den < 0, den, -1), 0.0)
+
+
+def resolves_harmonics(f0, df):
+    """Harmonics of f0 further apart than 2.5 main lobes: they can be told from other lines."""
+    return bool(f0) and f0 / df >= 2.5 * BH4_LOBE
+
+
+def harmonic_mask(spec, df, f0, sel, floor, f_max=HARM_MAX_F):
+    """Bins of `sel` within the main lobe of a harmonic of f0 (up to f_max) that stands above
+    the floor. Only harmonics actually there are masked: a clean amplifier keeps the whole
+    band, and an oscillation's sidebands (offset from the harmonics by f_osc mod f0) stay
+    visible. A peak counts as a harmonic when it lies within HARM_TOL bins of k·f0. Tones too
+    close for the window to resolve their harmonics are not masked at all. Above f_max the
+    distortion of a sine below clipping is negligible, while an oscillation burst that starts
+    at the same point of every cycle is periodic with the tone: its lines are harmonics too,
+    and must count."""
+    mask = np.zeros(len(spec), bool)
+    if not resolves_harmonics(f0, df):
+        return mask
+    idx = np.where(sel)[0]
+    if len(idx) == 0:
+        return mask
+    k = np.arange(max(1, math.ceil((idx[0] - BH4_LOBE) * df / f0)),
+                  math.floor((min(idx[-1] * df, f_max) + BH4_LOBE * df) / f0) + 1)
+    p = k * f0 / df                                   # fractional bin of each harmonic
+    p = p[(p > 1) & (p < len(spec) - 2)]
+    if len(p) == 0:
+        return mask
+    tol = HARM_TOL + CLOCK_PPM * p
+    j = np.round(p).astype(np.int64)
+    cand = np.clip(np.stack([j - 1, j, j + 1]), 1, len(spec) - 2)
+    m = cand[np.argmax(spec[cand], axis=0), np.arange(len(j))]
+    real = ((spec[m] > HARM_SNR * floor) & (spec[m] >= spec[m - 1]) & (spec[m] >= spec[m + 1])
+            & (np.abs(_peak_pos(spec, m) - p) <= tol))
+    if not np.any(real):
+        return mask
+    pr, tr = p[real], tol[real]
+    lo = np.clip(np.ceil(pr - BH4_LOBE - tr).astype(np.int64), 0, len(spec))
+    hi = np.clip(np.floor(pr + BH4_LOBE + tr).astype(np.int64) + 1, 0, len(spec))
+    cnt = np.zeros(len(spec) + 1, np.int64)           # union of the lobes, no loop
+    np.add.at(cnt, lo, 1)
+    np.add.at(cnt, hi, -1)
+    mask = np.cumsum(cnt[:-1]) > 0
+    return mask & sel
+
+
+def _tukey(n, frac=0.05):
+    """Flat window with Hann tapers of frac·n at each end: a flat residual in the middle,
+    and the taper keeps the remaining tone's leakage out of the band."""
+    w = np.ones(n)
+    m = max(1, int(frac * n))
+    ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(m) / m)
+    w[:m] = ramp
+    w[n - m:] = ramp[::-1]
+    return w
 
 
 def oscillation(x, fs, f0=None, band=OSC_BAND):
-    """Wideband check of one channel. f0: the test tone (None or 0 = idle)."""
-    x = np.asarray(x, float)
+    """Wideband check of one channel. f0: the test tone, the generator's actual frequency
+    (None or 0 = idle). x: one record, or several (records × samples) whose power spectra are
+    averaged. A record holding fewer than 10 periods (2.5 lobes: its harmonics could not be told
+    from sidebands anyway) is analysed in quarter-length segments overlapping by 3/4, so that
+    an oscillation on part of the cycle counts the same wherever it falls in the record; the
+    records then add the rest of the cycle. The residual is that of the first record."""
+    xs = [x] if np.ndim(x) == 1 else x
+    x = np.asarray(xs[0], float)
     n = len(x)
-    w = bh4(n)
-    fr = np.fft.rfftfreq(n, 1 / fs)
-    spec = np.abs(np.fft.rfft((x - x.mean()) * w)) * 2 / w.sum() / math.sqrt(2)   # V rms
+    seg = n // 4 if f0 and not resolves_harmonics(f0, fs / n) else n
+    w = bh4(seg)
+    p, cnt = np.zeros(seg // 2 + 1), 0
+    for xi in xs:
+        xi = np.asarray(xi, float)
+        for s0 in range(0, n - seg + 1, max(1, seg // 4)):
+            y = xi[s0:s0 + seg]
+            p += np.abs(np.fft.rfft((y - y.mean()) * w)) ** 2
+            cnt += 1
+    spec = np.sqrt(p / cnt) * 2 / w.sum() / math.sqrt(2)   # V rms
+    fr = np.fft.rfftfreq(seg, 1 / fs)
+    df = fs / seg
     hi = min(band[1], 0.49 * fs)
     sel = (fr >= band[0]) & (fr <= hi)
-    df = fs / n
-    if f0:
-        f0 = tone_freq(x, fs, f0)
-        harm = np.abs(fr - np.round(fr / f0) * f0) < 3 * df
-        sel_nh = sel & ~harm
-    else:
-        sel_nh = sel
+    above = fr >= band[0]                             # noise floor: not from a narrow band
+    floor = float(np.median(spec[above])) if np.any(above) else 0.0
+    harm = harmonic_mask(spec, df, f0, sel, floor)
+    sel_nh = sel & ~harm
     enbw = 2.004                                      # BH4 noise bandwidth, bins
     band_rms = float(np.sqrt(np.sum(spec[sel_nh] ** 2) / enbw))
-    i = int(np.argmax(np.where(sel_nh, spec, 0)))
-    line_v, line_f = float(spec[i]), float(fr[i])
-    # an oscillation on part of the cycle is spread into sidebands f_osc ± k·f0: add them up
-    half = int(round(max(3 * (f0 or 0), 3e3) / df))
-    win = sel_nh[max(0, i - half):i + half + 1]
-    level = float(np.sqrt(np.sum(spec[max(0, i - half):i + half + 1][win] ** 2) / enbw))
-    level = max(level, line_v)
-    # band-passed residual in time: tone and harmonics below the band removed, then an FFT
-    # band-pass (the tone is gone, so no leakage) - shows where in the cycle it oscillates
-    r = x - (harmonic_fit(x, fs, f0, band[0]) if f0 else x.mean())
-    rf = np.fft.rfft(r * np.hanning(n) ** 0.25)
-    rf[(fr < band[0]) | (fr > hi)] = 0
+    line_harm = None
+    if np.any(sel_nh):
+        i = int(np.argmax(np.where(sel_nh, spec, -1.0)))
+        line_v, line_f = float(spec[i]), float(fr[i])
+        if resolves_harmonics(f0, df) and 0 < i < len(spec) - 1:
+            pos = float(_peak_pos(spec, np.array([i]))[0])
+            k = round(pos * df / f0)
+            if abs(pos - k * f0 / df) <= HARM_TOL + CLOCK_PPM * pos:
+                line_harm = k                         # on the tone's comb (locked to it)
+        # an oscillation on part of the cycle is spread into sidebands f_osc ± k·f0: add them up
+        half = int(round(max(3 * (f0 or 0), 3e3) / df))
+        win = sel_nh[max(0, i - half):i + half + 1]
+        level = float(np.sqrt(np.sum(spec[max(0, i - half):i + half + 1][win] ** 2) / enbw))
+        level = max(level, line_v)
+        verdict = "oscillation" if level >= OSC_WARN else "note" if level >= OSC_NOTE else "ok"
+    else:                                             # all of the band is the tone's harmonics
+        line_v, line_f, level, verdict = 0.0, None, 0.0, "masked"
+    # band-passed residual in time: the tone fitted at its known frequency and removed (so it
+    # does not leak into the band), then an FFT band-pass without the harmonics - shows where
+    # in the cycle it oscillates
+    r = x - x.mean()
     if f0:
+        t = np.arange(n) / fs
+        a = np.column_stack([np.cos(2 * np.pi * f0 * t), np.sin(2 * np.pi * f0 * t), np.ones(n)])
+        r = x - a @ np.linalg.lstsq(a, x, rcond=None)[0]
+    rf = np.fft.rfft(r * _tukey(n))
+    fr_n = np.fft.rfftfreq(n, 1 / fs)
+    rf[(fr_n < band[0]) | (fr_n > hi)] = 0
+    if seg == n:
         rf[harm] = 0
     resid = np.fft.irfft(rf, n)
-    verdict = "oscillation" if level >= OSC_WARN else "note" if level >= OSC_NOTE else "ok"
     return dict(f0=f0, freqs=fr, spectrum=spec, band=(band[0], hi), line_v=line_v, level=level,
-                line_f=line_f, band_rms=band_rms, residual=resid, verdict=verdict,
+                line_f=line_f, line_harm=line_harm, band_rms=band_rms, residual=resid,
+                verdict=verdict,
+                masked=float(np.sum(harm)) / max(1, int(np.sum(sel))),
                 floor=float(np.median(spec[sel_nh])) if np.any(sel_nh) else 0.0)
 
 
@@ -343,7 +422,7 @@ def flat_buffer(n_buf, fa, f, level=1.0):
     return buf, f_act
 
 
-def envelope(x, fs, f, cycles=4, step_s=5e-4):
+def envelope(x, fs, f, cycles=ENV_CYCLES, step_s=ENV_STEP):
     """(t, amplitude pk, mean) of the tone f: Hann windows of `cycles` cycles (about half that
     in effective length) every step_s. The window's spectral zeros at f and 2f keep the tone
     out of the mean and the 2f ripple out of the amplitude."""
@@ -363,6 +442,17 @@ def envelope(x, fs, f, cycles=4, step_s=5e-4):
     i_, q_, dc = smooth(x * np.cos(w)), smooth(x * np.sin(w)), smooth(x)
     amp = 2 * np.sqrt(i_ ** 2 + q_ ** 2)
     return (s + L / 2) / fs, amp, dc
+
+
+def envelope_guard(f, cycles=ENV_CYCLES, step_s=ENV_STEP):
+    """Time from a burst edge until envelope() windows no longer reach across it: half the
+    window (2 cycles: 20 ms at 100 Hz) and a step, at least GUARD_S."""
+    return max(GUARD_S, cycles / (2 * f) + step_s)
+
+
+def min_burst(f):
+    """Shortest burst at tone f with a window clear of both its edges somewhere inside."""
+    return 2 * envelope_guard(f)
 
 
 def burst_ends(t, amp):
@@ -392,7 +482,9 @@ def recovery(t, amp, dc, ref_amp, t_end, burst_s, span_s, tail_s=0.05):
 
 def recovery_metrics(grid, g, d, burst_s, quiet_rel=1.0, guard_s=GUARD_S):
     """Numbers from an (averaged) recovery curve. quiet_rel: quiet level / burst level of the
-    generator buffer, so that burst_db is the gain change during the burst (compression)."""
+    generator buffer, so that burst_db is the gain change during the burst (compression).
+    guard_s: envelope_guard() of the tone - points closer to a burst edge are not used, and
+    at5ms is None when 5 ms is inside it."""
     after = grid >= guard_s
     ga, ta = g[after], grid[after]
     i_min = int(np.argmin(ga))
@@ -405,10 +497,11 @@ def recovery_metrics(grid, g, d, burst_s, quiet_rel=1.0, guard_s=GUARD_S):
             return None                              # not back inside the record
         return float(ta[bad[-1] + 1])
 
-    during = (grid > -burst_s + 0.01) & (grid < -0.005)
+    during = (grid > -burst_s + max(0.01, guard_s)) & (grid < -max(0.005, guard_s))
     return dict(
         dip_db=float(ga[i_min]), dip_t=float(ta[i_min]),
-        at5ms=float(np.interp(5e-3, grid, g)), t_1db=back_within(1.0),
+        at5ms=float(np.interp(5e-3, grid, g)) if guard_s <= 5e-3 else None,
+        t_1db=back_within(1.0),
         t_02db=back_within(0.2), lf_shift=float(np.max(np.abs(d[after]))),
         burst_db=(float(np.median(g[during])) + 20 * math.log10(quiet_rel)
                   if np.any(during) else None),

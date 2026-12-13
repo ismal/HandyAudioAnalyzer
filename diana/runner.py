@@ -39,7 +39,8 @@ class AnaSettings:
     captures: int = 0            # 0 = until Stop
     band: float = None           # THD+N band in Hz, None = none
     auto_range: bool = True
-    range_v: float = 2.0
+    range_v: float = 2.0         # fixed range: the HS3 range (V at its input); each channel
+                                 # gets the matching range in V at its tip (× probe factor)
     auto_rate: bool = True
     res_choice: int = 0          # with auto_rate: 0 = automatic, or force 12 / 14 / 16 bit
     resolution: int = 16
@@ -79,6 +80,10 @@ class Runner:
         self.gains = None                       # measured G(kf) / G(f), k = 1..K (nan: unknown)
         self.gain_info = None
         self.need_gains = False                 # re-measure at the next safe point
+        # set by the worker: a capture is in flight while process() runs, so a range raise
+        # waits for pending_setup() (review DPF-7). False: process() applies it at once
+        self.overlap = False
+        self.pending_range = None               # (channel, range) for pending_setup()
         self.reset_counters()
 
     # ---- setup ------------------------------------------------------------ #
@@ -89,6 +94,23 @@ class Runner:
         self.clip_msg = ""
         self.drop = 0
         self._clip_run = [0, 0]
+
+    def range_list(self, ch):
+        """Ranges of channel ch in V at the probe tip (the driver's list: the HS3's ranges ×
+        the probe factor; FakeScope: the HS3's own). Review DPF-1."""
+        f = getattr(self.scope, "range_list", None)
+        return list(f(ch)) if f is not None else list(config.RANGES_V)
+
+    def _tip_range(self, ch, hw_v):
+        """The range of channel ch, in V at the tip, that uses the HS3 range hw_v."""
+        hw = config.RANGES_V
+        i = next((i for i, r in enumerate(hw) if r >= hw_v * 0.999), len(hw) - 1)
+        return self.range_list(ch)[i]
+
+    def _hw_index(self, ch, tip_v):
+        """Position of the tip range tip_v in the HS3 range list (nearest)."""
+        rs = self.range_list(ch)
+        return min(range(len(rs)), key=lambda i: abs(math.log(rs[i] / tip_v)))
 
     def channels(self):
         if self.s.reference:
@@ -103,7 +125,7 @@ class Runner:
         else:
             res, fs = s.resolution, s.fs
         if ranges is None:
-            ranges = (s.range_v, s.range_v)
+            ranges = (self._tip_range(0, s.range_v), self._tip_range(1, s.range_v))
         return HwSettings(resolution=res, fs=fs, N=s.N, ranges=tuple(ranges), gen_on=s.gen_on,
                           gen_freq=f, gen_amp=s.gen_amp, coherent=s.coherent and s.gen_on)
 
@@ -117,6 +139,7 @@ class Runner:
             self.autorange()
         self.gains = self.gain_info = None
         self.need_gains = False
+        self.pending_range = None
         if s.wants_gains():
             self.measure_gains()
         self.new_average()
@@ -147,16 +170,21 @@ class Runner:
         return min(n, N)
 
     def autorange(self):
-        """Smallest range per channel with the peak below AUTO_RANGE_FILL of full scale."""
-        rs = config.RANGES_V
-        ranges = [8.0, 8.0]
-        n_main = self.hw.N
-        self.hw = replace(self.hw, ranges=tuple(ranges), N=self._autorange_N())
+        """Smallest range per channel with the peak below AUTO_RANGE_FILL of full scale.
+        Ranges in V at the tip, from the driver's list (× probe factor, review DPF-1)."""
+        rs = [self.range_list(ch) for ch in (0, 1)]
+        ranges = [self._tip_range(ch, config.AUTORANGE_START_V) for ch in (0, 1)]
+        main_hw = self.hw
+        # the short record holds only a few periods, where a coherent M would be 20-25 %
+        # off f: keep the generator at the main measurement's frequency (review DPF-6)
+        gf = self.cur.get("gf") or main_hw.gen_freq
+        self.hw = replace(main_hw, ranges=tuple(ranges), N=self._autorange_N(), gen_freq=gf,
+                          coherent=False)
         self.cur = self.scope.configure(self.hw)
         try:
             return self._autorange_loop(rs, ranges)
         finally:                        # back to the main record (also on Stop)
-            self.hw = replace(self.hw, N=n_main)
+            self.hw = replace(main_hw, ranges=self.hw.ranges)
             self.cur = self.scope.configure(self.hw)
 
     def _autorange_loop(self, rs, ranges):
@@ -166,11 +194,11 @@ class Runner:
             for ch in (0, 1):
                 peak = float(np.max(np.abs(fr.volts[ch])))
                 if fr.clipped(ch):
-                    bigger = [r for r in rs if r > ranges[ch]]
+                    bigger = [r for r in rs[ch] if r > ranges[ch] * 1.0001]
                     new[ch] = bigger[0] if bigger else ranges[ch]
                 else:
-                    fit = [r for r in rs if peak <= AUTO_RANGE_FILL * r]
-                    new[ch] = fit[0] if fit else rs[-1]
+                    fit = [r for r in rs[ch] if peak <= AUTO_RANGE_FILL * r]
+                    new[ch] = fit[0] if fit else rs[ch][-1]
             if new == ranges:
                 break
             ranges = new
@@ -368,21 +396,15 @@ class Runner:
                 self._clip_run[ch] += 1
                 self.clip_msg = f"CH{ch + 1} clipped: capture left out"
                 if s.auto_range and self._clip_run[ch] >= 2:
-                    bigger = [r for r in config.RANGES_V if r > fr.ranges[ch]]
+                    bigger = [r for r in self.range_list(ch) if r > fr.ranges[ch] * 1.0001]
                     if bigger:
-                        rg = list(self.hw.ranges)
-                        rg[ch] = bigger[0]
-                        self.hw = replace(self.hw, ranges=tuple(rg))
-                        self.cur = self.scope.configure(self.hw)
-                        self.new_average()
-                        self.drop = config.DROP_AFTER_CHANGE
-                        self.restart_reason = f"CH{ch + 1} clipped: range raised to {bigger[0]:g} V"
-                        # the gain at the harmonics includes the input ranges: measure again
-                        # when nothing is in flight (the worker calls pending_setup)
-                        self.need_gains = s.wants_gains()
-                        if not self.need_gains:
-                            self.gains = None     # measured at the old ranges: not reusable
                         self._clip_run[ch] = 0
+                        if self.overlap:
+                            # a capture is in flight: reconfigure when it is in (the
+                            # worker calls pending_setup), not under it (review DPF-7)
+                            self.pending_range = (ch, bigger[0])
+                        else:
+                            self._raise_range(ch, bigger[0])
                 return False
             self._clip_run[ch] = 0
         M = fr.M if (s.coherent and fr.M) else None
@@ -413,15 +435,41 @@ class Runner:
         self.last_frame = fr
         return True
 
+    def _raise_range(self, ch, r):
+        """Auto range after clipping: channel ch to range r (V at the tip). Needs the scope
+        idle."""
+        rg = list(self.hw.ranges)
+        rg[ch] = r
+        self.hw = replace(self.hw, ranges=tuple(rg))
+        self.cur = self.scope.configure(self.hw)
+        self.new_average()
+        self.drop = config.DROP_AFTER_CHANGE
+        self.restart_reason = f"CH{ch + 1} clipped: range raised to {r:g} V"
+        # the gain at the harmonics includes the input ranges: measure again when nothing
+        # is in flight (the worker calls pending_setup)
+        self.need_gains = self.s.wants_gains()
+        if not self.need_gains:
+            self.gains = None             # measured at the old ranges: not reusable
+
+    def setup_pending(self):
+        """True when pending_setup() has work that needs the scope idle."""
+        return self.need_gains or self.pending_range is not None
+
     def pending_setup(self):
         """Work that needs the scope idle (called by the worker with nothing in flight).
         Returns a status message or ''."""
+        msg = ""
+        if self.pending_range is not None:
+            ch, r = self.pending_range
+            self.pending_range = None
+            self._raise_range(ch, r)
+            msg = self.restart_reason + ", average restarted"
         if self.need_gains:
             self.need_gains = False
             self.measure_gains()
             self.new_average()
             return "device gain measured again (range changed), average restarted"
-        return ""
+        return msg
 
     def done(self):
         return bool(self.s.captures) and self.acc.n >= self.s.captures
@@ -441,14 +489,18 @@ class Runner:
             hints.append(f"only H2-H{single['K']} lie below half the sample rate: a faster "
                          "sample rate measures more of them")
         hints += single.get("hints", [])
+        i08 = config.RANGES_V.index(0.8)
         for ch in self.channels():
-            rng = cur["ranges"][ch]
-            if rng >= 2.0:
+            # the HS3's attenuated path starts at its own 2 V range, i.e. 2 V × the probe
+            # factor at the tip (review DPF-1)
+            if self._hw_index(ch, cur["ranges"][ch]) > i08:
+                rs = self.range_list(ch)
                 v = getattr(self, "last_frame", None)
                 peak = float(np.max(np.abs(v.volts[ch]))) if v else 0.0
-                if peak and peak <= AUTO_RANGE_FILL * 0.8:
-                    hints.append(f"CH{ch + 1}: the signal fits the 0.8 V range; ranges of 2 V "
-                                 "and up use the attenuated input (about 12 dB more noise)")
+                if peak and peak <= AUTO_RANGE_FILL * rs[i08]:
+                    hints.append(f"CH{ch + 1}: the signal fits the {rs[i08]:g} V range; ranges "
+                                 f"of {rs[i08 + 1]:g} V and up use the attenuated input (about "
+                                 "12 dB more noise)")
         if s.gen_on and s.coherent and not cur.get("M"):
             hints.append("no coherent generator frequency found: using path B (windowed)")
         if s.reference:

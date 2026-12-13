@@ -489,6 +489,12 @@ class ZoutTab(QWidget):
         sl = QVBoxLayout(sum_box)
         sl.addWidget(self.summary)
 
+        # the speaker file's path, saved with the settings. Created before the choice below,
+        # so a settings load reads the curve first and "File: name" is then one of the
+        # choices (without the path a saved file choice could not be restored). Never shown.
+        self.speaker_file = QLineEdit(self)
+        self.speaker_file.hide()
+        self.speaker_file.editingFinished.connect(self._on_speaker_file)
         self.speaker = QComboBox()
         self.speaker.addItems(SPEAKERS)
         self.speaker.setToolTip(
@@ -497,6 +503,8 @@ class ZoutTab(QWidget):
             "From file: frequency, |Z| and phase per line (.zma / .txt / .csv from REW, ARTA,\n"
             "LIMP, DATS …). The model is a typical two-way 8 Ω speaker.")
         self.speaker.activated.connect(self._on_speaker)
+        # a settings load sets the index without 'activated': the curve follows the index
+        self.speaker.currentIndexChanged.connect(self._on_speaker_index)
         spk_box = QGroupBox("On a speaker")
         spl = QVBoxLayout(spk_box)
         spl.addWidget(self.speaker)
@@ -801,12 +809,20 @@ class ZoutTab(QWidget):
                 out.append((p["freq"], d))
         return out
 
-    def _on_speaker(self, idx):
+    def _on_speaker_index(self, idx):
+        """None and the model follow the combo however it is set (a click or a settings
+        load); a file is read in _on_speaker / _on_speaker_file, which set the index after."""
         if idx == 0:
             self._speaker, self._speaker_name = None, ""
         elif idx == 1:
             self._speaker, self._speaker_name = speaker_model, "typical 2-way 8 Ω (model)"
         else:
+            return
+        self.speaker_file.setText("")
+        self._redraw()
+
+    def _on_speaker(self, idx):
+        if idx == 2:
             import settings_store
             path, _ = QFileDialog.getOpenFileName(
                 self, "Speaker impedance", settings_store.default_folder(),
@@ -820,15 +836,28 @@ class ZoutTab(QWidget):
                 QMessageBox.warning(self, "Speaker impedance", f"Could not read {path}:\n{e}")
                 self._restore_speaker_choice()
                 return
-            self.set_speaker(curve, os.path.basename(path), has_phase)
-            return
-        self._redraw()
+            self.set_speaker(curve, os.path.basename(path), has_phase, path)
 
-    def set_speaker(self, curve, name, has_phase=True):
-        """Use a speaker impedance curve (list of (f, complex Z)) for the predicted response."""
+    def _on_speaker_file(self):
+        """A settings load gave the speaker file's path: read the curve again."""
+        path = self.speaker_file.text().strip()
+        if not path:
+            return                         # no file: the saved choice (None / model) follows
+        try:
+            curve, has_phase = load_speaker(path)
+        except (OSError, ValueError) as e:
+            self.speaker_file.setText("")
+            self.status.setText(f"Speaker impedance {path} not read: {e}")
+            return
+        self.set_speaker(curve, os.path.basename(path), has_phase, path)
+
+    def set_speaker(self, curve, name, has_phase=True, path=""):
+        """Use a speaker impedance curve (list of (f, complex Z)) for the predicted response;
+        path (if from a file) is saved with the settings so the choice can be restored."""
         self._speaker, self._speaker_name = curve, name
         self.speaker.setItemText(2, f"File: {name}")
         self.speaker.setCurrentIndex(2)
+        self.speaker_file.setText(path)
         if not has_phase:
             self.status.setText(f"{name}: no phase column, taken as 0°: the predicted "
                                 "response is only approximate.")

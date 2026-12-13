@@ -155,11 +155,15 @@ def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="
         c = lo + int(np.argmax(pbin[lo:hi + 1]))
         a, b = max(c - L, 1), min(c + L, nb - 1)
         p = pbin[a:b + 1]
-        fk = float(np.dot(p, freqs[a:b + 1]) / p.sum())
         near = np.r_[pbin[max(a - 6 * L, 1):a], pbin[b + 1:b + 1 + 6 * L]]
         noise = float(np.median(near)) * corr * (b - a + 1) if len(near) else 0.0
-        snr = p.sum() / noise if noise > 0 else float("inf")
-        if snr > 10 * LINE_FACTOR and (best is None or snr > best[0]):
+        # an empty lobe or noise that is exactly zero (a record quantised to a few LSB, a
+        # dead channel) is no line: its centroid would be NaN and its SNR infinite
+        if p.sum() <= 0 or noise <= 0:
+            continue
+        fk = float(np.dot(p, freqs[a:b + 1]) / p.sum())
+        snr = p.sum() / noise
+        if math.isfinite(fk) and snr > 10 * LINE_FACTOR and (best is None or snr > best[0]):
             best = (snr, fk / k)
     found = best is not None
     if found:

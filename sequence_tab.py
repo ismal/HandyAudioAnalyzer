@@ -33,8 +33,8 @@ from PySide6.QtCore import QMarginsF, QSizeF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QPageLayout, QPageSize, QPdfWriter, QTextDocument
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
-    QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget,
-    QTextBrowser, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+    QTableWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 import settings_store
@@ -293,6 +293,7 @@ class SequenceTab(QWidget):
         self._group = None
         self._restore = []
         self._records = []
+        self._gain = None                # gain measured by this run's gain step, for Bode
         self._t_step = 0.0
         self.folder = None
         self.report_path = None
@@ -487,9 +488,26 @@ class SequenceTab(QWidget):
                     w.setCurrentIndex(i)
                 if w.isEditable():
                     w.setCurrentText(v)
+            elif isinstance(w, QLineEdit):
+                w.setText(v)
             else:
                 w.setValue(v)
         self._restore = []
+
+    def _configure_step(self, key, tab):
+        """_configure, also remembering the widgets it changed only as a side effect (the
+        Output impedance tab swaps its amplitude when the method changes): they are put
+        back after the explicit ones and count as temporary for Save settings too, so a
+        save during the step never pairs the user's method with the step's amplitude."""
+        n0 = len(self._restore)
+        before = [(w, k, settings_store._get(w, k)) for _, w, k in settings_store._widgets(tab)]
+        try:
+            return self._configure(key, tab)
+        finally:
+            done = {id(w) for w, _ in self._restore[n0:]}
+            side = [(w, v) for w, k, v in before
+                    if id(w) not in done and settings_store._get(w, k) != v]
+            self._restore[n0:n0] = side        # restored last (the list is undone backwards)
 
     def temporary_values(self):
         """{id(widget): the user's own value} for the widgets a running step has set, so
@@ -591,6 +609,7 @@ class SequenceTab(QWidget):
         self._stamp = stamp
         self._queue, self._i, self._group = queue, 0, None
         self._records = []
+        self._gain = None
         self._active, self._stopping = True, False
         self._sim = self.simulate.isChecked()
         self._test_power = min(self.power.value(),
@@ -660,7 +679,7 @@ class SequenceTab(QWidget):
                 self._group = group
             tab = self._tab(attr)
             try:
-                note = self._configure(key, tab)
+                note = self._configure_step(key, tab)
             except Exception as e:                      # a step's settings are wrong
                 self._record(self._queue[self._i], "failed", str(e), 0.0)
                 self._i += 1
@@ -701,9 +720,10 @@ class SequenceTab(QWidget):
         elif key == "bode":
             import tiepie_gui
             self._set(tab.mode, tiepie_gui.MODE_STEREO)
-            amp = self.main.amp
-            if amp.results:
-                g = max(amp.results[-1]["gain"])
+            # only a gain this run measured (same device, same simulate flag): an older result,
+            # perhaps simulated at x20, would overdrive a x60 amplifier by (60/20)^2 in power
+            if self._gain is not None:
+                g = self._gain
                 vin = math.sqrt(2 * P * self.setup.load_ohm()) / max(g, 1e-6)
                 self._set(tab.amplitude, min(vin, tab.amplitude.maximum()))
                 return f"generator {tab.amplitude.value():.3g} V pk for {fmt_w(P)}"
@@ -748,6 +768,8 @@ class SequenceTab(QWidget):
             state = "stopped"
         else:
             state = "done" if step_ok(st) else "check"
+        if key == "gain" and state == "done" and getattr(tab, "results", None):
+            self._gain = max(tab.results[-1]["gain"])
         try:
             self._record(self._queue[self._i], state, st, dt, tab)
         except Exception as e:                    # the report must never stall the sequence

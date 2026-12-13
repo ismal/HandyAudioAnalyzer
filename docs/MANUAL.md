@@ -218,7 +218,7 @@ the load, and whether the HS3's ±80 V range (× the probe factor) covers them.
 | Setting | Meaning |
 |---|---|
 | CH1 / CH2 probe / divider | The attenuation in front of each input: 10 for a 10:1 probe or a 10:1 resistive divider (enter its measured ratio, e.g. 10.04), 1 for a straight cable. Every tab then reads, ranges and triggers in **volts at the probe tip**: the range lists become the HS3's ranges × the factor (with 10: ±2 V … ±800 V), and powers, gains and levels follow. A change applies from the next measurement (the Oscilloscope at once). *Bias & balance* has its own probe setting and ignores these; simulations ignore them too |
-| Show levels as | How output-level fields (*Output power* of THD vs frequency, Crosstalk, IMD, XY; *Test power* of the sequence; the start power of THD vs power; the reference power of Hum & noise) show their value: **W** into the load, **V rms** across it, **dBV** (re 1 V) or **dBu** (re 0.775 V). Any of these fields takes any unit typed with it — `2 W`, `500 mW`, `4 V`, `12 dBu` — and a bare number is in the unit shown. Results stay in W |
+| Show levels as | How output-level fields (*Output power* of THD vs frequency, Crosstalk, IMD, XY; *Test power* of the sequence; the start power of THD vs power; the reference power of Hum & noise) show their value: **W** into the load, **V rms** across it, **dBV** (re 1 V) or **dBu** (re 0.775 V). Any of these fields takes any unit typed with it — `2 W`, `500 mW`, `4 V`, `12 dBu` — and a bare number (`5`, `-6`) is in the unit shown; a negative voltage is refused. The arrow keys and the mouse wheel step 1/10 of the value's decade (1 → 1.1 W, 0.05 → 0.051 W) or 0.5 dB. Results stay in W |
 
 A divider for more than ±80 V: e.g. 9 kΩ + 1 kΩ (factor 10, 10 kΩ load on the amplifier; use
 resistors rated for the voltage and power), or a 10:1 scope probe. The HS3's input impedance
@@ -270,7 +270,7 @@ first: they head the report and every CSV.
 | Step | Tab | Wiring |
 |---|---|---|
 | 1 Gain, balance and polarity | Amplifier (gain test, then 1 W) | **A** |
-| 2 Frequency response | Bode plot, stereo mode, the generator set for the test power from the gain of step 1 | **A** |
+| 2 Frequency response | Bode plot, stereo mode, the generator set for the test power from the gain of step 1 (only when step 1 ran and finished in this sequence; otherwise the Bode tab's own amplitude, and the report says so) | **A** |
 | 3 THD vs frequency at the test power | THD vs frequency | **A** |
 | 4 THD vs power | THD vs power | **A** |
 | 5 IMD (SMPTE) at the test power | IMD | **A** |
@@ -299,7 +299,8 @@ there once. The sequence only sets what the step needs — the mode, the test po
 direction or channel — and puts those back after the step. While a step runs its tab is shown,
 so you can watch it; clicking other tabs to look around does not stop it. **Stop** (or **F12**)
 stops the running step and ends the sequence; the report then holds the steps done so far.
-Saving the settings during a sequence saves your own values, not the step's temporary ones.
+Saving the settings during a sequence saves your own values, not the step's temporary ones. That
+includes values a tab changes by itself (the Output impedance amplitude follows its method).
 
 The sequence **stops by itself** after a step that ends on an error or a safety limit (no
 signal, output above the power limit, an instrument error), so it never drives the amplifier
@@ -609,8 +610,18 @@ faster than the HS3 can resolve), with no overshoot or tilt. An amplifier's rise
 µs is measured well at 1 kHz and 10 kHz; at 40 Hz (a sample every 0.76 µs) only roughly.
 
 ### Oscillation check
-Both captures are 12 bit at 10 MSa/s (13 ms). The spectrum from 20 kHz to 5 MHz is searched for the
-largest line that is not a harmonic of the test tone. An oscillation on part of the cycle (on the
+Both captures are 12 bit at 10 MSa/s (13 ms per record). The gain is measured first, from a sine
+fit over at least 10 periods of the tone (at low tones on a slower capture), and the generator is
+set from it; the measurement stops if the driven output exceeds the power limit of the Amplifier
+tab. The driven capture is several records covering 16 periods of the tone (at most 32 records,
+so 8 periods at 20 Hz), their spectra averaged; the generator goes to 0 V while they are analysed.
+The spectrum from 20 kHz to 5 MHz is searched for the largest line that is not a harmonic of the
+test tone. Only harmonics that clearly stand above the noise, and only up to 100 kHz, are left
+out (at the generator's exact frequency), so a clean amplifier keeps the whole band; below about
+760 Hz the harmonics are too close together to leave out at all. Above 100 kHz a line on a
+harmonic of the tone counts: a burst that starts at the same point of every cycle has exactly
+such lines. The verdict then adds "on harmonic N of the tone" (a burst locked to the cycle, or
+hard clipping at the test level). An oscillation on part of the cycle (on the
 peaks, or on one half where one output tube conducts) is amplitude-modulated by the tone, so its
 power is spread into sidebands spaced by the tone; those within ±3 spacings are added up.
 
@@ -619,6 +630,8 @@ power is spread into sidebands spaced by the tone; those within ±3 spacings are
 | ≥ 10 mV rms | ⚠ oscillation |
 | 2 … 10 mV rms | check: often RF pickup (a radio transmitter) or a fault on the way |
 | < 2 mV rms | none |
+
+At 20–50 Hz the level of a part-cycle oscillation still varies by about ±25 % between rounds.
 
 The upper plot shows both spectra (dotted: idle, solid: driven) with the two levels; the lower plot
 shows what is left above 20 kHz once the tone and its harmonics are removed, over 2.5 cycles of
@@ -630,7 +643,11 @@ The generator plays a 0.503 s buffer in arbitrary mode at 520.8 kSa/s: the burst
 −20 dB re the power limit for the rest. The tab first measures the gain with a small tone, then
 the output with the quiet tone alone (the reference), then captures 1.34 s records (16 bit,
 97.7 kSa/s) that always hold one whole burst and its recovery. The tone's amplitude and mean are
-followed in 4-cycle Hann windows every 0.5 ms.
+followed in 4-cycle Hann windows every 0.5 ms. Near the burst edges a window still overlaps the
+other side, so half a window plus 0.5 ms is left blank there (3.5 ms from about 1 kHz up,
+20.5 ms at 100 Hz), and the burst must be at least twice that long (20 ms needs a tone of at
+least 211 Hz; at 100 Hz the minimum is 41 ms): a shorter one is refused. The gain at 5 ms after
+the burst (CSV) is empty where 5 ms falls inside the blank zone (below about 670 Hz).
 
 - **Gain change** after the burst, against the reference; during the burst it shows how far the
   amplifier compresses (clips).
@@ -889,6 +906,9 @@ range in the Result box and a column in the CSV.
   semicolons; header and comment lines are skipped). Without a phase column the phase is taken
   as 0° and the status line says the prediction is only approximate.
 
+The choice is saved with the settings (a file by its path): if the file has moved, loading the
+settings says so and the prediction stays off.
+
 With 1 Ω Zout and a typical speaker the response varies by about ±0.7 dB; with 3 Ω (a tube
 amplifier with little feedback) several dB — audible as a bass and treble lift.
 
@@ -930,8 +950,12 @@ At each frequency the Bode transfer measurement ([section 7](#8-bode-plot-tab)) 
 V(CH2) / V(CH1) as a complex number: a sine fit at the test frequency, with the mains-hum lines
 fitted away. That is synchronous detection, so the hum and noise of the undriven channel, which
 are far larger than the crosstalk, average out. The readings of a point are averaged as complex
-numbers and their scatter gives the point's noise: a point not at least 3 standard errors above
-it is drawn as **▽**, an upper limit ("< −95 dB").
+numbers and their scatter gives the point's noise. A point not clearly above it is drawn as
+**▽**, an upper limit ("< −95 dB"). "Clearly" depends on the number of readings, because the
+scatter is estimated from the same readings: 4.9 standard errors with 4, 3.3 with 8, about 2.6
+with many, so that about 1 noise point in 740 reads as measured (with 2 readings it is 27 SE:
+use 4 or more). If the generator limit holds the level below the output power, the status
+line ends with "⚠ generator limit: … instead of …" (in a sequence the step is marked *check*).
 
 ### Results
 - **Plot**: crosstalk (dB) against frequency, Left → Right, Right → Left and the HS3 floor
@@ -1099,7 +1123,7 @@ to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier
 |---|---|
 | Frequencies | One or more test frequencies, comma separated: `997`, or `997, 43, 23` for output-transformer saturation at low frequency. 997 / 43 / 23 Hz rather than 1000 / 40 / 20 Hz: their harmonics miss the mains hum lines |
 | Channels | CH1 + CH2, CH1 or CH2 |
-| Start power | First output power (default 10 mW) |
+| Start power | First output power (default 10 mW); the sweep levels the generator to it first (smaller generator steps on the way are not shown, unless the sweep ends on one) |
 | Steps / decade | Power steps (6: 10, 15, 22, 32, 46, 68, 100 mW …) |
 | Harmonics | Highest harmonic in THD (default H10) |
 | Averages | Captures per point (power average) |
@@ -1167,15 +1191,18 @@ tab](#15-thd-vs-power-tab).
 ### How it measures
 **THD at fixed power**: at each new frequency the generator first goes down to half its level
 and the gain is measured there (a resonance or a peak in the response can raise the gain), then
-the level is set from that gain and re-levelled (up to 4 times, at most 4× per step) until the
-louder channel is within 3 % of the power; THD, THD+N and the harmonics of both channels are
+the level is set from that gain and re-levelled (at most 4× per step, up to 12 steps) until the
+louder channel is within 3 % of the power (a point still further off is flagged with ⚠ in the
+Result box and the status line, and `off_target` in the CSV); THD, THD+N and the harmonics of both channels are
 then measured. The sweep stops when an input clips, THD exceeds Max. THD (lower the power
 then), or the output is more than 5 % above **Max. output power** (Amplifier tab).
 
 **Power bandwidth**: for each frequency a power ramp as on the THD vs power tab, from the ramp
 start power up until every channel has passed the THD level (or one is past Max. THD, or the
 power or generator limit is reached). The power where THD crosses the level is interpolated
-(log–log). An output transformer shows as the power falling away at low frequencies, and the
+(log–log). When THD is already above the level at the first point of the ramp, the Result box
+says so ("above 1 % from the ramp start … < 76 mW: lower the ramp start power"), the cursor
+shows "< P" and the CSV column `level_below_w` gives that power. An output transformer shows as the power falling away at low frequencies, and the
 high-frequency end as slewing or feedback running out.
 
 ### Results
@@ -1186,8 +1213,9 @@ high-frequency end as slewing or feedback running out.
   bandwidth, with "&lt; / &gt;" when the power does not fall that far inside the sweep.
 - **Keep as reference** keeps a sweep on the plot (grey, dashed), e.g. before changing tubes.
 - **Export CSV…**: every point, or the power-bandwidth table. `thd_upper_limit` says *yes*
-  where THD was not above the noise (an upper limit); harmonics below the noise are left empty
-  (`nan`), here and on the THD vs power tab.
+  where THD was not above the noise (an upper limit: plotted hollow, "<" in the Result box and
+  cursor; THD is left out only when no harmonic lies in the band); harmonics below the noise are
+  left empty (`nan`), here and on the THD vs power tab.
 
 On the HS3 in loop-back at 1 W the THD is 0.01–0.03 % (the generator) and the steps land within
 1.5 % of the power; a 10-point sweep takes about 40 s. A power-bandwidth sweep in loop-back ends
@@ -1242,7 +1270,9 @@ Blackman-Harris window at exactly the known frequencies. A capture starts anywhe
 generator buffer, but a time shift turns a component at a·f1 + b·f2 by a·Δφ1 + b·Δφ2, where Δφ1
 and Δφ2 are the shifts of the tones themselves: undoing it lines the captures up, so they are
 averaged as complex numbers. Noise and hum, not locked to the tones, average out; a product not
-at least 3 standard errors above that noise is reported as an upper limit ("<").
+clearly above that noise is reported as an upper limit ("<"). "Clearly" depends on the number
+of captures, as on the Crosstalk tab: 4.9 standard errors with 4, 3.3 with 8, so that about 1 noise
+product in 740 reads as measured (3 SE let 1 in 60 through at 4 averages).
 
 **Reference mode**: each product at the amplifier input (the generator's own) reaches the output
 with the amplifier's gain; the sidebands lie within ±240 Hz of f2, so the gain at f2 (output ÷
@@ -1253,6 +1283,8 @@ input, complex) stands for theirs. Output minus gain × input leaves the amplifi
 - **d2** (f2 ± f1, 2nd order), **d3** (f2 ± 2·f1), **d4**, **d5**: per order the two sidebands
   added, (V<sub>lower</sub> + V<sub>upper</sub>) ÷ V(f2).
 - **Total (rms)** = √(d2² + d3² + d4² + d5²), the usual SMPTE figure; **Arithmetic sum** as well.
+  An order in the noise enters at its upper limit, so then the total is an upper limit too
+  ("<", △ on the IMD vs power plot, "upper limit" in the CSV); the same for the CCIF total.
 - **2·f1 and 3·f1** relative to f1: harmonics of the low tone, rising first when the output
   transformer saturates.
 
@@ -1269,7 +1301,8 @@ V(3f2 − 2f1), relative to the sum of both tones (IEC 60268 DFD); **d2 CCIF** r
 - The tone level and how many of the product bins stand clearly above the noise.
 
 The plots show the spectrum around the products (top, ○ = measured product, △ = upper limit) and
-the whole spectrum (bottom), in dB relative to f2; the table gives every figure in % and dB and the
+the whole spectrum (bottom, with the products outside the top plot marked too: CCIF's d2 at
+f2 − f1, SMPTE's 2·f1 and 3·f1), in dB relative to f2; the table gives every figure in % and dB and the
 tone levels. **Save CSV…** writes every component and result.
 
 ### The HS3's own floor (loop-back, 1 V pk)
@@ -1329,7 +1362,8 @@ distortion, which is locked to the fundamental, stays. 64 captures lower the noi
 by 18 dB.
 
 ### Settings
-- **Signal source**: *Use the HS3 generator* with frequency and amplitude.
+- **Signal source**: *Use the HS3 generator* with frequency and amplitude (unticking it during a
+  run ramps the sine down, no click).
   **Lock to sample clock (coherent)** — keep this on: the HS3's generator and sampling share one
   clock, so the program picks the nearest frequency with a whole number of periods per record
   (1 kHz becomes 998.38 Hz) and analyses it exactly with a plain FFT. When no such frequency
@@ -1340,8 +1374,13 @@ by 18 dB.
   harmonics** (on by default); polarity (*auto*, *normal*, *inverting*; used only when the gain
   is not measured at the harmonics);
   range (*Auto* keeps the peak ≤ 60 % of full scale, because the converter distorts near full
-  scale; or a fixed ±0.2 … ±80 V). When a record lasts more than 1 s (below about 10 Hz),
-  *Auto* finds the range on shorter records of a few periods: 5 s at 1 Hz instead of 20–40 s.
+  scale; or a fixed range). Ranges are in volts at the probe tip: the HS3's ±0.2 … ±80 V times
+  the probe factor of the Amplifier tab (×10: up to ±800 V; "±a / b V" when CH1 and CH2
+  differ; Simulate shows ×1). When a record lasts more than 1 s (below about 10 Hz), *Auto*
+  finds the range on shorter records of a few periods, at the test frequency: 5 s at 1 Hz
+  instead of 20–40 s. A range raised after clipping takes effect once the capture in flight is
+  in ("CHn clipped: range raised to … V, average restarted"). If the HS3 delivers no data 5 s
+  after the end of a record, the measurement stops with an error instead of waiting.
 - **Analysis**: number of harmonics K (default 23), number of captures (0 = until Stop), record
   length, optional THD+N band.
 - **Resolution**: *Auto* uses 16 bit when its sample rate (max 195.3 kSa/s) covers all K
@@ -1444,7 +1483,8 @@ signal, which is why there is no shorter, faster record.
   (1.5 Hz resolution, 1 average: about 1 update/s). Zooming the spectrum is kept while it runs.
 - **Measure instrument floor…** — with the HS3 inputs shorted (BNC shorting caps or 50 Ω
   terminators): measures the HS3's own noise on the ranges ±0.2 … ±8 V with the current band
-  and resolution. Kept until the program closes.
+  and resolution. Kept until the program closes. On a range where the noise stays below one
+  converter step the record is flat: the floor is stored as about 0 V (below 1 LSB).
 - **Export CSV…** — all figures and the hum-line table per channel.
 
 ### Results
@@ -1613,7 +1653,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-247 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+349 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -1645,12 +1685,18 @@ a simulated sweep with the load change) and the speaker prediction (file formats
 zero for an ideal amplifier); a harmonic just below Nyquist counted, at Nyquist left out; and
 the false-harmonic rate in pure noise and the lobe-noise quantile against real windowed noise;
 the Distortion tab's coherent frequency at K = 10 from 500 Hz to 2 kHz and its short
-auto-range records at low frequencies.
+auto-range records at low frequencies; and the fixes of the second review (December 2026,
+`test_review2_*.py`): no-harmonic and flat-record cases, IMD totals and thresholds, the
+oscillation check's mask, levels and speed at low tones, the recovery guard, refused starts,
+the THD sweeps' levelling and upper limits, level fields, sequence settings and gain, the
+crosstalk threshold, the speaker choice restored, and the probe-range rounding.
 
-48 tests check the distortion engine against synthetic signals with known harmonics, noise and
+60 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel
 cancellation for normal and inverting devices, with a flat or a measured device gain at the
 harmonics), the record length at low frequencies, the single-capture case, the tab offscreen
 (theme colours, export), the gain step of a harmonic near Nyquist, single-capture gain steps at
 low frequencies, the simulator's frequency grid, the coherent frequency near the request, and
-the clipping hints, the reference CSV and the early stop when H1's gain step fails.
+the clipping hints, the reference CSV and the early stop when H1's gain step fails; and the
+ranges in volts at the tip with a probe factor, auto range at the test frequency, a range raise
+deferred while a capture runs, the fetch deadline and the generator ramp-down.

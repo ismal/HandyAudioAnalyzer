@@ -24,7 +24,8 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
-from hs3_common import HS3_FS_MAX, HS3_RECORD_MAX, generator_off, probe_factors, real_limits
+from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, generator_off, hw_range, probe_factors,
+                        real_limits)
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
 import theme
@@ -410,7 +411,7 @@ class HwScope:
         for i, ch in enumerate(scp.channels):
             # the trigger source must be enabled even if its trace isn't shown
             ch.enabled = bool(s.enabled[i] or s.trig_source == i)
-            ch.range = s.ranges[i] / k[i]
+            ch.range = hw_range(ch.ranges, s.ranges[i], k[i])
             ch.coupling = lt.CK_ACV if s.ac[i] else lt.CK_DCV
             ch.trigger.enabled = False
             ranges.append(ch.range * k[i])

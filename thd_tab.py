@@ -32,8 +32,8 @@ from PySide6.QtWidgets import (
 
 import thd_analysis as ta
 from dut_info import dut_rows
-from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, close_instrument, driver_error, probe_factors,
-                        real_limits)
+from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, close_instrument, driver_error, hw_range,
+                        probe_factors, real_limits)
 
 try:                                   # shared helpers (no Qt, no circular import)
     from si_units import fmt_freq, fmt_rate, parse_freq
@@ -66,6 +66,7 @@ HS3_RANGES = [0.2, 0.4, 0.8, 2, 4, 8, 20, 40, 80]
 # Nominal HS3 limits, only used for the settings preview and the simulator.
 # The real values are read from the instrument every time it is opened.
 NOMINAL_RATES = {b: (HS3_FS_MAX[b], HS3_RECORD_MAX) for b in (16, 14, 12)}
+GEN_FMIN = 1.0      # Hz: as tiepie_gui.GEN_FMIN (one capture below 1 Hz takes minutes)
 GEN_FMAX = 2e6
 WAVEFORMS = ["Sine", "Square", "Triangle"]
 RECORD_LENGTHS = [8192, 16384, 32768, 65536, 131072]
@@ -264,7 +265,7 @@ class Hs3Backend:
 
     def set_range(self, v, ch):
         c = self.scp.channels[ch]
-        c.range = v / self.k[ch]
+        c.range = hw_range(self._hw_ranges, v, self.k[ch])
         return float(c.range) * self.k[ch]
 
     def start_gen(self, kind, f, amplitude):
@@ -1045,8 +1046,9 @@ class ThdTab(QWidget):
     def _read_settings(self, continuous):
         gen = self.source.currentIndex() == 0
         freq = parse_freq(self.freq.text()) if gen else None
-        if gen and not 0.1 <= freq <= GEN_FMAX:
-            raise ValueError(f"Generator frequency must be between 0.1 Hz and {fmt_freq(GEN_FMAX)}.")
+        if gen and not GEN_FMIN <= freq <= GEN_FMAX:
+            raise ValueError(f"Generator frequency must be between {fmt_freq(GEN_FMIN)} and "
+                             f"{fmt_freq(GEN_FMAX)}.")
         hint = None
         if not gen and self.hint.text().strip():
             hint = parse_freq(self.hint.text())

@@ -10,8 +10,9 @@ across the load resistor; "Keep as reference" overlays the previous result for c
                      of a record is folded into one and averaged. Rise / fall time, overshoot,
                      ringing frequency and damping (ζ), LF tilt with its equivalent corner.
   Oscillation check  12 bit at 10 MSa/s: the input idle (generator at 0 V), then with a sine at
-                     the output level. Lines in 20 kHz … 5 MHz that are not harmonics of the tone
-                     are flagged; the band-passed residual shows where in the cycle it happens.
+                     the output level (records covering 16 periods of it, at most 32). Lines in
+                     20 kHz … 5 MHz that are not harmonics of the tone are flagged; the
+                     band-passed residual shows where in the cycle it happens.
   Overload recovery  the generator in arbitrary mode (520.8 kSa/s, 0.503 s buffer): a burst of
                      the tone overdriving the amplifier (0 … +20 dB above the power limit of the
                      Amplifier tab), then the tone at −20 dB re that limit. The gain after the
@@ -56,6 +57,9 @@ REC_BITS = 16
 QUIET_DB = -20.0          # quiet tone re the power limit
 OVERDRIVES = (0, 6, 12, 20)
 BURSTS_MS = (20, 50, 100)
+GAIN_PERIODS = 10        # oscillation check: periods in the gain capture
+OSC_PERIODS = 16         # periods of the tone covered by the driven records
+OSC_MAX_RECORDS = 32     # … with at most this many records (20 Hz: 8 periods)
 REF_COLOR = "#7f7f7f"
 
 
@@ -71,6 +75,13 @@ def fmt_t(s):
 
 def fmt_v(v):
     return f"{v:.3g} V" if abs(v) >= 1 else f"{v * 1e3:.3g} mV"
+
+
+def burst_too_short(burst_ms, f):
+    return (f"A {burst_ms:g} ms burst is too short for a {fmt_freq(f)} tone: the envelope is "
+            f"followed in {sa.ENV_CYCLES}-cycle windows ({sa.ENV_CYCLES / f * 1e3:.3g} ms), "
+            f"so the burst needs at least {sa.min_burst(f) * 1e3:.3g} ms. Use a longer burst "
+            "or a higher tone.")
 
 
 # --------------------------------------------------------------------------- #
@@ -355,16 +366,23 @@ class StepWorker(QThread):
     # ---- oscillation check
     def _oscillation(self, dev):
         c = self.cfg
-        fs = dev.set_resolution(12)
+        fs_max = dev.set_resolution(12)
         rng_idle = [dev.set_range(ch, 8) for ch in (0, 1)]
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
         f_act = dev.standard("Sine", c.osc_freq, self._probe())
         self.status.emit("Measuring the gain…")
         self._settle(0.3)
-        fs, xs, _ = self._capture(dev, fs, N_REC, rng)
-        gain = self._check_gain([math.sqrt(2) * float(np.std(x)) for x in xs])
+        # gain from a sine fit at the generator's frequency over several periods: a 13 ms
+        # record at 10 MSa/s holds a quarter period of 20 Hz, whose std() reads 0.15 … 0.6 of
+        # the amplitude - and the generator would be set up to 7 times too high
+        fs_g = min(fs_max, N_REC * f_act / GAIN_PERIODS)
+        fs_g, xs, _ = self._capture(dev, fs_g, N_REC, rng)
+        gain = self._check_gain([abs(bode_hs3.sine_fit(x, fs_g, f_act)) for x in xs])
         amp = min(c.level / gain, c.gen_limit)
         self.level.emit(amp, gain)
+        # records for the driven check: at low tones one record holds few periods, and an
+        # oscillation on part of the cycle is only seen where the records happen to fall
+        n_rec = int(min(OSC_MAX_RECORDS, math.ceil(OSC_PERIODS * fs_max / (N_REC * f_act))))
         rnd = 0
         while not self._stop:
             rnd += 1
@@ -376,42 +394,66 @@ class StepWorker(QThread):
             for ch in (0, 1):
                 rng_idle[ch] = dev.set_range(ch, rng_idle[ch])
             self._settle(0.3)
-            fs, xs, clip_i = self._capture(dev, fs, N_REC, rng_idle)
+            fs, xs, clip_i = self._capture(dev, fs_max, N_REC, rng_idle)
             idle = {ch: sa.oscillation(xs[ch], fs, None) for ch in c.channels}
-            self.progress.emit(1, 2)
+            self.progress.emit(1, n_rec + 1)
             self.status.emit(f"Driven: {fmt_freq(f_act)} at {c.level:g} V pk" + sfx)
             for ch in (0, 1):
                 rng[ch] = dev.set_range(ch, rng[ch])
             dev.set_amplitude(amp)
             self._settle(0.3)
-            fs, xs, clip = self._capture(dev, fs, N_REC, rng)
+            recs, clip = {ch: [] for ch in c.channels}, [False, False]
+            for k in range(n_rec):
+                fs, xs, cl = self._capture(dev, fs_max, N_REC, rng, autorange=(k == 0))
+                if k == 0:
+                    self._check_power(xs)
+                for ch in c.channels:
+                    recs[ch].append(xs[ch].astype(np.float32))    # 12 bit: plenty
+                    clip[ch] = clip[ch] or cl[ch]
+                self.progress.emit(k + 2, n_rec + 1)
+            dev.set_amplitude(0.0)                # nothing driven while analysing
             chans = {}
             n_show = min(N_REC, int(round(2.5 * fs / f_act)))
             for ch in c.channels:
-                d = sa.oscillation(xs[ch], fs, f_act)
+                d = sa.oscillation(recs[ch], fs, f_act)
                 fi, si = sa.log_decimate(idle[ch]["freqs"], idle[ch]["spectrum"], 5e3, 5e6)
                 fd, sd = sa.log_decimate(d["freqs"], d["spectrum"], 5e3, 5e6)
                 for r in (idle[ch], d):
                     for key in ("freqs", "spectrum"):
                         r.pop(key)
+                x0 = recs[ch][0]
                 chans[ch] = dict(idle=idle[ch], driven=d, idle_plot=(fi, si), plot=(fd, sd),
-                                 signal=xs[ch][N_REC // 2:N_REC // 2 + n_show],
+                                 signal=x0[N_REC // 2:N_REC // 2 + n_show],
                                  residual=d["residual"][N_REC // 2:N_REC // 2 + n_show],
                                  clip=clip[ch], range=rng[ch], range_idle=rng_idle[ch])
                 d.pop("residual")
                 idle[ch].pop("residual", None)
-            self.progress.emit(2, 2)
             self.result.emit(dict(run=c.run, mode=1, f=f_act, fs=fs, chans=chans, amp=amp,
                                   gain=gain, round=rnd, load=c.load_note))
             if not c.repeat:
                 break
 
+    def _check_power(self, xs):
+        """Stop if the driven output exceeds the power limit of the Amplifier tab (a wrong
+        gain, or an amplifier that is not what it seems)."""
+        c = self.cfg
+        vpk = max(float(np.max(np.abs(xs[ch]))) for ch in c.channels)
+        p = vpk ** 2 / 2 / c.load
+        if p > c.max_power:
+            raise RuntimeError(
+                f"The output reached {fmt_v(vpk)} pk ({fmt_w(p)} into {c.load:g} Ω), above the "
+                f"power limit of the Amplifier tab ({fmt_w(c.max_power)}). Lower the output "
+                "level, or check the gain.")
+
     # ---- overload recovery
     def _recovery(self, dev):
         c = self.cfg
+        burst_s = c.burst_ms / 1000
+        guard = sa.envelope_guard(c.rec_freq)          # window reach across a burst edge
+        if burst_s < sa.min_burst(c.rec_freq):
+            raise RuntimeError(burst_too_short(c.burst_ms, c.rec_freq))
         dev.set_resolution(REC_BITS)
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
-        burst_s = c.burst_ms / 1000
         self.status.emit("Measuring the gain…")
         buf, f_t = sa.flat_buffer(REC_NBUF, REC_FA, c.rec_freq, 1.0)
         fa = dev.arbitrary(buf, REC_FA, self._probe())
@@ -478,11 +520,12 @@ class StepWorker(QThread):
             g_plot, d_plot = g.copy(), d.copy()
             during = (grid > -burst_s) & (grid < 0)
             g_plot[during] += 20 * math.log10(quiet_rel)        # gain change in the burst
-            edge = (np.abs(grid) < sa.GUARD_S) | (np.abs(grid + burst_s) < sa.GUARD_S)
+            edge = (np.abs(grid) < guard) | (np.abs(grid + burst_s) < guard)
             g_plot[edge] = np.nan                                # window straddles an edge
             d_plot[edge] = np.nan
             chans[ch] = dict(grid=grid, gain_db=g, lf=d, gain_plot=g_plot, lf_plot=d_plot,
-                             metrics=sa.recovery_metrics(grid, g, d, burst_s, quiet_rel),
+                             metrics=sa.recovery_metrics(grid, g, d, burst_s, quiet_rel,
+                                                         guard),
                              burst_w=burst_pk[ch] ** 2 / 2 / c.load,
                              quiet_w=ref[ch] ** 2 / 2 / c.load, clip=clipped[ch],
                              range=rng[ch], n=len(curves[ch]))
@@ -743,6 +786,8 @@ class StepTab(QWidget):
                 raise ValueError("Test tone: 20 Hz … 10 kHz.")
             if mode == 2 and not 100 <= rec_freq <= 5e3:
                 raise ValueError("Tone: 100 Hz … 5 kHz.")
+            if mode == 2 and self.burst.currentData() / 1000 < sa.min_burst(rec_freq):
+                raise ValueError(burst_too_short(self.burst.currentData(), rec_freq))
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
             return
@@ -995,9 +1040,13 @@ class StepTab(QWidget):
         self.key.setText(" &nbsp;&nbsp; ".join(key))
 
         def verdict(o):
+            if o["verdict"] == "masked":
+                return "no verdict: the whole band is the tone's harmonics"
             txt = f"{fmt_v(o['level'])} at {fmt_freq(o['line_f'])}"
             if o["level"] > 1.5 * o["line_v"]:
                 txt += " (with sidebands)"
+            if o.get("line_harm"):                 # a burst locked to the cycle, or clipping
+                txt += f", on harmonic {o['line_harm']} of the tone"
             if o["verdict"] == "oscillation":
                 return f"<b style='color:#d62728'>⚠ oscillation</b>: {txt}"
             if o["verdict"] == "note":

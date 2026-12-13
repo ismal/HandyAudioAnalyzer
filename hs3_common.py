@@ -26,6 +26,16 @@ def probe_factors():
     return tuple(PROBE)
 
 
+def hw_range(ranges, r, k):
+    """The HS3 range to set for a range r in volts at the tip with probe factor k: the
+    smallest hardware range >= r / k. Not r / k itself: for r = hw · k, (hw · k) / k can come
+    out 1 ulp above hw (k = 10.01: 0.2 → 0.20000000000000004), and the HS3 would then take
+    the next range up (review PROBE-1). Above the largest range: the largest."""
+    x = r / k * (1 - 1e-9)
+    hw = sorted(ranges)
+    return next((h for h in hw if h >= x), hw[-1])
+
+
 # Real limits of the HS3-10, set and read back on the instrument (libtiepie 1.5.7.3). The
 # driver's sample_rate_max and record_length_max report twice these (390.6 kSa/s, 6.25 MSa/s,
 # 262 144 samples), also with only one channel enabled, but the HS3 never sets more. These

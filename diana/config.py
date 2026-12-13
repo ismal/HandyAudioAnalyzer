@@ -20,6 +20,10 @@ CLIP_MARGIN_CODES = 1   # unused for the HS3: scope.clip_limits() gives one nati
 # After a hardware settings change, drop this many captures (brief 6.2).
 DROP_AFTER_CHANGE = 1   # HS3: the 1st capture after a change is already right (measured); 1 for safety
 
+# A capture not ready this long after its record time is given up with an error (the HS3
+# aborted the block or stopped responding) instead of waiting until Stop.
+FETCH_TIMEOUT_S = 5.0
+
 # --- analysis ---
 DEFAULT_HARMONICS = 23
 FOLD_BINS = 256
@@ -53,5 +57,6 @@ COHERENT_MAX_REL = 0.005   # farthest a coherent frequency may be from the reque
 COHERENT_RATE_STEPS = 2    # no coherent frequency at the rate: try up to 2^this × the rate
 
 # --- auto range ---
+AUTORANGE_START_V = 8.0    # HS3 range (V at the HS3 input) the auto range starts on
 AUTORANGE_SHORT_S = 1.0    # records longer than this: auto range on a short record ...
 AUTORANGE_PERIODS = 2.5    # ... of at least this many periods (the peak is all it needs)

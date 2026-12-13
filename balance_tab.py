@@ -595,10 +595,6 @@ class BalanceTab(QWidget):
                                   mains=self._mains(), simulate=self.simulate.isChecked())
             worker = BiasWorker(cfg)
             worker.reading.connect(self._on_reading)
-            self.history.clear()
-            for q in self.avg.values():
-                q.clear()
-            self.last = None
         else:
             try:
                 freqs = self._freqs()
@@ -618,10 +614,6 @@ class BalanceTab(QWidget):
             worker.point.connect(self._on_point)
             worker.progress.connect(lambda i, n: (self.progress.setRange(0, n),
                                                   self.progress.setValue(i)))
-            if calibrate:
-                self._cal_points = []
-            else:
-                self.points[mode] = []
         if not cfg.simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
                 msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
@@ -629,6 +621,16 @@ class BalanceTab(QWidget):
                 QMessageBox.warning(self, "Instrument busy", msg)
                 return
             self._holding = True
+        # only now that it runs: a refused start keeps the previous results
+        if mode == 0:
+            self.history.clear()
+            for q in self.avg.values():
+                q.clear()
+            self.last = None
+        elif calibrate:
+            self._cal_points = []
+        else:
+            self.points[mode] = []
         self.cfg = cfg
         self.progress.setValue(0)
         self._redraw()
@@ -692,8 +694,7 @@ class BalanceTab(QWidget):
                                        f"{fmt_freq(pts[-1][0])}, at 1 kHz "
                                        f"{fmt_ohm(1 / y.real) if y.real > 0 else 'open'} ∥ "
                                        f"{y.imag / (2 * math.pi * 1e3) * 1e12:.0f} pF")
-        has = any(self.points[m] for m in (1, 2, 3))
-        self.export_btn.setEnabled(has or bool(self.history))
+        self._update_export()
         mode = self.mode.currentIndex()
         self.ref_btn.setEnabled(mode != 0 and (bool(self.points.get(mode)) or
                                                self.reference.get(mode) is not None))
@@ -824,8 +825,15 @@ class BalanceTab(QWidget):
         plot.addItem(item)
         self.items.append((plot, item))
 
+    def _update_export(self):
+        """Export writes the shown mode: only with data of that mode."""
+        mode = self.mode.currentIndex()
+        self.export_btn.setEnabled(bool(self.history) if mode == 0 else
+                                   bool(self.points.get(mode)))
+
     def _redraw(self, *_):
         self._clear()
+        self._update_export()                  # every change of data or mode comes here
         mode = self.mode.currentIndex()
         if mode == 0:
             big, text = self._bias_text()

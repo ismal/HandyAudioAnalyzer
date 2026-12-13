@@ -72,11 +72,13 @@ def parse_level(text, unit, load):
         raise ValueError(f"“{text}” is not a level")
     x = float(m.group(1).replace("−", "-").replace(",", "."))
     suf = re.sub(r"\s+", "", m.group(2)).lower().replace("μ", "µ")
+    if suf and suf not in _SUFFIX:
+        raise ValueError(f"unknown unit “{m.group(2)}”")
+    kind, scale = _SUFFIX[suf] if suf else ({"V rms": "V"}.get(unit, unit), 1.0)
+    if kind == "V" and x < 0:
+        raise ValueError(f"“{text}”: a voltage can't be negative")     # -6 V is not 4.5 W
     if not suf:
         return from_unit(x, unit, load)
-    if suf not in _SUFFIX:
-        raise ValueError(f"unknown unit “{m.group(2)}”")
-    kind, scale = _SUFFIX[suf]
     x *= scale
     if kind == "W":
         return x
@@ -128,6 +130,10 @@ class PowerSpin(QDoubleSpinBox):
         return format_level(v, _state["unit"], _state["load"])
 
     def valueFromText(self, text):
+        # the shown (rounded) text of the value is that value: re-reading "+9.03 dBV" after a
+        # unit change or a focus pass must not move 1 W to 0.9998 W
+        if text.strip() == self.textFromValue(self.value()):
+            return self.value()
         try:
             return parse_level(text, _state["unit"], _state["load"])
         except ValueError:
@@ -135,14 +141,15 @@ class PowerSpin(QDoubleSpinBox):
 
     def validate(self, text, pos):
         t = text.strip()
-        if not t or re.fullmatch(r"[-+−]?[.,]?|[-+−]?\d+[.,eE]?[-+]?", t):
-            return QValidator.Intermediate, text, pos
         try:
             p = parse_level(t, _state["unit"], _state["load"])
         except ValueError:
-            # a unit being typed ("12 d", "4 Vr") may still become valid
-            return (QValidator.Intermediate if re.match(rf"^\s*({_NUM})\s*[a-zA-Zµμ ]*$", t)
-                    else QValidator.Invalid), text, pos
+            # only half-typed input may still become valid: a sign, a trailing "." / "e" /
+            # exponent sign, or a unit being typed ("12 d", "4 Vr"); a complete number
+            # ("5", "-6") parses above and is taken in the unit shown
+            half = (not t or re.fullmatch(r"[-+−]?[.,]?|[-+−]?\d+[.,eE]?[-+]?", t)
+                    or re.match(rf"^\s*({_NUM})\s*[a-zA-Zµμ ]*$", t))
+            return (QValidator.Intermediate if half else QValidator.Invalid), text, pos
         ok = self.minimum() - 1e-12 <= p <= self.maximum() + 1e-12
         return (QValidator.Acceptable if ok else QValidator.Intermediate), text, pos
 
@@ -150,14 +157,15 @@ class PowerSpin(QDoubleSpinBox):
         return self.textFromValue(self.value())
 
     def stepBy(self, steps):
-        """W and V: about 1/10 of a decade per step; dB: 0.5 dB."""
+        """W and V: 1/10 of the value's decade per step (1 -> 1.1, 0.05 -> 0.051), so one
+        wheel notch never jumps 0.01 W to 1.01 W (the old fixed 1 W step); dB: 0.5 dB."""
         u, r = _state["unit"], _state["load"]
         x = to_unit(self.value(), u, r)
         if u in ("dBV", "dBu"):
             x = (x if math.isfinite(x) else -60.0) + 0.5 * steps
         else:
             x = max(x, 1e-6)
-            step = 10 ** math.floor(math.log10(x)) / 10 if u == "V rms" else self.singleStep()
+            step = 10 ** math.floor(math.log10(x) + 1e-9) / 10
             x = max(x + step * steps, 0.0)
         self.setValue(from_unit(x, u, r))
         self.selectAll()

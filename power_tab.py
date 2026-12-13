@@ -59,6 +59,12 @@ QUANTITIES = [("thd", "THD", Qt.SolidLine), ("thdn", "THD+N", Qt.DashLine),
               ("h2", "H2", Qt.DotLine), ("h3", "H3", Qt.DashDotLine)]
 
 
+def finite_max(vals, default=float("nan")):
+    """max() of the finite values: max([nan, 12.0]) is nan in Python, which silently
+    skipped the THD limit of the other channel (review DPF-2)."""
+    return max((v for v in vals if v == v), default=default)
+
+
 def fmt_w(p):
     if p >= 0.9995:
         return f"{p:.3g} W"
@@ -247,12 +253,17 @@ class PowerSweepWorker(QThread):
                     pass
 
     def _thd_done(self, p, chs):
-        """The power ramp ends here: THD of a channel above the limit."""
-        return max(p["thd"][ch] for ch in chs) > self.cfg.max_thd
+        """Why the power ramp ends at this point ('' = it goes on): THD of a channel above
+        the limit."""
+        if finite_max(p["thd"][ch] for ch in chs) > self.cfg.max_thd:
+            return f"THD limit {self.cfg.max_thd:g} % reached"
+        return ""
 
     def _on_step(self, p):
-        """A measured point of the power ramp (subclasses collect them instead)."""
-        self.point.emit(p)
+        """A measured point of the power ramp (subclasses collect them instead). A levelling
+        step below the start power is shown only when the ramp ends on it."""
+        if not p.get("levelling") or p.get("ramp_end"):
+            self.point.emit(p)
 
     def _acquisition(self, dev, rates, f):
         """Choose and set resolution, rate and record length for test frequency f."""
@@ -306,23 +317,26 @@ class PowerSweepWorker(QThread):
         last_vin, last_power, final = 0.0, 0.0, False
         while not self._stop:
             target = c.p_start * 10 ** (k / c.ppd)
-            k += 1
-            if target > c.max_power * 1.0001:
+            limit_step = target > c.max_power * 1.0001
+            if limit_step:
                 # one last step aimed at the limit itself, unless the last point is close
                 if final or last_power >= 0.95 * c.max_power:
                     return f"power limit {fmt_w(c.max_power)} reached"
-                target, final = c.max_power, True
-            vin = math.sqrt(target * c.load) / gain
+                target = c.max_power
+            want = math.sqrt(target * c.load) / gain
             # never more than MAX_STEP above the level measured last: a wrong gain estimate
             # then costs a few steps, not an overdriven amplifier
-            vin = min(vin, max(last_vin, PROBE_VRMS) * MAX_STEP)
+            vin = min(want, max(last_vin, PROBE_VRMS) * MAX_STEP)
+            levelling = vin < want * 0.999
             at_gen_limit = vin * math.sqrt(2) > c.gen_limit
             if at_gen_limit:
                 vin = c.gen_limit / math.sqrt(2)
                 if vin <= last_vin * 1.001:
                     return f"generator limit {c.gen_limit:g} V pk reached"
             if vin <= last_vin * 1.001:
-                continue                     # gain estimate rose: skip to a higher target
+                k += 1                       # gain estimate rose: skip to a higher target
+                final = final or limit_step
+                continue
             last_vin = vin
             self._set_amp(dev, vin * math.sqrt(2))
             wait(settle, self._stopping)
@@ -330,19 +344,29 @@ class PowerSweepWorker(QThread):
             if p is None:
                 break
             p["target"] = target
-            self._on_step(p)
+            p["levelling"] = levelling and not at_gen_limit
             last_power = max(p["power"][ch] for ch in chs)
             g = max(p["v1"][ch] for ch in chs) / vin
             if g > 0:
                 gain = g
             if any(p["clip"]):
-                return "an input clipped (output above the HS3 range)"
-            if self._thd_done(p, chs):
-                return f"THD limit {c.max_thd:g} % reached"
-            if last_power > c.max_power * 1.05:
-                return f"power limit {fmt_w(c.max_power)} reached"
-            if at_gen_limit:
-                return f"generator limit {c.gen_limit:g} V pk reached"
+                end = "an input clipped (output above the HS3 range)"
+            else:
+                end = self._thd_done(p, chs)
+            if not end and last_power > c.max_power * 1.05:
+                end = f"power limit {fmt_w(c.max_power)} reached"
+            if not end and at_gen_limit:
+                end = f"generator limit {c.gen_limit:g} V pk reached"
+            p["ramp_end"] = end
+            self._on_step(p)
+            if end:
+                return end
+            if not p["levelling"]:
+                # this target is measured: on to the next. A step held back by MAX_STEP was
+                # only on the way to it: aim at the same target again, so the ramp really
+                # starts at the start power and keeps its steps per decade (review DPF-5)
+                k += 1
+                final = limit_step
         return "stopped"
 
     def _measure(self, dev, f, fs, rng, vin):
@@ -366,7 +390,7 @@ class PowerSweepWorker(QThread):
         clip = [any(np.max(np.abs(x[i])) >= CLIP_FRACTION * rng[i] for x in caps)
                 for i in range(len(chs))]
         p = dict(freq=f, vin=vin, ch=chs, v1=[], power=[], thd=[], thdn=[], h=[], clip=clip,
-                 range=list(rng), thd_limit=[])
+                 range=list(rng), thd_limit=[], n_avail=[])
         f_low = min(20.0, 0.5 * f)
         for i in range(len(chs)):
             res = ta.analyze([x[i] for x in caps], fs, f0_hint=f, n_harmonics=c.n_harm,
@@ -380,12 +404,15 @@ class PowerSweepWorker(QThread):
             p["thdn"].append(res.thdn_pct)
             p["h"].append(hp)
             p["thd_limit"].append(bool(res.thd_upper_limit))
+            p["n_avail"].append(sum(1 for h in res.harmonics if h.available))   # in the band
         # results are indexed by channel number (0/1); fill the unmeasured one with NaN
         out = dict(freq=f, vin=vin, clip=[False, False], range=[0.0, 0.0],
                    v1=[float("nan")] * 2, power=[float("nan")] * 2, thd=[float("nan")] * 2,
-                   thdn=[float("nan")] * 2, h=[{}, {}], chs=chs, thd_limit=[False, False])
+                   thdn=[float("nan")] * 2, h=[{}, {}], chs=chs, thd_limit=[False, False],
+                   n_avail=[0, 0])
         for i, ch in enumerate(chs):
-            for key in ("v1", "power", "thd", "thdn", "h", "clip", "range", "thd_limit"):
+            for key in ("v1", "power", "thd", "thdn", "h", "clip", "range", "thd_limit",
+                        "n_avail"):
                 out[key][ch] = p[key][i]
         self.status.emit(f"{fmt_freq(f)}: {', '.join(f'CH{ch + 1} {fmt_w(out['power'][ch])} THD {out['thd'][ch]:.3g} %' for ch in chs)}")
         return out
@@ -692,7 +719,7 @@ class PowerTab(QWidget):
                     pw = power_at_thd(pts, ch, lvl)
                     vals.append(fmt_w(pw) if pw else
                                 f"> {fmt_w(max(p['power'][ch] for p in pts))}"
-                                if max(p["thd"][ch] for p in pts) < lvl else "< start")
+                                if finite_max(p["thd"][ch] for p in pts) < lvl else "< start")
                 rows.append((fmt_freq(f), ch, vals))
         self.summary.setRowCount(len(rows))
         for i, (f, ch, vals) in enumerate(rows):
