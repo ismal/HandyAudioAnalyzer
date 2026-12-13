@@ -21,7 +21,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (QEvent, QSettings, Qt, QThread, QTimer, Signal, QtMsgType,
+                            qInstallMessageHandler)
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -1413,7 +1414,25 @@ class MainWindow(QMainWindow):
         super().closeEvent(e)
 
 
+# Each plot's right-click menu (pyqtgraph) holds drop-down lists that start a 20 ms timer
+# while the window is built; Windows has only a few precise timers per process, so Qt
+# falls back to a normal one and warns, once per list (~120 lines at start-up). Harmless:
+# they are one-off layout timers, no measurement timing uses them.
+_QUIET = ("Failed to create a precise timer",)
+
+
+def _qt_messages(mode, context, message):
+    """Qt message handler: drops the harmless warnings in _QUIET, prints the rest."""
+    if mode == QtMsgType.QtWarningMsg and any(q in message for q in _QUIET):
+        return
+    try:
+        sys.stderr.write(message + "\n")             # as Qt prints it by default
+    except Exception:                       # pythonw: no stderr
+        pass
+
+
 def main():
+    qInstallMessageHandler(_qt_messages)
     pg.setConfigOptions(antialias=True)
     app = QApplication(sys.argv)
     app.setApplicationName(app_info.NAME)
