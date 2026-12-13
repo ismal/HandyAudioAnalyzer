@@ -1653,7 +1653,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-349 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+352 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -1689,7 +1689,8 @@ auto-range records at low frequencies; and the fixes of the second review (Decem
 `test_review2_*.py`): no-harmonic and flat-record cases, IMD totals and thresholds, the
 oscillation check's mask, levels and speed at low tones, the recovery guard, refused starts,
 the THD sweeps' levelling and upper limits, level fields, sequence settings and gain, the
-crosstalk threshold, the speaker choice restored, and the probe-range rounding.
+crosstalk threshold, the speaker choice restored, and the probe-range rounding; and the plot
+layout (vertical axis titles next to their tick labels, the left margin).
 
 60 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

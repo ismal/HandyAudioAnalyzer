@@ -22,7 +22,7 @@ gain, cyan CH2 / phase, as on most bench oscilloscopes.
 import re
 
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QSettings, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QSettings, Qt, Signal
 from PySide6.QtGui import QActionGroup, QBrush, QColor, QPalette, QPen
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
@@ -173,6 +173,23 @@ def _mapped(key, value):
 
 
 PLOT_TOP_MARGIN = 18         # pixels above every plot's axes
+PLOT_LEFT_MARGIN = 10        # pixels left of every plot's axis title
+Y_LABEL_GAP = 6              # pixels between a vertical axis title and its tick labels
+
+
+def _place_y_label(ax):
+    """Put a left / right axis title just outside its widest tick label. pyqtgraph puts it at
+    the outer edge of the axis, and most plots fix that width (55-70 px, so stacked plots line
+    up): with short tick labels the title then sat far from the numbers it names."""
+    lab = getattr(ax, "label", None)
+    if lab is None or ax.orientation not in ("left", "right") or not lab.isVisible():
+        return
+    st = ax.style
+    reach = max(0, st["tickLength"]) + st["tickTextOffset"][0] + \
+        (ax.textWidth if st["showValues"] else 0) + Y_LABEL_GAP
+    w, h = ax.size().width(), lab.boundingRect().height()
+    x = max(0.0, w - reach - h) if ax.orientation == "left" else min(w - h, reach)
+    lab.setPos(QPointF(x, lab.pos().y()))
 
 
 def install():
@@ -239,9 +256,26 @@ def install():
     def pi_init(self, *args, **kw):
         _orig["pi_init"](self, *args, **kw)
         l, t, r, b = self.layout.getContentsMargins()
-        self.layout.setContentsMargins(l, max(t, PLOT_TOP_MARGIN), r, b)
+        self.layout.setContentsMargins(max(l, PLOT_LEFT_MARGIN), max(t, PLOT_TOP_MARGIN), r, b)
 
     pg.PlotItem.__init__ = pi_init
+
+    # vertical axis titles next to their tick labels; they follow the tick labels' width
+    AX = pg.AxisItem
+    _orig.update(ax_resize=AX.resizeEvent, ax_maxtext=AX._updateMaxTextSize)
+
+    def ax_resize(self, ev=None):
+        _orig["ax_resize"](self, ev)
+        _place_y_label(self)
+
+    def ax_maxtext(self, x):
+        before = self.textWidth
+        _orig["ax_maxtext"](self, x)
+        if self.textWidth != before:
+            _place_y_label(self)
+
+    AX.resizeEvent = ax_resize
+    AX._updateMaxTextSize = ax_maxtext
     PDI.setData = setData
     PDI.setPen = single("setPen", "pen")
     PDI.setSymbolPen = single("setSymbolPen", "symbolPen")
