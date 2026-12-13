@@ -9,6 +9,7 @@ arbitrary waveform generator (AWG) into a small audio and analog measurement lab
 | **Oscilloscope** | Live two-channel scope with trigger, measurements and generator control |
 | **Bode plot** | Gain and phase of a circuit versus frequency (stepped-sine network analyzer), with 4 reference traces |
 | **FFT** | Single-shot / continuous harmonic distortion: THD, THD+N, SINAD, SNR, spectrum, harmonics table |
+| **THD vs power** | THD, THD+N, H2 and H3 of both channels against output power, stepped up to the THD or power limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies (output-transformer saturation) |
 | **Distortion** | DiAna-style averaging distortion analyzer: measures far below one capture's noise floor, cancels the generator's own distortion in two-channel mode |
 | **Hum & noise** | Residual hum and noise of an amplifier at rest: hum lines at 50/100/150 Hz … with likely causes, noise unweighted and A-weighted, S/N re a power into the load, live hum bars |
 
@@ -28,15 +29,16 @@ channel balance, oscillation) see the **[Amplifier testing guide](AMPLIFIER_TEST
 6. [Oscilloscope tab](#6-oscilloscope-tab)
 7. [Bode plot tab](#7-bode-plot-tab)
 8. [FFT tab](#8-fft-tab)
-9. [Distortion tab](#9-distortion-tab)
-10. [Hum & noise tab](#10-hum--noise-tab)
-11. [Settings files (File menu)](#11-settings-files-file-menu)
-12. [Light and dark theme](#12-light-and-dark-theme)
-13. [Command-line Bode sweep](#13-command-line-bode-sweep)
-14. [Measured performance of the HS3](#14-measured-performance-of-the-hs3)
-15. [Troubleshooting](#15-troubleshooting)
-16. [Project structure](#16-project-structure)
-17. [Running the tests](#17-running-the-tests)
+9. [THD vs power tab](#9-thd-vs-power-tab)
+10. [Distortion tab](#10-distortion-tab)
+11. [Hum & noise tab](#11-hum--noise-tab)
+12. [Settings files (File menu)](#12-settings-files-file-menu)
+13. [Light and dark theme](#13-light-and-dark-theme)
+14. [Command-line Bode sweep](#14-command-line-bode-sweep)
+15. [Measured performance of the HS3](#15-measured-performance-of-the-hs3)
+16. [Troubleshooting](#16-troubleshooting)
+17. [Project structure](#17-project-structure)
+18. [Running the tests](#18-running-the-tests)
 
 ---
 
@@ -133,7 +135,7 @@ charger is unplugged, that is the measurement, not the amplifier.
   the instrument.
 - **The HS3 is released after each measurement**, so other programs (including TiePie's own
   software or a second copy of this program) can use it when this one is idle. While a program
-  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#15-troubleshooting).
+  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#16-troubleshooting).
 - **Frequency fields** accept engineering notation: `10`, `1k`, `2.5M`, `1e6`, `250 Hz`,
   `1.5 kHz`.
 - **Stop** takes effect at once, also in the middle of a long capture (a Bode point at 1 Hz,
@@ -141,7 +143,7 @@ charger is unplugged, that is the measurement, not the amplifier.
 - **Closing the window** stops every running measurement, waits ("stopping measurements…",
   normally a fraction of a second) until each one has switched the generator output off and
   released the HS3, and then closes. If you changed any setting, the program first offers to
-  save the settings (see [Settings files](#11-settings-files-file-menu)).
+  save the settings (see [Settings files](#12-settings-files-file-menu)).
 - **Help → About** shows the program name and version (currently 0.1).
 
 ## 5. Amplifier tab
@@ -461,7 +463,59 @@ DC within the analysis bandwidth. SNR excludes the harmonics.
 THD+N rises with frequency mostly because the analysis bandwidth grows; set a fixed THD+N
 bandwidth to compare like with like.
 
-## 9. Distortion tab
+## 9. THD vs power tab
+
+![THD vs power tab](screenshots/thd_vs_power.png)
+
+Distortion of both channels against their output power: the curve that shows where a tube
+amplifier starts to compress and clip, how its H2 and H3 grow, and its power at 1, 3, 5 and 10 %
+THD. Wiring as for the gain test: generator to both inputs (T-piece), each output on its load
+to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier-tab).
+
+### Settings
+| Setting | Meaning |
+|---|---|
+| Frequencies | One or more test frequencies, comma separated: `997`, or `997, 43, 23` for output-transformer saturation at low frequency. 997 / 43 / 23 Hz rather than 1000 / 40 / 20 Hz: their harmonics miss the mains hum lines |
+| Channels | CH1 + CH2, CH1 or CH2 |
+| Start power | First output power (default 10 mW) |
+| Steps / decade | Power steps (6: 10, 15, 22, 32, 46, 68, 100 mW …) |
+| Harmonics | Highest harmonic in THD (default H10) |
+| Averages | Captures per point (power average) |
+| THD+N band high | Upper band edge for THD+N (default 20 kHz; the low edge is 20 Hz, or half the test frequency below 40 Hz) |
+| Show | Curves of THD (thick), THD+N (dashed), H2 (dotted), H3 (dash-dot) |
+
+### How it measures
+For each frequency it first measures the gain at 10 mV. Then it steps the **output power**: the
+generator level for each step is worked out from the gain at the previous one, so the steps stay
+even when the amplifier compresses. After every level change it waits 0.3 s plus 5 periods,
+ranges the inputs and analyses both channels (as in the [FFT tab](#8-fft-tab)). The x axis is
+each channel's own power, V<sub>rms</sub>² / R. A last step is aimed at the power limit itself.
+
+The sweep of a frequency ends at the first of:
+- THD of a channel above **Max. THD** (Amplifier tab, default 10 %);
+- output power at **Max. output power** (default 15 W);
+- the **generator limit** (the next step would need more);
+- an input clipping (output beyond ±80 V).
+
+Then it goes on with the next frequency, starting again at 10 mV. **Stop** or **Stop all**
+(F12) ends it at once; the generator is ramped down. Leaving the tab stops the sweep too: it
+drives the amplifier hard, so it never runs unattended.
+
+### Results
+- **Plot**: distortion (%) against output power, log–log, with dashed marks at 1, 3, 5 and 10 %.
+  Colour = channel, symbol = frequency (● ■ ▼ …), line style = quantity; the key is under *Show*.
+- **Power at 1 / 3 / 5 / 10 % THD** per frequency and channel, interpolated between the two
+  points around the level ("> x" when not reached, "< start" when already above it).
+- **Table** per point and channel: generator and output V rms, power, THD, THD+N, H2, H3, H2/H3
+  in dB, and the input range (⚠ = clipped).
+- **Export CSV…**: all points and the power-at-THD table.
+
+On the HS3 in loop-back (generator straight to CH1 / CH2, 8 Ω set) the steps land within 2 % of
+their target and THD reads 0.02–0.05 % from 10 mW to the generator's 12 V pk (≈ 9 W): the
+generator's own H2, the floor of this measurement. A sweep at 997 Hz with 6 steps per decade
+takes about half a minute.
+
+## 10. Distortion tab
 
 ![Distortion](screenshots/distortion.png)
 
@@ -526,7 +580,7 @@ The floor of this mode is the mismatch between the two inputs: **about −80 dB 
 - The HS3 has no steep anti-alias filter at the slow 16-bit rates. Out-of-band content folding
   back raises THD+N, not THD. A 30–50 kHz RC low-pass on the generator output helps.
 
-## 10. Hum & noise tab
+## 11. Hum & noise tab
 
 ![Hum & noise tab](screenshots/hum.png)
 
@@ -601,7 +655,7 @@ an amplifier whose noise is close to it needs the instrument floor subtracted, o
 preamplifier in front of the HS3. A quiet tube power amplifier gives 0.1 … 1 mV hum + noise
 at its output (≈ 90 … 70 dB S/N re 1 W into 8 Ω).
 
-## 11. Settings files (File menu)
+## 12. Settings files (File menu)
 
 All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options,
 simulate boxes…) plus the open tab and window size can be stored in an **XML settings file**.
@@ -625,13 +679,13 @@ simulate boxes…) plus the open tab and window size can be stored in an **XML s
 - Not stored: measurement results and reference traces (save those with *Export CSV…*), and
   the theme, which the View menu remembers on its own.
 
-## 12. Light and dark theme
+## 13. Light and dark theme
 
 **View → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
 choice is remembered. In the dark theme CH1 / gain traces are yellow and CH2 / phase traces
 cyan, as on most bench oscilloscopes; panels are blue-grey, plot areas a shade darker.
 
-## 13. Command-line Bode sweep
+## 14. Command-line Bode sweep
 
 ```powershell
 python bode_hs3.py --fstart 10 --fstop 1e6 --points 60 --amplitude 1
@@ -641,7 +695,7 @@ python bode_hs3.py --help
 
 Writes `bode.csv` and `bode.png` (matplotlib). Points are spaced evenly on a log axis.
 
-## 14. Measured performance of the HS3
+## 15. Measured performance of the HS3
 
 Measured on an HS3-10 with python-libtiepie 1.5.7.
 
@@ -661,7 +715,7 @@ Measured on an HS3-10 with python-libtiepie 1.5.7.
 Some limits differ from the datasheet (16 bit: 390.6 kSa/s instead of 195 kSa/s). The
 instrument also rounds requested sample rates *down*; the program compensates for that.
 
-## 15. Troubleshooting
+## 16. Troubleshooting
 
 | Problem | Cause and remedy |
 |---|---|
@@ -673,7 +727,7 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 | Distortion tab: high THD+N, normal THD | Aliased out-of-band content (generator images) or too large an input range; use a smaller range and/or an RC low-pass on the generator. |
 | Distortion tab: "upper limit" instead of a value | The harmonics are below the noise of the average. Increase the number of captures. |
 
-## 16. Project structure
+## 17. Project structure
 
 | File | Contents |
 |---|---|
@@ -685,6 +739,7 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 | `scope_tab.py` | Oscilloscope tab and the shared instrument lock (`DeviceGuard`) |
 | `hs3_common.py` | Shared HS3 helpers: stop on request, generator ramp-down, safe release (generator off, device freed) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and its pure-numpy analysis |
+| `power_tab.py` | THD vs power tab (level-stepping sweep, simulated tube amplifier) |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and its analysis (hum lines, noise without hum, A-weighting) |
 | `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |
 | `theme.py` | Light/dark themes and the View → Theme menu |
@@ -693,15 +748,16 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 | `si_units.py` | Frequency/time parsing and formatting |
 | `hs3_*.csv/png` | Example loop-back measurements of an HS3-10 |
 
-## 17. Running the tests
+## 18. Running the tests
 
 ```powershell
 python -m pytest tests diana/tests -q
 ```
 
-7 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+10 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
-is not counted as hum, a record too short to separate the lines, and the band edges.
+is not counted as hum, a record too short to separate the lines, and the band edges; and the
+THD-vs-power helpers (power at a THD level, frequency list).
 
 22 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

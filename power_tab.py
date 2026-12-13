@@ -1,0 +1,748 @@
+"""
+THD vs power tab: distortion of both amplifier channels against their output power.
+
+Wiring as for the gain test: generator to both amplifier inputs, each output on its load
+to CH1 / CH2. For each test frequency the output power is stepped logarithmically from a
+start power upwards; the generator level for the next step is worked out from the gain
+measured at the previous one (tube amplifiers compress, so a fixed generator step would
+not give even power steps). The sweep stops at the THD or power limit of the Amplifier
+tab, when the generator limit is reached, or when an input clips.
+
+Per point and channel: output voltage and power (Vrms² / R), THD, THD+N, H2…H5, H2/H3.
+Curves THD / THD+N / H2 / H3 against power (log-log) with marks at 1, 3, 5 and 10 %,
+and the power at those THD levels (interpolated). Low test frequencies (20, 40 Hz) show
+output-transformer saturation as a curve that rises earlier.
+"""
+
+import csv
+import math
+import os
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
+    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+import thd_analysis as ta
+from hs3_common import driver_error, wait, Aborted
+from si_units import fmt_freq, parse_freq
+from thd_tab import (CH_COLORS, CLIP_FRACTION, HS3_RANGES, NOMINAL_RATES, Hs3Backend,
+                     pick_range, theme_color)
+
+OWNER = "THD vs power"
+THD_MARKS = (1.0, 3.0, 5.0, 10.0)                   # % : horizontal marks and power table
+CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
+PROBE_VRMS = 0.01                                    # first generator level: gain estimate
+SYMBOLS = ("o", "s", "t", "d", "+")                  # one per test frequency
+QUANTITIES = [("thd", "THD", Qt.SolidLine), ("thdn", "THD+N", Qt.DashLine),
+              ("h2", "H2", Qt.DotLine), ("h3", "H3", Qt.DashDotLine)]
+
+
+def fmt_w(p):
+    if p >= 0.9995:
+        return f"{p:.3g} W"
+    if p >= 0.9995e-3:
+        return f"{p * 1e3:.3g} mW"
+    return f"{p * 1e6:.3g} µW"
+
+
+def fmt_pct_axis(p):
+    return f"{p:.3g} %"
+
+
+class LogAxis(pg.AxisItem):
+    """Log axis with decade ticks labelled in real units (and 2 / 5 when there is room)."""
+
+    def __init__(self, orientation, fmt):
+        super().__init__(orientation=orientation)
+        self.enableAutoSIPrefix(False)
+        self.fmt = fmt
+        self._labelled = []
+
+    def tickValues(self, minVal, maxVal, size):
+        if not self.logMode:
+            return super().tickValues(minVal, maxVal, size)
+        lo, hi = math.floor(minVal), math.ceil(maxVal)
+        majors = [float(d) for d in range(lo, hi + 1) if minVal <= d <= maxVal]
+        minors = [d + math.log10(m) for d in range(lo, hi + 1) for m in range(2, 10)
+                  if minVal <= d + math.log10(m) <= maxVal]
+        labelled = list(majors)
+        span = maxVal - minVal
+        if span > 0 and size / span > (220 if self.orientation == "bottom" else 120):
+            labelled += [v for v in minors if round(10 ** (v - math.floor(v))) in (2, 5)]
+        self._labelled = labelled
+        return [(1.0, majors), (0.1, minors)]
+
+    def tickStrings(self, values, scale, spacing):
+        if not self.logMode:
+            return super().tickStrings(values, scale, spacing)
+        return [self.fmt(10 ** v) if any(abs(v - u) < 1e-9 for u in self._labelled) else ""
+                for v in values]
+
+
+def parse_freqs(text):
+    out = [parse_freq(t) for t in text.replace(";", ",").split(",") if t.strip()]
+    if not out:
+        raise ValueError("Enter at least one test frequency.")
+    for f in out:
+        if not 10 <= f <= 20e3:
+            raise ValueError(f"Test frequency {fmt_freq(f)}: 10 Hz … 20 kHz.")
+    return out
+
+
+def power_at_thd(points, ch, level_pct):
+    """Output power where the THD of channel `ch` first crosses level_pct (log-log
+    interpolation between the two points around it), or None."""
+    pts = [(p["power"][ch], p["thd"][ch]) for p in points if p["power"][ch] > 0]
+    for (p0, t0), (p1, t1) in zip(pts, pts[1:]):
+        if t0 < level_pct <= t1 and p1 > p0 and t0 > 0:
+            a = (math.log(level_pct) - math.log(t0)) / (math.log(t1) - math.log(t0))
+            return math.exp(math.log(p0) + a * (math.log(p1) - math.log(p0)))
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Simulated tube amplifier
+# --------------------------------------------------------------------------- #
+class SimAmp:
+    """Two-channel tube power amplifier, gain ~20: soft clipping near 9 W into 8 Ω,
+    some H2 (CH2 more), and an output transformer that saturates at low frequency."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.chs = list(cfg.channels)
+        self.ranges = list(HS3_RANGES)
+        self.range = {0: 8.0, 1: 8.0}
+        self.rng = np.random.default_rng()
+        self.f, self.amp = 1e3, 0.0
+        self.bits, self.fs, self.n = 16, 1e5, 65536
+
+    def rates(self):
+        return dict(NOMINAL_RATES)
+
+    def configure(self, bits, fs, n, fs_min=None):
+        fmax, rlmax = NOMINAL_RATES[bits]
+        k = max(0, math.ceil(math.log2(fmax / min(fs, fmax)) - 1e-9))
+        act = fmax / 2 ** k
+        if fs_min and act < fs_min * 0.999:
+            act = fmax / 2 ** max(0, math.floor(math.log2(fmax / fs_min) + 1e-9))
+        self.bits, self.fs, self.n = bits, act, min(n, rlmax)
+        return self.fs, self.n
+
+    def set_range(self, v, ch):
+        self.range[ch] = min(r for r in self.ranges if r >= v * 0.9999)
+        return self.range[ch]
+
+    def start_gen(self, kind, f, amplitude):
+        self.f, self.amp = f, amplitude
+        return f
+
+    def set_amplitude(self, a):
+        self.amp = a
+        return a
+
+    def capture(self, should_stop=None):
+        time.sleep(min(self.n / self.fs, 0.1))
+        t = np.arange(self.n) / self.fs
+        x = self.amp * np.sin(2 * np.pi * self.f * t + self.rng.uniform(0, 6.3))
+        out = []
+        for ch in self.chs:
+            gain, vmax, h2 = (20.0, 12.0, 0.04) if ch == 0 else (18.5, 11.0, 0.09)
+            vmax *= min(1.0, (self.f / 60.0) ** 0.7)        # transformer saturation
+            y = vmax * np.tanh(gain * x / vmax)                # soft clipping: odd orders
+            y = y + h2 * y * y / vmax                          # H2, rising with level
+            y = y - y.mean() + self.rng.normal(0, 0.3e-3, self.n)
+            r = self.range[ch]
+            q = 2 * r / 2 ** self.bits
+            out.append(np.clip(np.round(y / q) * q, -r, r - q))
+        return out
+
+    def close(self):
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Worker
+# --------------------------------------------------------------------------- #
+class PowerSweepWorker(QThread):
+    point = Signal(object)
+    status = Signal(str)
+    info = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+        self.reasons = []
+
+    def stop(self):
+        self._stop = True
+
+    def _stopping(self):
+        return self._stop
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            self.status.emit("Opening instrument…")
+            if c.simulate:
+                dev = SimAmp(c)
+            else:
+                dev = Hs3Backend(c.channels, True, timeout=c.open_timeout,
+                                 should_stop=self._stopping, status=self.status.emit)
+            rates = dev.rates()
+            for fi, f in enumerate(c.freqs):
+                if self._stop:
+                    break
+                reason = self._sweep(dev, rates, fi, f)
+                self.reasons.append((f, reason))
+                self.status.emit(f"{fmt_freq(f)}: {reason}")
+            self.status.emit("Stopped" if self._stop else "Done — " + "; ".join(
+                f"{fmt_freq(f)}: {r}" for f, r in self.reasons))
+        except (InterruptedError, Aborted):
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _set_amp(dev, a_pk):
+        if hasattr(dev, "set_amplitude"):
+            return dev.set_amplitude(a_pk)
+        dev.gen.amplitude = a_pk
+        return float(dev.gen.amplitude)
+
+    @staticmethod
+    def _set_freq(dev, f):
+        if getattr(dev, "gen", None) is None:
+            dev.f = f
+            return f
+        dev.gen.frequency = f
+        return float(dev.gen.frequency)
+
+    def _sweep(self, dev, rates, fi, f):
+        """One frequency: returns the reason it ended."""
+        c = self.cfg
+        chs = list(c.channels)
+        bits, fs, ok = ta.choose_acquisition(f, c.n_harm, c.record_length,
+                                             {b: v[0] for b, v in rates.items()})
+        n = min(c.record_length, rates[bits][1])
+        fs_min = 2 * 1.25 * c.n_harm * f if ok else None
+        fs_act, n_act = dev.configure(bits, fs, n, fs_min=fs_min)
+        self.info.emit(f"{fmt_freq(f)}: {bits} bit · {fs_act / 1e3:.4g} kSa/s · {n_act} pts "
+                       f"({n_act / fs_act:.3g} s)")
+        settle = 0.3 + 5.0 / f
+        rng = [dev.set_range(0.8, ch) for ch in chs]
+
+        # 1. small level: gain estimate
+        vin = PROBE_VRMS
+        if fi == 0:
+            f_act = dev.start_gen("Sine", f, vin * math.sqrt(2))
+        else:                                # running: level down first, then frequency
+            self._set_amp(dev, vin * math.sqrt(2))
+            f_act = self._set_freq(dev, f)
+        wait(settle, self._stopping)
+        p = self._measure(dev, f_act, fs_act, rng, vin)
+        gain = max(p["v1"][ch] for ch in chs) / vin
+        if gain <= 0:
+            raise RuntimeError("No output signal: check the wiring.")
+
+        # 2. power steps from the start power up
+        k = 0
+        last_vin, last_power, final = 0.0, 0.0, False
+        while not self._stop:
+            target = c.p_start * 10 ** (k / c.ppd)
+            k += 1
+            if target > c.max_power * 1.0001:
+                # one last step aimed at the limit itself, unless the last point is close
+                if final or last_power >= 0.95 * c.max_power:
+                    return f"power limit {fmt_w(c.max_power)} reached"
+                target, final = c.max_power, True
+            vin = math.sqrt(target * c.load) / gain
+            at_gen_limit = vin * math.sqrt(2) > c.gen_limit
+            if at_gen_limit:
+                vin = c.gen_limit / math.sqrt(2)
+                if vin <= last_vin * 1.001:
+                    return f"generator limit {c.gen_limit:g} V pk reached"
+            if vin <= last_vin * 1.001:
+                continue                     # gain estimate rose: skip to a higher target
+            last_vin = vin
+            self._set_amp(dev, vin * math.sqrt(2))
+            wait(settle, self._stopping)
+            p = self._measure(dev, f_act, fs_act, rng, vin)
+            if p is None:
+                break
+            p["target"] = target
+            self.point.emit(p)
+            last_power = max(p["power"][ch] for ch in chs)
+            g = max(p["v1"][ch] for ch in chs) / vin
+            if g > 0:
+                gain = g
+            if any(p["clip"]):
+                return "an input clipped (output above the HS3 range)"
+            if max(p["thd"][ch] for ch in chs) > c.max_thd:
+                return f"THD limit {c.max_thd:g} % reached"
+            if last_power > c.max_power * 1.05:
+                return f"power limit {fmt_w(c.max_power)} reached"
+            if at_gen_limit:
+                return f"generator limit {c.gen_limit:g} V pk reached"
+        return "stopped"
+
+    def _measure(self, dev, f, fs, rng, vin):
+        """Range for the signal, capture n_avg, analyse each channel."""
+        c = self.cfg
+        chs = list(c.channels)
+        for _ in range(6):                               # auto range
+            xs = dev.capture(self._stopping)
+            changed = False
+            for i, (x, ch) in enumerate(zip(xs, chs)):
+                peak = float(np.max(np.abs(x)))
+                new = pick_range(dev.ranges, peak, rng[i], peak >= CLIP_FRACTION * rng[i])
+                if new != rng[i]:
+                    rng[i] = dev.set_range(new, ch)
+                    changed = True
+            if not changed:
+                break
+        caps = [xs]
+        while len(caps) < c.n_avg:
+            caps.append(dev.capture(self._stopping))
+        clip = [any(np.max(np.abs(x[i])) >= CLIP_FRACTION * rng[i] for x in caps)
+                for i in range(len(chs))]
+        p = dict(freq=f, vin=vin, ch=chs, v1=[], power=[], thd=[], thdn=[], h=[], clip=clip,
+                 range=list(rng))
+        f_low = min(20.0, 0.5 * f)
+        for i in range(len(chs)):
+            res = ta.analyze([x[i] for x in caps], fs, f0_hint=f, n_harmonics=c.n_harm,
+                             bandwidth=c.bandwidth, f_low=f_low, full_scale=rng[i])
+            hp = {h.order: (h.pct if h.available else float("nan")) for h in res.harmonics}
+            p["v1"].append(res.v1_rms)
+            p["power"].append(res.v1_rms ** 2 / c.load)
+            p["thd"].append(res.thd_pct)
+            p["thdn"].append(res.thdn_pct)
+            p["h"].append(hp)
+        # results are indexed by channel number (0/1); fill the unmeasured one with NaN
+        out = dict(freq=f, vin=vin, clip=[False, False], range=[0.0, 0.0],
+                   v1=[float("nan")] * 2, power=[float("nan")] * 2, thd=[float("nan")] * 2,
+                   thdn=[float("nan")] * 2, h=[{}, {}], chs=chs)
+        for i, ch in enumerate(chs):
+            for key in ("v1", "power", "thd", "thdn", "h", "clip", "range"):
+                out[key][ch] = p[key][i]
+        self.status.emit(f"{fmt_freq(f)}: {', '.join(f'CH{ch + 1} {fmt_w(out['power'][ch])} THD {out['thd'][ch]:.3g} %' for ch in chs)}")
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# Tab
+# --------------------------------------------------------------------------- #
+class PowerTab(QWidget):
+    def __init__(self, busy=None):
+        super().__init__()
+        self.busy = busy
+        self.setup = None                  # the Amplifier tab, set by the main window
+        self.worker = None
+        self._holding = False
+        self.points = []
+        self.open_timeout = 15.0
+
+        # ---- settings ----
+        self.freqs = QLineEdit("997")
+        self.freqs.setToolTip(
+            "Test frequencies, comma separated, e.g. '997' or '997, 43, 23'. Each gives its own\n"
+            "curves. Low frequencies show output-transformer saturation (THD rising at a lower\n"
+            "power than at 1 kHz). 997, 43 and 23 Hz rather than 1000, 40 and 20 Hz: their\n"
+            "harmonics miss the mains hum lines.")
+        self.channel = QComboBox()
+        for name, chs in CHANNEL_CHOICES:
+            self.channel.addItem(name, chs)
+        self.p_start = QDoubleSpinBox()
+        self.p_start.setRange(0.0001, 10)
+        self.p_start.setDecimals(4)
+        self.p_start.setValue(0.01)
+        self.p_start.setSuffix(" W")
+        self.p_start.setToolTip("First output power. The sweep goes up from here to the power\n"
+                                "or THD limit of the Amplifier tab.")
+        self.ppd = QSpinBox()
+        self.ppd.setRange(2, 20)
+        self.ppd.setValue(6)
+        self.ppd.setToolTip("Power steps per decade (6: 10, 15, 22, 32, 46, 68 mW, 100 mW …).")
+        self.n_harm = QSpinBox()
+        self.n_harm.setRange(3, 20)
+        self.n_harm.setValue(10)
+        self.n_harm.setToolTip("Harmonics included in THD (H2 … Hn).")
+        self.n_avg = QSpinBox()
+        self.n_avg.setRange(1, 16)
+        self.n_avg.setValue(2)
+        self.n_avg.setToolTip("Captures averaged per point (power average).")
+        self.bandwidth = QLineEdit("20k")
+        self.bandwidth.setToolTip("Upper band edge for THD+N (Hz).")
+        self.simulate = QCheckBox("Simulate (tube amplifier, no hardware)")
+        form = QFormLayout()
+        form.addRow("Frequencies", self.freqs)
+        form.addRow("Channels", self.channel)
+        form.addRow("Start power", self.p_start)
+        form.addRow("Steps / decade", self.ppd)
+        form.addRow("Harmonics", self.n_harm)
+        form.addRow("Averages", self.n_avg)
+        form.addRow("THD+N band high", self.bandwidth)
+        form.addRow(self.simulate)
+        box = QGroupBox("Sweep")
+        box.setLayout(form)
+
+        self.limits = QLabel()
+        self.limits.setWordWrap(True)
+        lim_box = QGroupBox("Limits (Amplifier tab)")
+        ll = QVBoxLayout(lim_box)
+        ll.addWidget(self.limits)
+
+        # ---- display ----
+        self.show_q = {}
+        disp = QVBoxLayout()
+        row = QHBoxLayout()
+        for key, name, _ in QUANTITIES:
+            cb = QCheckBox(name)
+            cb.setChecked(key in ("thd", "h2", "h3"))
+            cb.toggled.connect(self._redraw)
+            self.show_q[key] = cb
+            row.addWidget(cb)
+        disp.addLayout(row)
+        disp_box = QGroupBox("Show")
+        disp_box.setLayout(disp)
+        self.key_label = QLabel()
+        self.key_label.setWordWrap(True)
+        disp.addWidget(self.key_label)
+
+        self.start_btn = QPushButton("Start sweep")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.export_btn = QPushButton("Export CSV…")
+        self.export_btn.setEnabled(False)
+        self.start_btn.clicked.connect(self.start)
+        self.stop_btn.clicked.connect(self.stop)
+        self.export_btn.clicked.connect(self.export_csv)
+        brow = QHBoxLayout()
+        brow.addWidget(self.start_btn)
+        brow.addWidget(self.stop_btn)
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.acq_label = QLabel("")
+        self.acq_label.setWordWrap(True)
+        wiring = QLabel("<b>Wiring</b>: generator to both amplifier inputs (T-piece); each "
+                        "output on its load to CH1 / CH2 — as for the gain test.")
+        wiring.setWordWrap(True)
+
+        left = QVBoxLayout()
+        for w in (wiring, box, lim_box, disp_box):
+            left.addWidget(w)
+        left.addLayout(brow)
+        left.addWidget(self.export_btn)
+        left.addWidget(self.status)
+        left.addWidget(self.acq_label)
+        left.addStretch()
+        inner = QWidget()
+        inner.setLayout(left)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(300)
+
+        # ---- plot ----
+        self.plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_w),
+                                             "left": LogAxis("left", fmt_pct_axis)})
+        self.plot.setLogMode(x=True, y=True)
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        self.plot.setLabel("bottom", "Output power per channel")
+        self.plot.setLabel("left", "Distortion")
+        self.marks = []
+        for lvl in THD_MARKS:
+            m = pg.InfiniteLine(pos=math.log10(lvl), angle=0,
+                                pen=pg.mkPen("#999", style=Qt.DashLine),
+                                label=f"{lvl:g} %", labelOpts=dict(position=0.98, color="#888"))
+            m.setZValue(-10)
+            self.plot.addItem(m)
+            self.marks.append(m)
+        self.curves = {}
+
+        # ---- tables ----
+        self.summary = QTableWidget(0, 6)
+        self.summary.setHorizontalHeaderLabels(["Frequency", "Channel", "P at 1 %", "P at 3 %",
+                                                "P at 5 %", "P at 10 %"])
+        self.table = QTableWidget(0, 11)
+        self.table.setHorizontalHeaderLabels(["Frequency", "Ch", "Gen. V rms", "Out V rms", "Power",
+                                              "THD %", "THD+N %", "H2 %", "H3 %", "H2/H3 dB",
+                                              "Range"])
+        for t in (self.summary, self.table):
+            t.verticalHeader().setVisible(False)
+            t.setEditTriggers(QTableWidget.NoEditTriggers)
+            t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        tables = QSplitter(Qt.Horizontal)
+        tables.addWidget(self.summary)
+        tables.addWidget(self.table)
+        tables.setSizes([380, 700])
+        vs = QSplitter(Qt.Vertical)
+        vs.addWidget(self.plot)
+        vs.addWidget(tables)
+        vs.setSizes([520, 260])
+
+        layout = QHBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addWidget(vs, 1)
+        self.update_from_setup()
+        self._update_key([])
+
+    # ------------------------------------------------------------------ setup
+    def update_from_setup(self):
+        s = self.setup
+        if s is None:
+            self.limits.setText("Load 8 Ω · max. 15 W · max. THD 10 % · generator ≤ 12 V pk")
+            return
+        self.limits.setText(f"Load {s.load_ohm():g} Ω · stops at {s.max_power_w():g} W or "
+                            f"{s.max_thd_pct():g} % THD · generator ≤ {s.gen_limit_vpk():g} V pk")
+
+    def _limits(self):
+        s = self.setup
+        if s is None:
+            return 8.0, 15.0, 10.0, 12.0
+        return s.load_ohm(), s.max_power_w(), s.max_thd_pct(), s.gen_limit_vpk()
+
+    # ------------------------------------------------------------------ run
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def start(self):
+        if self.is_running():
+            return
+        try:
+            freqs = parse_freqs(self.freqs.text())
+            bw = parse_freq(self.bandwidth.text())
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        load, max_p, max_thd, gen_lim = self._limits()
+        if self.p_start.value() >= max_p:
+            QMessageBox.warning(self, "Invalid settings", "The start power is above the power "
+                                "limit (Amplifier tab).")
+            return
+        cfg = SimpleNamespace(freqs=freqs, channels=list(self.channel.currentData()),
+                              p_start=self.p_start.value(), ppd=self.ppd.value(),
+                              n_harm=self.n_harm.value(), n_avg=self.n_avg.value(),
+                              bandwidth=bw, record_length=65536, load=load, max_power=max_p,
+                              max_thd=max_thd, gen_limit=gen_lim,
+                              simulate=self.simulate.isChecked(), open_timeout=self.open_timeout)
+        if not cfg.simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding = True
+        self.points = []
+        self.cfg = cfg
+        self._clear()
+        self.worker = PowerSweepWorker(cfg)
+        self.worker.point.connect(self._on_point)
+        self.worker.status.connect(self.status.setText)
+        self.worker.info.connect(self.acq_label.setText)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop(self):
+        if self.is_running():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    request_stop = stop
+
+    def shutdown(self):
+        if self.is_running():
+            self.worker.stop()
+            if not self.worker.wait(15000):
+                return
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _set_running(self, running):
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        for w in (self.freqs, self.channel, self.p_start, self.ppd, self.n_harm, self.n_avg,
+                  self.bandwidth, self.simulate):
+            w.setEnabled(not running)
+
+    def _on_failed(self, msg):
+        self.status.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "THD vs power sweep failed", msg)
+
+    def _on_finished(self):
+        self._release()
+        self._set_running(False)
+        self.export_btn.setEnabled(bool(self.points))
+        if self.status.text() == "Stopping…":
+            self.status.setText("Stopped")
+
+    # ------------------------------------------------------------------ results
+    def _clear(self):
+        for c in self.curves.values():
+            self.plot.removeItem(c)
+        self.curves = {}
+        self.table.setRowCount(0)
+        self.summary.setRowCount(0)
+        self.export_btn.setEnabled(False)
+
+    def _on_point(self, p):
+        self.points.append(p)
+        self._add_rows(p)
+        self._redraw()
+        self._fill_summary()
+
+    def _add_rows(self, p):
+        for ch in p["chs"]:
+            h = p["h"][ch]
+            h2, h3 = h.get(2, float("nan")), h.get(3, float("nan"))
+            ratio = 20 * math.log10(h2 / h3) if h2 > 0 and h3 > 0 else float("nan")
+            cells = [fmt_freq(p["freq"]), f"CH{ch + 1}", f"{p['vin']:.4g}", f"{p['v1'][ch]:.4g}",
+                     fmt_w(p["power"][ch]), f"{p['thd'][ch]:.3g}", f"{p['thdn'][ch]:.3g}",
+                     f"{h2:.3g}", f"{h3:.3g}", "–" if ratio != ratio else f"{ratio:+.1f}",
+                     f"±{p['range'][ch]:g} V" + (" ⚠" if p["clip"][ch] else "")]
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            for j, text in enumerate(cells):
+                it = QTableWidgetItem(text)
+                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if j == 1:
+                    it.setForeground(QColor(theme_color(CH_COLORS[ch])))
+                self.table.setItem(r, j, it)
+        self.table.scrollToBottom()
+
+    def _fill_summary(self):
+        rows = []
+        for f in sorted({p["freq"] for p in self.points}, reverse=True):
+            pts = [p for p in self.points if p["freq"] == f]
+            for ch in pts[0]["chs"]:
+                vals = []
+                for lvl in THD_MARKS:
+                    pw = power_at_thd(pts, ch, lvl)
+                    vals.append(fmt_w(pw) if pw else
+                                f"> {fmt_w(max(p['power'][ch] for p in pts))}"
+                                if max(p["thd"][ch] for p in pts) < lvl else "< start")
+                rows.append((fmt_freq(f), ch, vals))
+        self.summary.setRowCount(len(rows))
+        for i, (f, ch, vals) in enumerate(rows):
+            for j, text in enumerate([f, f"CH{ch + 1}"] + vals):
+                it = QTableWidgetItem(text)
+                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if j == 1:
+                    it.setForeground(QColor(theme_color(CH_COLORS[ch])))
+                self.summary.setItem(i, j, it)
+
+    def _redraw(self, *_):
+        freqs = sorted({p["freq"] for p in self.points}, reverse=True)
+        wanted = set()
+        for fi, f in enumerate(freqs):
+            pts = [p for p in self.points if p["freq"] == f]
+            for ch in pts[0]["chs"]:
+                for key, name, style in QUANTITIES:
+                    if not self.show_q[key].isChecked():
+                        continue
+                    xs, ys = [], []
+                    for p in pts:
+                        v = p[key][ch] if key in ("thd", "thdn") else p["h"][ch].get(
+                            int(key[1]), float("nan"))
+                        if p["power"][ch] > 0 and v > 0:
+                            xs.append(p["power"][ch])
+                            ys.append(v)
+                    k = (f, ch, key)
+                    wanted.add(k)
+                    if k not in self.curves:
+                        col = CH_COLORS[ch]
+                        c = self.plot.plot(
+                            pen=pg.mkPen(col, width=2 if key == "thd" else 1, style=style),
+                            symbol=SYMBOLS[fi % len(SYMBOLS)], symbolSize=6 if key == "thd" else 4,
+                            symbolBrush=col, symbolPen=None)
+                        self.curves[k] = c
+                    self.curves[k].setData(xs, ys)
+        for k in [k for k in self.curves if k not in wanted]:
+            self.plot.removeItem(self.curves[k])
+            del self.curves[k]
+        self._update_key(freqs)
+
+    def _update_key(self, freqs=None):
+        """Text key instead of a legend: colour = channel, symbol = frequency, line = quantity."""
+        freqs = freqs if freqs is not None else sorted({p["freq"] for p in self.points},
+                                                       reverse=True)
+        sym = {"o": "●", "s": "■", "t": "▼", "d": "◆", "+": "+"}
+        col = [theme_color(c) for c in CH_COLORS]
+        parts = [f'<span style="color:{col[0]}">CH1</span> / '
+                 f'<span style="color:{col[1]}">CH2</span>']
+        if freqs:
+            parts.append(" ".join(f"{sym[SYMBOLS[i % len(SYMBOLS)]]} {fmt_freq(f)}"
+                                  for i, f in enumerate(freqs)))
+        parts.append("THD ━ (thick), THD+N ╌, H2 ┈, H3 ─·")
+        self.key_label.setText("<br>".join(parts))
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.PaletteChange and hasattr(self, "key_label"):
+            self._update_key()
+        if e.type() == QEvent.PaletteChange and self.points:
+            self.table.setRowCount(0)
+            for p in self.points:
+                self._add_rows(p)
+            self._fill_summary()
+        super().changeEvent(e)
+
+    # ------------------------------------------------------------------ export
+    def export_csv(self):
+        if not self.points:
+            return
+        import settings_store
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export THD vs power", os.path.join(settings_store.default_folder(),
+                                                      "thd_vs_power.csv"), "CSV (*.csv)")
+        if not path:
+            return
+        c = self.cfg
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["# THD vs power", time.strftime("%Y-%m-%d %H:%M:%S"),
+                            f"load {c.load:g} ohm", f"harmonics H2-H{c.n_harm}",
+                            f"THD+N band high {c.bandwidth:g} Hz"])
+                w.writerow(["freq_hz", "channel", "gen_vrms", "out_vrms", "power_w", "thd_pct",
+                            "thdn_pct"] + [f"h{k}_pct" for k in range(2, 6)] + ["clipped"])
+                for p in self.points:
+                    for ch in p["chs"]:
+                        w.writerow([p["freq"], ch + 1, p["vin"], p["v1"][ch], p["power"][ch],
+                                    p["thd"][ch], p["thdn"][ch]]
+                                   + [p["h"][ch].get(k, "") for k in range(2, 6)]
+                                   + ["yes" if p["clip"][ch] else "no"])
+                w.writerow([])
+                w.writerow(["freq_hz", "channel"] + [f"power_at_{lvl:g}pct_w" for lvl in THD_MARKS])
+                for f in sorted({p["freq"] for p in self.points}, reverse=True):
+                    pts = [p for p in self.points if p["freq"] == f]
+                    for ch in pts[0]["chs"]:
+                        w.writerow([f, ch + 1] + [power_at_thd(pts, ch, lvl) or ""
+                                                  for lvl in THD_MARKS])
+        except OSError as e:
+            QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}")
+            return
+        self.status.setText(f"Saved {path}")

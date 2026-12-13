@@ -20,7 +20,7 @@ numbers in them are examples, not measurements.
 4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing)
 5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio)
 6. [Frequency response of both channels](#6-frequency-response-of-both-channels)
-7. [THD at a fixed level](#7-thd-at-a-fixed-level)
+7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power)
 8. [Low-level distortion without the generator's distortion](#8-low-level-distortion-without-the-generators-distortion)
 9. [Channel balance](#9-channel-balance)
 10. [Oscillation and instability](#10-oscillation-and-instability)
@@ -156,7 +156,7 @@ amplifier does not produce. Therefore:
   there (see [MANUAL: General behaviour](MANUAL.md#4-general-behaviour)).
 - **File → Save settings as…** after you have set up a procedure (e.g. `hum_balance.xml`,
   `thd_1W.xml`). Next time you open it and start at once. See
-  [MANUAL: Settings files](MANUAL.md#11-settings-files-file-menu).
+  [MANUAL: Settings files](MANUAL.md#12-settings-files-file-menu).
 
 ### 3.3 Measure the HS3's own noise floor (once per session)
 The HS3's own noise (about 54 µV unweighted, 43 µV A-weighted on the ±0.2 V range in 20 Hz –
@@ -224,7 +224,7 @@ generator limit is too low for the 1 W step, it measures only the first level an
 Hum is the most common complaint about tube amplifiers. The **Hum & noise** tab measures the hum
 lines at 50, 100, 150 Hz … separately, per channel, and its **Continuous** mode turns the hum bars
 into a live meter for adjusting a hum-balance pot or heater elevation. For the tab's settings
-and results see [MANUAL: Hum & noise tab](MANUAL.md#10-hum--noise-tab).
+and results see [MANUAL: Hum & noise tab](MANUAL.md#11-hum--noise-tab).
 
 ![Hum & noise tab in Continuous mode](guide/hum_live.png)
 
@@ -628,16 +628,63 @@ every harmonic (2000, 3000 Hz …) and are counted as distortion. 997 Hz is not 
 - **Sidebands** at 997 ± 50 Hz or 997 ± 100 Hz in the spectrum (zoom in around the fundamental,
   linear frequency axis): the B+ ripple modulates the signal (power-supply intermodulation).
 - **⚠ / CLIPPED** in the tiles: the HS3 input clipped; the result is not valid.
-- **THD vs level**: repeat at 0.1 W, 1 W, 5 W … up to the onset of clipping (watch the waveform
-  in the time view or on the oscilloscope). The power where THD reaches 1 % (or 3 %, 10 %) is
-  the maximum output at that distortion: P = V<sub>rms</sub>² / R. Keep full-power
-  measurements short.
-- **Low frequencies**: output transformer saturation shows as rising THD at low frequencies and
-  high power. Measure at e.g. **43 Hz** (not 40 Hz: its harmonics 200 and 400 Hz fall on hum
-  lines) at rated power and compare with 997 Hz.
+- **THD vs level** and **low frequencies** (output transformer saturation): use the THD vs power
+  tab, [section 7.4](#74-thd-vs-output-power).
 
 The HS3's own THD (generator plus input) is about −70 dB (0.03 %), mostly the generator's H2. A
 result near that level is limited by the instrument: use [section 8](#8-low-level-distortion-without-the-generators-distortion).
+
+### 7.4 THD vs output power
+
+The **THD vs power** tab steps the output power up and measures both channels at every step:
+the curve shows where the amplifier starts to compress and clip, and its power at 1, 3, 5 and
+10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#9-thd-vs-power-tab).
+
+![THD vs power tab](screenshots/thd_vs_power.png)
+
+*THD vs power at 1 kHz and 30 Hz (Simulate: a simulated tube amplifier; CH2 has more H2, and
+the 30 Hz curves rise at a third of the power: output transformer saturation).*
+
+Wiring as in [7.1](#71-wiring). Before you start:
+
+1. On the **Amplifier** tab set the load, **Max. output power** (the rated power, or a little
+   above it to see the clipping knee) and **Max. THD** (10 % is enough to see clipping; 3 % is
+   gentler on the amplifier). Run the gain test once: it shows that both channels are wired.
+2. Make sure the dummy loads take the power: a sweep to 10 % THD spends a minute or so near
+   full power at each frequency.
+
+Measurement:
+
+3. **Frequencies** `997` first. **Start sweep**. The tab measures the gain at 10 mV, then steps
+   from 10 mW up (6 steps per decade), re-levelling the generator from the gain it just
+   measured, and stops at the THD or power limit. Stop at any time with **Stop** or **F12**.
+4. For output transformer saturation run again with **`997, 43, 23`** (each frequency gets its
+   own curves; 43 and 23 Hz rather than 40 and 20 Hz, so the harmonics miss the hum lines).
+   Use a lower Max. output power for this: a transformer that saturates also loads the output
+   tubes hard.
+5. **Export CSV…** keeps the points and the power-at-THD table.
+
+Reading the result:
+
+- **Power at 1 % / 3 % / 10 %** (table on the left): the usable output power. A tube amplifier
+  is usually rated at 1–5 % THD; compare with the rating and between the channels. A channel
+  that reaches its THD level at much lower power has a weak output tube, low B+ on that side,
+  or a fault in its driver.
+- **Shape of the curve**: THD that rises slowly and evenly (H2 and H3 growing together) is the
+  soft compression of a tube stage; a sharp knee where H3 shoots up is clipping. A curve that
+  *falls* from the start power before rising is noise and hum at low level (compare THD with
+  THD+N there).
+- **H2 against H3** (dotted and dash-dot): in push-pull H3 should dominate up to clipping. H2
+  that grows faster than H3 with power points to unbalanced output tubes or bias; single-ended
+  amplifiers show H2 above H3.
+- **Low frequencies**: the 43 Hz and 23 Hz curves sitting at a lower power than 997 Hz, with H3
+  rising first, is output transformer saturation. Some is normal (small transformers, single
+  ended); compare with the specifications and between the channels.
+- **"generator limit reached"**: the generator could not drive the amplifier further (12 V pk
+  maximum, or the limit set on the Amplifier tab). An amplifier with low gain needs a preamp
+  in front for a full sweep.
+- **Clipped** (⚠ in the Range column) means the HS3 input clipped: the output exceeded ±80 V,
+  which does not happen below about 300 W into 8 Ω.
 
 ---
 
@@ -648,7 +695,7 @@ HS3 generator's own distortion (H2 ≈ −70 dBc). The **Distortion** tab in **r
 measures the amplifier's input and output together and removes the part of the output's
 harmonics that came from the generator. Its floor is about −80 dB THD, and averaging many
 captures pulls harmonics far below the noise. Method and settings:
-[MANUAL: Distortion tab](MANUAL.md#9-distortion-tab).
+[MANUAL: Distortion tab](MANUAL.md#10-distortion-tab).
 
 ![Distortion tab, reference mode](guide/distortion_reference.png)
 
@@ -854,7 +901,8 @@ sine: keep square-wave tests at low level.
 | THD rises at low level, kinks at the zero crossings | Crossover distortion: class AB bias too cold | [8.3](#83-reading-the-result) residual |
 | Sidebands at f ± 100 Hz around the test tone | B+ ripple modulates the signal | [7.3](#73-reading-the-result) |
 | THD+N much larger than THD | Hum, noise or out-of-band content | [7.3](#73-reading-the-result): low edge 400, bandwidth 20k; [4](#4-hum-measuring-and-hum-balancing), [5](#5-noise-and-signal-to-noise-ratio) |
-| THD at 43 Hz ≫ THD at 997 Hz (high power) | Output transformer saturation | [7.3](#73-reading-the-result) |
+| THD at 43 Hz ≫ THD at 997 Hz (high power) | Output transformer saturation | [7.4](#74-thd-vs-output-power), frequencies `997, 43, 23` |
+| One channel reaches 1 % THD at much lower power | Weak output tube, low B+ or bias on that side | [7.4](#74-thd-vs-output-power), swap tubes L↔R |
 
 ---
 
@@ -875,4 +923,4 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 
 The HS3's own limits for comparison: noise floor about 54 µV (unweighted) on the ±0.2 V range,
 single-channel THD about −70 dB, reference-mode floor about −80 dB THD
-([MANUAL: Measured performance of the HS3](MANUAL.md#14-measured-performance-of-the-hs3)).
+([MANUAL: Measured performance of the HS3](MANUAL.md#15-measured-performance-of-the-hs3)).
