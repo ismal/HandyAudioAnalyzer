@@ -80,8 +80,20 @@ program can be explored without an instrument connected.
 
 ## 3. Wiring
 
-The HS3 has one generator output (BNC, 50 Ω) and two inputs (CH1, CH2; 1 MΩ). Use a BNC
-T-piece to split the generator output.
+The HS3 has one generator output (BNC, 50 Ω) and two inputs (CH1, CH2; 1 MΩ ∥ 40 pF, plus
+about 100 pF per metre of cable). Use a BNC T-piece to split the generator output.
+
+> **Maximum input voltage: 200 V** (DC + AC peak, below 10 kHz) on every range; 600 V only
+> with a 1:10 probe. The largest *measuring* range is ±80 V. In a tube amplifier the B+, plate
+> and screen voltages and anything before a coupling capacitor are far above that: never connect
+> an input there directly. Amplifier outputs (on their load) are fine: ±80 V is about 400 W
+> into 8 Ω.
+
+The input capacitance matters only on high-impedance nodes: a 100 kΩ source with 40 pF plus a
+metre of cable rolls off by 3 dB near 11 kHz. Measure such points through a 1:10 probe. With
+*AC* coupling the inputs have a high-pass at about 1.5 Hz (−0.02 dB and +4° at 20 Hz); the THD
+vs power tab always uses AC, the Bode, gain-test, output-impedance, crosstalk and Distortion
+measurements always DC.
 
 **Bode plot and Distortion reference mode** — measure the device under test (DUT):
 
@@ -102,7 +114,10 @@ impedance and cable effects cancel out of the result.
 ```
 
 No channel measures the input here: the program assumes the generator delivers an ideal sine
-of the set amplitude. A *loop-back calibration* (Bode section) removes the generator's own
+of the set amplitude (accurate to about 0.4 %, ±0.035 dB). The set amplitude is the voltage
+without load: the generator's 50 Ω output and the amplifier's input form a divider. Two 100 kΩ
+inputs on a T-piece lose 0.01 dB, which does not matter; a 600 Ω input would lose 0.7 dB, so
+measure such inputs in *Transfer* mode, with CH1 on the input. A *loop-back calibration* (Bode section) removes the generator's own
 response: for it, connect the generator straight to CH1 and CH2 (as in the self-test below).
 
 **Self-test / loop-back** — both inputs directly on the generator (no DUT). A Bode sweep should
@@ -841,10 +856,10 @@ Measured on an HS3-10 with python-libtiepie 1.5.7.
 
 | Quantity | Value |
 |---|---|
-| Inputs | 2, ±0.2 … ±80 V, 1 MΩ, DC/AC |
+| Inputs | 2, ±0.2 … ±80 V, 1 MΩ ∥ 40 pF, DC/AC (AC: −3 dB at 1.5 Hz); 200 V absolute maximum |
 | Resolution / max. sample rate (set and read back) | 12 bit 10 MSa/s · 14 bit 3.125 MSa/s · 16 bit 195.3 kSa/s. No 8-bit mode: the HS3-10's driver offers 12/14/16 bit only and refuses 8 |
 | Max. record length | 131 072 samples per channel, at every resolution |
-| Generator | sine/square/triangle/DC/noise, up to 2 MHz, ±12 V, 50 Ω |
+| Generator | sine/square/triangle/DC/noise, up to 2 MHz, ±12 V, 50 Ω; amplitude accuracy 0.4 %; noise 0.9 / 1.3 / 1.5 mV rms on its 0.12 / 1.2 / 12 V ranges (datasheet), which limits single-channel THD+N to about −53 dB at 1 V pk; reference mode cancels it. Maximum output current not specified: keep the Output impedance tab's amplitude modest (12 V pk through 50 + 22 Ω is about 0.17 A) |
 | Generator and sampling clock | shared (measured frequency equals the setting to 2·10⁻⁹) |
 | Bode loop-back flatness, 10 Hz – 2 MHz | ±0.12 dB, ±0.4° |
 | Single-channel THD (generator + input), 1 kHz, 1 V | −70 dB (mostly the generator's H2) |
@@ -866,6 +881,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 |---|---|
 | *No TiePie instrument found* | Another program is using the HS3 — while it does, the HS3 is invisible to every other program. Close the other program (or stop its measurement) and try again. Otherwise check the USB cable and the WinUSB driver. |
 | Hum & noise: hum changes when cables are moved or the laptop charger is unplugged | A ground loop through the measurement setup (HS3 → USB → PC → charger → mains earth). Run the laptop on battery, or use one ground point. |
+| Gain test or Bode stereo gain slightly low with a low-impedance input | The generator's 50 Ω output loads down into the input (0.7 dB into 600 Ω). Use Bode *Transfer* mode with CH1 on the amplifier input. |
 | *Instrument busy* | Another tab in this window is using the HS3. Stop it there (switching away from the scope tab stops it automatically). |
 | Bode gain not flat in loop-back | Up to ±0.12 dB / ±0.4° is the instrument's channel mismatch. More than that: check the cables and the T-piece. |
 | Scope shows nothing in *Normal* trigger mode | The trigger level is outside the signal. Drag the trigger line into the signal or use *Auto*. |

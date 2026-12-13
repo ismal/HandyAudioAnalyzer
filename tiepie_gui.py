@@ -133,7 +133,8 @@ class SweepWorker(QThread):
         stop = lambda: self._stop                   # noqa: E731
         try:
             self.status.emit("Opening instrument…")
-            dev = bode_hs3.Simulated() if c.simulate else bode_hs3.HS3(c.resolution)
+            dev = (bode_hs3.Simulated(resolution=c.resolution) if c.simulate
+                   else bode_hs3.HS3(c.resolution))
             dev.should_stop = stop                  # Stop also interrupts a capture
             freqs = c.freqs
             rng_state = [dev.set_range(0, 8), dev.set_range(1, 8)]

@@ -77,9 +77,14 @@ numbers in them are examples, not measurements.
 
 **Input voltage limits**
 - The HS3 input ranges are ±0.2, 0.4, 0.8, 2, 4, 8, 20, 40 and **±80 V**. Anything above ±80 V
-  cannot be measured, and the absolute maximum input voltage of the instrument is given in the
-  HS3 datasheet (on [TiePie's product page](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3)):
-  never exceed it.
+  cannot be measured.
+- The **absolute maximum input voltage is 200 V** (DC + AC peak, below 10 kHz) on every range
+  ([HS3 datasheet](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3)); 600 V only with
+  a 1:10 probe. A tube amplifier's B+ (250–500 V), plate and screen voltages, and a coupling
+  capacitor charged to B+, are far above it: **never connect an HS3 input to them directly**.
+  Measure them with a multimeter, or with a 1:10 (better 1:100) probe rated for the voltage.
+  Even "only signal" nodes in front of a coupling capacitor (plates, cathode-follower outputs)
+  carry the full DC.
 - The ±80 V range takes about 400 W into 8 Ω, so the output of any tube power amplifier can be
   connected directly, without an attenuator.
 - Inside the amplifier (B+, plates, splitter outputs, 250–500 V DC plus signal) use only a

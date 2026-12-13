@@ -111,8 +111,8 @@ def sim_crosstalk(f, direction):
 
 
 class SimCrosstalk(bode_hs3.Simulated):
-    def __init__(self, direction):
-        super().__init__(noise=60e-6, hum=0.3e-3)
+    def __init__(self, direction, resolution=12):
+        super().__init__(noise=60e-6, hum=0.3e-3, resolution=resolution)
         self.direction = direction
         self.amp_gain = 1.0 if direction == 2 else 20.0
 
@@ -152,7 +152,7 @@ class CrosstalkWorker(QThread):
         stop = lambda: self._stop                     # noqa: E731
         try:
             self.status.emit("Opening instrument…")
-            dev = SimCrosstalk(c.direction) if c.simulate else bode_hs3.HS3(c.resolution)
+            dev = SimCrosstalk(c.direction, c.resolution) if c.simulate else bode_hs3.HS3(c.resolution)
             dev.should_stop = stop
             rng = [dev.set_range(0, 8), dev.set_range(1, 0.8)]
             dev.set_generator_trigger(False)

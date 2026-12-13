@@ -231,9 +231,9 @@ class HS3:
 # Simulated backend (RC low-pass, fc = 10 kHz) for testing without hardware
 # --------------------------------------------------------------------------- #
 class Simulated:
-    sample_rate_max = 50e6
-
-    def __init__(self, fc=10e3, noise=2e-3, hum=0.0, mains=50.0, gain=1.0):
+    def __init__(self, fc=10e3, noise=2e-3, hum=0.0, mains=50.0, gain=1.0, resolution=12):
+        # the HS3-10's real maximum rate at this resolution (10 M / 3.125 M / 195.3 kSa/s)
+        self.sample_rate_max = HS3_FS_MAX.get(resolution, HS3_FS_MAX[12])
         self.fc, self.noise = fc, noise
         self.hum, self.mains, self.gain = hum, mains, gain   # hum: V peak at mains, half at 2x
         self.rng = np.random.default_rng(0)
@@ -519,7 +519,7 @@ def main():
     if args.fstop > 2e6 and not args.simulate:
         sys.exit("The HS3 generator only goes up to 2 MHz.")
 
-    dev = Simulated() if args.simulate else HS3(args.resolution)
+    dev = Simulated(resolution=args.resolution) if args.simulate else HS3(args.resolution)
     if args.simulate:
         args.settle = args.settle_periods = 0
     results = sweep(dev, args)
