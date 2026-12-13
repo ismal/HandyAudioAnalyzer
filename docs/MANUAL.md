@@ -926,7 +926,11 @@ folder used).
   tile shows one line per channel, in the channel's colour. A clipped channel shows **⚠** in
   the tiles ("CLIPPED: not valid") and a warning in the status line. The status line also
   warns when a channel's output power or THD is above the Amplifier tab's limits.
-- Spectrum in dBV or dBc, linear or log frequency axis, harmonics marked and numbered.
+- **Hum & supply** tile: the hum lines found above the noise in total (V rms and dBc), the two
+  strongest of them (dBV), and the strongest supply sideband pair (dBc). The tooltip lists every
+  line and the mains frequency (see [Mains lines](#mains-lines-in-the-spectrum) below).
+- Spectrum in dBV or dBc, linear or log frequency axis, harmonics marked and numbered; with
+  **Mark mains lines** also the hum lines and supply sidebands.
 - Harmonics bar chart (dBc; two channels side by side per order), table (channel, order,
   frequency, V rms, dBc, %; with two channels the rows alternate per order: CH1 fund., CH2
   fund., CH1 H2, CH2 H2, CH1 H3 …) and a time view of four periods.
@@ -940,6 +944,36 @@ folder used).
 - A harmonic counts whole in THD and THD+N when its centre lies at or below the bandwidth's
   upper edge, and not at all when above it; harmonics above Nyquist are reported as
   unavailable, never aliased.
+
+### Mains lines in the spectrum
+Every measurement also looks for mains in the spectrum, with the mains frequency set on the
+[Amplifier tab](#5-amplifier-tab):
+- **Hum lines** at 1 … 10 × mains (50, 100, 150 … Hz), marked with an orange ▲ and labelled in
+  Hz. As on the [Hum & noise tab](#19-hum--noise-tab): 50 Hz points to heaters, a ground loop
+  or magnetic coupling, 100 Hz to rectifier ripple and B+ filtering, 150 / 250 Hz to a
+  transformer's field. The mains frequency is measured from the strongest of the first three
+  lines (the mains is not locked to the HS3's clock); without a line it stays nominal.
+- **Supply sidebands** at f0 ± 1 … 3 × mains, marked with an orange ▼ and labelled −100 / +100
+  (Hz from the fundamental). They come from ripple on the supply modulating the signal: a
+  tired filter capacitor, a sagging B+ or a heater-to-cathode problem. They are given in dBc;
+  sidebands at ±100 Hz with hum at 100 Hz point to B+ ripple.
+- Each line is the power in its lobe less the noise expected there, estimated from the bins on
+  either side of it (the HS3's own noise rises steeply below a few hundred Hz, so a wider
+  estimate would call that rise hum). Only lines clearly above the noise are marked: with all
+  16 lines tested together, noise alone shows a false line in about 1–4 % of the captures. The
+  others are upper limits in the tooltip and the CSV. Under 50 µV of noise, a 100 Hz line is
+  found down to about −110 dBV.
+- **The HS3's own floor**: in loop-back (generator straight to the inputs, 997 Hz, 0.5 V pk) the
+  HS3 shows no hum line but supply sidebands at f0 ± 100 Hz of about −93 dBc on both channels,
+  from the instrument itself (generator or input, on USB power). An amplifier's sidebands near
+  that level are not its own; the screenshot above shows them.
+- A line on the fundamental or a harmonic (e.g. 100 Hz with a 100 Hz test tone) can't be told
+  apart and is reported as such. With f0 close to a multiple of the mains (997 Hz is 3 Hz from
+  20 × 50 Hz) each sideband lies within the lobe of a higher mains harmonic and may include it;
+  the tooltip says so. For the hum lines alone, with no signal, use the Hum & noise tab.
+- The CSV export has a *Mains* section per channel (frequency, V rms, dBV, dBc and whether it is
+  measured or an upper limit). The simulator can add hum (**Simulation → Hum**): that level at
+  2 × mains, 30 % at mains, 20 % at 3 × mains, and the same ripple modulating the signal.
 
 ### Two channels: two level axes
 With **CH1 + CH2**, CH1 uses the **left** level axis and CH2 the **right** one, each in its
@@ -1454,7 +1488,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-186 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+192 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -1477,7 +1511,8 @@ calibration (a delay interpolated exactly, other input ranges flagged) and the r
 reader (decimal comma, thousands separators, headerless and foreign-language files, `#` lines,
 gain-only files); the test sequence's report helpers (tables, CSV with the device lines,
 power-up thump figures) and step status rules; the load parser, the probe-gain check, the
-lobe σ of each window and the "no harmonic in the band" case.
+lobe σ of each window and the "no harmonic in the band" case; and the FFT tab's mains lines
+(hum levels and the mains frequency, supply sidebands, a line on the fundamental, no hum).
 
 39 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

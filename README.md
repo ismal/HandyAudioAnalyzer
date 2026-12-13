@@ -33,7 +33,8 @@ light and dark themes.
   **4 reference traces** (store, show/hide, recolour, CSV import/export).
 - **FFT** (THD analysis) — one or both channels (two independent level axes, a reference spectrum per
   channel); THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
-  averaging, automatic resolution/sample-rate choice, spectrum, harmonics table and bar chart.
+  averaging, automatic resolution/sample-rate choice, spectrum, harmonics table and bar chart;
+  hum lines (k × mains) and supply sidebands (f0 ± k × mains) marked and measured.
 - **Distortion analyzer** — the DiAna method: harmonics averaged as complex numbers over many
   captures, so noise falls by √N while distortion stays; coherent sampling (the HS3's generator
   and sampling share one clock); a statistical test so noise is never reported as distortion;

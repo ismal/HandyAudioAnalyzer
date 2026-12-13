@@ -100,6 +100,19 @@ class Harmonic:
 
 
 @dataclass
+class MainsLine:
+    """A hum line at k x mains (kind 'hum') or a supply sideband at f0 + k x mains
+    (kind 'sideband', k = -3 … 3 without 0)."""
+    kind: str
+    k: int
+    freq: float
+    available: bool
+    vrms: float = float("nan")     # noise-corrected; the upper limit if upper_limit
+    upper_limit: bool = False
+    note: str = ""                 # why it is not available, or what it may include
+
+
+@dataclass
 class ThdResult:
     fs: float
     n_samples: int
@@ -127,6 +140,24 @@ class ThdResult:
     snr_window_limited: bool = False   # SNR limited by window leakage
     window_leak_db: float = float("-inf")  # window leakage of the fundamental, dBc
     lobe_hz: float = float("nan")  # +/- Hz summed around each component
+    mains_nominal: float = float("nan")   # mains asked for (50 / 60 Hz); nan: not analysed
+    mains: float = float("nan")           # measured from the strongest of the first 3 lines
+    mains_found: bool = False
+    mains_lines: list = field(default_factory=list)
+
+    @property
+    def hum_lines(self):
+        return [m for m in self.mains_lines if m.kind == "hum"]
+
+    @property
+    def sidebands(self):
+        return [m for m in self.mains_lines if m.kind == "sideband"]
+
+    @property
+    def hum_vrms(self):
+        """Sum of the hum lines measured above the noise (V rms); 0 when there are none."""
+        return math.sqrt(sum(m.vrms ** 2 for m in self.hum_lines
+                             if m.available and not m.upper_limit))
 
     # derived quantities
     @property
@@ -230,6 +261,28 @@ class ThdResult:
         ]
 
 
+def _norm_quantile(p):
+    """Standard normal quantile (Acklam's rational approximation, |error| < 1.2e-9)."""
+    a = (-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
+         1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00)
+    b = (-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
+         6.680131188771972e+01, -1.328068155288572e+01)
+    c = (-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+         -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00)
+    d = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
+         3.754408661907416e+00)
+    if p < 0.02425:
+        t = math.sqrt(-2 * math.log(p))
+        return (((((c[0] * t + c[1]) * t + c[2]) * t + c[3]) * t + c[4]) * t + c[5]) / \
+            ((((d[0] * t + d[1]) * t + d[2]) * t + d[3]) * t + 1)
+    if p > 1 - 0.02425:
+        return -_norm_quantile(1 - p)
+    t = p - 0.5
+    r = t * t
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * t / \
+        (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
+
+
 _RHO_CACHE = {}
 
 
@@ -277,7 +330,8 @@ def power_spectrum(x, window="bh7"):
 
 
 def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
-            f_low=0.0, lobe_extra=1, hint_tol=0.1, full_scale=None, noise_correct=True):
+            f_low=0.0, lobe_extra=1, hint_tol=0.1, full_scale=None, noise_correct=True,
+            mains=None, n_mains=10, n_sidebands=3):
     """Distortion analysis of one capture or the power average of several.
 
     x            1-D array, or 2-D array / list of equal-length captures (V).
@@ -291,6 +345,9 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     full_scale   input range (V peak) for ENOB referred to full scale.
     noise_correct  subtract the expected noise from each harmonic lobe (default);
                  False gives the raw lobe power (as before).
+    mains        nominal mains frequency (50 / 60 Hz) to look for hum lines at k x mains
+                 (k = 1 … n_mains) and supply sidebands at f0 +/- k x mains (k = 1 …
+                 n_sidebands); None skips this.
     """
     raw = np.atleast_2d(np.asarray(x, dtype=float))
     if not np.all(np.isfinite(raw)):
@@ -444,6 +501,13 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     leak_rest = float(pleak[rest].sum())
     leak_noise = float(pleak[noise_bins].mean()) * int(rest.sum()) if noise_bins.any() else 0.0
 
+    # ---- mains: hum lines and supply sidebands (F1) ----
+    m_found, m_meas, m_lines = False, float("nan"), []
+    if mains:
+        m_found, m_meas, m_lines = _mains_lines(
+            pbin, df, L, f0, f_high, fund, spur, quiet, rel_sigma, halfwin, noise_density,
+            wh, float(mains), int(n_mains), int(n_sidebands), enbw, n_avg)
+
     freqs = np.arange(nb) * df
     return ThdResult(
         fs=float(fs), n_samples=n, n_averages=n_avg, window=window, df=df,
@@ -460,7 +524,141 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
         snr_window_limited=leak_noise > LEAK_LIMIT * p_noise,
         window_leak_db=10 * math.log10(leak_rest / p1) if leak_rest > 0 else float("-inf"),
         lobe_hz=L * df,
+        mains_nominal=float(mains) if mains else float("nan"), mains=m_meas,
+        mains_found=m_found, mains_lines=m_lines,
     )
+
+
+def _mains_lines(pbin, df, L, f0, f_high, fund, spur, quiet, rel_sigma, halfwin,
+                 noise_density, wh, mains, n_mains, n_sb, enbw=2.0, n_avg=1):
+    """Hum lines at k x mains and sidebands at f0 +/- k x mains. Each is the power of its
+    lobe less the noise expected there. The noise in a lobe is close to a Gamma
+    distribution whose relative sd combines rel_sigma and the error of the noise estimate;
+    a line counts as measured above its (1 - 0.005 / n_lines) quantile (Wilson-Hilferty).
+    Noise alone then shows a false line in about 1-4 % of the captures, all lines
+    together (flat, 1/f and 1/f^2 noise floors)."""
+    nb = len(pbin)
+    lobe_bins = 2 * L + 1
+    taken = fund | spur                    # lobes of the fundamental and every harmonic
+    n_lines = max(1, n_mains + 2 * n_sb)
+    z = _norm_quantile(1 - 0.005 / n_lines)
+
+    def quantile(rel_sd):
+        """(1 - 0.005 / n_lines) quantile / mean of a Gamma with this relative sd."""
+        shape = 1 / max(rel_sd, 1e-6) ** 2
+        return (1 - 1 / (9 * shape) + z * math.sqrt(1 / (9 * shape))) ** 3
+
+    # bins that may hold a mains line or sideband (a little wider than a lobe): kept out of
+    # the noise estimate next to each line
+    pad = L + 2
+    mmask = np.zeros(nb, bool)
+    for f in ([k * mains for k in range(1, n_mains + 2)] +
+              [f0 + k * mains for j in range(1, n_sb + 1) for k in (-j, j)]):
+        c = int(round(f / df))
+        if 0 <= c < nb:
+            mmask[max(0, c - pad):min(nb, c + pad + 1)] = True
+    free = quiet & ~mmask
+
+    def density(c):
+        """(noise density at c, its relative standard error) from the free bins on each
+        side of the lobe (mains lobes left out), within about +/- 6 lobes: the HS3's own
+        noise rises steeply below a few hundred Hz, and a wide median would call that rise
+        hum. The two sides' medians are averaged in log, which on a slope errs high (fewer
+        false lines). A median of correlated bins has about len / ENBW independent ones and
+        scatters by about 1.44 / sqrt(n x n_avg) of itself."""
+        w = 6 * lobe_bins
+        sides = []
+        for a, b in ((max(L + 1, c - w), c - L), (c + L + 1, min(nb, c + w + 1))):
+            if b - a > 0:
+                x = pbin[a:b][free[a:b]]
+                if len(x) >= 8:
+                    se = 1.443 / math.sqrt(max(1.0, len(x) / enbw) * n_avg)
+                    sides.append((float(np.median(x)) / wh, se))
+        if not sides:
+            return noise_density, 0.5
+        if len(sides) == 1:
+            return sides[0]
+        (d1, s1), (d2, s2) = sides
+        return math.sqrt(d1 * d2), 0.5 * math.hypot(s1, s2)
+
+    def level(c):
+        lo, hi = c - L, c + L + 1
+        pn = float(pbin[lo:hi].sum())
+        dens, rel_est = density(c)
+        e = dens * lobe_bins
+        q = quantile(math.hypot(rel_sigma, rel_est))
+        pc = pn - e
+        if pn > q * e:
+            return math.sqrt(pc), False
+        return math.sqrt(max(pc, 0.0) + (q - 1) * e), True
+
+    def usable(c):
+        return c - L > L and c + L < nb
+
+    # mains frequency: the strongest of the lines at 1-3 x mains that stands above the
+    # noise, from the centroid of its lobe less the noise (the mains is not locked to the
+    # HS3's clock, but stays within +/- 1 % of nominal)
+    best = None
+    for k in (1, 2, 3):
+        lo = max(L + 1, int(math.floor(k * mains * 0.99 / df)))
+        hi = min(nb - L - 1, int(math.ceil(k * mains * 1.01 / df)))
+        if hi < lo:
+            continue
+        seg = np.where(taken[lo:hi + 1], 0.0, pbin[lo:hi + 1])
+        c = lo + int(np.argmax(seg))
+        if seg.max() <= 0 or taken[c - L:c + L + 1].any():
+            continue
+        v, ul = level(c)
+        if ul:
+            continue
+        lob = np.maximum(pbin[c - L:c + L + 1] - density(c)[0], 0.0)
+        if lob.sum() <= 0:
+            continue
+        fc = (c - L + float(np.dot(np.arange(len(lob)), lob) / lob.sum())) * df
+        if abs(fc / k - mains) <= 0.01 * mains and (best is None or v > best[0]):
+            best = (v, fc / k)
+    found = best is not None
+    fm = best[1] if found else mains
+
+    def on_component(c):
+        """Name of the fundamental / harmonic whose lobe the lobe at c overlaps, or ''."""
+        if not taken[max(0, c - L):c + L + 1].any():
+            return ""
+        if fund[max(0, c - L):c + L + 1].any():
+            return "on the fundamental"
+        return f"on H{max(2, int(round(c * df / f0)))}"
+
+    lines = []
+    for k in range(1, n_mains + 1):
+        f = k * fm
+        c = int(round(f / df))
+        if f > f_high + 0.5 * df:
+            lines.append(MainsLine("hum", k, f, False, note="above the band"))
+        elif not usable(c):
+            lines.append(MainsLine("hum", k, f, False, note="too close to DC: longer record"
+                                   if c - L <= L else "above Nyquist"))
+        elif on_component(c):
+            lines.append(MainsLine("hum", k, f, False, note=on_component(c)))
+        else:
+            v, ul = level(c)
+            lines.append(MainsLine("hum", k, f, True, v, ul))
+    for k in [s * j for j in range(1, n_sb + 1) for s in (-1, 1)]:
+        f = f0 + k * fm
+        c = int(round(f / df))
+        if f <= 0 or not usable(c) or f > f_high + 0.5 * df:
+            lines.append(MainsLine("sideband", k, f, False, note="outside the band"))
+            continue
+        hit = on_component(c)
+        if hit:
+            lines.append(MainsLine("sideband", k, f, False, note=hit + ": the record is "
+                                   "too short to separate it"))
+            continue
+        v, ul = level(c)
+        km = int(round(f / fm))
+        note = (f"may include hum at {km} × mains ({km * fm:.0f} Hz)"
+                if km >= 1 and abs(f - km * fm) <= lobe_bins * df else "")
+        lines.append(MainsLine("sideband", k, f, True, v, ul, note))
+    return found, (fm if found else float("nan")), lines
 
 
 LEAK_LIMIT = 0.1          # window leakage above 10 % of the measured power (0.4 dB): flagged

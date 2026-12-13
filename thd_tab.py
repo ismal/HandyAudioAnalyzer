@@ -71,6 +71,7 @@ RECORD_LENGTHS = [8192, 16384, 32768, 65536, 131072]
 CLIP_FRACTION = 0.97      # |x| above this fraction of the range counts as clipping
 HEADROOM = 1.15           # auto range: range >= 1.15 x peak
 SIM_EXT_FREQ = 997.0      # simulated "external" source
+MAINS_COLOR = "#ff7f0e"                    # hum lines and supply sidebands
 CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: yellow / cyan)
 from ref_slot import REF_COLORS, ChannelRefSlot
 from scope_tab import AxisOnlyViewBox
@@ -335,6 +336,14 @@ class SimBackend:
                     harm[1] += 0.3
             x = ta.synth(self.kind.lower(), self.f, amp, self.fs, self.n,
                          harmonics_pct=harm, noise_rms=c.sim_noise, phase=phase, rng=self.rng)
+            hum = getattr(c, "sim_hum", 0.0)
+            if hum > 0:          # a tube amplifier's hum (50 / 100 / 150 Hz) and its supply
+                fm = getattr(c, "mains", 50.0) * 1.0006  # ripple modulating the signal
+                t = np.arange(self.n) / self.fs + self.rng.uniform(0, 1)
+                ripple = np.cos(2 * np.pi * 2 * fm * t)
+                x = x * (1 + 0.5 * hum * ripple)     # AM: sidebands at f0 ± 2·mains
+                for k, rel in ((1, 0.3), (2, 1.0), (3, 0.2)):
+                    x = x + math.sqrt(2) * hum * rel * np.cos(2 * np.pi * k * fm * t + k)
             r = self.range[ch]
             q = 2 * r / 2 ** self.bits
             out.append(np.clip(np.round(x / q) * q, -r, r - q))
@@ -460,7 +469,7 @@ class ThdWorker(QThread):
                     xi = [xs[i] for xs in caps]
                     res = ta.analyze(xi, fs_act, f0_hint=f0, n_harmonics=c.n_harm,
                                      window=c.window, bandwidth=c.bandwidth, f_low=c.f_low,
-                                     full_scale=rng[i])
+                                     full_scale=rng[i], mains=getattr(c, "mains", 50.0))
                     check_band(res.f0, c.f_low, c.bandwidth)
                     per.append(dict(ch=ch, res=res, x=xi[-1], range=rng[i],
                                     clipped=clipped[i]))
@@ -682,6 +691,15 @@ class ThdTab(QWidget):
         sim_form.addRow(self.simulate)
         sim_form.addRow("Harmonics (%)", self.sim_harm)
         sim_form.addRow("Noise", self.sim_noise)
+        self.sim_hum = QDoubleSpinBox()
+        self.sim_hum.setRange(0, 1000)
+        self.sim_hum.setDecimals(2)
+        self.sim_hum.setValue(0)
+        self.sim_hum.setSuffix(" mV rms")
+        self.sim_hum.setToolTip("Hum added to the simulated signal: this at 2 × mains, 30 % at\n"
+                                "mains, 20 % at 3 × mains, and the same ripple modulating the\n"
+                                "signal (sidebands at f0 ± 2 × mains). 0: none.")
+        sim_form.addRow("Hum", self.sim_hum)
         self.sim_form = sim_form
         sim_box = QGroupBox("Simulation")
         sim_box.setLayout(sim_form)
@@ -727,7 +745,7 @@ class ThdTab(QWidget):
         self.tiles = {}
         for i, (key, title) in enumerate((("thd", "THD"), ("thdn", "THD+N"),
                                           ("sinad", "SINAD"), ("snr", "SNR"),
-                                          ("f0", "Fundamental"))):
+                                          ("f0", "Fundamental"), ("mains", "Hum & supply"))):
             tiles.addWidget(self._make_tile(key, title), 0, i)
 
         # ---- spectrum ----
@@ -736,12 +754,19 @@ class ThdTab(QWidget):
         self.units.setToolTip("dBV: V rms of a tone in that bin.  dBc: relative to the "
                               "fundamental.")
         self.logx = QCheckBox("Log frequency axis")
+        self.show_mains = QCheckBox("Mark mains lines")
+        self.show_mains.setChecked(True)
+        self.show_mains.setToolTip(
+            "Mark the hum lines at 1 … 10 × mains (orange ▲, labelled in Hz) and the supply\n"
+            "sidebands at f0 ± 1 … 3 × mains (orange ▼, labelled ±Hz) that stand above the\n"
+            "noise. The mains frequency (Amplifier tab) is measured from the strongest line.")
         self.info_label = QLabel("")
         self.info_label.setStyleSheet("color: #444;")
         opts = QHBoxLayout()
         opts.addWidget(QLabel("Spectrum in"))
         opts.addWidget(self.units)
         opts.addWidget(self.logx)
+        opts.addWidget(self.show_mains)
         opts.addStretch()
         opts.addWidget(self.info_label)
 
@@ -771,11 +796,16 @@ class ThdTab(QWidget):
                                    symbolBrush="#2ca02c", symbolPen="k")
             harm = pg.PlotDataItem(pen=None, symbol="o", symbolSize=8,
                                    symbolBrush=CH_COLORS[ch], symbolPen="k")
+            hum = pg.PlotDataItem(pen=None, symbol="t1", symbolSize=9,
+                                  symbolBrush=MAINS_COLOR, symbolPen="k")
+            sb = pg.PlotDataItem(pen=None, symbol="t", symbolSize=9,
+                                 symbolBrush=MAINS_COLOR, symbolPen="k")
             r = pg.PlotDataItem(pen=pg.mkPen(REF_COLORS[ch], width=1, style=Qt.DashLine))
             r.setDownsampling(auto=True, method="peak")
             r.setClipToView(True)
             r.setZValue(-10)
-            for kind, item in (("spec", c), ("fund", fund), ("harm", harm), ("ref", r)):
+            for kind, item in (("spec", c), ("fund", fund), ("harm", harm), ("ref", r),
+                               ("hum", hum), ("sb", sb)):
                 add(item)
                 self._items[(kind, ch, loc)] = item
         self.cursor_label = QLabel(" ")
@@ -863,6 +893,7 @@ class ThdTab(QWidget):
         self.fs_edit.textChanged.connect(self._update_preview)
         self.units.currentIndexChanged.connect(lambda _: self._redraw())
         self.logx.toggled.connect(self._on_logx)
+        self.show_mains.toggled.connect(lambda *_: self._redraw())
         self._update_visibility()
         self._clear_results()
 
@@ -924,6 +955,7 @@ class ThdTab(QWidget):
         sim = self.simulate.isChecked()
         self.sim_form.setRowVisible(self.sim_harm, sim)
         self.sim_form.setRowVisible(self.sim_noise, sim)
+        self.sim_form.setRowVisible(self.sim_hum, sim)
         self._update_preview()
 
     def _running(self):
@@ -1024,7 +1056,8 @@ class ThdTab(QWidget):
             bandwidth=bw, f_low=f_low, auto_acq=self.auto_acq.isChecked(),
             bits=int(self.resolution.currentText()), fs=fs,
             simulate=self.simulate.isChecked(), sim_harm=sim_harm,
-            sim_noise=self.sim_noise.value() * 1e-6,
+            sim_noise=self.sim_noise.value() * 1e-6, sim_hum=self.sim_hum.value() * 1e-3,
+            mains=self.setup.mains_hz() if self.setup is not None else 50.0,
             continuous=continuous, open_timeout=self.open_timeout,
         )
 
@@ -1082,7 +1115,7 @@ class ThdTab(QWidget):
         for w in (self.source, self.waveform, self.freq, self.amplitude, self.hint,
                   self.channel, self.range, self.coupling, self.n_harm, self.n_avg,
                   self.record_length, self.window, self.bandwidth, self.band_low, self.auto_acq,
-                  self.simulate, self.sim_harm, self.sim_noise):
+                  self.simulate, self.sim_harm, self.sim_noise, self.sim_hum):
             w.setEnabled(not running)
         auto = self.auto_acq.isChecked()
         self.resolution.setEnabled(not running and not auto)
@@ -1153,6 +1186,7 @@ class ThdTab(QWidget):
                     if on:
                         tips[key].append(why)
             enob = f"ENOB {'&gt;' if wl else ''}{res.enob:.2f} bit{enob_fs}"
+            tips["mains"].append(name + mains_tip(res))
             for key, v, sb in (
                     ("thd", thd, thd_sub),
                     ("thdn", warn + _limit(fmt_pct(res.thdn_pct), "<", wl),
@@ -1161,7 +1195,8 @@ class ThdTab(QWidget):
                     ("snr", _limit(f"{res.snr_db:.2f} dB", ">", sl),
                      f"noise {'&lt;' if sl else ''}{fmt_volt(res.noise_rms)} rms"),
                     ("f0", fmt_freq_precise(res.f0), f"{fmt_volt(res.v1_rms)} rms   ({res.v1_dbv:.2f} dBV)"
-                     + (f" · {self.setup.power_text(res.v1_rms)}" if self.setup else ""))):
+                     + (f" · {self.setup.power_text(res.v1_rms)}" if self.setup else "")),
+                    ("mains", *mains_tile(res))):
                 tile[key][0].append((ch, v))
                 tile[key][1].append((ch, sb))
         for key, (v, sb) in tile.items():
@@ -1378,7 +1413,7 @@ class ThdTab(QWidget):
         self._labels = []
         present = {c["ch"]: c for c in d["chans"]} if d else {}
         for ch in (0, 1):
-            for kind in ("spec", "fund", "harm"):
+            for kind in ("spec", "fund", "harm", "hum", "sb"):
                 item = self._item(kind, ch)
                 item.setLogMode(logx, False)
                 if ch not in present:
@@ -1408,6 +1443,20 @@ class ThdTab(QWidget):
                 t.setPos(math.log10(h.freq) if logx else h.freq, _db(_shown_v(h)) - ref)
                 vb.addItem(t)
                 self._labels.append((vb, t))
+            # hum lines and supply sidebands above the noise
+            shown = [m for m in res.mains_lines if m.available and not m.upper_limit] \
+                if self.show_mains.isChecked() else []
+            for kind, anchor in (("hum", (0.5, -0.25)), ("sb", (0.5, 1.15))):
+                ms = [m for m in shown if (m.kind == "hum") == (kind == "hum")]
+                self._item(kind, ch).setData([m.freq for m in ms],
+                                             [_db(m.vrms) - ref for m in ms])
+                for m in ms:
+                    txt = (f"{m.freq:.0f}" if m.kind == "hum" else
+                           f"{'+' if m.k > 0 else '−'}{abs(m.freq - res.f0):.0f}")
+                    t = pg.TextItem(txt, anchor=anchor, color=MAINS_COLOR)
+                    t.setPos(math.log10(m.freq) if logx else m.freq, _db(m.vrms) - ref)
+                    vb.addItem(t)
+                    self._labels.append((vb, t))
 
         res0 = d["chans"][0]["res"]
         if first:
@@ -1560,6 +1609,23 @@ class ThdTab(QWidget):
                     else:
                         w.writerow([name, h.order, f"{h.freq:.10g}", "", "", "", h.note,
                                     "", ""])
+                if res.mains_lines:
+                    w.writerow([])
+                    w.writerow(["# Mains", name, "measured" if res.mains_found
+                                else "no hum line above the noise: nominal used",
+                                f"{(res.mains if res.mains_found else res.mains_nominal):.6g}",
+                                "Hz"])
+                    w.writerow(["channel", "kind", "k", "frequency_hz", "vrms_v", "dbv", "dbc",
+                                "status"])
+                    for m in res.mains_lines:
+                        kind = "hum k x mains" if m.kind == "hum" else "sideband f0 + k x mains"
+                        if m.available:
+                            w.writerow([name, kind, m.k, f"{m.freq:.6g}", f"{m.vrms:.6g}",
+                                        f"{_db(m.vrms):.2f}", f"{_db(m.vrms / res.v1_rms):.2f}",
+                                        ("upper limit (not above noise)" if m.upper_limit
+                                         else "ok") + (f"; {m.note}" if m.note else "")])
+                        else:
+                            w.writerow([name, kind, m.k, f"{m.freq:.6g}", "", "", "", m.note])
 
 
 def _db(v):
@@ -1569,6 +1635,50 @@ def _db(v):
 def _shown_v(h):
     """Level of a component as it shows in the spectrum (raw lobe power)."""
     return h.vrms_raw if h.vrms_raw == h.vrms_raw else h.vrms
+
+
+def mains_tile(res):
+    """(value, sub-line) of the Hum & supply tile: the hum lines above the noise in total,
+    the two strongest of them, and the strongest supply sideband pair."""
+    if not res.mains_lines:
+        return "–", "not analysed"
+    hum = [m for m in res.hum_lines if m.available and not m.upper_limit]
+    sb = [m for m in res.sidebands if m.available and not m.upper_limit]
+    if hum:
+        top = sorted(hum, key=lambda m: -m.vrms)[:2]
+        value = fmt_volt(res.hum_vrms)
+        sub = f"{_db(res.hum_vrms / res.v1_rms):.1f} dBc · " + ", ".join(
+            f"{m.freq:.0f} Hz {_db(m.vrms):.1f} dBV" for m in top)
+    else:
+        value, sub = '<span style="color:#888888">none</span>', "no hum line above the noise"
+    if sb:
+        best = max(sb, key=lambda m: m.vrms)
+        sub += f" · f0±{abs(best.freq - res.f0):.0f} Hz {_db(best.vrms / res.v1_rms):.1f} dBc"
+    return value, sub
+
+
+def mains_tip(res):
+    """Tooltip text: every line and sideband."""
+    if not res.mains_lines:
+        return "mains lines not analysed"
+    head = (f"mains {res.mains:.3f} Hz (measured)" if res.mains_found else
+            f"mains {res.mains_nominal:g} Hz (nominal: no line above the noise)")
+    rows = []
+    for m in res.mains_lines:
+        what = f"{m.freq:.1f} Hz" if m.kind == "hum" else \
+            f"f0 {'+' if m.k > 0 else '−'} {abs(m.k)} × mains ({m.freq:.1f} Hz)"
+        if not m.available:
+            rows.append(f"  {what}: {m.note}")
+        else:
+            lvl = (f"{_db(m.vrms):.1f} dBV" if m.kind == "hum" else
+                   f"{_db(m.vrms / res.v1_rms):.1f} dBc")
+            rows.append(f"  {what}: {'< ' if m.upper_limit else ''}{lvl}")
+    mixed = [m for m in res.sidebands if m.note.startswith("may include")]
+    foot = ("\nThe sidebands lie within a lobe of a mains harmonic (f0 close to a multiple of "
+            "the mains): each may include hum there. The Hum & noise tab measures the hum "
+            "lines alone (no signal).") if mixed else ""
+    return (head + ". Hum lines (k × mains) and supply sidebands (f0 ± k × mains, ripple on "
+            "the supply modulating the signal):\n" + "\n".join(rows) + foot)
 
 
 def _limit(text, sign, on):
