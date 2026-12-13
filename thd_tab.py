@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 import thd_analysis as ta
+from hs3_common import close_instrument, driver_error
 
 try:                                   # shared helpers (no Qt, no circular import)
     from si_units import fmt_freq, fmt_rate, parse_freq
@@ -70,6 +71,7 @@ HEADROOM = 1.15           # auto range: range >= 1.15 x peak
 SIM_EXT_FREQ = 997.0      # simulated "external" source
 CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: yellow / cyan)
 from ref_slot import REF_COLORS, ChannelRefSlot
+from scope_tab import AxisOnlyViewBox
 CHANNEL_CHOICES = [("CH1", [0]), ("CH2", [1]), ("CH1 + CH2", [0, 1])]
 
 
@@ -165,6 +167,7 @@ class Hs3Backend:
         self.lt = lt = libtiepie
         self.chs = list(channels)
         self.scp = self.gen = None
+        self.serial = None
         t0 = time.time()
         last = "no instrument found"
         while True:
@@ -173,13 +176,13 @@ class Hs3Backend:
                 for item in lt.device_list:
                     if item.can_open(lt.DEVICETYPE_OSCILLOSCOPE) and \
                        item.can_open(lt.DEVICETYPE_GENERATOR):
+                        self.serial = item.serial_number
                         self.scp = item.open_oscilloscope()
                         self.gen = item.open_generator()
-                        self.serial = item.serial_number
                         break
             except Exception as e:          # e.g. opened by another program
                 last = f"{type(e).__name__}: {e}"
-                self.scp = self.gen = None
+                close_instrument(self)
             if self.scp is not None:
                 break
             if time.time() - t0 > timeout or (should_stop and should_stop()):
@@ -190,16 +193,20 @@ class Hs3Backend:
                 status(f"Instrument not available, retrying… ({time.time() - t0:.0f} s)")
             time.sleep(2)
 
-        scp = self.scp
-        scp.measure_mode = lt.MM_BLOCK
-        scp.pre_sample_ratio = 0
-        for i, ch in enumerate(scp.channels):
-            ch.enabled = i in self.chs
-            ch.trigger.enabled = False
-            if i in self.chs:
-                ch.coupling = lt.CK_ACV if coupling_ac else lt.CK_DCV
-        scp.trigger.timeout = 0             # no trigger source -> start at once
-        self.ranges = sorted(scp.channels[self.chs[0]].ranges)
+        try:
+            scp = self.scp
+            scp.measure_mode = lt.MM_BLOCK
+            scp.pre_sample_ratio = 0
+            for i, ch in enumerate(scp.channels):
+                ch.enabled = i in self.chs
+                ch.trigger.enabled = False
+                if i in self.chs:
+                    ch.coupling = lt.CK_ACV if coupling_ac else lt.CK_DCV
+            scp.trigger.timeout = 0             # no trigger source -> start at once
+            self.ranges = sorted(scp.channels[self.chs[0]].ranges)
+        except Exception:
+            close_instrument(self)              # don't leave the HS3 claimed
+            raise
 
     def rates(self):
         # sample_rate_max / record_length_max overstate what the HS3 accepts
@@ -263,21 +270,7 @@ class Hs3Backend:
         return [np.asarray(data[ch], dtype=float) for ch in self.chs]
 
     def close(self):
-        try:
-            if self.gen is not None:
-                self.gen.stop()
-                self.gen.output_enable = False
-        except Exception:
-            pass
-        del self.scp
-        del self.gen
-        # release the HS3 to other programs (otherwise this process keeps it claimed)
-        try:
-            if getattr(self, "serial", None) is not None:
-                import libtiepie
-                libtiepie.device_list.remove_device(self.serial)
-        except Exception:
-            pass
+        close_instrument(self)
 
 
 class SimBackend:
@@ -419,9 +412,8 @@ class ThdWorker(QThread):
                 rng = self._autorange(dev, rng)
 
             first = True
+            self.status.emit("Measuring…" if not c.continuous else "Measuring continuously…")
             while not self._stop:
-                self.status.emit("Measuring…" if not c.continuous else
-                                 "Measuring continuously…")
                 caps, clipped = [], [False] * len(chs)     # caps: list of [x per channel]
                 while len(caps) < c.n_avg and not self._stop:
                     xs = dev.capture(self._stopping)
@@ -448,7 +440,8 @@ class ThdWorker(QThread):
                 for i, ch in enumerate(chs):
                     xi = [xs[i] for xs in caps]
                     res = ta.analyze(xi, fs_act, f0_hint=f0, n_harmonics=c.n_harm,
-                                     window=c.window, bandwidth=c.bandwidth, full_scale=rng[i])
+                                     window=c.window, bandwidth=c.bandwidth, f_low=c.f_low,
+                                     full_scale=rng[i])
                     per.append(dict(ch=ch, res=res, x=xi[-1], range=rng[i],
                                     clipped=clipped[i]))
                 if c.source == "ext":
@@ -464,11 +457,13 @@ class ThdWorker(QThread):
                             rng[i] = dev.set_range(new, ch)
                 if not c.continuous:
                     break
-            self.status.emit("Stopped" if self._stop else "Done")
+            if self._stop and first:
+                self.status.emit("Stopped")
+            # otherwise the last result's status line (with any clipping warning) stays
         except InterruptedError:
             self.status.emit("Stopped")
         except Exception as e:
-            self.failed.emit(f"{type(e).__name__}: {e}")
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
         finally:
             if dev is not None:
                 try:
@@ -540,8 +535,10 @@ class ThdTab(QWidget):
         self.waveform.addItems(WAVEFORMS)
         self.waveform.setToolTip("Square and triangle are for testing: their ideal THD over "
                                  "H2–H10 is 42.88 % and 12.05 %.")
-        self.freq = QLineEdit("1k")
-        self.freq.setToolTip("Hz. Accepts 1000, 1k, 2.5M, 1e6 …  (HS3 generator: up to 2 MHz)")
+        self.freq = QLineEdit("997")
+        self.freq.setToolTip("Hz. Accepts 1000, 1k, 2.5M, 1e6 …  (HS3 generator: up to 2 MHz)\n"
+                             "997 Hz rather than 1 kHz: not a multiple of 50 / 60 Hz, so mains\n"
+                             "hum and rectifier buzz (100, 200 … Hz) don't land on the harmonics.")
         self.amplitude = QDoubleSpinBox()
         self.amplitude.setRange(0.01, 12)
         self.amplitude.setDecimals(3)
@@ -604,12 +601,19 @@ class ThdTab(QWidget):
         self.bandwidth.setPlaceholderText("Nyquist")
         self.bandwidth.setToolTip("Upper analysis frequency for THD+N / SNR, e.g. 20k or 80k.\n"
                                   "Empty = up to half the sample rate.")
+        self.band_low = QLineEdit("20")
+        self.band_low.setPlaceholderText("lowest possible")
+        self.band_low.setToolTip(
+            "Lower analysis frequency for THD+N / SNR. 20 Hz (default, AES17) includes mains\n"
+            "hum (50 / 100 Hz) in THD+N; 400 Hz leaves hum out (a '400 Hz high-pass').\n"
+            "The tile shows the band actually used: a short record can't go as low as asked.")
         an_form = QFormLayout()
         an_form.addRow("Harmonics", self.n_harm)
         an_form.addRow("Averages", self.n_avg)
         an_form.addRow("Record length", self.record_length)
         an_form.addRow("Window", self.window)
         an_form.addRow("THD+N bandwidth", self.bandwidth)
+        an_form.addRow("THD+N low edge", self.band_low)
         an_box = QGroupBox("Analysis")
         an_box.setLayout(an_form)
 
@@ -718,7 +722,7 @@ class ThdTab(QWidget):
         self.spec_plot.setLabel("bottom", "Frequency")
         # second level axis (right) for CH2 in two-channel mode: own ViewBox, X linked
         pi = self.spec_plot.getPlotItem()
-        self.spec_vb2 = pg.ViewBox()
+        self.spec_vb2 = AxisOnlyViewBox()
         self.spec_vb2.setZValue(-1)          # below the main view: it gets the plot-area mouse
         pi.scene().addItem(self.spec_vb2)
         pi.getAxis("right").linkToView(self.spec_vb2)
@@ -949,6 +953,9 @@ class ThdTab(QWidget):
         if not gen and self.hint.text().strip():
             hint = parse_freq(self.hint.text())
         bw = parse_freq(self.bandwidth.text()) if self.bandwidth.text().strip() else None
+        f_low = parse_freq(self.band_low.text()) if self.band_low.text().strip() else 0.0
+        if bw is not None and f_low >= bw:
+            raise ValueError("The THD+N low edge must be below the bandwidth.")
         fs = parse_freq(self.fs_edit.text()) if not self.auto_acq.isChecked() else None
         sim_harm = []
         if self.sim_harm.text().strip():
@@ -964,7 +971,7 @@ class ThdTab(QWidget):
             coupling_ac=self.coupling.currentIndex() == 1,
             n_harm=self.n_harm.value(), n_avg=self.n_avg.value(),
             record_length=self.record_length.currentData(), window=self.window.currentData(),
-            bandwidth=bw, auto_acq=self.auto_acq.isChecked(),
+            bandwidth=bw, f_low=f_low, auto_acq=self.auto_acq.isChecked(),
             bits=int(self.resolution.currentText()), fs=fs,
             simulate=self.simulate.isChecked(), sim_harm=sim_harm,
             sim_noise=self.sim_noise.value() * 1e-6,
@@ -1009,7 +1016,8 @@ class ThdTab(QWidget):
         """Call on window close: stops the worker and releases the instrument."""
         if self._running():
             self.worker.stop()
-            self.worker.wait(15000)
+            if not self.worker.wait(15000):
+                return              # still holds the HS3: don't hand the guard out
         self._release()
 
     def _release(self):
@@ -1023,7 +1031,7 @@ class ThdTab(QWidget):
         self.stop_btn.setEnabled(running)
         for w in (self.source, self.waveform, self.freq, self.amplitude, self.hint,
                   self.channel, self.range, self.coupling, self.n_harm, self.n_avg,
-                  self.record_length, self.window, self.bandwidth, self.auto_acq,
+                  self.record_length, self.window, self.bandwidth, self.band_low, self.auto_acq,
                   self.simulate, self.sim_harm, self.sim_noise):
             w.setEnabled(not running)
         auto = self.auto_acq.isChecked()
@@ -1038,11 +1046,13 @@ class ThdTab(QWidget):
 
     def _on_failed(self, msg):
         self.status.setText(f"Error: {msg}")
-        QMessageBox.critical(self, "THD measurement failed", msg)
+        QMessageBox.critical(self, "FFT measurement failed", msg)
 
     def _on_finished(self):
         self._release()
         self._set_running(False)
+        if self.status.text() == "Stopping…":
+            self.status.setText("Stopped")
         self.export_btn.setEnabled(self.last is not None)
 
     def _on_result(self, d):
@@ -1062,10 +1072,15 @@ class ThdTab(QWidget):
         for c in chans:
             res, ch = c["res"], c["ch"]
             enob_fs = "" if res.enob_fs != res.enob_fs else f" ({res.enob_fs:.2f} FS)"
+            warn = "⚠ " if c["clipped"] else ""
+            band = f"BW {fmt_freq(res.f_low)}–{fmt_freq(res.f_high)}"
+            if cfg is not None and cfg.f_low and res.f_low > 1.2 * cfg.f_low:
+                band += " ⚠ record too short for the low edge"
             for key, v, sb in (
-                    ("thd", fmt_pct(res.thd_pct),
+                    ("thd", warn + fmt_pct(res.thd_pct),
+                     "CLIPPED: not valid" if warn else
                      f"{res.thd_db:.2f} dB   (floor {fmt_pct(res.thd_floor_pct)})"),
-                    ("thdn", fmt_pct(res.thdn_pct), f"{res.thdn_db:.2f} dB   BW {fmt_freq(res.f_high)}"),
+                    ("thdn", warn + fmt_pct(res.thdn_pct), f"{res.thdn_db:.2f} dB   {band}"),
                     ("sinad", f"{res.sinad_db:.2f} dB", f"ENOB {res.enob:.2f} bit{enob_fs}"),
                     ("snr", f"{res.snr_db:.2f} dB", f"noise {fmt_volt(res.noise_rms)} rms"),
                     ("f0", fmt_freq_precise(res.f0), f"{fmt_volt(res.v1_rms)} rms   ({res.v1_dbv:.2f} dBV)")):
@@ -1109,6 +1124,9 @@ class ThdTab(QWidget):
             msg += f"  ⚠ {' and '.join(clipped)} clipped – choose a larger range"
         if d["f_gen"] is not None:
             msg += f"  · generator {fmt_freq(d['f_gen'])}"
+            if any(abs(d["f_gen"] - m * round(d["f_gen"] / m)) < 1.0 for m in (50.0, 60.0)):
+                msg += ("  · tip: a frequency like 997 Hz keeps mains hum off the "
+                        "fundamental and harmonics")
         self.status.setText(msg)
         self._redraw(first=d["first"])
 

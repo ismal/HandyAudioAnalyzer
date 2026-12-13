@@ -637,6 +637,29 @@ class _TimeOnlyAreaViewBox(pg.ViewBox):
         super().mouseDragEvent(ev, 0 if axis is None else axis)
 
 
+class AxisOnlyViewBox(pg.ViewBox):
+    """The second view box of a two-axis plot (CH2 on the right axis). It lies on top
+    of the main view, so it would take every mouse drag / wheel / click in the plot
+    area. It only reacts to its own axis; elsewhere it passes the event on, so the
+    main view (time axis) and its items (e.g. the CH1 trigger line) get it. Items in
+    this view itself (the CH2 trigger line) still get their own events."""
+
+    def mouseDragEvent(self, ev, axis=None):
+        if axis is None:
+            ev.ignore()
+            return
+        super().mouseDragEvent(ev, axis)
+
+    def wheelEvent(self, ev, axis=None):
+        if axis is None:
+            ev.ignore()
+            return
+        super().wheelEvent(ev, axis)
+
+    def mouseClickEvent(self, ev):
+        ev.ignore()                     # context menu / clicks: the main view
+
+
 class ScopeTab(QWidget):
     OWNER = "Oscilloscope"
 
@@ -822,7 +845,7 @@ class ScopeTab(QWidget):
         # scroll/drag on an axis zooms/moves only that channel; in the plot, only time.
         pi = self.plot.getPlotItem()
         self.vb1 = pi.getViewBox()
-        self.vb2 = pg.ViewBox()
+        self.vb2 = AxisOnlyViewBox()
         self.vb2.setZValue(-1)           # below the main view, which gets the plot-area mouse
         pi.scene().addItem(self.vb2)
         pi.showAxis("right")

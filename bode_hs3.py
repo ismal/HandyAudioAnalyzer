@@ -37,20 +37,71 @@ import time
 
 import numpy as np
 
+from hs3_common import Aborted, close_instrument, halt
+
 
 # --------------------------------------------------------------------------- #
 # Signal analysis
 # --------------------------------------------------------------------------- #
-def sine_fit(x, fs, f):
+def sine_fit(x, fs, f, hum=()):
     """Least-squares fit of a sine at known frequency f. Returns complex phasor
-    (amplitude * exp(j*phase)), using the cosine as 0° reference."""
+    (amplitude * exp(j*phase)), using the cosine as 0° reference.
+    `hum`: other frequencies (mains harmonics) fitted as well, so they don't leak into
+    the result; only pass ones that are resolvable (see hum_terms)."""
     n = len(x)
     t = np.arange(n) / fs
     w = 2 * np.pi * f * t
-    A = np.column_stack((np.cos(w), np.sin(w), np.ones(n)))
-    (a, b, _c), *_ = np.linalg.lstsq(A, x, rcond=None)
+    cols = [np.cos(w), np.sin(w), np.ones(n)]
+    for fh in hum:
+        wh = 2 * np.pi * fh * t
+        cols += [np.cos(wh), np.sin(wh)]
+    A = np.column_stack(cols)
+    coef, *_ = np.linalg.lstsq(A, x, rcond=None)
+    a, b = coef[0], coef[1]
     # a*cos + b*sin = R*cos(w - phi)  ->  phasor = R*exp(-j*phi) = a - j*b
     return complex(a, -b)
+
+
+HUM_HARMONICS = 5          # mains harmonics considered: 50…250 Hz (60…300 Hz)
+
+
+def hum_terms(f, fs, n, mains):
+    """Mains harmonics to fit next to f, and whether f lies too close to one to separate
+    it within this record (then only averaging captures helps).
+    Resolvable means at least 1.5 bins (1.5 / record time) away from f."""
+    if not mains:
+        return [], False
+    T = n / fs
+    terms, near = [], False
+    for k in range(1, HUM_HARMONICS + 1):
+        fh = k * mains
+        if fh >= fs / 2:
+            break
+        if abs(fh - f) * T >= 1.5:
+            if abs(fh - f) * T < 40:        # far-away hum barely leaks: skip, keeps it cheap
+                terms.append(fh)
+        else:
+            near = True
+    return terms, near
+
+
+def gain_db(H):
+    return 20 * math.log10(max(abs(H), 1e-12))
+
+
+def unwrap_deg(phases, freqs=None, ref_hz=1e3):
+    """Unwrap a phase curve (degrees) and shift it by a whole number of turns so the
+    point nearest ref_hz lies in (-180°, 180°]. Without the shift an inverting device
+    reads +180° or -180° depending on noise in the first point."""
+    ph = np.degrees(np.unwrap(np.radians(np.asarray(phases, dtype=float))))
+    if len(ph) == 0:
+        return ph
+    i = 0 if freqs is None else int(np.argmin(np.abs(np.log10(np.asarray(freqs, float))
+                                                    - math.log10(ref_hz))))
+    turns = math.floor((ph[i] + 180.0) / 360.0)
+    if ph[i] - 360.0 * turns <= -180.0:
+        turns -= 1
+    return ph - 360.0 * turns
 
 
 # --------------------------------------------------------------------------- #
@@ -60,6 +111,7 @@ class HS3:
     def __init__(self, resolution=12):
         import libtiepie
         self.lt = libtiepie
+        self.should_stop = None            # set by the caller: callable, True = abort
 
         libtiepie.device_list.update()
         self.scp = self.gen = None
@@ -68,9 +120,13 @@ class HS3:
         for item in libtiepie.device_list:
             if item.can_open(libtiepie.DEVICETYPE_OSCILLOSCOPE) and \
                item.can_open(libtiepie.DEVICETYPE_GENERATOR):
-                self.scp = item.open_oscilloscope()
-                self.gen = item.open_generator()
                 self.serial = item.serial_number
+                try:
+                    self.scp = item.open_oscilloscope()
+                    self.gen = item.open_generator()
+                except Exception:
+                    close_instrument(self)
+                    raise
                 print(f"Opened {item.name}  (serial {item.serial_number})")
                 break
             busy.append(f"{item.name} (serial {item.serial_number})")
@@ -87,22 +143,26 @@ class HS3:
                 "• Otherwise check that the HS3 is plugged in and the TiePie WinUSB "
                 "driver is installed.")
 
-        scp = self.scp
-        scp.measure_mode = libtiepie.MM_BLOCK
-        scp.resolution = resolution
-        scp.pre_sample_ratio = 0
-        for ch in scp.channels:
-            ch.enabled = True
-            ch.coupling = libtiepie.CK_DCV
-            ch.range = 8
-            ch.trigger.enabled = False
-        # No trigger source enabled + timeout 0 -> capture starts immediately.
-        # Both channels are sampled simultaneously, so the CH2/CH1 phase is
-        # valid without any trigger.
-        scp.trigger.timeout = 0
+        try:
+            scp = self.scp
+            scp.measure_mode = libtiepie.MM_BLOCK
+            scp.resolution = resolution
+            scp.pre_sample_ratio = 0
+            for ch in scp.channels:
+                ch.enabled = True
+                ch.coupling = libtiepie.CK_DCV
+                ch.range = 8
+                ch.trigger.enabled = False
+            # No trigger source enabled + timeout 0 -> capture starts immediately.
+            # Both channels are sampled simultaneously, so the CH2/CH1 phase is
+            # valid without any trigger.
+            scp.trigger.timeout = 0
 
-        self.gen.signal_type = libtiepie.ST_SINE
-        self.gen.offset = 0
+            self.gen.signal_type = libtiepie.ST_SINE
+            self.gen.offset = 0
+        except Exception:
+            close_instrument(self)          # don't leave the HS3 claimed
+            raise
 
     @property
     def sample_rate_max(self):
@@ -146,24 +206,15 @@ class HS3:
         fs = scp.sample_rate               # read back actual values
         scp.start()
         while not scp.is_data_ready:
+            if self.should_stop is not None and self.should_stop():
+                halt(scp)
+                raise Aborted
             time.sleep(0.005)
         data = scp.get_data()
         return fs, np.asarray(data[0]), np.asarray(data[1])
 
     def close(self):
-        try:
-            self.gen.stop()
-            self.gen.output_enable = False
-        except Exception:
-            pass
-        del self.scp
-        del self.gen
-        # Without this the process keeps the HS3 claimed and other programs can't open it.
-        try:
-            if self.serial is not None:
-                self.lt.device_list.remove_device(self.serial)
-        except Exception:
-            pass
+        close_instrument(self)
 
 
 # --------------------------------------------------------------------------- #
@@ -172,13 +223,15 @@ class HS3:
 class Simulated:
     sample_rate_max = 50e6
 
-    def __init__(self, fc=10e3, noise=2e-3):
+    def __init__(self, fc=10e3, noise=2e-3, hum=0.0, mains=50.0, gain=1.0):
         self.fc, self.noise = fc, noise
+        self.hum, self.mains, self.gain = hum, mains, gain   # hum: V peak at mains, half at 2x
         self.rng = np.random.default_rng(0)
         self.f = 1e3
         self.amp = 1.0
         self.rng_v = [8.0, 8.0]
         self.stereo = False
+        self.should_stop = None
 
     def set_generator_trigger(self, on):
         self.stereo = bool(on)
@@ -202,12 +255,14 @@ class Simulated:
         return f
 
     def acquire(self, fs, n):
+        if self.should_stop is not None and self.should_stop():
+            raise Aborted
         fs = min(fs, self.sample_rate_max)
-        H = 1 / (1 + 1j * self.f / self.fc)
+        H = self.gain / (1 + 1j * self.f / self.fc)
         if self.stereo:                       # CH1, CH2 = two amplifier outputs,
             t = np.arange(n) / fs             # capture starts at a generator period
             w = 2 * np.pi * self.f * t
-            H2 = 0.9 / (1 + 1j * self.f / (0.6 * self.fc))
+            H2 = 0.9 * self.gain / (1 + 1j * self.f / (0.6 * self.fc))
             x1 = self.amp * abs(H) * np.sin(w + np.angle(H))
             x2 = self.amp * abs(H2) * np.sin(w + np.angle(H2))
         else:
@@ -216,9 +271,14 @@ class Simulated:
             x1 = self.amp * np.cos(w)
             x2 = self.amp * abs(H) * np.cos(w + np.angle(H))
         out = []
+        th = self.rng.uniform(0, 2 * np.pi, 2)            # mains is not locked to the HS3
+        tm = np.arange(n) / fs
         for ch, x in enumerate((x1, x2)):
             r = self.rng_v[ch]
             x = x + self.rng.normal(0, self.noise, n)
+            if self.hum:
+                x = x + self.hum * (np.cos(2 * np.pi * self.mains * tm + th[0])
+                                    + 0.5 * np.cos(4 * np.pi * self.mains * tm + th[1]))
             q = r / 2048                                     # 12-bit quantisation
             out.append(np.clip(np.round(x / q) * q, -r, r))
         return fs, out[0], out[1]
@@ -230,8 +290,13 @@ class Simulated:
 # --------------------------------------------------------------------------- #
 # Sweep
 # --------------------------------------------------------------------------- #
+CLIP_FRACTION = 0.99       # a peak this close to full scale counts as clipped
+HUM_AVERAGES = 8           # captures averaged when f can't be separated from mains hum
+
+
 def autorange(dev, ch, peak, current):
-    """Return a better range for a measured peak, or None if current is fine."""
+    """Return a better range for a measured peak, or None if current is fine
+    (also None when clipping on the largest range: nothing better exists)."""
     rs = dev.ranges(ch)
     if peak >= 0.95 * current:                       # clipping -> go up
         bigger = [r for r in rs if r > current]
@@ -241,18 +306,31 @@ def autorange(dev, ch, peak, current):
     return best if best < current else None
 
 
+def _acquire(dev, fs, n):
+    stop = getattr(dev, "should_stop", None)
+    if stop is not None and stop():
+        raise Aborted
+    return dev.acquire(fs, n)
+
+
 def measure_point(dev, f, args, rng_state):
     """Transfer mode: H = CH2 / CH1. Stereo mode (args.mode == 'stereo'): CH1 and CH2
-    each against an ideal sine of the set amplitude, starting at the generator period."""
+    each against an ideal sine of the set amplitude, starting at the generator period.
+    Result keys clip_ch1 / clip_ch2: that channel was clipped (even on its largest
+    range), so the point is not valid."""
     stereo = getattr(args, "mode", "transfer") == "stereo"
+    mains = getattr(args, "mains", 50.0)
     # Sample rate: aim for `periods` periods in `record_length` samples,
     # but never more than the instrument can do.
-    fs = min(f * args.record_length / args.periods, dev.sample_rate_max)
+    n = args.record_length
+    fs = min(f * n / args.periods, dev.sample_rate_max)
     if stereo:
         dev.set_trigger_timeout(max(0.2, 3.0 / f))     # wait at most ~3 periods
 
-    for _ in range(6):                               # autorange iterations
-        fs_act, x1, x2 = dev.acquire(fs, args.record_length)
+    for attempt in range(7):                         # autorange iterations
+        fs_act, x1, x2 = _acquire(dev, fs, n)
+        if attempt == 6:                             # ranges changed every time: use this one
+            break
         changed = False
         for ch, x in enumerate((x1, x2)):
             new = autorange(dev, ch, np.max(np.abs(x)), rng_state[ch])
@@ -262,25 +340,39 @@ def measure_point(dev, f, args, rng_state):
         if not changed:
             break
 
-    p1 = sine_fit(x1, fs_act, f)
-    p2 = sine_fit(x2, fs_act, f)
+    clip = [False, False]
+
+    def check_clip(x1, x2):
+        for ch, x in enumerate((x1, x2)):
+            if np.max(np.abs(x)) >= CLIP_FRACTION * rng_state[ch]:
+                clip[ch] = True
+
+    hum, near = hum_terms(f, fs_act, n, mains)
+    check_clip(x1, x2)
+    p1 = sine_fit(x1, fs_act, f, hum)
+    p2 = sine_fit(x2, fs_act, f, hum)
     if stereo:
-        # the generator-period trigger jitters by a fraction of a sample: average more
-        # captures at high frequencies, where that is a larger part of a period
-        n_avg = (1 if f < 20e3 else 4 if f < 100e3 else 16 if f < 500e3
-                 else 32 if f < 1.5e6 else 64)
+        # the generator-period trigger jitters by up to a sample: average more captures
+        # when a sample is a larger part of a period (f/fs), and near mains hum
+        jitter_deg = 360.0 * f / fs_act
+        n_avg = 1 if jitter_deg < 1 else min(64, int(math.ceil((jitter_deg / 1.0) ** 2 / 4)))
+        n_avg = max(n_avg, HUM_AVERAGES if near else 1,
+                    1 if f < 20e3 else 4 if f < 100e3 else 16 if f < 500e3
+                    else 32 if f < 1.5e6 else 64)
+        n_avg = min(n_avg, 64)
         for _ in range(n_avg - 1):
-            fs_act, x1, x2 = dev.acquire(fs, args.record_length)
-            p1 += sine_fit(x1, fs_act, f)
-            p2 += sine_fit(x2, fs_act, f)
+            fs_act, x1, x2 = _acquire(dev, fs, n)
+            check_clip(x1, x2)
+            p1 += sine_fit(x1, fs_act, f, hum)
+            p2 += sine_fit(x2, fs_act, f, hum)
         p1, p2 = p1 / n_avg, p2 / n_avg
         g = args.amplitude * np.exp(-0.5j * np.pi)      # ideal sine (cosine = 0° reference)
         H1, H2 = p1 / g, p2 / g
         return {
             "freq_hz": f,
-            "gain_db": 20 * math.log10(abs(H1)),
+            "gain_db": gain_db(H1),
             "phase_deg": math.degrees(np.angle(H1)),
-            "gain2_db": 20 * math.log10(abs(H2)),
+            "gain2_db": gain_db(H2),
             "phase2_deg": math.degrees(np.angle(H2)),
             "vin_pk": args.amplitude,
             "vout_pk": abs(p1),
@@ -289,17 +381,35 @@ def measure_point(dev, f, args, rng_state):
             "range_ch1": rng_state[0],
             "range_ch2": rng_state[1],
             "captures": n_avg,
+            "clip_ch1": clip[0],
+            "clip_ch2": clip[1],
         }
-    H = p2 / p1
+
+    def ratio(p1, p2):
+        return p2 / p1 if abs(p1) > 0 else complex(1e-12)
+
+    # transfer mode: captures start at a random generator phase, so average the ratio
+    H, n_avg = ratio(p1, p2), (HUM_AVERAGES if near else 1)
+    vin, vout = abs(p1), abs(p2)
+    for _ in range(n_avg - 1):
+        fs_act, x1, x2 = _acquire(dev, fs, n)
+        check_clip(x1, x2)
+        q1, q2 = sine_fit(x1, fs_act, f, hum), sine_fit(x2, fs_act, f, hum)
+        H += ratio(q1, q2)
+        vin, vout = vin + abs(q1), vout + abs(q2)
+    H, vin, vout = H / n_avg, vin / n_avg, vout / n_avg
     return {
         "freq_hz": f,
-        "gain_db": 20 * math.log10(abs(H)),
+        "gain_db": gain_db(H),
         "phase_deg": math.degrees(np.angle(H)),
-        "vin_pk": abs(p1),
-        "vout_pk": abs(p2),
+        "vin_pk": vin,
+        "vout_pk": vout,
         "fs": fs_act,
         "range_ch1": rng_state[0],
         "range_ch2": rng_state[1],
+        "captures": n_avg,
+        "clip_ch1": clip[0],
+        "clip_ch2": clip[1],
     }
 
 
@@ -315,14 +425,16 @@ def sweep(dev, args):
             time.sleep(args.settle + args.settle_periods / f_act)
             r = measure_point(dev, f_act, args, rng_state)
             results.append(r)
+            clip = " CLIPPED" if r["clip_ch1"] or r["clip_ch2"] else ""
             print(f"[{i + 1:3d}/{len(freqs)}] {f_act:12.2f} Hz  "
                   f"{r['gain_db']:8.2f} dB  {r['phase_deg']:8.2f} deg  "
-                  f"(Vin {r['vin_pk']:.3f} Vpk, ranges {r['range_ch1']}/{r['range_ch2']} V)")
+                  f"(Vin {r['vin_pk']:.3f} Vpk, ranges {r['range_ch1']}/{r['range_ch2']} V)"
+                  + clip)
     finally:
         dev.close()
 
     # unwrap phase across the sweep so it doesn't jump at +-180°
-    ph = np.degrees(np.unwrap(np.radians([r["phase_deg"] for r in results])))
+    ph = unwrap_deg([r["phase_deg"] for r in results], [r["freq_hz"] for r in results])
     for r, p in zip(results, ph):
         r["phase_deg"] = float(p)
     return results
@@ -372,6 +484,7 @@ def main():
                    help="target number of periods per capture")
     p.add_argument("--settle", type=float, default=0.02, help="fixed settle time, s")
     p.add_argument("--settle-periods", type=float, default=5)
+    p.add_argument("--mains", type=float, default=50, help="mains frequency (50 or 60 Hz)")
     p.add_argument("--resolution", type=int, default=12, choices=[8, 12, 14, 16])
     p.add_argument("--out", default="bode")
     p.add_argument("--no-show", action="store_true")

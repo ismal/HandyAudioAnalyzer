@@ -86,6 +86,8 @@ def _set(w, kind, text):
         w.setChecked(text.strip().lower() in ("1", "true", "yes"))
     elif kind == "choice":
         i = w.findText(text)
+        if i < 0:
+            i = w.findText("±" + text)           # older files: ranges written without ±
         if i >= 0:
             w.setCurrentIndex(i)
     elif kind == "int":

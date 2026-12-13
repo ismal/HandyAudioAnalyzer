@@ -79,6 +79,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `bode_refs.py` | Bode reference traces |
 | `bode_cal.py` | Bode loop-back calibration |
 | `scope_tab.py` | Oscilloscope tab, shared instrument lock |
+| `hs3_common.py` | Shared HS3 helpers (stop on request, safe release) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
 | `theme.py` | Light/dark themes |

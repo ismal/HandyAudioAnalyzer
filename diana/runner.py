@@ -54,9 +54,14 @@ class AnaSettings:
         return (self.channel, self.reference, self.K, self.band)
 
 
+class Aborted(Exception):
+    """Stop was pressed while the runner was waiting for a capture."""
+
+
 class Runner:
     def __init__(self, scope):
         self.scope = scope
+        self.stop_flag = lambda: False          # set by the worker: True = abort
         self.s = None
         self.hw = None
         self.cur = None
@@ -104,7 +109,10 @@ class Runner:
 
     def _grab(self):
         self.scope.start()
-        return self.scope.fetch()
+        fr = self.scope.fetch(self.stop_flag)
+        if fr is None:
+            raise Aborted
+        return fr
 
     def autorange(self):
         """Smallest range per channel with the peak below AUTO_RANGE_FILL of full scale."""

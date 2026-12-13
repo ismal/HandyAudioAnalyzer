@@ -24,7 +24,13 @@ from PySide6.QtWidgets import (
 
 from . import config
 from . import engine as E
-from .runner import AnaSettings, Runner, export_csv
+from .runner import Aborted, AnaSettings, Runner, export_csv
+
+try:
+    from hs3_common import driver_error as _driver_error
+except ImportError:                     # diana used on its own
+    def _driver_error(e):
+        return None
 from .scope import FakeScope, HS3Scope
 
 OWNER = "Distortion"
@@ -76,11 +82,13 @@ class DianaWorker(QThread):
         self._stop = True
 
     def run(self):
-        scope = FakeScope(device=self.sim_device) if self.simulate else HS3Scope()
+        scope = None
         try:
+            scope = FakeScope(device=self.sim_device) if self.simulate else HS3Scope()
             self.status.emit("Opening instrument…")
             name = scope.open()
             run = Runner(scope)
+            run.stop_flag = lambda: self._stop         # Stop also interrupts auto range
             self.status.emit(f"{name}: setting up (auto range)…")
             run.begin(self.settings)
             self.status.emit(f"{name}: measuring")
@@ -119,10 +127,13 @@ class DianaWorker(QThread):
             r = run.results()
             if r is not None:
                 self.update.emit(r)
+        except Aborted:
+            self.status.emit("Stopped")
         except Exception as e:
-            self.failed.emit(f"{type(e).__name__}: {e}")
+            self.failed.emit(_driver_error(e) or f"{type(e).__name__}: {e}")
         finally:
-            scope.close()
+            if scope is not None:
+                scope.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -167,7 +178,7 @@ class DistortionTab(QWidget):
         self.polarity = QComboBox()
         self.polarity.addItems(["auto", "normal", "inverting"])
         self.range = QComboBox()
-        self.range.addItems(["Auto"] + [f"{r:g} V" for r in config.RANGES_V[:6]])
+        self.range.addItems(["Auto"] + [f"±{r:g} V" for r in config.RANGES_V])
         inp = QFormLayout()
         inp.addRow("Channel", self.channel)
         inp.addRow(self.reference)
@@ -327,7 +338,7 @@ class DistortionTab(QWidget):
             channel=self.channel.currentIndex(), reference=self.reference.isChecked(),
             polarity=self.polarity.currentText(), K=self.K.value(),
             captures=self.captures.value(), band=band, auto_range=(rng == "Auto"),
-            range_v=2.0 if rng == "Auto" else float(rng.split()[0]),
+            range_v=2.0 if rng == "Auto" else float(rng.lstrip("±").split()[0]),
             N=int(self.N.currentText()),
             res_choice=0 if self.res.currentIndex() == 0 else int(self.res.currentText().split()[0]),
             gen_on=self.gen_on.isChecked(), gen_freq=f,
@@ -379,7 +390,8 @@ class DistortionTab(QWidget):
     def shutdown(self):
         if self.worker is not None and self.worker.isRunning():
             self.worker.stop()
-            self.worker.wait(10000)
+            if not self.worker.wait(10000):
+                return              # still holds the HS3: don't hand the guard out
         self._release()
 
     def _release(self):
@@ -390,6 +402,8 @@ class DistortionTab(QWidget):
     def _on_finished(self):
         self._set_running(False)
         self._release()
+        if self.status.text() == "Stopping…":
+            self.status.setText("Stopped")
 
     def _on_failed(self, msg):
         self.status.setText("Error")

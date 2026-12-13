@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QSettings, Qt, QThread, Signal
+from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -33,8 +33,9 @@ theme.install()                              # before any plot or widget is crea
 
 import bode_cal
 import bode_hs3
+from hs3_common import Aborted, driver_error, wait
 from bode_refs import RefPanel
-from scope_tab import CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
+from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
 from thd_tab import ThdTab
 from diana.distortion_tab import DistortionTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
@@ -121,9 +122,11 @@ class SweepWorker(QThread):
     def run(self):
         c = self.cfg
         dev = None
+        stop = lambda: self._stop                   # noqa: E731
         try:
             self.status.emit("Opening instrument…")
             dev = bode_hs3.Simulated() if c.simulate else bode_hs3.HS3(c.resolution)
+            dev.should_stop = stop                  # Stop also interrupts a capture
             freqs = c.freqs
             rng_state = [dev.set_range(0, 8), dev.set_range(1, 8)]
             dev.set_generator_trigger(c.mode == "stereo")
@@ -135,19 +138,29 @@ class SweepWorker(QThread):
                     break
                 f_act = dev.set_frequency(f)
                 if c.simulate:
-                    time.sleep(0.03)               # just so the live update is visible
+                    wait(0.03, stop)               # just so the live update is visible
                 else:
-                    time.sleep(c.settle + c.settle_periods / f_act)
+                    wait(c.settle + c.settle_periods / f_act, stop)
                 r = bode_hs3.measure_point(dev, f_act, c, rng_state)
                 self.point.emit(r)
                 self.progress.emit(i + 1, len(freqs))
             else:
                 self.status.emit("Done")
+        except Aborted:
+            self.status.emit("Stopped")
         except Exception as e:                      # report to GUI instead of dying silently
-            self.failed.emit(f"{type(e).__name__}: {e}")
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
         finally:
             if dev is not None:
                 dev.close()
+
+
+def _clipped(r, side):
+    """Did the measured channel(s) behind trace `side` clip? Transfer mode: the one
+    trace depends on both channels; stereo: trace 0 = CH1, trace 1 = CH2."""
+    if "gain2_db" in r:
+        return bool(r.get("clip_ch1" if side == 0 else "clip_ch2"))
+    return side == 0 and bool(r.get("clip_ch1") or r.get("clip_ch2"))
 
 
 # --------------------------------------------------------------------------- #
@@ -156,6 +169,7 @@ class SweepWorker(QThread):
 MODE_TRANSFER = "Transfer: CH2 / CH1"
 MODE_STEREO = "Stereo: CH1 and CH2 vs generator"
 GAIN_COLOR, PHASE_COLOR = "#1f77b4", "#d62728"       # transfer mode traces
+CLIP_COLOR = "#ff7f0e"                                # marks clipped (invalid) points
 
 
 class BodeTab(QWidget):
@@ -215,7 +229,14 @@ class BodeTab(QWidget):
         self.resolution = QComboBox()
         self.resolution.addItems(["12", "14", "16"])
         self.resolution.setToolTip("12 bit: up to 10 MSa/s (needed for high frequencies).\n"
-                                   "14/16 bit: lower noise, but max 3.1 MSa/s / 195 kSa/s.")
+                                   "14/16 bit: lower noise, but max 6.25 MSa/s / 390.6 kSa/s.")
+
+        self.mains = QComboBox()
+        self.mains.addItems(["50 Hz", "60 Hz"])
+        self.mains.setToolTip(
+            "Mains frequency. Hum at its harmonics (50, 100, 150 … Hz) is fitted and\n"
+            "removed from the result; points too close to a hum frequency to separate\n"
+            "are averaged over 8 captures instead.")
 
         self.simulate = QCheckBox("Simulate (10 kHz RC, no hardware)")
 
@@ -228,6 +249,7 @@ class BodeTab(QWidget):
         form.addRow("Total points", self.npoints)
         form.addRow("Amplitude", self.amplitude)
         form.addRow("Resolution (bit)", self.resolution)
+        form.addRow("Mains", self.mains)
         form.addRow(self.simulate)
         box = QGroupBox("Sweep settings")
         box.setLayout(form)
@@ -309,7 +331,7 @@ class BodeTab(QWidget):
                 pi.getAxis(side).enableAutoSIPrefix(False)   # always dB / °, never mdB
                 pi.getAxis(side).setWidth(70)                # same width -> plots line up
             p.getAxis("bottom").setStyle(hideOverlappingLabels=False)  # keep edge labels
-            vb2 = pg.ViewBox()
+            vb2 = AxisOnlyViewBox()
             vb2.setZValue(-1)
             pi.scene().addItem(vb2)
             pi.getAxis("right").linkToView(vb2)
@@ -330,6 +352,15 @@ class BodeTab(QWidget):
         for p, c in ((self.gain_plot, self.gain2_curve), (self.phase_plot, self.phase2_curve)):
             c.setLogMode(True, False)              # not log-scaled by a PlotItem
             self.vb2[p].addItem(c)
+        # clipped points: an orange cross over the point (x given as log10 f)
+        self.clip_marks = {}
+        for p in (self.gain_plot, self.phase_plot):
+            for side in (0, 1):
+                m = pg.ScatterPlotItem(symbol="x", size=14, pen=pg.mkPen(CLIP_COLOR, width=2),
+                                       brush=pg.mkBrush(CLIP_COLOR))
+                m.setZValue(10)
+                (p.getPlotItem() if side == 0 else self.vb2[p]).addItem(m)
+                self.clip_marks[p, side] = m
         self.fit_btn = QPushButton("Fit axes")
         self.fit_btn.setToolTip("Fit frequency and all level / phase axes to the data.\n"
                                 "Scroll or drag on an axis to zoom or move that trace only;\n"
@@ -391,6 +422,7 @@ class BodeTab(QWidget):
             amplitude=self.amplitude.value(), resolution=int(self.resolution.currentText()),
             simulate=self.simulate.isChecked(),
             mode="stereo" if self.mode.currentText() == MODE_STEREO else "transfer",
+            mains=50.0 if self.mains.currentIndex() == 0 else 60.0,
             record_length=10000, periods=20, settle=0.02, settle_periods=5,
         )
 
@@ -425,6 +457,9 @@ class BodeTab(QWidget):
         self.progress.setRange(0, len(cfg.freqs))
         self.progress.setValue(0)
         self.readout.setText("")
+        self.save_btn.setEnabled(False)
+        for m in self.clip_marks.values():
+            m.setData([], [])
 
         self.worker = SweepWorker(cfg)
         self.worker.point.connect(self._on_point)
@@ -438,12 +473,22 @@ class BodeTab(QWidget):
     def stop_sweep(self):
         if self.worker:
             self.worker.stop()
-            self.status.setText("Stopping after this point…")
+            self.status.setText("Stopping…")
 
     def save_csv(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save Bode data", "bode.csv", "CSV (*.csv)")
+        if not self.results:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Bode data", os.path.join(settings_store.default_folder(), "bode.csv"),
+            "CSV (*.csv)")
         if path:
-            bode_hs3.save_csv(self.results, path)
+            try:
+                bode_hs3.save_csv(self.results, path)
+            except OSError as e:
+                QMessageBox.warning(self, "Save failed",
+                                    f"Could not write {path}:\n{e}\n\n"
+                                    "Is the file open in another program?")
+                return
             self.status.setText(f"Saved {path}")
 
     # ---- worker callbacks ----
@@ -451,8 +496,16 @@ class BodeTab(QWidget):
         self.raw_results.append(raw)
         self._derive()
         self._draw_results()
+        self.save_btn.setEnabled(True)
         r = self.results[-1]
         cal = "cal     applied" if r.get("calibrated") else "cal     not applied"
+        clipped = [f"CH{i + 1}" for i in (0, 1) if r.get(f"clip_ch{i + 1}")]
+        if clipped:
+            self.status.setText(
+                f"⚠ {' and '.join(clipped)} clipped at {fmt_freq(r['freq_hz'])} even on "
+                f"its largest range: point not valid (orange ×). Lower the amplitude, "
+                f"or use a 1:10 probe (max ±80 V without one).")
+            cal += "\n⚠ clipped: " + " ".join(clipped)
         if "gain2_db" in r:
             self.readout.setText(
                 f"f       {fmt_freq(r['freq_hz'])}\n"
@@ -480,6 +533,11 @@ class BodeTab(QWidget):
         f2 = [x["freq_hz"] for x in two]
         self.gain2_curve.setData(f2, [x["gain2_db"] for x in two])
         self.phase2_curve.setData(f2, [x["phase2_deg"] for x in two])
+        for side, (gk, pk) in enumerate((("gain_db", "phase_deg"), ("gain2_db", "phase2_deg"))):
+            bad = [x for x in self.results if gk in x and _clipped(x, side)]
+            lf = [math.log10(x["freq_hz"]) for x in bad]
+            self.clip_marks[self.gain_plot, side].setData(lf, [x[gk] for x in bad])
+            self.clip_marks[self.phase_plot, side].setData(lf, [x[pk] for x in bad])
 
     # ---- mode: axes, labels and colours ----
     def _apply_mode(self, *_):
@@ -521,11 +579,18 @@ class BodeTab(QWidget):
         self.status.setText("Error")
         QMessageBox.critical(self, "Sweep failed", msg)
 
-    def _on_finished(self):
-        if self._holding_guard:                 # device is closed by now
+    def _on_finished_cleanup(self):
+        if self._holding_guard and not self.is_running():   # device is closed by now
             self.guard.release(self.OWNER)
             self._holding_guard = False
+
+    def _on_finished(self):
+        self._on_finished_cleanup()
         self._set_running(False)
+        n_clip = sum(1 for r in self.results if r.get("clip_ch1") or r.get("clip_ch2"))
+        if n_clip:
+            self.status.setText(f"{self.status.text()}  ⚠ {n_clip} point(s) clipped "
+                                "(orange ×): not valid. Lower the amplitude or use a probe.")
         if self._calibrating:
             self._calibrating = False
             self._store_calibration()
@@ -602,10 +667,10 @@ class BodeTab(QWidget):
                 pass
         self._calibration_context_changed()
 
-    def _active_calibration(self, mode):
+    def _active_calibration(self, mode, simulated=None):
         if not self.apply_cal.isChecked():
             return None
-        return self.cal.get(self._cal_key(mode))
+        return self.cal.get(self._cal_key(mode, simulated))
 
     def _calibration_context_changed(self, *_):
         self._update_cal_label()
@@ -634,13 +699,17 @@ class BodeTab(QWidget):
         """self.results = raw results, calibrated (if wanted) and phase-unwrapped."""
         out = []
         for raw in self.raw_results:
+            # the calibration of the data's own kind (simulated or not), whatever the
+            # Simulate box says now
+            sim = self._cfg.simulate if self._cfg is not None else None
             cal = None if self._calibrating else self._active_calibration(
-                bode_cal.result_mode(raw))
+                bode_cal.result_mode(raw), sim)
             out.append(cal.correct(raw) if cal else dict(raw, calibrated=False))
         for key in ("phase_deg", "phase2_deg"):
             idx = [i for i, x in enumerate(out) if key in x]
             if idx:
-                ph = np.degrees(np.unwrap(np.radians([out[i][key] for i in idx])))
+                ph = bode_hs3.unwrap_deg([out[i][key] for i in idx],
+                                         [out[i]["freq_hz"] for i in idx])
                 for i, p in zip(idx, ph):
                     out[i][key] = float(p)
         self.results[:] = out
@@ -670,10 +739,22 @@ class BodeTab(QWidget):
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
                 f"{r['gain_db']:+.3f} dB   {r['phase_deg']:+.2f}°")
 
-    def shutdown(self):
-        if self.worker and self.worker.isRunning():
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def request_stop(self):
+        """Ask a running sweep to stop (returns at once; see MainWindow.closeEvent)."""
+        if self.is_running():
             self.worker.stop()
-            self.worker.wait(10000)
+
+    def shutdown(self):
+        """Window closing: the sweep has been asked to stop; wait for it briefly. The
+        guard is only released once the worker (and so the device) is really done."""
+        if self.is_running():
+            self.worker.stop()
+            if not self.worker.wait(5000):
+                return
+        self._on_finished_cleanup()
 
 
 # --------------------------------------------------------------------------- #
@@ -706,6 +787,7 @@ class MainWindow(QMainWindow):
         tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs = tabs
         self.setCentralWidget(tabs)
+        self._close_deadline = None         # set while closing: waiting for workers to stop
 
         # settings files: defaults are what the tabs start with
         self.qsettings = QSettings("HandyAudioAnalyzer", "HS3Analyzer")
@@ -870,13 +952,27 @@ class MainWindow(QMainWindow):
         box.exec()
 
     def closeEvent(self, e):
-        if not self._offer_save("Close " + app_info.NAME):
+        """Ask every running measurement to stop at once, then keep the event loop
+        running ("Stopping measurements…") until all workers have finished, so each
+        one switches the generator off and gives the HS3 back before the program ends."""
+        if self._close_deadline is None:
+            if not self._offer_save("Close " + app_info.NAME):
+                e.ignore()
+                return
+            self._close_deadline = time.monotonic() + 30
+            self.scope.stop_acquisition(wait=False)
+            self.bode.request_stop()
+            self.thd.stop()
+            self.dist.stop_measurement()
+        tabs = (self.scope, self.bode, self.thd, self.dist)
+        if any(t.is_running() for t in tabs) and time.monotonic() < self._close_deadline:
             e.ignore()
+            self.setWindowTitle(f"{app_info.NAME} – stopping measurements…")
+            self.setEnabled(False)
+            QTimer.singleShot(100, self.close)
             return
-        self.scope.shutdown()
-        self.bode.shutdown()
-        self.thd.shutdown()
-        self.dist.shutdown()
+        for t in tabs:
+            t.shutdown()                # all stopped by now: only releases what is left
         super().closeEvent(e)
 
 

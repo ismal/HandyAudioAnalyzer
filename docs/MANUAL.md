@@ -114,9 +114,12 @@ DUT into the selected input channel.
   *is* using the HS3, it is invisible to all others — see [Troubleshooting](#13-troubleshooting).
 - **Frequency fields** accept engineering notation: `10`, `1k`, `2.5M`, `1e6`, `250 Hz`,
   `1.5 kHz`.
-- **Closing the window** stops everything and switches the generator output off. If you
-  changed any setting, the program first offers to save the settings (see
-  [Settings files](#9-settings-files-file-menu)).
+- **Stop** takes effect at once, also in the middle of a long capture (a Bode point at 1 Hz,
+  auto ranging in the Distortion tab).
+- **Closing the window** stops every running measurement, waits ("stopping measurements…",
+  normally a fraction of a second) until each one has switched the generator output off and
+  released the HS3, and then closes. If you changed any setting, the program first offers to
+  save the settings (see [Settings files](#9-settings-files-file-menu)).
 - **Help → About** shows the program name and version (currently 0.1).
 
 ## 5. Oscilloscope tab
@@ -205,6 +208,7 @@ the right) with a reference trace loaded from CSV.*
 | Total points | Resulting number of measurement points (start and stop are always included) |
 | Amplitude | Generator amplitude in V peak |
 | Resolution | 12 bit is needed above a few hundred kHz; 14/16 bit give less noise at low frequencies |
+| Mains | 50 or 60 Hz: the hum frequencies removed from the measurement (see below) |
 | Simulate | Built-in 10 kHz RC low-pass, no hardware needed |
 
 ### How it measures
@@ -213,13 +217,28 @@ for the DUT to settle (20 ms + 5 periods), then records CH1 and CH2 simultaneous
 periods, 10 000 samples, or more periods at high frequencies). Each channel's input range is
 adjusted automatically when it clips or is too large. A least-squares sine fit at the known
 frequency gives the amplitude and phase of each channel; **H(f) = CH2 / CH1**. Harmonics and
-noise are largely rejected. The phase is unwrapped, so it does not jump at ±180°.
+noise are largely rejected. The phase is unwrapped, so it does not jump at ±180°; it is placed
+so that the point nearest 1 kHz lies between −180° and +180° (an inverting amplifier always
+reads about ±180° there, the same in every sweep).
+
+**Mains hum** (important for tube amplifiers): the fit also includes the mains harmonics
+(50, 100 … 250 Hz, or 60 … 300 Hz), so hum next to the measuring frequency no longer disturbs
+the result (e.g. 1 % hum at 45 Hz: error 0.008 → 0.0001 dB). A point too close to a hum
+frequency to separate it (within about 7 %, e.g. exactly 50 or 100 Hz) is averaged over 8
+captures instead, which reduces the hum error about 2.5×. Hum in the measurement usually
+comes from a ground loop: see *Wiring*.
+
+**Clipping**: if a channel still clips on its largest range (±80 V), the point is marked
+with an orange **×** in the plots and a warning; it is not valid. Lower the amplitude or use a
+1:10 probe.
 
 **Stereo mode** compares each channel with an *ideal* sine of the set amplitude instead:
 gain = channel amplitude / set amplitude. For the phase, every capture starts at the start of
 a generator period (the HS3's *Generator new period* trigger), so the phase is measured against
 the generator itself. Above 20 kHz several captures are averaged (4; 16 above 100 kHz, 32
-above 500 kHz, 64 above 1.5 MHz), because the trigger jitters by a fraction of a sample.
+above 500 kHz, 64 above 1.5 MHz), because the trigger jitters by a fraction of a sample; at
+14/16 bit (lower sample rate) more are averaged where a sample is a larger part of a period
+(up to 64).
 
 ### Reading the plots
 - Gain in dB (top) and phase in degrees (bottom) on a log frequency axis labelled in Hz /
@@ -230,7 +249,8 @@ above 500 kHz, 64 above 1.5 MHz), because the trigger jitters by a fraction of a
   pans the frequency. **Fit axes** (below the plots) fits all axes to the data.
 - Hover over a plot to read the nearest point. The panel on the left shows the latest point,
   including the input/output voltages and the ranges used.
-- **Save CSV…** saves `freq_hz, gain_db, phase_deg, vin_pk, vout_pk, fs, range_ch1, range_ch2`;
+- **Save CSV…** saves `freq_hz, gain_db, phase_deg, vin_pk, vout_pk, fs, range_ch1, range_ch2,
+  captures, clip_ch1, clip_ch2`;
   in stereo mode `gain_db, phase_deg, vout_pk` are CH1, plus `gain2_db, phase2_deg, vout2_pk`
   for CH2 (and `vin_pk` is the set amplitude). `calibrated` says whether a point was corrected
   by the loop-back calibration.
@@ -301,7 +321,12 @@ above 100 kHz is trigger jitter, which varies from sweep to sweep and cannot be 
   fixed value), coupling.
 - **Analysis**: number of harmonics (default 10), averages (power spectra averaged, default 4),
   record length, window (Blackman-Harris 7-term by default; 4-term and Hann available),
-  optional THD+N bandwidth (e.g. `20k`).
+  optional THD+N bandwidth (e.g. `20k`) and **THD+N low edge** (default 20 Hz). With 20 Hz,
+  mains hum (50 / 100 Hz) counts in THD+N and SNR; set `400` to leave hum out (the classic
+  400 Hz high-pass). The THD+N tile shows the band actually used; a short record can't reach a
+  low edge of 20 Hz (then the tile says so).
+- The default test frequency is **997 Hz**, not 1 kHz: 1 kHz is a multiple of 50 Hz, so
+  rectifier buzz (100, 200 … Hz) would land on the fundamental and harmonics.
 - **Sampling**: *Automatic* chooses the highest resolution whose sample rate keeps the top
   harmonic below 80 % of Nyquist (16 bit for low frequencies, 14 or 12 bit higher up). The
   chosen resolution and rate are shown; you can override them.
@@ -313,7 +338,8 @@ above 100 kHz is trigger jitter, which varies from sweep to sweep and cannot be 
 ### Results
 - Tiles: **THD** (% and dB, with the estimated noise floor), **THD+N** (with its bandwidth),
   **SINAD** (with ENOB), **SNR**, **fundamental** (frequency and V rms). With two channels each
-  tile shows one line per channel, in the channel's colour.
+  tile shows one line per channel, in the channel's colour. A clipped channel shows **⚠** in
+  the tiles ("CLIPPED: not valid") and a warning in the status line.
 - Spectrum in dBV or dBc, linear or log frequency axis, harmonics marked and numbered.
 - Harmonics bar chart (dBc; two channels side by side per order), table (channel, order,
   frequency, V rms, dBc, %; with two channels the rows alternate per order: CH1 fund., CH2
@@ -378,7 +404,7 @@ by 18 dB.
   signal), a windowed per-capture analysis is used instead.
 - **Input**: channel; **Reference mode** (see below); polarity (*auto*, *normal*, *inverting*);
   range (*Auto* keeps the peak ≤ 60 % of full scale, because the converter distorts near full
-  scale).
+  scale; or a fixed ±0.2 … ±80 V).
 - **Analysis**: number of harmonics K (default 23), number of captures (0 = until Stop), record
   length, optional THD+N band.
 - **Resolution**: *Auto* uses 16 bit when its sample rate (max 390.6 kSa/s) covers all K
@@ -504,6 +530,7 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 | `bode_refs.py` | Bode reference-trace slots and CSV import/export |
 | `bode_cal.py` | Bode loop-back calibration (store, interpolate, apply, file) |
 | `scope_tab.py` | Oscilloscope tab and the shared instrument lock (`DeviceGuard`) |
+| `hs3_common.py` | Shared HS3 helpers: stop on request, safe release (generator off, device freed) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and its pure-numpy analysis |
 | `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |
 | `theme.py` | Light/dark themes and the View → Theme menu |

@@ -120,13 +120,26 @@ class HS3Scope(_Base):
         lt.device_list.update()
         for item in lt.device_list:
             if item.can_open(lt.DEVICETYPE_OSCILLOSCOPE) and item.can_open(lt.DEVICETYPE_GENERATOR):
-                self.scp = item.open_oscilloscope()
-                self.gen = item.open_generator()
-                self.name = f"{item.name} (serial {item.serial_number})"
                 self.serial = item.serial_number
+                self.name = f"{item.name} (serial {item.serial_number})"
+                try:
+                    self.scp = item.open_oscilloscope()
+                    self.gen = item.open_generator()
+                except Exception:
+                    self.close()
+                    raise
                 break
         if self.scp is None:
             raise RuntimeError("No HS3 found (unplugged, driver missing, or in use by another program).")
+        try:
+            self._setup()
+        except Exception:
+            self.close()                        # don't leave the HS3 claimed
+            raise
+        return self.name
+
+    def _setup(self):
+        lt = self.lt
         scp = self.scp
         scp.measure_mode = lt.MM_BLOCK
         scp.pre_sample_ratio = 0
@@ -137,7 +150,6 @@ class HS3Scope(_Base):
         scp.trigger.timeout = 0                 # no trigger: capture starts at once
         self.gen.signal_type = lt.ST_SINE
         self.gen.offset = 0
-        return self.name
 
     def fs_max(self, res):
         self.scp.resolution = res
@@ -213,12 +225,23 @@ class HS3Scope(_Base):
                      gen_freq=c["gf"], M=c["M"], key=c["key"])
 
     def close(self):
-        try:
-            if self.gen is not None:
-                self.gen.stop()
-                self.gen.output_enable = False
-        except Exception:
-            pass
+        # each step on its own, so a failing stop() can't leave the output enabled
+        for step in (lambda: self.gen.stop(), lambda: setattr(self.gen, "output_enable", False)):
+            try:
+                if self.gen is not None:
+                    step()
+            except Exception:
+                pass
+        # a capture is usually still in flight: halt it before letting go (stop() right
+        # after start() can fail on the HS3 while the measurement keeps running: retry)
+        for _ in range(100):
+            try:
+                if self.scp is None or not self.scp.is_running:
+                    break
+                self.scp.stop()
+            except Exception:
+                pass
+            time.sleep(0.005)
         self.scp = None
         self.gen = None
         # release the HS3 to other programs (otherwise this process keeps it claimed)
