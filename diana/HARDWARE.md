@@ -72,6 +72,21 @@ The source's H2 (−70.2 dB) is cancelled.
 - Two-tone floor, generator on CH1 and CH2, 1 V pk, 8 captures: SMPTE 0.10 % (d2 −60 dB,
   2·f1 −71 dB), DIN 0.10 %, CCIF / DFD 0.016 % (d2 −76 dB). Reference mode (CH2 − gain × CH1):
   SMPTE 0.017 %. 8 captures of 1.34 s take 12.5 s.
+- **The data is scaled to peak 1** (2026-12-13): a buffer whose peak is 0.25 plays exactly as
+  loud as one at 1.0 (0.997 V pk at amplitude 1 V both times). Levels must be set with the
+  amplitude; only the ratios inside one buffer count (the overload-recovery burst uses this).
+- Switching from arbitrary back to sine resets `frequency_mode` to signal frequency; the tabs
+  set it explicitly anyway. `amplitude = 0` is accepted (idle oscillation check).
+
+## Square wave and wideband floor (2026-12-13)
+
+- The generator's square-wave edges are faster than 0.1 µs: one sample at 10 MSa/s. After a
+  step the inputs settle by 1–2 % within the first µs (a small hook), so in loop-back a 10–90 %
+  rise time reads 0.09–0.2 µs, no overshoot, no tilt.
+- 12 bit, 10 MSa/s, 131 072 points, 20 kHz – 5 MHz without the test tone's harmonics: idle on the
+  0.2 V range the largest line is 0.15 mV (3.56 MHz), band 0.3–0.4 mV rms; with a 1 kHz 4 V pk
+  sine on the 8 V range 1 mV at 4.6 MHz, band 4.6 mV rms (12-bit quantisation and the generator's
+  noise).
 
 ## Pitfalls checked (brief section 6)
 

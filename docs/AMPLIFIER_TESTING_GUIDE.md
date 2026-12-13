@@ -20,10 +20,10 @@ numbers in them are examples, not measurements.
 4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing)
 5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio)
 6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor)
-7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD)
+7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD, 7.6: THD vs frequency and power bandwidth)
 8. [Low-level distortion without the generator's distortion](#8-low-level-distortion-without-the-generators-distortion)
 9. [Channel balance](#9-channel-balance)
-10. [Oscillation and instability](#10-oscillation-and-instability)
+10. [Oscillation and instability](#10-oscillation-and-instability) (square waves, capacitive load, overload recovery)
 11. [Symptom → likely cause → which test](#11-symptom--likely-cause--which-test)
 12. [Typical values for tube amplifiers](#12-typical-values-for-tube-amplifiers)
 
@@ -161,7 +161,7 @@ amplifier does not produce. Therefore:
   there (see [MANUAL: General behaviour](MANUAL.md#4-general-behaviour)).
 - **File → Save settings as…** after you have set up a procedure (e.g. `hum_balance.xml`,
   `thd_1W.xml`). Next time you open it and start at once. See
-  [MANUAL: Settings files](MANUAL.md#15-settings-files-file-menu).
+  [MANUAL: Settings files](MANUAL.md#17-settings-files-file-menu).
 
 ### 3.3 Measure the HS3's own noise floor (once per session)
 The HS3's own noise (about 54 µV unweighted, 43 µV A-weighted on the ±0.2 V range in 20 Hz –
@@ -229,7 +229,7 @@ generator limit is too low for the 1 W step, it measures only the first level an
 Hum is the most common complaint about tube amplifiers. The **Hum & noise** tab measures the hum
 lines at 50, 100, 150 Hz … separately, per channel, and its **Continuous** mode turns the hum bars
 into a live meter for adjusting a hum-balance pot or heater elevation. For the tab's settings
-and results see [MANUAL: Hum & noise tab](MANUAL.md#14-hum--noise-tab).
+and results see [MANUAL: Hum & noise tab](MANUAL.md#16-hum--noise-tab).
 
 ![Hum & noise tab in Continuous mode](guide/hum_live.png)
 
@@ -593,7 +593,7 @@ what actually arrives at the input, so the generator and cables cancel out.
 The **Output impedance** tab measures how stiff each output is: its output impedance Zout from
 20 Hz to 100 kHz and the damping factor DF = load ÷ |Zout|. A loudspeaker's impedance varies
 with frequency, so a high Zout changes its response: with 3 Ω, the bass resonance of a speaker
-gets a few dB louder. Details: [MANUAL: Output impedance tab](MANUAL.md#8-output-impedance-tab).
+gets a few dB louder. Details: [MANUAL: Output impedance tab](MANUAL.md#9-output-impedance-tab).
 
 **Wiring**, one channel at a time:
 1. Amplifier on, warmed up, **input shorted** (shorting plug), dummy load on the output.
@@ -622,7 +622,7 @@ Start the sweep (2 V pk is enough: a few millivolts at the output). Measure Left
 ## 7. THD at a fixed level
 
 The **FFT** tab measures THD, THD+N and the individual harmonics of both channels at once, at one
-frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#10-fft-tab).
+frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#11-fft-tab).
 
 ![FFT tab, 997 Hz, both channels](guide/fft_997.png)
 
@@ -681,7 +681,7 @@ result near that level is limited by the instrument: use [section 8](#8-low-leve
 
 The **THD vs power** tab steps the output power up and measures both channels at every step:
 the curve shows where the amplifier starts to compress and clip, and its power at 1, 3, 5 and
-10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#11-thd-vs-power-tab).
+10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#12-thd-vs-power-tab).
 
 ![THD vs power tab](screenshots/thd_vs_power.png)
 
@@ -732,7 +732,7 @@ Reading the result:
 ### 7.5 Intermodulation distortion (IMD)
 
 Two tones at once show distortion that a single sine hides: products where no harmonic falls,
-and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#12-imd-tab).
+and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#14-imd-tab).
 
 **Wiring**: as for THD (generator to both inputs, outputs on their loads to CH1 / CH2).
 
@@ -756,6 +756,40 @@ and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#12-imd
   feedback loop running out of gain or the driver stage slewing.
 - Left and right should agree within about 2 ×.
 
+### 7.6 THD vs frequency and power bandwidth
+
+THD at one level across the band shows where the amplifier is worst: at low frequencies the
+output transformer, at high frequencies the feedback running out and slewing. The power
+bandwidth shows how much power is left at each end. Settings:
+[MANUAL: THD vs frequency tab](MANUAL.md#13-thd-vs-frequency-tab).
+
+![THD vs frequency tab](screenshots/thd_vs_frequency.png)
+
+*THD, H2 and H3 at 1 W from 20 Hz to 20 kHz (Simulate: the simulated output transformer saturates
+below 60 Hz).*
+
+Wiring as in [7.1](#71-wiring), limits on the Amplifier tab as for [7.4](#74-thd-vs-output-power).
+
+1. **THD at fixed power**, *Output power* **1 W**, 20 Hz … 20 kHz, 6 per decade. **Start
+   sweep** (about a minute). Each frequency is re-levelled to the same power.
+2. Repeat at half the rated power: the low-frequency rise grows much faster with power than the
+   rest.
+3. **Power bandwidth**, *THD level* **1 %** (or the level the amplifier is rated at), 3–4
+   frequencies per decade. Each frequency gets a power ramp, so this takes several minutes and
+   spends time near full power at both ends: check the dummy loads.
+
+Reading the result:
+- **Flat THD from 100 Hz to 5 kHz**, rising below and above, is normal. A rise **below
+  50–100 Hz with H3** leading is output transformer saturation (more at higher power); with H2
+  leading, an unbalanced push-pull stage or single-ended transformer.
+- A rise **above 5–10 kHz** means less feedback there (the open-loop gain falls) or a driver
+  stage that slews; H3 above 20 kHz is not measured (the harmonic is above the band).
+- **Power bandwidth**: a good push-pull amplifier keeps its 1 % power from about 30 Hz to beyond
+  20 kHz; the −3 dB (half power) points in the Result box show where it falls to half. A small
+  or single-ended output transformer loses power below 50–80 Hz.
+- Left and right should be close; a channel that loses power earlier at one end has a different
+  transformer, coupling capacitor or feedback network.
+
 ---
 
 ## 8. Low-level distortion without the generator's distortion
@@ -765,7 +799,7 @@ HS3 generator's own distortion (H2 ≈ −70 dBc). The **Distortion** tab in **r
 measures the amplifier's input and output together and removes the part of the output's
 harmonics that came from the generator. Its floor is about −80 dB THD, and averaging many
 captures pulls harmonics far below the noise. Method and settings:
-[MANUAL: Distortion tab](MANUAL.md#13-distortion-tab).
+[MANUAL: Distortion tab](MANUAL.md#15-distortion-tab).
 
 ![Distortion tab, reference mode](guide/distortion_reference.png)
 
@@ -879,7 +913,7 @@ the two waveforms should be in phase. A channel 180° out of phase has its outpu
 (output transformer leads or speaker terminals). With global feedback taken from the
 secondary, a reversed output transformer would make that channel oscillate instead.
 
-**Crosstalk**: the **Crosstalk** tab ([MANUAL: Crosstalk tab](MANUAL.md#9-crosstalk-tab)).
+**Crosstalk**: the **Crosstalk** tab ([MANUAL: Crosstalk tab](MANUAL.md#10-crosstalk-tab)).
 1. Generator to the left input, the right input shorted, dummy loads on both outputs; the left
    output to CH1, the right output to CH2. *Direction* Left → Right, *Output power* 1 W.
 2. Start the sweep, then swap everything round for Right → Left.
@@ -899,75 +933,95 @@ output current.
 
 An amplifier that oscillates may still seem to work, but it runs hot, distorts and can destroy
 its output tubes. Signs: output tubes with glowing (red) plates, a warm dummy load at idle,
-distortion that is too high, THD+N far above THD, a "thick" or fuzzy trace. Use the
-**Oscilloscope** tab: it samples at up to 10 MSa/s and shows oscillations far above the audio
-band that the other tabs cannot see. Settings: [MANUAL: Oscilloscope tab](MANUAL.md#6-oscilloscope-tab).
+distortion that is too high, THD+N far above THD, a "thick" or fuzzy trace. The **Square &
+stability** tab has three checks for this; settings and method:
+[MANUAL: Square & stability tab](MANUAL.md#8-square--stability-tab).
+
+Wiring for all three: as for THD ([7.1](#71-wiring)): generator to both inputs, each output on
+its dummy load to CH1 / CH2.
+
+### 10.1 Oscillation check (idle and driven)
+
+1. *Mode* **Oscillation check**, *Output level* **2 V pk**, *Test tone* **1k**. **Measure**
+   (a few seconds): one capture with the generator at 0 V, one with the sine.
+2. Repeat at higher levels (half and full rated power: about 0.7 and 1.0 × √(2·P·R) V pk) and
+   with the capacitive load of [10.2](#102-square-wave-and-capacitive-load-stability-margin):
+   many parasitic oscillations only start with a signal or a capacitor.
+
+Reading it:
+- **none** on both lines: no line above 2 mV between 20 kHz and 5 MHz.
+- **⚠ oscillation** with a frequency of **tens to hundreds of kHz**: the global feedback loop
+  (too little phase margin; compensation, Zobel network). **Hundreds of kHz to MHz**: a local
+  parasitic oscillation in one tube: grid- and screen-stopper resistors, lead dress.
+- **Only when driven**, with the bursts in the lower plot on the **positive or the negative
+  peaks only**: the output tube conducting there oscillates: its grid stopper.
+- **check** (2–10 mV) at a fixed frequency also present idle with the amplifier **off**: radio
+  pickup in the wiring, not the amplifier.
+
+**Motorboating** (a slow "putt-putt") is below this band: use the **Oscilloscope** tab with
+inputs shorted, *Time span* **1 s** or **2 s**, coupling **DC**: slow regular bursts or a
+wandering baseline. Usual cause: dried-out decoupling capacitors between the stages. For a
+quick look at the waveform itself the Oscilloscope tab at 12 bit, *Time span* 20 µs … 2 ms also
+shows an oscillation directly ([MANUAL: Oscilloscope tab](MANUAL.md#6-oscilloscope-tab)).
 
 ![Oscilloscope with a square wave](guide/scope_square.png)
 
-*Oscilloscope, 1 kHz square wave (Simulate: CH2 is a simulated RC low-pass, so the edges are
-rounded and there is no ringing; a real amplifier shows its own step response here).*
+*Oscilloscope, 1 kHz square wave (Simulate: CH2 is a simulated RC low-pass).*
 
-### 10.1 At rest: is there an oscillation?
+### 10.2 Square wave and capacitive load (stability margin)
 
-Wiring as for hum ([4.1](#41-wiring)): inputs shorted, outputs on the loads to CH1 and CH2.
+![Square & stability tab](screenshots/square_stability.png)
 
-1. *Channels*: CH1 and CH2 on, range **±0.2 V** or **±0.4 V**, coupling **AC**.
-2. *Timebase*: *Resolution* **12** bit (the fastest sampling), *Record length* **10 000**,
-   *Time span* **20 µs**, then **200 µs** and **2 ms**.
-3. *Trigger*: *Source* **CH1**, *Mode* **Auto**. Click **Run**.
-4. A healthy amplifier shows only noise (and hum at the longer spans). A regular sine wave of tens
-   of kHz up to MHz is a **parasitic oscillation**; the measurements below the plot give its
-   frequency and Vpp.
-5. **Motorboating** (low-frequency oscillation, a "putt-putt" sound): *Time span* **1 s** or
-   **2 s**, coupling **DC**: slow regular bursts or a wandering baseline. Usual cause: dried-out
-   decoupling capacitors between the stages.
+*Square wave at 1 kHz (Simulate: CH2 rings at 44 kHz with ζ 0.2, as a lightly damped amplifier
+does into a capacitive load).*
 
-An ultrasonic oscillation can also appear in the Hum & noise and FFT tabs as a strange line that
-is not at a mains multiple: those tabs sample too slowly for it, and it folds back into the
-audio band. Check with the oscilloscope.
+1. *Mode* **Square wave**, *Frequency* **1k**, *Output level* **2 V pk** (0.5 W into 8 Ω; keep
+   square waves low: they heat the load twice as much as a sine), *Load* `8 Ω`. **Measure**.
+2. **Resistive load**: a clean edge with at most one or two small, quickly decaying overshoots
+   is good. Click **Keep as reference**.
+3. **Capacitive load**: amplifier off, put a film capacitor **in parallel with the dummy load**
+   (0.1 µF, then 0.47, 1 and 2.2 µF), write it in *Load* (`8 Ω ∥ 1 µF`), switch on and measure
+   again. The ringing grows with C and its frequency falls; the grey trace is the resistive
+   load.
+4. **10k** shows the high-frequency response and ringing in more detail; **40** and **100**
+   show the tilt of the flat tops.
+5. Adjusting a compensation capacitor or Zobel network: tick **Repeat until Stop**.
 
-### 10.2 With a signal: parasitic oscillation on the waveform
-
-1. Wiring as in [section 7](#7-thd-at-a-fixed-level). In the **Generator** box of the
-   Oscilloscope tab: *Waveform* **Sine**, *Frequency* **1k**, a low *Amplitude*; click
-   **Start Generator**.
-2. Increase the amplitude to about half the rated power (watch the output Vpp).
-3. *Time span* **2 ms**, then zoom in (mouse wheel in the plot) on the positive and the negative
-   peaks.
-4. A **fuzzy band on one half** of the sine (often on the peaks, where one output tube conducts
-   most) is a parasitic oscillation in that tube: check the grid- and screen-stopper resistors.
-5. Click **Stop Generator** when done.
-
-### 10.3 Square-wave and capacitive-load test (stability margin)
-
-```
- AWG out ──T──────────────► amplifier L input
-           │
-           └──► CH1          amplifier L output ──┬── dummy load 8 Ω ──┐
-                                                  ├── C (optional) ────┤
-                                                  └──► CH2         COM ┘
-```
-
-1. *Generator*: *Waveform* **Square**, *Frequency* **1k**, *Amplitude* low (output about 1–2 V
-   peak, well below 1 W). Click **Start Generator**. *Trigger* **CH1**, **Rising**, *Time span*
-   **200 µs**, then **2 ms**.
-2. **Resistive load only**: look at CH2. A clean edge with at most one or two small, quickly
-   decaying overshoots is good. The rise time (10–90 %) is typically a few µs.
-3. **Store** the CH2 trace as a reference (button above the plot), so you can compare.
-4. **Capacitive load**: amplifier off, put a film capacitor **in parallel with the dummy load**
-   (0.1 µF, then 0.47, 1 and 2.2 µF), switch on and repeat. The ringing grows with C; a stable
-   amplifier still rings down within a few cycles. **Sustained ringing or an oscillation that
-   continues after the edge** means the feedback loop has too little phase margin: the
-   compensation (step network, Zobel network on the output) needs attention.
-5. **Low frequencies**: a square wave at **40–100 Hz**, *Time span* **50 ms**: the tilt of the
-   flat tops shows the low-frequency roll-off of the coupling capacitors and output transformer.
-6. **10 kHz** square: shows the high-frequency response and ringing more clearly, but keep the
-   amplitude low.
+Reading it:
+- **Rise time**: a few µs (0.35 / t<sub>r</sub> ≈ the −3 dB bandwidth: 3.5 µs ≈ 100 kHz).
+  Left and right within about 20 %.
+- **Overshoot and ζ**: with a resistive load little overshoot (< 10 %) and ζ above 0.5. With a
+  capacitive load a stable amplifier still rings down within a few cycles; **ζ below 0.2**
+  (marked ⚠) is close to oscillation, and ringing that does not die out, or the oscillation check
+  flagging with the capacitor, means the feedback loop has too little phase margin.
+- **Tilt** at 40 Hz: a few to 20 % is normal for a transformer-coupled amplifier; f<sub>L</sub>
+  is the corner of a first-order high-pass with the same tilt. Left and right should match; much
+  more tilt on one side points to a coupling capacitor or the output transformer.
 
 **Never** test with a capacitor alone (without the dummy load): for a tube amplifier that is an
-open output at low frequencies. A square wave at full power heats the load twice as much as a
-sine: keep square-wave tests at low level.
+open output at low frequencies.
+
+### 10.3 Overload recovery (grid blocking)
+
+When a tube amplifier is driven into clipping, grid current charges the coupling capacitors of the
+output (or driver) stage. After the overload the bias is shifted and the gain drops until they
+discharge: on music a "farting" or choked sound after loud passages. Settings:
+[MANUAL: Overload recovery](MANUAL.md#8-square--stability-tab).
+
+1. On the **Amplifier** tab set *Max. output power* to about the **clipping power** (from
+   [7.4](#74-thd-vs-output-power): the power at 3–5 % THD). The burst level is relative to it.
+2. *Mode* **Overload recovery**, *Tone* **1k**, *Burst* **50 ms**, *Overdrive* **+6 dB**.
+   **Measure** (about 15 s). **Dummy load only.**
+3. Repeat with **+12 dB** and **100 ms**: blocking grows with both.
+
+Reading it:
+- **Dip** and the time **within 1 dB**: a well-behaved amplifier shows less than 1 dB and is
+  back within a few ms. Several dB recovering over **tens to hundreds of ms** is grid blocking;
+  long times point to large coupling capacitors or high grid resistors, and a dip that grows a
+  lot from +6 to +12 dB to a driver that cannot supply grid current.
+- **LF shift**: a low-frequency jump of the output after the burst; large values (hundreds of mV)
+  go with blocking or a power supply that sags and recovers.
+- During the burst the gain change shows how hard it clipped (−3 to −10 dB is normal at +6 dB).
 
 ---
 
@@ -984,12 +1038,12 @@ sine: keep square-wave tests at low level.
 | 100 Hz rose after adding heater elevation | Elevation divider not bypassed | [4.6](#46-heater-elevation) |
 | Strong 50 Hz and 100 Hz, pot has no effect | One half of the rectifier weak (unbalanced ripple) | [4.3](#43-which-hum-is-it-reading-the-hum-lines); check the rectifier |
 | Hum or hiss in one channel only | A tube in that channel (heater–cathode leakage, noisy) | Swap tubes L↔R, [4.3](#43-which-hum-is-it-reading-the-hum-lines), [5](#5-noise-and-signal-to-noise-ratio) |
-| Hiss, crackle, popping | Noisy or microphonic tube, carbon-composition resistor | [5](#5-noise-and-signal-to-noise-ratio) Continuous, tap test; [10.1](#101-at-rest-is-there-an-oscillation) |
+| Hiss, crackle, popping | Noisy or microphonic tube, carbon-composition resistor | [5](#5-noise-and-signal-to-noise-ratio) Continuous, tap test; [10.1](#101-oscillation-check-idle-and-driven) |
 | Noise tile shows ⚠ | The amplifier is quieter than the HS3 floor | [3.3](#33-measure-the-hs3s-own-noise-floor-once-per-session); the result is an upper limit |
-| Output tubes red-plating, warm load at idle | Parasitic or ultrasonic oscillation | [10.1](#101-at-rest-is-there-an-oscillation) |
-| Fuzz on one half of the sine wave | Parasitic oscillation in one output tube | [10.2](#102-with-a-signal-parasitic-oscillation-on-the-waveform), grid stoppers |
-| Slow "putt-putt" | Motorboating: dried-out decoupling capacitors | [10.1](#101-at-rest-is-there-an-oscillation), 1–2 s span |
-| HF peak in the Bode plot (△, *HF peak* in the summary), ringing on square waves | Small stability margin in the feedback loop | [6.4](#64-reading-the-response), [10.3](#103-square-wave-and-capacitive-load-test-stability-margin) |
+| Output tubes red-plating, warm load at idle | Parasitic or ultrasonic oscillation | [10.1](#101-oscillation-check-idle-and-driven) |
+| Fuzz on one half of the sine wave | Parasitic oscillation in one output tube | [10.1](#101-oscillation-check-idle-and-driven) driven, grid stoppers |
+| Slow "putt-putt" | Motorboating: dried-out decoupling capacitors | [10.1](#101-oscillation-check-idle-and-driven) (Oscilloscope, 1–2 s span) |
+| HF peak in the Bode plot (△, *HF peak* in the summary), ringing on square waves | Small stability margin in the feedback loop | [6.4](#64-reading-the-response), [10.2](#102-square-wave-and-capacitive-load-stability-margin) |
 | Bode *CH1 − CH2* outside ±0.5 dB at the ends only | Different output transformers, coupling capacitors or feedback compensation | [9](#9-channel-balance) difference view |
 | Hum-like bass or a narrow stereo image; one channel audible in the other | Crosstalk: shared B+ decoupling (low frequencies), wiring or ground return (high frequencies) | [9](#9-channel-balance) Crosstalk tab, both directions |
 | Left and right gain differ by more than 1 dB | Aged or mismatched tubes, drifted resistors, volume pot tracking | [9](#9-channel-balance) |
@@ -1000,6 +1054,9 @@ sine: keep square-wave tests at low level.
 | THD at 43 Hz ≫ THD at 997 Hz (high power) | Output transformer saturation | [7.4](#74-thd-vs-output-power), frequencies `997, 43, 23` |
 | Bass boomy or thin on one channel only, both measure flat into the load | Output impedance differs: less feedback on that side, output tube | [6.5](#65-output-impedance-and-damping-factor) Left vs Right |
 | Bass makes the treble rough; THD fine | Intermodulation: bias shift or B+ sag with the bass, output transformer | [7.5](#75-intermodulation-distortion-imd) SMPTE vs DIN, 2·f1 / 3·f1 |
+| Choked, "farting" sound after loud passages | Grid blocking: coupling capacitors charged by grid current during clipping | [10.3](#103-overload-recovery-grid-blocking) |
+| Oscillates only with a speaker or long cable, fine on the dummy load | Too little phase margin with a capacitive load | [10.2](#102-square-wave-and-capacitive-load-stability-margin) with 0.1–2.2 µF, [10.1](#101-oscillation-check-idle-and-driven) |
+| Bass or treble harsh at high level only | Output transformer (low end) or slewing / feedback (high end) | [7.6](#76-thd-vs-frequency-and-power-bandwidth) THD vs frequency, power bandwidth |
 | One channel reaches 1 % THD at much lower power | Weak output tube, low B+ or bias on that side | [7.4](#74-thd-vs-output-power), swap tubes L↔R |
 
 ---
@@ -1019,8 +1076,13 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 | −3 dB bandwidth at 1 W | ~10 Hz – 50…100 kHz | ~20 Hz – 20…40 kHz | HF peak > 2 dB |
 | Gain difference L / R at 1 kHz | < 0.5 dB | < 0.5 dB | > 1 dB |
 | Crosstalk at 1 kHz | −50…−70 dB | −50…−70 dB | > −40 dB |
+| Square-wave rise time (10–90 %) | 2–7 µs | 5–15 µs | channels differ > 30 % |
+| Overshoot, resistive / with 1 µF across the load | < 10 % / < 40 %, dies out in 2–3 cycles | similar | ζ < 0.2, or ringing that does not die out |
+| Tilt of a 40 Hz square wave | 3–15 % | 5–25 % | channels differ > 2× |
+| Power bandwidth at 1 % THD (half power) | 30 Hz – > 20 kHz | 50 Hz – 15…20 kHz | one end far narrower on one channel |
+| Gain dip after a +6 dB, 50 ms overload | < 1 dB, back within 20 ms | < 2 dB, back within 50 ms | several dB for > 100 ms |
 | Output impedance at 1 kHz (8 Ω tap) | 0.5–2 Ω (DF 4–16) | 2–8 Ω (DF 1–4) | channels differ > 20 %, sharp HF peak |
 
 The HS3's own limits for comparison: noise floor about 54 µV (unweighted) on the ±0.2 V range,
 single-channel THD about −70 dB, reference-mode floor about −80 dB THD
-([MANUAL: Measured performance of the HS3](MANUAL.md#18-measured-performance-of-the-hs3)).
+([MANUAL: Measured performance of the HS3](MANUAL.md#20-measured-performance-of-the-hs3)).

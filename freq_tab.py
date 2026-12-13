@@ -1,0 +1,721 @@
+"""
+THD vs frequency tab: distortion of both channels across the audio band at one output power, and
+the power bandwidth (the largest power at a THD level, per frequency).
+
+Wiring as for the gain test: generator to both amplifier inputs, each output on its load to
+CH1 / CH2. The measurement itself is the THD vs power tab's (power_tab.PowerSweepWorker):
+
+  THD at fixed power  for each frequency the generator is re-levelled until the louder channel
+                      is within 3 % of the target power (the gain changes with frequency), then
+                      THD, THD+N, H2 and H3 of both channels are measured.
+  Power bandwidth     for each frequency a power ramp (as on the THD vs power tab) up to the
+                      THD level; the power where THD crosses it is interpolated. An output
+                      transformer shows as power falling away at low frequencies.
+
+Test frequencies are nudged (by at most 4 %) so that their first harmonics miss the mains hum
+lines, as 997 / 43 / 23 Hz do on the THD vs power tab.
+"""
+
+import csv
+import math
+import os
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSpinBox,
+    QVBoxLayout, QWidget,
+)
+
+import theme
+from hs3_common import Aborted, driver_error, wait
+from power_tab import (CHANNEL_CHOICES, PROBE_VRMS, QUANTITIES, LogAxis, PowerSweepWorker,
+                       SimAmp, fmt_pct_axis, fmt_w, power_at_thd)
+from si_units import fmt_freq, parse_freq
+from thd_tab import CH_COLORS, Hs3Backend
+
+OWNER = "THD vs frequency"
+MODES = ["THD at fixed power", "Power bandwidth"]
+THD_LEVELS = (1.0, 3.0, 5.0, 10.0)
+LEVEL_TOL = 0.03          # re-level until within 3 % of the target power
+LEVEL_TRIES = 4
+REPORT_FREQS = (20.0, 1e3, 20e3)
+REF_COLOR = "#7f7f7f"
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def mains_clearance(f, mains, n_harm=5):
+    """Smallest distance (Hz) between a harmonic n·f (n = 1 … n_harm) and a mains line k·mains."""
+    d = float("inf")
+    for n in range(1, n_harm + 1):
+        x = n * f
+        d = min(d, abs(x - round(x / mains) * mains))
+    return d
+
+
+def avoid_mains(f, mains, need=2.0, n_harm=5, max_shift=0.04):
+    """f, nudged by at most max_shift so that its first harmonics stay `need` Hz away from the
+    mains lines (only matters below a few hundred Hz). The closest frequency that does it, or
+    the best one found."""
+    if mains_clearance(f, mains, n_harm) >= need:
+        return f
+    best, best_d = f, mains_clearance(f, mains, n_harm)
+    for k in range(1, 401):
+        for s in (1, -1):
+            g = f * (1 + s * max_shift * k / 400)
+            d = mains_clearance(g, mains, n_harm)
+            if d >= need:
+                return g
+            if d > best_d:
+                best, best_d = g, d
+    return best
+
+
+def freq_grid(f0, f1, ppd, mains):
+    n = max(2, int(round(math.log10(f1 / f0) * ppd)) + 1)
+    return [avoid_mains(f, mains) for f in np.geomspace(f0, f1, n)]
+
+
+def bandwidth_edges(points, ch, ref_f=1e3, drop=0.5):
+    """Lowest and highest frequency where the power at the THD level is still `drop` (−3 dB)
+    of its value at ref_f (interpolated in log-log). Returns (p_ref, f_lo, f_hi); f_lo / f_hi
+    None when the power does not fall that far inside the sweep."""
+    pts = sorted((p["freq"], p["pmax"][ch]) for p in points
+                 if p["pmax"][ch] is not None and p["pmax"][ch] > 0)
+    if len(pts) < 2:
+        return None, None, None
+    lf = np.log10([p[0] for p in pts])
+    lp = np.log10([p[1] for p in pts])
+    if not pts[0][0] <= ref_f <= pts[-1][0]:
+        return None, None, None
+    p_ref = 10 ** float(np.interp(math.log10(ref_f), lf, lp))
+    target = math.log10(p_ref * drop)
+
+    def cross(seq):
+        for (fa, pa), (fb, pb) in zip(seq, seq[1:]):
+            if pa >= target > pb or pa > target >= pb:
+                return 10 ** (fa + (target - pa) * (fb - fa) / (pb - pa))
+        return None
+
+    i_ref = int(np.searchsorted(lf, math.log10(ref_f)))
+    up = list(zip(lf[i_ref:], lp[i_ref:]))
+    down = list(zip(lf[:i_ref + 1][::-1], lp[:i_ref + 1][::-1]))
+    return p_ref, cross(down), cross(up)
+
+
+# --------------------------------------------------------------------------- #
+# Worker
+# --------------------------------------------------------------------------- #
+class FreqSweepWorker(PowerSweepWorker):
+    """point: dict per frequency. Fixed power: the _measure dict. Power bandwidth: freq and
+    pmax[ch] (W at the THD level, None = not reached) plus the ramp's last point."""
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            self.status.emit("Opening instrument…")
+            if c.simulate:
+                dev = SimAmp(c)
+            else:
+                dev = Hs3Backend(c.channels, True, timeout=c.open_timeout,
+                                 should_stop=self._stopping, status=self.status.emit)
+            rates = dev.rates()
+            if c.mode == 0:
+                reason = self._fixed_power(dev, rates)
+            else:
+                reason = self._power_bandwidth(dev, rates)
+            self.status.emit("Stopped" if self._stop else f"Done — {reason}")
+        except (InterruptedError, Aborted):
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+
+    # ---- THD at fixed power
+    def _fixed_power(self, dev, rates):
+        c = self.cfg
+        chs = list(c.channels)
+        gain = None
+        rng = [dev.set_range(0.8, ch) for ch in chs]   # kept from frequency to frequency
+        for i, f in enumerate(c.freqs):
+            if self._stop:
+                return "stopped"
+            fs = self._acquisition(dev, rates, f)
+            settle = 0.3 + 5.0 / f
+            if gain is None:                           # first frequency: small level, gain
+                vin = PROBE_VRMS
+                f_act = dev.start_gen("Sine", f, vin * math.sqrt(2))
+                wait(settle, self._stopping)
+                p = self._measure(dev, f_act, fs, rng, vin)
+                gain = max(p["v1"][ch] for ch in chs) / vin
+                if gain <= 0:
+                    raise RuntimeError("No output signal: check the wiring.")
+            else:
+                f_act = self._set_freq(dev, f)
+            limited = False
+            for attempt in range(LEVEL_TRIES):
+                vin = math.sqrt(c.power * c.load) / gain
+                limited = vin * math.sqrt(2) > c.gen_limit
+                if limited:
+                    vin = c.gen_limit / math.sqrt(2)
+                self._set_amp(dev, vin * math.sqrt(2))
+                wait(settle, self._stopping)
+                p = self._measure(dev, f_act, fs, rng, vin)
+                pw = max(p["power"][ch] for ch in chs)
+                g = max(p["v1"][ch] for ch in chs) / vin
+                if g > 0:
+                    gain = g
+                if limited or abs(pw / c.power - 1) <= LEVEL_TOL or any(p["clip"]):
+                    break
+            p["target"] = c.power
+            p["gen_limited"] = limited
+            self.point.emit(p)
+            if any(p["clip"]):
+                return f"{fmt_freq(f_act)}: an input clipped"
+            if max(p["thd"][ch] for ch in chs) > c.max_thd:
+                return (f"{fmt_freq(f_act)}: THD above the {c.max_thd:g} % limit (Amplifier "
+                        "tab): lower the power")
+        return f"{len(c.freqs)} frequencies at {fmt_w(c.power)}"
+
+    def _measure(self, dev, f, fs, rng, vin):
+        p = super()._measure(dev, f, fs, rng, vin)
+        if p is not None:
+            for ch in p["chs"]:                    # no harmonic inside the band: no THD
+                if not any(np.isfinite(v) for v in p["h"][ch].values()):
+                    p["thd"][ch] = float("nan")
+        return p
+
+    # ---- power bandwidth
+    def _thd_done(self, p, chs):
+        """The ramp of a frequency ends when every channel is past the THD level, or one is
+        past Max. THD of the Amplifier tab."""
+        c = self.cfg
+        thd = [p["thd"][ch] for ch in chs]
+        return min(thd) > c.level or max(thd) > c.max_thd
+
+    def _on_step(self, p):
+        self._ramp.append(p)
+        self.status.emit(f"{fmt_freq(p['freq'])}: {fmt_w(max(p['power'][ch] for ch in p['chs']))}"
+                         f", THD {max(p['thd'][ch] for ch in p['chs']):.3g} %")
+
+    def _power_bandwidth(self, dev, rates):
+        c = self.cfg
+        chs = list(c.channels)
+        reasons = []
+        for i, f in enumerate(c.freqs):
+            if self._stop:
+                return "stopped"
+            self._ramp = []
+            reason = self._sweep(dev, rates, 0 if i == 0 else 1, f)
+            pmax = [None, None]
+            for ch in chs:
+                pmax[ch] = power_at_thd(self._ramp, ch, c.level)
+            last = self._ramp[-1] if self._ramp else None
+            self.point.emit(dict(freq=last["freq"] if last else f, pmax=pmax, chs=chs,
+                                 reason=reason, ramp=self._ramp,
+                                 reached=[max((q["power"][ch] for q in self._ramp), default=0)
+                                          if ch in chs else None for ch in (0, 1)]))
+            reasons.append(reason)
+        return f"{len(c.freqs)} frequencies"
+
+
+# --------------------------------------------------------------------------- #
+# Tab
+# --------------------------------------------------------------------------- #
+class FreqTab(QWidget):
+    def __init__(self, busy=None):
+        super().__init__()
+        self.busy = busy
+        self.setup = None
+        self.worker = None
+        self._holding = False
+        self._run = 0
+        self.points = []
+        self.mode_of_points = 0
+        self.reference = None             # (mode, points) kept for comparison
+        self.open_timeout = 15.0
+        self.cfg = None
+
+        # ---- settings ----
+        self.mode = QComboBox()
+        self.mode.addItems(MODES)
+        self.mode.setToolTip(
+            "THD at fixed power: THD, THD+N, H2 and H3 of both channels across the band, each\n"
+            "frequency re-levelled to the same output power.\n"
+            "Power bandwidth: per frequency the power where THD reaches the chosen level; the\n"
+            "output transformer shows at both ends.")
+        self.fstart = QLineEdit("20")
+        self.fstop = QLineEdit("20k")
+        for w in (self.fstart, self.fstop):
+            w.setToolTip("Hz, e.g. 20, 1k, 20k (10 Hz … 40 kHz)")
+        self.ppd = QSpinBox()
+        self.ppd.setRange(2, 20)
+        self.ppd.setValue(6)
+        self.ppd.setToolTip("Frequencies per decade (log-even, nudged off the mains lines)")
+        self.power = QDoubleSpinBox()
+        self.power.setRange(0.001, 100)
+        self.power.setDecimals(3)
+        self.power.setValue(1.0)
+        self.power.setSuffix(" W")
+        self.power.setToolTip("THD at fixed power: the output power of the louder channel at\n"
+                              "every frequency.")
+        self.level = QComboBox()
+        for v in THD_LEVELS:
+            self.level.addItem(f"{v:g} %", v)
+        self.level.setToolTip("Power bandwidth: the THD level that defines the maximum power.\n"
+                              "Never above Max. THD of the Amplifier tab.")
+        self.p_start = QDoubleSpinBox()
+        self.p_start.setRange(0.001, 10)
+        self.p_start.setDecimals(3)
+        self.p_start.setValue(0.1)
+        self.p_start.setSuffix(" W")
+        self.p_start.setToolTip("Power bandwidth: each frequency's ramp starts here.")
+        self.pppd = QSpinBox()
+        self.pppd.setRange(3, 20)
+        self.pppd.setValue(8)
+        self.pppd.setToolTip("Power bandwidth: power steps per decade of the ramp.")
+        self.channel = QComboBox()
+        for name, chs in CHANNEL_CHOICES:
+            self.channel.addItem(name, chs)
+        self.n_harm = QSpinBox()
+        self.n_harm.setRange(3, 20)
+        self.n_harm.setValue(10)
+        self.n_harm.setToolTip("Harmonics included in THD (H2 … Hn). Above ~2 kHz the high ones\n"
+                               "fall outside the band and are left out.")
+        self.n_avg = QSpinBox()
+        self.n_avg.setRange(1, 16)
+        self.n_avg.setValue(2)
+        self.bandwidth = QLineEdit("80k")
+        self.bandwidth.setToolTip("Upper band edge for THD and THD+N (Hz). 80 kHz, so that at high\n"
+                                  "test frequencies the harmonics above 20 kHz still count; above\n"
+                                  "40 kHz there is no THD (no harmonic in the band).")
+        self.simulate = QCheckBox("Simulate (tube amplifier, no hardware)")
+        form = QFormLayout()
+        form.addRow("Mode", self.mode)
+        form.addRow("Start frequency", self.fstart)
+        form.addRow("Stop frequency", self.fstop)
+        form.addRow("Frequencies / decade", self.ppd)
+        self._row_power = ("Output power", self.power)
+        form.addRow(*self._row_power)
+        form.addRow("THD level", self.level)
+        form.addRow("Ramp start power", self.p_start)
+        form.addRow("Ramp steps / decade", self.pppd)
+        form.addRow("Channels", self.channel)
+        form.addRow("Harmonics", self.n_harm)
+        form.addRow("Averages", self.n_avg)
+        form.addRow("THD+N band high", self.bandwidth)
+        form.addRow(self.simulate)
+        self.form = form
+        box = QGroupBox("Sweep")
+        box.setLayout(form)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+
+        self.limits = QLabel()
+        self.limits.setWordWrap(True)
+
+        self.show_q = {}
+        row = QHBoxLayout()
+        for key, name, _ in QUANTITIES:
+            cb = QCheckBox(name)
+            cb.setChecked(key in ("thd", "h2", "h3"))
+            cb.toggled.connect(self._redraw)
+            self.show_q[key] = cb
+            row.addWidget(cb)
+        self.show_box = QGroupBox("Show")
+        self.show_box.setLayout(row)
+
+        self.start_btn = QPushButton("Start sweep")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.export_btn = QPushButton("Export CSV…")
+        self.export_btn.setEnabled(False)
+        self.ref_btn = QPushButton("Keep as reference")
+        self.ref_btn.setEnabled(False)
+        self.ref_btn.setToolTip("Keep this sweep on the plot (grey, dashed) to compare the next\n"
+                                "one with, e.g. after changing tubes. Click again to clear.")
+        self.start_btn.clicked.connect(self.start)
+        self.stop_btn.clicked.connect(self.stop)
+        self.export_btn.clicked.connect(self.export_csv)
+        self.ref_btn.clicked.connect(self._toggle_reference)
+        r1 = QHBoxLayout()
+        r1.addWidget(self.start_btn)
+        r1.addWidget(self.stop_btn)
+        r2 = QHBoxLayout()
+        r2.addWidget(self.export_btn)
+        r2.addWidget(self.ref_btn)
+        self.progress = QProgressBar()
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.acq_label = QLabel("")
+        self.acq_label.setWordWrap(True)
+        self.summary = QLabel("")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        sum_box = QGroupBox("Result")
+        QVBoxLayout(sum_box).addWidget(self.summary)
+        wiring = QLabel("<b>Wiring</b>: generator to both amplifier inputs (T-piece); each "
+                        "output on its load to CH1 / CH2 — as for the gain test.")
+        wiring.setWordWrap(True)
+
+        left = QVBoxLayout()
+        for w in (wiring, box, self.limits, self.show_box):
+            left.addWidget(w)
+        left.addLayout(r1)
+        left.addLayout(r2)
+        left.addWidget(self.progress)
+        left.addWidget(self.status)
+        left.addWidget(self.acq_label)
+        left.addWidget(sum_box)
+        left.addStretch()
+        inner = QWidget()
+        inner.setLayout(left)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(300)
+
+        # ---- plot ----
+        self.left_axis = LogAxis("left", fmt_pct_axis)
+        self.plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_freq),
+                                             "left": self.left_axis})
+        self.plot.setLogMode(x=True, y=True)
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        self.plot.getAxis("left").setWidth(70)
+        self.plot.setLabel("bottom", "Frequency")
+        self.curves = []
+        self.cursor = QLabel(" ")
+        self.cursor.setStyleSheet("font-family: Consolas, monospace;")
+        self.plot.scene().sigMouseMoved.connect(self._on_mouse)
+        self.key = QLabel(" ")
+        self.key.setTextFormat(Qt.RichText)
+        right = QVBoxLayout()
+        right.addWidget(self.plot, 1)
+        right.addWidget(self.key)
+        right.addWidget(self.cursor)
+
+        layout = QHBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addLayout(right, 1)
+        self._mode_changed()
+        self.update_from_setup()
+
+    # ------------------------------------------------------------------ setup
+    def _limits(self):
+        s = self.setup
+        if s is None:
+            return 8.0, 15.0, 10.0, 12.0, 50.0
+        return s.load_ohm(), s.max_power_w(), s.max_thd_pct(), s.gen_limit_vpk(), s.mains_hz()
+
+    def update_from_setup(self):
+        load, max_p, max_thd, gen_lim, _ = self._limits()
+        self.power.setMaximum(max(0.001, max_p))
+        self.limits.setText(f"<span style='color:gray'>Amplifier tab: load {load:g} Ω · max. "
+                            f"{max_p:g} W · max. THD {max_thd:g} % · generator ≤ {gen_lim:g} V pk"
+                            "</span>")
+
+    def _mode_changed(self, *_):
+        fixed = self.mode.currentIndex() == 0
+        for w, on in ((self.power, fixed), (self.level, not fixed), (self.p_start, not fixed),
+                      (self.pppd, not fixed)):
+            w.setVisible(on)
+            self.form.labelForField(w).setVisible(on)
+        self.show_box.setVisible(fixed)
+
+    # ------------------------------------------------------------------ run
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def start(self):
+        if self.is_running():
+            return
+        load, max_p, max_thd, gen_lim, mains = self._limits()
+        try:
+            f0, f1 = parse_freq(self.fstart.text()), parse_freq(self.fstop.text())
+            if not 10 <= f0 < f1 <= 40e3:
+                raise ValueError("Need 10 Hz ≤ start < stop ≤ 40 kHz.")
+            bw = parse_freq(self.bandwidth.text())
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        mode = self.mode.currentIndex()
+        level = self.level.currentData()
+        if mode == 1 and level > max_thd:
+            QMessageBox.warning(self, "Invalid settings", f"The THD level {level:g} % is above "
+                                f"Max. THD ({max_thd:g} %) on the Amplifier tab.")
+            return
+        if mode == 1 and self.p_start.value() >= max_p:
+            QMessageBox.warning(self, "Invalid settings", "The ramp start power is above the "
+                                "power limit (Amplifier tab).")
+            return
+        self._run += 1
+        cfg = SimpleNamespace(
+            run=self._run, mode=mode, freqs=freq_grid(f0, f1, self.ppd.value(), mains),
+            channels=list(self.channel.currentData()), power=min(self.power.value(), max_p),
+            level=level, p_start=self.p_start.value(), ppd=self.pppd.value(),
+            n_harm=self.n_harm.value(), n_avg=self.n_avg.value(), bandwidth=bw,
+            record_length=65536, load=load, max_power=max_p, max_thd=max_thd,
+            gen_limit=gen_lim, simulate=self.simulate.isChecked(),
+            open_timeout=self.open_timeout)
+        if not cfg.simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding = True
+        self.cfg = cfg
+        self.points = []
+        self.mode_of_points = mode
+        self.progress.setRange(0, len(cfg.freqs))
+        self.progress.setValue(0)
+        self._redraw()
+        self.worker = FreqSweepWorker(cfg)
+        self.worker.point.connect(lambda p, r=cfg.run: self._on_point(r, p))
+        self.worker.status.connect(self.status.setText)
+        self.worker.info.connect(self.acq_label.setText)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop(self):
+        if self.is_running():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    request_stop = stop
+
+    def shutdown(self):
+        if self.is_running():
+            self.worker.stop()
+            if not self.worker.wait(15000):
+                return
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _set_running(self, running):
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        for w in (self.mode, self.fstart, self.fstop, self.ppd, self.power, self.level,
+                  self.p_start, self.pppd, self.channel, self.n_harm, self.n_avg,
+                  self.bandwidth, self.simulate):
+            w.setEnabled(not running)
+
+    def _on_failed(self, msg):
+        self.status.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "THD vs frequency sweep failed", msg)
+
+    def _on_finished(self):
+        self._release()
+        self._set_running(False)
+        self.export_btn.setEnabled(bool(self.points))
+        self.ref_btn.setEnabled(bool(self.points) or self.reference is not None)
+        if self.status.text() == "Stopping…":
+            self.status.setText("Stopped")
+
+    # ------------------------------------------------------------------ results
+    def _on_point(self, run, p):
+        if run != self._run:
+            return
+        self.points.append(p)
+        self.progress.setValue(len(self.points))
+        self._redraw()
+
+    def _toggle_reference(self):
+        if self.reference is not None:
+            self.reference = None
+            self.ref_btn.setText("Keep as reference")
+        elif self.points:
+            self.reference = (self.mode_of_points, list(self.points))
+            self.ref_btn.setText("Clear reference")
+        self.ref_btn.setEnabled(bool(self.points) or self.reference is not None)
+        self._redraw()
+
+    def _series(self, mode, points):
+        """[(ch, key, xs, ys)] for the plot."""
+        out = []
+        chs = sorted({ch for p in points for ch in p["chs"]})
+        for ch in chs:
+            if mode == 0:
+                for key, _, _ in QUANTITIES:
+                    if not self.show_q[key].isChecked():
+                        continue
+                    xs, ys = [], []
+                    for p in points:
+                        v = (p[key][ch] if key in ("thd", "thdn")
+                             else p["h"][ch].get(int(key[1])))
+                        if v is not None and np.isfinite(v) and v > 0:
+                            xs.append(p["freq"])
+                            ys.append(v)
+                    out.append((ch, key, xs, ys))
+            else:
+                pts = [(p["freq"], p["pmax"][ch]) for p in points if p["pmax"][ch]]
+                out.append((ch, "pmax", [a for a, _ in pts], [b for _, b in pts]))
+        return out
+
+    def _redraw(self, *_):
+        for c in self.curves:
+            self.plot.removeItem(c)
+        self.curves = []
+        mode = self.mode_of_points
+        self.left_axis.fmt = fmt_pct_axis if mode == 0 else fmt_w
+        self.plot.setLabel("left", "Distortion" if mode == 0 else
+                           f"Power at {self.cfg.level:g} % THD" if self.cfg else "Power")
+        styles = {k: s for k, _, s in QUANTITIES}
+        styles["pmax"] = Qt.SolidLine
+        if self.reference is not None and self.reference[0] == mode:
+            for ch, key, xs, ys in self._series(mode, self.reference[1]):
+                c = self.plot.plot(xs, ys, pen=pg.mkPen(REF_COLOR, width=1.5,
+                                                        style=Qt.DashLine))
+                self.curves.append(c)
+        for ch, key, xs, ys in self._series(mode, self.points):
+            col = theme.map_color(CH_COLORS[ch])
+            width = 2.5 if key in ("thd", "pmax") else 1.5
+            c = self.plot.plot(xs, ys, pen=pg.mkPen(col, width=width, style=styles[key]),
+                               symbol="o" if key in ("thd", "pmax") else None, symbolSize=5,
+                               symbolBrush=col, symbolPen=col)
+            self.curves.append(c)
+        self._update_key()
+        self._update_summary()
+
+    def _update_key(self):
+        parts = []
+        chs = sorted({ch for p in self.points for ch in p["chs"]}) or [0, 1]
+        for ch in chs:
+            col = theme.map_color(CH_COLORS[ch])
+            parts.append(f"<span style='color:{col}'>■ CH{ch + 1}</span>")
+        if self.mode_of_points == 0:
+            parts.append("—— THD &nbsp;– – THD+N &nbsp;···· H2 &nbsp;–·– H3")
+        if self.reference is not None and self.reference[0] == self.mode_of_points:
+            parts.append(f"<span style='color:{REF_COLOR}'>– – reference</span>")
+        self.key.setText("&nbsp;&nbsp;&nbsp;".join(parts))
+
+    def _interp(self, xs, ys, f):
+        if len(xs) < 2 or not xs[0] * 0.97 <= f <= xs[-1] * 1.03:
+            return None
+        f = min(max(f, xs[0]), xs[-1])
+        return 10 ** float(np.interp(math.log10(f), np.log10(xs), np.log10(ys)))
+
+    def _update_summary(self):
+        lines = []
+        mode = self.mode_of_points
+        chs = sorted({ch for p in self.points for ch in p["chs"]})
+        for ch in chs:
+            col = theme.map_color(CH_COLORS[ch])
+            lines.append(f"<b style='color:{col}'>CH{ch + 1}</b>")
+            if mode == 0:
+                pts = [(p["freq"], p["thd"][ch]) for p in self.points
+                       if np.isfinite(p["thd"][ch]) and p["thd"][ch] > 0]
+                xs, ys = [a for a, _ in pts], [b for _, b in pts]
+                for f in REPORT_FREQS:
+                    v = self._interp(xs, ys, f)
+                    if v is not None:
+                        lines.append(f"&nbsp;&nbsp;THD at {fmt_freq(f)}: {v:.3g} %")
+                if any(not np.isfinite(p["thd"][ch]) for p in self.points):
+                    lines.append("&nbsp;&nbsp;(no THD where no harmonic is in the band)")
+                if pts:
+                    fw, vw = max(pts, key=lambda q: q[1])
+                    lines.append(f"&nbsp;&nbsp;highest: {vw:.3g} % at {fmt_freq(fw)}")
+                    pw = [p["power"][ch] for p in self.points if np.isfinite(p["power"][ch])]
+                    lines.append(f"&nbsp;&nbsp;power {fmt_w(min(pw))} … {fmt_w(max(pw))}")
+            else:
+                c_level = self.cfg.level
+                p_ref, lo, hi = bandwidth_edges(self.points, ch)
+                if p_ref is not None:
+                    lines.append(f"&nbsp;&nbsp;{fmt_w(p_ref)} at 1 kHz")
+                    lines.append("&nbsp;&nbsp;−3 dB (half power): "
+                                 f"{fmt_freq(lo) if lo else '< ' + fmt_freq(self.points[0]['freq'])}"
+                                 f" … {fmt_freq(hi) if hi else '> ' + fmt_freq(self.points[-1]['freq'])}")
+                miss = [p["freq"] for p in self.points if p["pmax"][ch] is None]
+                if miss:
+                    top = max(p["reached"][ch] or 0 for p in self.points if p["pmax"][ch] is None)
+                    lines.append(f"&nbsp;&nbsp;{c_level:g} % not reached at {len(miss)} "
+                                 f"frequencies (up to {fmt_w(top)}: power or generator limit)")
+        if mode == 0 and any(p.get("gen_limited") for p in self.points):
+            lines.append("⚠ generator limit: some frequencies below the set power")
+        self.summary.setText("<br>".join(lines))
+
+    def _on_mouse(self, pos):
+        if not self.plot.sceneBoundingRect().contains(pos) or not self.points:
+            return
+        x = 10 ** self.plot.getPlotItem().vb.mapSceneToView(pos).x()
+        p = min(self.points, key=lambda q: abs(math.log10(q["freq"] / x)))
+        parts = [fmt_freq(p["freq"])]
+        for ch in p["chs"]:
+            if self.mode_of_points == 0:
+                h = p["h"][ch]
+                parts.append(f"CH{ch + 1} {fmt_w(p['power'][ch])} THD {p['thd'][ch]:.3g} % "
+                             f"THD+N {p['thdn'][ch]:.3g} % H2 {h.get(2, float('nan')):.3g} % "
+                             f"H3 {h.get(3, float('nan')):.3g} %")
+            else:
+                v = p["pmax"][ch]
+                parts.append(f"CH{ch + 1} " + (fmt_w(v) if v else
+                                               f"> {fmt_w(p['reached'][ch] or 0)}"))
+        self.cursor.setText("   ".join(parts))
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.PaletteChange and hasattr(self, "summary"):
+            self._redraw()
+        super().changeEvent(e)
+
+    # ------------------------------------------------------------------ export
+    def export_csv(self):
+        if not self.points:
+            return
+        import settings_store
+        name = "thd_vs_frequency.csv" if self.mode_of_points == 0 else "power_bandwidth.csv"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export", os.path.join(settings_store.default_folder(), name), "CSV (*.csv)")
+        if not path:
+            return
+        c = self.cfg
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["# " + MODES[self.mode_of_points], time.strftime("%Y-%m-%d %H:%M:%S"),
+                            f"load {c.load:g} ohm",
+                            f"power {c.power:g} W" if self.mode_of_points == 0
+                            else f"THD level {c.level:g} %"])
+                if self.mode_of_points == 0:
+                    w.writerow(["freq_hz", "channel", "vin_rms", "vout_rms", "power_w",
+                                "thd_pct", "thdn_pct", "h2_pct", "h3_pct", "h4_pct", "h5_pct",
+                                "clipped", "gen_limited"])
+                    for p in self.points:
+                        for ch in p["chs"]:
+                            h = p["h"][ch]
+                            w.writerow([p["freq"], f"CH{ch + 1}", p["vin"], p["v1"][ch],
+                                        p["power"][ch], p["thd"][ch], p["thdn"][ch],
+                                        *(h.get(k, "") for k in (2, 3, 4, 5)),
+                                        "yes" if p["clip"][ch] else "no",
+                                        "yes" if p.get("gen_limited") else "no"])
+                else:
+                    w.writerow(["freq_hz", "channel", "power_at_level_w", "highest_power_w",
+                                "ramp_end"])
+                    for p in self.points:
+                        for ch in p["chs"]:
+                            w.writerow([p["freq"], f"CH{ch + 1}",
+                                        p["pmax"][ch] if p["pmax"][ch] else "",
+                                        p["reached"][ch], p["reason"]])
+        except OSError as e:
+            QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
+            return
+        self.status.setText(f"Saved {path}")

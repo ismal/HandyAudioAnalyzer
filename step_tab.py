@@ -1,0 +1,1107 @@
+"""
+Square & stability tab: square-wave response, a wideband check for ultrasonic / parasitic
+oscillation, and tone-burst overload recovery (grid blocking). Analysis in step_analysis.py.
+
+Wiring as for the gain test: generator to both amplifier inputs (T-piece), each output on its
+load to CH1 / CH2, DC coupled. For the capacitive-load test put a capacitor (0.1 … 2.2 µF)
+across the load resistor; "Keep as reference" overlays the previous result for comparison.
+
+  Square wave        the generator's square wave (edges < 0.1 µs) at 40 Hz … 10 kHz; every period
+                     of a record is folded into one and averaged. Rise / fall time, overshoot,
+                     ringing frequency and damping (ζ), LF tilt with its equivalent corner.
+  Oscillation check  12 bit at 10 MSa/s: the input idle (generator at 0 V), then with a sine at
+                     the output level. Lines in 20 kHz … 5 MHz that are not harmonics of the tone
+                     are flagged; the band-passed residual shows where in the cycle it happens.
+  Overload recovery  the generator in arbitrary mode (520.8 kSa/s, 0.503 s buffer): a burst of
+                     the tone overdriving the amplifier (0 … +20 dB above the power limit of the
+                     Amplifier tab), then the tone at −20 dB re that limit. The gain after the
+                     burst against the small-signal gain shows grid blocking: a dip that takes
+                     tens to hundreds of ms to recover.
+"""
+
+import array
+import csv
+import math
+import os
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+import bode_hs3
+import step_analysis as sa
+import theme
+from hs3_common import HS3_FS_MAX, Aborted, driver_error, wait
+from power_tab import CHANNEL_CHOICES, LogAxis, fmt_w
+from si_units import fmt_freq, parse_freq
+from thd_tab import CH_COLORS, HS3_RANGES
+
+OWNER = "Square & stability"
+MODES = ["Square wave", "Oscillation check", "Overload recovery"]
+N_REC = 131072
+PROBE_VPK = 0.05          # generator peak for the gain measurement
+CLIP_FRACTION = 0.99
+REC_FA = 50e6 / 96        # generator sample rate for the burst: 0.503 s buffer
+REC_NBUF = 262144
+REC_FS = 97656.25         # scope (16 bit): 1.34 s record, always one whole burst + recovery
+REC_BITS = 16
+QUIET_DB = -20.0          # quiet tone re the power limit
+OVERDRIVES = (0, 6, 12, 20)
+BURSTS_MS = (20, 50, 100)
+REF_COLOR = "#7f7f7f"
+
+
+def fmt_t(s):
+    if s is None:
+        return "–"
+    if s >= 1:
+        return f"{s:.3g} s"
+    if s >= 1e-3:
+        return f"{s * 1e3:.3g} ms"
+    return f"{s * 1e6:.3g} µs"
+
+
+def fmt_v(v):
+    return f"{v:.3g} V" if abs(v) >= 1 else f"{v * 1e3:.3g} mV"
+
+
+# --------------------------------------------------------------------------- #
+# Instruments
+# --------------------------------------------------------------------------- #
+class StepHS3(bode_hs3.HS3):
+    """bode_hs3.HS3 (both channels, DC, block mode) with the generator in sine, square or
+    arbitrary mode."""
+
+    def __init__(self):
+        super().__init__(12)
+
+    def set_resolution(self, bits):
+        self.scp.resolution = bits
+        return float(self.sample_rate_max)
+
+    def _stop_gen(self):
+        try:
+            if self.gen.is_running:
+                self.gen.stop()
+        except Exception:
+            pass
+
+    def standard(self, kind, f, amplitude):
+        lt, g = self.lt, self.gen
+        self._stop_gen()
+        g.signal_type = lt.ST_SQUARE if kind == "Square" else lt.ST_SINE
+        g.frequency_mode = lt.FM_SIGNALFREQUENCY
+        g.frequency = f
+        if kind == "Square":
+            g.symmetry = 0.5
+        g.amplitude = amplitude
+        g.offset = 0
+        g.output_enable = True
+        g.start()
+        return float(g.frequency)
+
+    def arbitrary(self, buf, fa, amplitude):
+        lt, g = self.lt, self.gen
+        self._stop_gen()
+        g.signal_type = lt.ST_ARBITRARY
+        g.frequency_mode = lt.FM_SAMPLERATE
+        g.frequency = fa
+        g.set_data(array.array("f", np.asarray(buf, dtype=np.float32)))
+        g.amplitude = amplitude
+        g.offset = 0
+        g.output_enable = True
+        g.start()
+        return float(g.frequency)
+
+
+class SimStep:
+    """Simulated stereo tube amplifier: an output transformer (first-order high-pass), an HF
+    resonance with the load (CH2 lightly damped, as with a capacitive load), soft clipping, grid
+    blocking after overload (gain drop recovering with a time constant), and on CH2 a parasitic
+    oscillation at 1.25 MHz on the positive peaks of a driven sine."""
+
+    CH = [dict(gain=20.0, vmax=12.0, f_l=3.0, f0=70e3, zeta=0.5, block=0.6, tau=0.08, osc=0.0),
+          dict(gain=18.5, vmax=11.0, f_l=5.0, f0=45e3, zeta=0.2, block=1.5, tau=0.2, osc=0.12)]
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.rng = np.random.default_rng()
+        self.rng_v = [8.0, 8.0]
+        self.bits = 12
+        self.kind, self.f, self.amp = None, 1000.0, 0.0
+        self.buf, self.fa = None, REC_FA
+        self.should_stop = None
+
+    @property
+    def sample_rate_max(self):
+        return HS3_FS_MAX[self.bits]
+
+    def set_resolution(self, bits):
+        self.bits = bits
+        return HS3_FS_MAX[bits]
+
+    def ranges(self, ch):
+        return list(HS3_RANGES)
+
+    def set_range(self, ch, r):
+        self.rng_v[ch] = min(x for x in HS3_RANGES if x >= r * 0.9999)
+        return self.rng_v[ch]
+
+    def standard(self, kind, f, amplitude):
+        self.kind, self.f, self.amp = kind, f, amplitude
+        return f
+
+    def arbitrary(self, buf, fa, amplitude):
+        buf = np.asarray(buf, float)
+        self.buf = buf / max(float(np.max(np.abs(buf))), 1e-12)    # as the HS3: peak 1
+        self.kind, self.fa, self.amp = "arb", fa, amplitude
+        return fa
+
+    def set_amplitude(self, a):
+        self.amp = a
+        return a
+
+    def _channel(self, ch, fs, n, t0):
+        p = self.CH[ch]
+        t = t0 + np.arange(n) / fs
+        if self.kind == "Square":
+            h = lambda fr: sa.amp_response(fr, p["f_l"], p["f0"], p["zeta"], p["gain"])  # noqa
+            y = self.amp * sa.periodic_square(h, self.f, fs, n, t0)
+            return p["vmax"] * np.tanh(y / p["vmax"])
+        if self.kind == "Sine":
+            y = p["vmax"] * np.tanh(p["gain"] * self.amp * np.sin(2 * np.pi * self.f * t)
+                                    / p["vmax"])
+            if p["osc"]:
+                env = np.clip((y / p["vmax"] - 0.05) / 0.2, 0, 1)
+                y = y + p["osc"] * env * np.sin(2 * np.pi * 1.25e6 * t + 1.0)
+            return y + 3e-4 * np.sin(2 * np.pi * 1.0e6 * t)       # RF pickup
+        if self.kind == "arb":
+            n_pre = int(0.6 * fs)
+            tt = t0 - n_pre / fs + np.arange(n + n_pre) / fs
+            nb = len(self.buf)
+            u = self.amp * self.buf[(tt * self.fa).astype(np.int64) % nb]
+            drive = np.abs(p["gain"] * u) / p["vmax"]
+            exc = np.maximum(0.0, drive - 1.0)
+            alpha = math.exp(-1 / (fs * p["tau"]))
+            beta = p["block"] * (1 - alpha)
+            b = np.empty_like(exc)
+            acc = 0.0
+            for i, e in enumerate(exc.tolist()):            # grid-blocking charge
+                acc = acc * alpha + beta * e
+                b[i] = acc
+            y = p["vmax"] * np.tanh(p["gain"] * u / (1 + b) / p["vmax"]) + 0.3 * b
+            return y[n_pre:]
+        return np.zeros(n)
+
+    def acquire(self, fs, n):
+        if self.should_stop is not None and self.should_stop():
+            raise Aborted
+        fs = min(fs, self.sample_rate_max)
+        time.sleep(min(n / fs, 0.1))
+        t0 = self.rng.uniform(0, 1.0)
+        out = []
+        for ch in (0, 1):
+            y = self._channel(ch, fs, n, t0) + self.rng.normal(0, 0.3e-3, n)
+            r = self.rng_v[ch]
+            q = 2 * r / 2 ** self.bits
+            out.append(np.clip(np.round(y / q) * q, -r, r - q))
+        return fs, out[0], out[1]
+
+    def close(self):
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Worker
+# --------------------------------------------------------------------------- #
+class StepWorker(QThread):
+    status = Signal(str)
+    progress = Signal(int, int)
+    level = Signal(float, float)               # generator V pk, gain
+    result = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def _stopping(self):
+        return self._stop
+
+    def _settle(self, s):
+        wait(0.02 if self.cfg.simulate else s, self._stopping)
+
+    def _capture(self, dev, fs, n, rng, autorange=True):
+        for attempt in range(7):
+            fs_act, x1, x2 = dev.acquire(fs, n)
+            if not autorange or attempt == 6:
+                break
+            changed = False
+            for ch, x in enumerate((x1, x2)):
+                new = bode_hs3.autorange(dev, ch, float(np.max(np.abs(x))), rng[ch])
+                if new is not None:
+                    rng[ch] = dev.set_range(ch, new)
+                    changed = True
+            if not changed:
+                break
+        xs = (np.asarray(x1, float), np.asarray(x2, float))
+        clip = [float(np.max(np.abs(x))) >= CLIP_FRACTION * rng[ch] for ch, x in enumerate(xs)]
+        return float(fs_act), xs, clip
+
+    def _check_gain(self, amps):
+        c = self.cfg
+        v = max(amps[ch] for ch in c.channels)
+        gain = v / PROBE_VPK
+        if gain < 0.05 or v < 2e-3:
+            raise RuntimeError(
+                f"Hardly any signal at the output ({v * 1e3:.2f} mV pk for {PROBE_VPK * 1e3:.0f} "
+                "mV pk from the generator). Check the wiring, and that the amplifier is on.")
+        return gain
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            self.status.emit("Opening instrument…")
+            dev = SimStep(c) if c.simulate else StepHS3()
+            dev.should_stop = self._stopping
+            (self._square, self._oscillation, self._recovery)[c.mode](dev)
+            self.status.emit("Stopped" if self._stop else "Done")
+        except Aborted:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                dev.close()                       # ramps the generator down, output off
+
+    # ---- square wave
+    @staticmethod
+    def _square_amp(x, fs):
+        """Peak of a square wave from its plateaus (not from overshoot or tilt)."""
+        t0, p = sa.period_fit(sa.edges(x))
+        if p is not None:
+            m = sa.square_metrics(sa.fold(x, t0, p, sa.fold_bins(p)), p / fs)
+            if m is not None:
+                return m["pp"] / 2
+        return 0.5 * float(np.subtract(*np.percentile(x, [95, 5])))
+
+    def _square(self, dev):
+        c = self.cfg
+        fs_max = {b: dev.set_resolution(b) for b in (16, 14, 12)}
+        bits, fs = sa.square_capture(c.freq, fs_max, N_REC)
+        dev.set_resolution(bits)
+        rng = [dev.set_range(ch, 8) for ch in (0, 1)]
+        settle = 0.3 + 5 / c.freq
+        self.status.emit("Measuring the gain…")
+        f_act = dev.standard("Square", c.freq, PROBE_VPK)
+        self._settle(settle)
+        fs, xs, _ = self._capture(dev, fs, N_REC, rng)
+        gain = self._check_gain([self._square_amp(x, fs) for x in xs])
+        amp = min(c.level / gain, c.gen_limit)
+        dev.set_amplitude(amp)
+        self.level.emit(amp, gain)
+        self._settle(settle)
+        fs, xs, _ = self._capture(dev, fs, N_REC, rng)
+        rnd = 0
+        while not self._stop:
+            rnd += 1
+            self.status.emit(f"{bits} bit · {fs / 1e6:.4g} MSa/s · measuring"
+                             + (f" (round {rnd})…" if rnd > 1 else "…"))
+            sums = {ch: None for ch in c.channels}
+            periods, clipped, m = [], [False, False], None
+            for k in range(c.averages):
+                fs, xs, clip = self._capture(dev, fs, N_REC, rng, autorange=False)
+                for ch in c.channels:
+                    e = sa.edges(xs[ch])
+                    t0, p = sa.period_fit(e)
+                    if p is None:
+                        raise RuntimeError(f"No square wave found on CH{ch + 1}.")
+                    if m is None:
+                        m = sa.fold_bins(p)
+                    y = sa.fold(xs[ch], t0, p, m)
+                    sums[ch] = y if sums[ch] is None else sums[ch] + y
+                    periods.append(p)
+                    clipped[ch] = clipped[ch] or clip[ch]
+                self.progress.emit(k + 1, c.averages)
+            period_s = float(np.mean(periods)) / fs
+            chans = {}
+            for ch in c.channels:
+                y = sums[ch] / c.averages
+                chans[ch] = dict(y=y, metrics=sa.square_metrics(y, period_s), clip=clipped[ch],
+                                 range=rng[ch])
+            self.result.emit(dict(run=c.run, mode=0, f=f_act, fs=fs, bits=bits,
+                                  period=period_s, chans=chans, amp=amp, gain=gain, round=rnd,
+                                  load=c.load_note))
+            if not c.repeat:
+                break
+
+    # ---- oscillation check
+    def _oscillation(self, dev):
+        c = self.cfg
+        fs = dev.set_resolution(12)
+        rng_idle = [dev.set_range(ch, 8) for ch in (0, 1)]
+        rng = [dev.set_range(ch, 8) for ch in (0, 1)]
+        f_act = dev.standard("Sine", c.osc_freq, PROBE_VPK)
+        self.status.emit("Measuring the gain…")
+        self._settle(0.3)
+        fs, xs, _ = self._capture(dev, fs, N_REC, rng)
+        gain = self._check_gain([math.sqrt(2) * float(np.std(x)) for x in xs])
+        amp = min(c.level / gain, c.gen_limit)
+        self.level.emit(amp, gain)
+        rnd = 0
+        while not self._stop:
+            rnd += 1
+            sfx = f" (round {rnd})…" if rnd > 1 else "…"
+            self.status.emit("Idle: generator at 0 V" + sfx)
+            dev.set_amplitude(0.0)
+            self._settle(0.3)
+            fs, xs, clip_i = self._capture(dev, fs, N_REC, rng_idle)
+            idle = {ch: sa.oscillation(xs[ch], fs, None) for ch in c.channels}
+            self.progress.emit(1, 2)
+            self.status.emit(f"Driven: {fmt_freq(f_act)} at {c.level:g} V pk" + sfx)
+            dev.set_amplitude(amp)
+            self._settle(0.3)
+            fs, xs, clip = self._capture(dev, fs, N_REC, rng)
+            chans = {}
+            n_show = min(N_REC, int(round(2.5 * fs / f_act)))
+            for ch in c.channels:
+                d = sa.oscillation(xs[ch], fs, f_act)
+                fi, si = sa.log_decimate(idle[ch]["freqs"], idle[ch]["spectrum"], 5e3, 5e6)
+                fd, sd = sa.log_decimate(d["freqs"], d["spectrum"], 5e3, 5e6)
+                for r in (idle[ch], d):
+                    for key in ("freqs", "spectrum"):
+                        r.pop(key)
+                chans[ch] = dict(idle=idle[ch], driven=d, idle_plot=(fi, si), plot=(fd, sd),
+                                 signal=xs[ch][N_REC // 2:N_REC // 2 + n_show],
+                                 residual=d["residual"][N_REC // 2:N_REC // 2 + n_show],
+                                 clip=clip[ch], range=rng[ch], range_idle=rng_idle[ch])
+                d.pop("residual")
+                idle[ch].pop("residual", None)
+            self.progress.emit(2, 2)
+            self.result.emit(dict(run=c.run, mode=1, f=f_act, fs=fs, chans=chans, amp=amp,
+                                  gain=gain, round=rnd, load=c.load_note))
+            if not c.repeat:
+                break
+
+    # ---- overload recovery
+    def _recovery(self, dev):
+        c = self.cfg
+        dev.set_resolution(REC_BITS)
+        rng = [dev.set_range(ch, 8) for ch in (0, 1)]
+        burst_s = c.burst_ms / 1000
+        self.status.emit("Measuring the gain…")
+        buf, f_t = sa.flat_buffer(REC_NBUF, REC_FA, c.rec_freq, 1.0)
+        fa = dev.arbitrary(buf, REC_FA, PROBE_VPK)
+        self._settle(0.7)
+        fs, xs, _ = self._capture(dev, REC_FS, 32768, rng)
+        amps = [float(np.median(sa.envelope(x, fs, f_t)[1])) for x in xs]
+        gain = self._check_gain(amps)
+        vin_lim = math.sqrt(2 * c.max_power * c.load) / gain      # input for the power limit
+        quiet_in = vin_lim * 10 ** (QUIET_DB / 20)
+        burst_in = min(vin_lim * 10 ** (c.overdrive / 20), c.gen_limit)
+        od_act = 20 * math.log10(burst_in / vin_lim)
+        quiet_rel = quiet_in / burst_in
+        self.level.emit(burst_in, gain)
+
+        self.status.emit("Quiet tone: reference level…")
+        # the generator scales its buffer to peak 1, so the quiet level comes from the amplitude
+        buf, _ = sa.flat_buffer(REC_NBUF, REC_FA, c.rec_freq, 1.0)
+        dev.arbitrary(buf, fa, quiet_in)
+        self._settle(0.7)
+        fs, xs, _ = self._capture(dev, REC_FS, 32768, rng)
+        ref = {ch: float(np.median(sa.envelope(xs[ch], fs, f_t)[1])) for ch in c.channels}
+
+        buf, f_t, _ = sa.burst_buffer(REC_NBUF, REC_FA, c.rec_freq, burst_s, quiet_rel)
+        dev.arbitrary(buf, fa, burst_in)
+        span = REC_NBUF / fa - burst_s - 0.025
+        self._settle(0.7)
+        curves = {ch: [] for ch in c.channels}
+        burst_pk = {ch: 0.0 for ch in c.channels}
+        clipped = [False, False]
+        for k in range(c.averages):
+            if self._stop:
+                return
+            self.status.emit(f"Bursts: capture {k + 1} of {c.averages}…")
+            fs, xs, clip = self._capture(dev, REC_FS, N_REC, rng, autorange=(k == 0))
+            for ch in c.channels:
+                t, a, d = sa.envelope(xs[ch], fs, f_t)
+                burst_pk[ch] = max(burst_pk[ch], float(np.percentile(a, 98)))
+                clipped[ch] = clipped[ch] or clip[ch]
+                for e in sa.burst_ends(t, a):
+                    rec = sa.recovery(t, a, d, ref[ch], e, burst_s, span)
+                    if rec is not None:
+                        curves[ch].append(rec)
+                        break
+            p_burst = max(v ** 2 / 2 / c.load for v in burst_pk.values())
+            if p_burst > 2 * c.max_power:
+                raise RuntimeError(
+                    f"The burst reached {fmt_w(p_burst)}, more than twice the power limit "
+                    f"({fmt_w(c.max_power)}): the amplifier does not clip near the limit. Raise "
+                    "the power limit on the Amplifier tab to about the clipping power, or lower "
+                    "the overdrive.")
+            self.progress.emit(k + 1, c.averages)
+        chans = {}
+        for ch in c.channels:
+            if not curves[ch]:
+                raise RuntimeError(f"No burst found on CH{ch + 1}: is the amplifier on?")
+            grid = curves[ch][0][0]
+            g = np.mean([cv[1] for cv in curves[ch]], axis=0)
+            d = np.mean([cv[2] for cv in curves[ch]], axis=0)
+            g_plot, d_plot = g.copy(), d.copy()
+            during = (grid > -burst_s) & (grid < 0)
+            g_plot[during] += 20 * math.log10(quiet_rel)        # gain change in the burst
+            edge = (np.abs(grid) < sa.GUARD_S) | (np.abs(grid + burst_s) < sa.GUARD_S)
+            g_plot[edge] = np.nan                                # window straddles an edge
+            d_plot[edge] = np.nan
+            chans[ch] = dict(grid=grid, gain_db=g, lf=d, gain_plot=g_plot, lf_plot=d_plot,
+                             metrics=sa.recovery_metrics(grid, g, d, burst_s, quiet_rel),
+                             burst_w=burst_pk[ch] ** 2 / 2 / c.load,
+                             quiet_w=ref[ch] ** 2 / 2 / c.load, clip=clipped[ch],
+                             range=rng[ch], n=len(curves[ch]))
+        self.result.emit(dict(run=c.run, mode=2, f=f_t, fs=fs, chans=chans, amp=burst_in,
+                              gain=gain, overdrive=od_act, burst_s=burst_s, round=1,
+                              load=c.load_note, quiet_db=QUIET_DB))
+
+
+# --------------------------------------------------------------------------- #
+# Tab
+# --------------------------------------------------------------------------- #
+def _plot(label_b, unit_b, label_l, unit_l, axis=None):
+    p = pg.PlotWidget(axisItems={"bottom": axis} if axis else None)
+    p.showGrid(x=True, y=True, alpha=0.3)
+    p.setLabel("bottom", label_b, units=unit_b)
+    p.setLabel("left", label_l, units=unit_l)
+    p.getAxis("left").setWidth(70)
+    return p
+
+
+class StepTab(QWidget):
+    def __init__(self, busy=None):
+        super().__init__()
+        self.busy = busy
+        self.setup = None
+        self.worker = None
+        self._holding = False
+        self._run = 0
+        self.result = None
+        self.reference = None
+        self.open_timeout = 15.0
+        self.cfg = None
+        self.items = []
+
+        # ---- settings ----
+        self.mode = QComboBox()
+        self.mode.addItems(MODES)
+        self.mode.setToolTip(
+            "Square wave: rise time, overshoot, ringing and LF tilt.\n"
+            "Oscillation check: ultrasonic / parasitic oscillation, idle and driven.\n"
+            "Overload recovery: grid blocking after a tone burst that overdrives the amplifier.")
+        self.freq = QComboBox()
+        self.freq.setEditable(True)
+        self.freq.addItems(["40", "100", "1k", "10k"])
+        self.freq.setCurrentText("1k")
+        self.freq.setToolTip("40–100 Hz: LF tilt (output transformer, coupling capacitors).\n"
+                             "1 kHz and 10 kHz: rise time, overshoot and ringing.")
+        self.level = QDoubleSpinBox()
+        self.level.setRange(0.05, 100)
+        self.level.setDecimals(2)
+        self.level.setValue(2.0)
+        self.level.setSuffix(" V pk")
+        self.level.setToolTip(
+            "Output peak voltage (square wave or sine). A square wave of V pk delivers V²/R:\n"
+            "2 V pk into 8 Ω is 0.5 W. Small enough to stay clear of clipping and slewing.")
+        self.osc_freq = QLineEdit("1k")
+        self.osc_freq.setToolTip("Sine for the driven check (Hz).")
+        self.rec_freq = QLineEdit("1k")
+        self.rec_freq.setToolTip("Tone of the burst and of the quiet part (Hz).")
+        self.burst = QComboBox()
+        for v in BURSTS_MS:
+            self.burst.addItem(f"{v} ms", v)
+        self.burst.setCurrentIndex(1)
+        self.burst.setToolTip("Length of the overload burst. Longer bursts charge the grid\n"
+                              "coupling capacitors further.")
+        self.overdrive = QComboBox()
+        for v in OVERDRIVES:
+            self.overdrive.addItem(f"+{v} dB" if v else "0 dB", v)
+        self.overdrive.setCurrentIndex(1)
+        self.overdrive.setToolTip(
+            "Burst level above the generator level that gives the power limit of the Amplifier\n"
+            "tab. Set that limit to about the clipping power: if the amplifier does not clip,\n"
+            "the burst delivers the limit times the overdrive (+6 dB: 4×). The measurement\n"
+            "stops when a burst exceeds twice the limit.")
+        self.channel = QComboBox()
+        for name, chs in CHANNEL_CHOICES:
+            self.channel.addItem(name, chs)
+        self.averages = QSpinBox()
+        self.averages.setRange(1, 16)
+        self.averages.setValue(4)
+        self.averages.setToolTip("Records averaged (square wave: every period of each record\n"
+                                 "is averaged as well; overload recovery: bursts averaged).")
+        self.repeat = QCheckBox("Repeat until Stop")
+        self.repeat.setToolTip("Measure again and again, e.g. while adjusting a compensation\n"
+                               "capacitor. Stops when you leave the tab.")
+        self.load_note = QLineEdit("8 Ω")
+        self.load_note.setToolTip("Your note on the load (e.g. '8 Ω ∥ 1 µF'): goes into the\n"
+                                  "CSV and the reference label.")
+        self.simulate = QCheckBox("Simulate (tube amplifier, no hardware)")
+        form = QFormLayout()
+        form.addRow("Mode", self.mode)
+        form.addRow("Frequency", self.freq)
+        form.addRow("Output level", self.level)
+        form.addRow("Test tone", self.osc_freq)
+        form.addRow("Tone", self.rec_freq)
+        form.addRow("Burst", self.burst)
+        form.addRow("Overdrive", self.overdrive)
+        form.addRow("Channels", self.channel)
+        form.addRow("Averages", self.averages)
+        form.addRow("Load", self.load_note)
+        form.addRow(self.repeat)
+        form.addRow(self.simulate)
+        self.form = form
+        box = QGroupBox("Measurement")
+        box.setLayout(form)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.limits = QLabel()
+        self.limits.setWordWrap(True)
+
+        self.start_btn = QPushButton("Measure")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.export_btn = QPushButton("Export CSV…")
+        self.export_btn.setEnabled(False)
+        self.ref_btn = QPushButton("Keep as reference")
+        self.ref_btn.setEnabled(False)
+        self.ref_btn.setToolTip("Keep this square-wave result on the plots (grey, dashed), e.g.\n"
+                                "the resistive load, to compare with the capacitive one.")
+        self.start_btn.clicked.connect(self.start)
+        self.stop_btn.clicked.connect(self.stop)
+        self.export_btn.clicked.connect(self.export_csv)
+        self.ref_btn.clicked.connect(self._toggle_reference)
+        r1 = QHBoxLayout()
+        r1.addWidget(self.start_btn)
+        r1.addWidget(self.stop_btn)
+        r2 = QHBoxLayout()
+        r2.addWidget(self.export_btn)
+        r2.addWidget(self.ref_btn)
+        self.progress = QProgressBar()
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.level_label = QLabel("")
+        self.level_label.setWordWrap(True)
+        self.summary = QLabel("")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        sum_box = QGroupBox("Result")
+        QVBoxLayout(sum_box).addWidget(self.summary)
+        self.wiring = QLabel()
+        self.wiring.setWordWrap(True)
+        self.wiring.setTextFormat(Qt.RichText)
+
+        left = QVBoxLayout()
+        for w in (self.wiring, box, self.limits):
+            left.addWidget(w)
+        left.addLayout(r1)
+        left.addLayout(r2)
+        for w in (self.progress, self.status, self.level_label, sum_box):
+            left.addWidget(w)
+        left.addStretch()
+        inner = QWidget()
+        inner.setLayout(left)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(300)
+
+        # ---- plots: one page per mode ----
+        self.pages = QStackedWidget()
+        self.plots = []
+        specs = [
+            (("Time", "s", "Output", "V", None),
+             ("Time from the edge", "s", "Step", "%", None)),
+            (("Frequency", None, "Line level", "dBV", LogAxis("bottom", fmt_freq)),
+             ("Time", "s", "Above 20 kHz", "V", None)),
+            (("Time after the burst", "s", "Gain change", "dB", None),
+             ("Time after the burst", "s", "LF shift", "V", None)),
+        ]
+        for top_s, bot_s in specs:
+            page = QWidget()
+            v = QVBoxLayout(page)
+            v.setContentsMargins(0, 0, 0, 0)
+            top, bot = _plot(*top_s), _plot(*bot_s)
+            v.addWidget(top, 3)
+            v.addWidget(bot, 2)
+            self.pages.addWidget(page)
+            self.plots.append((top, bot))
+        self.plots[1][0].setLogMode(x=True, y=False)
+        for p in (self.plots[1][1],):
+            p.setDownsampling(auto=True, mode="peak")
+            p.setClipToView(True)
+        self.key = QLabel(" ")
+        self.key.setTextFormat(Qt.RichText)
+        self.key.setWordWrap(True)
+        right = QVBoxLayout()
+        right.addWidget(self.pages, 1)
+        right.addWidget(self.key)
+
+        layout = QHBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addLayout(right, 1)
+        self._mode_changed()
+        self.update_from_setup()
+
+    # ------------------------------------------------------------------ setup
+    def _limits(self):
+        s = self.setup
+        if s is None:
+            return 8.0, 15.0, 12.0
+        return s.load_ohm(), s.max_power_w(), s.gen_limit_vpk()
+
+    def update_from_setup(self):
+        load, max_p, gen_lim = self._limits()
+        vmax = math.sqrt(max_p * load)                # square wave: V pk² / R
+        self.level.setMaximum(max(0.05, vmax))
+        self.limits.setText(f"<span style='color:gray'>Amplifier tab: load {load:g} Ω · max. "
+                            f"{max_p:g} W (square ≤ {vmax:.3g} V pk) · generator ≤ {gen_lim:g} "
+                            f"V pk · quiet tone {QUIET_DB:g} dB re {max_p:g} W</span>")
+
+    def _mode_changed(self, *_):
+        mode = self.mode.currentIndex()
+        show = {self.freq: mode == 0, self.level: mode in (0, 1), self.osc_freq: mode == 1,
+                self.rec_freq: mode == 2, self.burst: mode == 2, self.overdrive: mode == 2}
+        for w, on in show.items():
+            w.setVisible(on)
+            self.form.labelForField(w).setVisible(on)
+        self.repeat.setVisible(mode in (0, 1))
+        self.pages.setCurrentIndex(mode)
+        self.ref_btn.setVisible(mode == 0)
+        wiring = ("<b>Wiring</b>: generator to both amplifier inputs (T-piece); each output on "
+                  "its load to CH1 / CH2 — as for the gain test.")
+        if mode == 0:
+            wiring += (" For the capacitive load put 0.1 … 2.2 µF across the load resistor and "
+                       "compare with <i>Keep as reference</i>.")
+        elif mode == 1:
+            wiring += " Try it with the capacitive load too, and at several levels."
+        else:
+            wiring += (" <b>Drives the amplifier into clipping</b>: dummy load only, never "
+                       "loudspeakers.")
+        self.wiring.setText(wiring)
+        if self.result is not None and self.result["mode"] == mode:
+            self._redraw()
+        else:
+            self._clear_plots()
+            self.summary.setText("")
+            self.key.setText(" ")
+
+    # ------------------------------------------------------------------ run
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def start(self):
+        if self.is_running():
+            return
+        load, max_p, gen_lim = self._limits()
+        mode = self.mode.currentIndex()
+        try:
+            freq = parse_freq(self.freq.currentText())
+            osc_freq = parse_freq(self.osc_freq.text())
+            rec_freq = parse_freq(self.rec_freq.text())
+            if mode == 0 and not 10 <= freq <= 20e3:
+                raise ValueError("Square-wave frequency: 10 Hz … 20 kHz.")
+            if mode == 1 and not 20 <= osc_freq <= 10e3:
+                raise ValueError("Test tone: 20 Hz … 10 kHz.")
+            if mode == 2 and not 100 <= rec_freq <= 5e3:
+                raise ValueError("Tone: 100 Hz … 5 kHz.")
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        self._run += 1
+        cfg = SimpleNamespace(
+            run=self._run, mode=mode, freq=freq, osc_freq=osc_freq, rec_freq=rec_freq,
+            level=min(self.level.value(), math.sqrt(max_p * load)),
+            burst_ms=self.burst.currentData(), overdrive=self.overdrive.currentData(),
+            channels=list(self.channel.currentData()), averages=self.averages.value(),
+            repeat=self.repeat.isChecked() and mode in (0, 1), load_note=self.load_note.text(),
+            load=load, max_power=max_p, gen_limit=gen_lim, simulate=self.simulate.isChecked())
+        if not cfg.simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding = True
+        self.cfg = cfg
+        self.level_label.setText("")
+        self.progress.setValue(0)
+        self.worker = StepWorker(cfg)
+        run = cfg.run
+        self.worker.result.connect(lambda r: self._on_result(r) if r["run"] == self._run else None)
+        self.worker.level.connect(lambda a, g, r=run: self._on_level(r, a, g))
+        self.worker.progress.connect(lambda i, n: (self.progress.setRange(0, n),
+                                                  self.progress.setValue(i)))
+        self.worker.status.connect(self.status.setText)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop(self):
+        if self.is_running():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    request_stop = stop
+
+    def shutdown(self):
+        if self.is_running():
+            self.worker.stop()
+            if not self.worker.wait(15000):
+                return
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _set_running(self, running):
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        for w in (self.mode, self.freq, self.level, self.osc_freq, self.rec_freq, self.burst,
+                  self.overdrive, self.channel, self.averages, self.repeat, self.load_note,
+                  self.simulate):
+            w.setEnabled(not running)
+
+    def _on_failed(self, msg):
+        self.status.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "Measurement failed", msg)
+
+    def _on_finished(self):
+        self._release()
+        self._set_running(False)
+        has = self.result is not None
+        self.export_btn.setEnabled(has)
+        self.ref_btn.setEnabled((has and self.result["mode"] == 0) or self.reference is not None)
+        if self.status.text() == "Stopping…":
+            self.status.setText("Stopped")
+
+    def _on_level(self, run, amp, gain):
+        if run != self._run:
+            return
+        c = self.cfg
+        if c.mode == 2:
+            self.level_label.setText(f"Gain {gain:.3g} · burst {amp:.3g} V pk from the generator"
+                                     f" ({20 * math.log10(max(gain * amp, 1e-9) / math.sqrt(2 * c.max_power * c.load)):+.1f} dB re {fmt_w(c.max_power)})")
+        else:
+            self.level_label.setText(f"Gain {gain:.3g} · generator {amp:.3g} V pk"
+                                     + (" (generator limit)" if amp >= c.gen_limit * 0.999
+                                        else ""))
+
+    # ------------------------------------------------------------------ results
+    def _on_result(self, r):
+        self.result = r
+        self.export_btn.setEnabled(True)
+        if r["mode"] == self.mode.currentIndex():
+            self._redraw()
+
+    def _toggle_reference(self):
+        if self.reference is not None:
+            self.reference = None
+            self.ref_btn.setText("Keep as reference")
+        elif self.result is not None and self.result["mode"] == 0:
+            self.reference = self.result
+            self.ref_btn.setText("Clear reference")
+        self.ref_btn.setEnabled(self.reference is not None or
+                                (self.result is not None and self.result["mode"] == 0))
+        if self.result is not None and self.result["mode"] == self.mode.currentIndex():
+            self._redraw()
+
+    def _clear_plots(self):
+        for p, item in self.items:
+            p.removeItem(item)
+        self.items = []
+
+    def _add(self, plot, item):
+        plot.addItem(item)
+        self.items.append((plot, item))
+        return item
+
+    def _curve(self, plot, x, y, color, width=2.0, style=Qt.SolidLine):
+        return self._add(plot, pg.PlotDataItem(x, y, connect="finite",
+                                               pen=pg.mkPen(color, width=width, style=style)))
+
+    def _hline(self, plot, y, label=None):
+        ln = pg.InfiniteLine(pos=y, angle=0, pen=pg.mkPen(REF_COLOR, width=1, style=Qt.DashLine),
+                             label=label, labelOpts={"position": 0.02, "color": REF_COLOR})
+        return self._add(plot, ln)
+
+    def _vline(self, plot, x):
+        return self._add(plot, pg.InfiniteLine(pos=x, angle=90,
+                                               pen=pg.mkPen(REF_COLOR, width=1,
+                                                            style=Qt.DashLine)))
+
+    def _redraw(self):
+        self._clear_plots()
+        r = self.result
+        if r is None:
+            return
+        (self._draw_square, self._draw_osc, self._draw_recovery)[r["mode"]](r)
+
+    # ---- square wave
+    @staticmethod
+    def _square_traces(r, ch):
+        d = r["chans"][ch]
+        y, m = d["y"], d["metrics"]
+        t = (np.arange(len(y)) / len(y) - sa.EDGE_AT) * r["period"]
+        if m is None:
+            return t, y, None, None
+        step = (y - m["lo"]) / m["pp"] * 100
+        return t, y, step, m
+
+    def _zoom_window(self, r):
+        rises = [d["metrics"]["rise"] for d in r["chans"].values()
+                 if d["metrics"] and d["metrics"]["rise"]]
+        rings = [d["metrics"]["ring_hz"] for d in r["chans"].values()
+                 if d["metrics"] and d["metrics"]["ring_hz"]]
+        tr = max(rises) if rises else r["period"] / 200
+        span = max(15 * tr, 3 / min(rings)) if rings else 15 * tr
+        return -3 * tr, min(span, 0.45 * r["period"])
+
+    def _draw_square(self, r):
+        top, bot = self.plots[0]
+        lo, hi = self._zoom_window(r)
+        ref = self.reference if (self.reference is not None and self.reference is not r) else None
+        if ref is not None:
+            for ch in ref["chans"]:
+                t, y, step, _ = self._square_traces(ref, ch)
+                self._curve(top, t, y, REF_COLOR, 1.5, Qt.DashLine)
+                if step is not None:
+                    sel = (t >= lo) & (t <= hi)
+                    self._curve(bot, t[sel], step[sel], REF_COLOR, 1.5, Qt.DashLine)
+        for ch in sorted(r["chans"]):
+            col = theme.map_color(CH_COLORS[ch])
+            t, y, step, m = self._square_traces(r, ch)
+            self._curve(top, t, y, col)
+            if step is not None:
+                sel = (t >= lo) & (t <= hi)
+                self._curve(bot, t[sel], step[sel], col)
+        for v in (0, 10, 90, 100):
+            self._hline(bot, v)
+        top.enableAutoRange()
+        bot.setXRange(lo, hi, padding=0.02)
+        bot.enableAutoRange(axis="y")
+        key = [f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>■ CH{ch + 1}</span>"
+               for ch in sorted(r["chans"])]
+        key.append(f"{fmt_freq(r['f'])} square, {r['bits']} bit · {r['fs'] / 1e6:.4g} MSa/s, "
+                   f"load {r['load']}")
+        if ref is not None:
+            key.append(f"<span style='color:{REF_COLOR}'>– – reference: {fmt_freq(ref['f'])}, "
+                       f"load {ref['load']}</span>")
+        key.append("Bottom: the rising edge as % of the step (0, 10, 90, 100 % dashed)")
+        self.key.setText(" &nbsp;&nbsp; ".join(key))
+        lines = []
+        for ch in sorted(r["chans"]):
+            d = r["chans"][ch]
+            m = d["metrics"]
+            col = theme.map_color(CH_COLORS[ch])
+            lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;{fmt_v(m['pp'] / 2) if m else '–'} pk"
+                         + (" <b style='color:#d62728'>clipped</b>" if d["clip"] else ""))
+            if m is None:
+                lines.append("&nbsp;&nbsp;no square wave found")
+                continue
+            lines.append(f"&nbsp;&nbsp;rise {fmt_t(m['rise'])} · fall {fmt_t(m['fall'])}"
+                         + (f" (≈ {fmt_freq(m['f_h'])})" if m["f_h"] else ""))
+            if m["rise"] and 1 / r["fs"] > m["rise"] / 5:
+                if r["fs"] < 9e6:
+                    note = (f"coarse: a sample every {fmt_t(1 / r['fs'])}; measure edges at "
+                            "1 kHz or above")
+                else:
+                    note = ("at the HS3's limit (a sample every 0.1 µs): faster than it can "
+                            "resolve")
+                lines.append(f"&nbsp;&nbsp;<span style='color:gray'>({note})</span>")
+            lines.append(f"&nbsp;&nbsp;overshoot {m['overshoot']:.1f} % · {m['undershoot']:.1f} %")
+            if m["ring_hz"]:
+                warn = " ⚠ little damping" if m["zeta"] < 0.2 else ""
+                lines.append(f"&nbsp;&nbsp;ringing {fmt_freq(m['ring_hz'])}, ζ {m['zeta']:.2f}"
+                             f"{warn}")
+            else:
+                lines.append("&nbsp;&nbsp;no ringing")
+            if m["tilt"] is not None:
+                lines.append(f"&nbsp;&nbsp;tilt {m['tilt']:.2f} %"
+                             + (f" (≈ f<sub>L</sub> {fmt_freq(m['f_l'])})" if m["f_l"] else ""))
+        if r["round"] > 1:
+            lines.append(f"<span style='color:gray'>round {r['round']}</span>")
+        self.summary.setText("<br>".join(lines))
+
+    # ---- oscillation check
+    def _draw_osc(self, r):
+        top, bot = self.plots[1]
+        db = lambda v: 20 * np.log10(np.maximum(v, 1e-9))   # noqa: E731
+        for ch in sorted(r["chans"]):
+            d = r["chans"][ch]
+            col = theme.map_color(CH_COLORS[ch])
+            fi, si = d["idle_plot"]
+            fd, sd = d["plot"]
+            self._curve(top, fi, db(si), col, 1.0, Qt.DotLine)
+            self._curve(top, fd, db(sd), col, 1.5)
+            t = np.arange(len(d["residual"])) / r["fs"]
+            self._curve(bot, t, d["residual"], col, 1.0)
+        self._hline(top, 20 * math.log10(sa.OSC_WARN), "oscillation")
+        self._hline(top, 20 * math.log10(sa.OSC_NOTE), "check")
+        self._add(top, pg.LinearRegionItem(values=(math.log10(5e3), math.log10(sa.OSC_BAND[0])),
+                                           movable=False, brush=pg.mkBrush(128, 128, 128, 30),
+                                           pen=pg.mkPen(None)))
+        top.setXRange(math.log10(5e3), math.log10(5e6), padding=0.01)
+        top.setYRange(-110, 10)
+        bot.enableAutoRange()
+        key = [f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>■ CH{ch + 1}</span>"
+               for ch in sorted(r["chans"])]
+        key.append(f"····· idle &nbsp; —— driven ({fmt_freq(r['f'])}); lines below 20 kHz "
+                   "(grey) are not checked. Bottom: what is left above 20 kHz with the tone and "
+                   "its harmonics removed — where in the cycle it oscillates")
+        self.key.setText(" &nbsp;&nbsp; ".join(key))
+
+        def verdict(o):
+            txt = f"{fmt_v(o['level'])} at {fmt_freq(o['line_f'])}"
+            if o["level"] > 1.5 * o["line_v"]:
+                txt += " (with sidebands)"
+            if o["verdict"] == "oscillation":
+                return f"<b style='color:#d62728'>⚠ oscillation</b>: {txt}"
+            if o["verdict"] == "note":
+                return f"line {txt} — check (RF pickup?)"
+            return f"none (largest line {txt})"
+
+        lines = []
+        for ch in sorted(r["chans"]):
+            d = r["chans"][ch]
+            col = theme.map_color(CH_COLORS[ch])
+            lines.append(f"<b style='color:{col}'>CH{ch + 1}</b>"
+                         + (" <b style='color:#d62728'>clipped</b>" if d["clip"] else ""))
+            lines.append(f"&nbsp;&nbsp;idle: {verdict(d['idle'])}")
+            lines.append(f"&nbsp;&nbsp;driven: {verdict(d['driven'])}")
+            lines.append(f"&nbsp;&nbsp;band rms idle {fmt_v(d['idle']['band_rms'])}, driven "
+                         f"{fmt_v(d['driven']['band_rms'])}")
+        if r["round"] > 1:
+            lines.append(f"<span style='color:gray'>round {r['round']}</span>")
+        self.summary.setText("<br>".join(lines))
+
+    # ---- overload recovery
+    def _draw_recovery(self, r):
+        top, bot = self.plots[2]
+        for ch in sorted(r["chans"]):
+            d = r["chans"][ch]
+            col = theme.map_color(CH_COLORS[ch])
+            self._curve(top, d["grid"], d["gain_plot"], col)
+            self._curve(bot, d["grid"], d["lf_plot"], col)
+        for p in (top, bot):
+            self._vline(p, 0.0)
+            self._vline(p, -r["burst_s"])
+        self._hline(top, 0.0)
+        self._hline(top, -1.0, "−1 dB")
+        self._hline(bot, 0.0)
+        lo = min(float(np.nanmin(d["gain_plot"])) for d in r["chans"].values())
+        top.setYRange(min(-3.0, lo - 1), 2.0)
+        top.enableAutoRange(axis="x")
+        bot.enableAutoRange()
+        key = [f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>■ CH{ch + 1}</span>"
+               for ch in sorted(r["chans"])]
+        key.append(f"{fmt_freq(r['f'])}: burst {fmt_t(r['burst_s'])} at {r['overdrive']:+.1f} dB, "
+                   f"then the tone at {r['quiet_db']:g} dB. Gain change re the small-signal gain; "
+                   "during the burst it shows the compression (clipping). Load "
+                   f"{r['load']}")
+        self.key.setText(" &nbsp;&nbsp; ".join(key))
+        lines = []
+        for ch in sorted(r["chans"]):
+            d = r["chans"][ch]
+            m = d["metrics"]
+            col = theme.map_color(CH_COLORS[ch])
+            comp = (f", gain {m['burst_db']:+.1f} dB" if m["burst_db"] is not None else "")
+            lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;burst {fmt_w(d['burst_w'])}"
+                         f"{comp}" + (" <b style='color:#d62728'>input clipped</b>"
+                                      if d["clip"] else ""))
+            if m["dip_db"] > -0.1:
+                lines.append("&nbsp;&nbsp;no gain dip after the burst (&lt; 0.1 dB)")
+            else:
+                lines.append(f"&nbsp;&nbsp;dip {m['dip_db']:+.2f} dB at {fmt_t(m['dip_t'])}")
+            for lab, key_ in (("1 dB", "t_1db"), ("0.2 dB", "t_02db")):
+                v = m[key_]
+                if v == 0.0:
+                    continue
+                lines.append(f"&nbsp;&nbsp;within {lab} after "
+                             + (fmt_t(v) if v is not None else
+                                f"<b>more than {fmt_t(m['span'])}</b>"))
+            lines.append(f"&nbsp;&nbsp;LF shift {fmt_v(m['lf_shift'])} · {d['n']} bursts")
+        self.summary.setText("<br>".join(lines))
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.PaletteChange and hasattr(self, "summary") and \
+                self.result is not None and self.result["mode"] == self.mode.currentIndex():
+            self._redraw()
+        super().changeEvent(e)
+
+    # ------------------------------------------------------------------ export
+    def export_csv(self):
+        r = self.result
+        if r is None:
+            return
+        import settings_store
+        name = ("square_wave.csv", "oscillation_check.csv", "overload_recovery.csv")[r["mode"]]
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export", os.path.join(settings_store.default_folder(), name), "CSV (*.csv)")
+        if not path:
+            return
+        chs = sorted(r["chans"])
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["# " + MODES[r["mode"]], time.strftime("%Y-%m-%d %H:%M:%S"),
+                            f"{r['f']:.6g} Hz", f"load {r['load']}",
+                            f"generator {r['amp']:.4g} V pk", f"gain {r['gain']:.4g}"])
+                if r["mode"] == 0:
+                    keys = ("pp", "rise", "fall", "overshoot", "undershoot", "ring_hz", "zeta",
+                            "tilt", "f_l", "f_h")
+                    for ch in chs:
+                        m = r["chans"][ch]["metrics"] or {}
+                        w.writerow([f"# CH{ch + 1}"] + [f"{k}={m.get(k)}" for k in keys])
+                    w.writerow(["time_s"] + [f"CH{ch + 1}_V" for ch in chs])
+                    y0 = r["chans"][chs[0]]["y"]
+                    t = (np.arange(len(y0)) / len(y0) - sa.EDGE_AT) * r["period"]
+                    for i in range(len(t)):
+                        w.writerow([f"{t[i]:.9g}"] + [f"{r['chans'][ch]['y'][i]:.6g}"
+                                                       for ch in chs])
+                elif r["mode"] == 1:
+                    w.writerow(["channel", "state", "verdict", "largest_line_v_rms",
+                                "line_freq_hz", "band_rms_v"])
+                    for ch in chs:
+                        for st in ("idle", "driven"):
+                            o = r["chans"][ch][st]
+                            w.writerow([f"CH{ch + 1}", st, o["verdict"], o["line_v"],
+                                        o["line_f"], o["band_rms"]])
+                else:
+                    for ch in chs:
+                        d = r["chans"][ch]
+                        w.writerow([f"# CH{ch + 1}", f"burst_w={d['burst_w']:.4g}"]
+                                   + [f"{k}={v}" for k, v in d["metrics"].items()])
+                    w.writerow(["time_after_burst_s"] + [f"CH{ch + 1}_{q}" for ch in chs
+                                                         for q in ("gain_db", "lf_v")])
+                    g = r["chans"][chs[0]]["grid"]
+                    for i in range(len(g)):
+                        w.writerow([f"{g[i]:.5f}"] + [f"{r['chans'][ch][q][i]:.5g}" for ch in chs
+                                                      for q in ("gain_db", "lf")])
+        except OSError as e:
+            QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
+            return
+        self.status.setText(f"Saved {path}")

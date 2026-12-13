@@ -161,6 +161,7 @@ class SimAmp:
         for ch in self.chs:
             gain, vmax, h2 = (20.0, 12.0, 0.04) if ch == 0 else (18.5, 11.0, 0.09)
             vmax *= min(1.0, (self.f / 60.0) ** 0.7)        # transformer saturation
+            vmax /= math.sqrt(1 + (self.f / 30e3) ** 2)      # less headroom at HF (slewing)
             y = vmax * np.tanh(gain * x / vmax)                # soft clipping: odd orders
             y = y + h2 * y * y / vmax                          # H2, rising with level
             y = y - y.mean() + self.rng.normal(0, 0.3e-3, self.n)
@@ -224,6 +225,26 @@ class PowerSweepWorker(QThread):
                 except Exception:
                     pass
 
+    def _thd_done(self, p, chs):
+        """The power ramp ends here: THD of a channel above the limit."""
+        return max(p["thd"][ch] for ch in chs) > self.cfg.max_thd
+
+    def _on_step(self, p):
+        """A measured point of the power ramp (subclasses collect them instead)."""
+        self.point.emit(p)
+
+    def _acquisition(self, dev, rates, f):
+        """Choose and set resolution, rate and record length for test frequency f."""
+        c = self.cfg
+        bits, fs, ok = ta.choose_acquisition(f, c.n_harm, c.record_length,
+                                             {b: v[0] for b, v in rates.items()})
+        n = min(c.record_length, rates[bits][1])
+        fs_min = 2 * 1.25 * c.n_harm * f if ok else None
+        fs_act, n_act = dev.configure(bits, fs, n, fs_min=fs_min)
+        self.info.emit(f"{fmt_freq(f)}: {bits} bit · {fs_act / 1e3:.4g} kSa/s · {n_act} pts "
+                       f"({n_act / fs_act:.3g} s)")
+        return fs_act
+
     @staticmethod
     def _set_amp(dev, a_pk):
         if hasattr(dev, "set_amplitude"):
@@ -243,13 +264,7 @@ class PowerSweepWorker(QThread):
         """One frequency: returns the reason it ended."""
         c = self.cfg
         chs = list(c.channels)
-        bits, fs, ok = ta.choose_acquisition(f, c.n_harm, c.record_length,
-                                             {b: v[0] for b, v in rates.items()})
-        n = min(c.record_length, rates[bits][1])
-        fs_min = 2 * 1.25 * c.n_harm * f if ok else None
-        fs_act, n_act = dev.configure(bits, fs, n, fs_min=fs_min)
-        self.info.emit(f"{fmt_freq(f)}: {bits} bit · {fs_act / 1e3:.4g} kSa/s · {n_act} pts "
-                       f"({n_act / fs_act:.3g} s)")
+        fs_act = self._acquisition(dev, rates, f)
         settle = 0.3 + 5.0 / f
         rng = [dev.set_range(0.8, ch) for ch in chs]
 
@@ -292,14 +307,14 @@ class PowerSweepWorker(QThread):
             if p is None:
                 break
             p["target"] = target
-            self.point.emit(p)
+            self._on_step(p)
             last_power = max(p["power"][ch] for ch in chs)
             g = max(p["v1"][ch] for ch in chs) / vin
             if g > 0:
                 gain = g
             if any(p["clip"]):
                 return "an input clipped (output above the HS3 range)"
-            if max(p["thd"][ch] for ch in chs) > c.max_thd:
+            if self._thd_done(p, chs):
                 return f"THD limit {c.max_thd:g} % reached"
             if last_power > c.max_power * 1.05:
                 return f"power limit {fmt_w(c.max_power)} reached"

@@ -31,20 +31,22 @@ channel balance, oscillation) see the **[Amplifier testing guide](AMPLIFIER_TEST
 5. [Amplifier tab](#5-amplifier-tab)
 6. [Oscilloscope tab](#6-oscilloscope-tab)
 7. [Bode plot tab](#7-bode-plot-tab)
-8. [Output impedance tab](#8-output-impedance-tab)
-9. [Crosstalk tab](#9-crosstalk-tab)
-10. [FFT tab](#10-fft-tab)
-11. [THD vs power tab](#11-thd-vs-power-tab)
-12. [IMD tab](#12-imd-tab)
-13. [Distortion tab](#13-distortion-tab)
-14. [Hum & noise tab](#14-hum--noise-tab)
-15. [Settings files (File menu)](#15-settings-files-file-menu)
-16. [Light and dark theme](#16-light-and-dark-theme)
-17. [Command-line Bode sweep](#17-command-line-bode-sweep)
-18. [Measured performance of the HS3](#18-measured-performance-of-the-hs3)
-19. [Troubleshooting](#19-troubleshooting)
-20. [Project structure](#20-project-structure)
-21. [Running the tests](#21-running-the-tests)
+8. [Square & stability tab](#8-square--stability-tab)
+9. [Output impedance tab](#9-output-impedance-tab)
+10. [Crosstalk tab](#10-crosstalk-tab)
+11. [FFT tab](#11-fft-tab)
+12. [THD vs power tab](#12-thd-vs-power-tab)
+13. [THD vs frequency tab](#13-thd-vs-frequency-tab)
+14. [IMD tab](#14-imd-tab)
+15. [Distortion tab](#15-distortion-tab)
+16. [Hum & noise tab](#16-hum--noise-tab)
+17. [Settings files (File menu)](#17-settings-files-file-menu)
+18. [Light and dark theme](#18-light-and-dark-theme)
+19. [Command-line Bode sweep](#19-command-line-bode-sweep)
+20. [Measured performance of the HS3](#20-measured-performance-of-the-hs3)
+21. [Troubleshooting](#21-troubleshooting)
+22. [Project structure](#22-project-structure)
+23. [Running the tests](#23-running-the-tests)
 
 ---
 
@@ -151,12 +153,13 @@ charger is unplugged, that is the measurement, not the amplifier.
 - **Stop all · generator off** (red button at the top right, or **F12** from anywhere) stops
   every running measurement on every tab: each ramps the generator down, switches it off and
   releases the HS3.
-- **Leaving a tab stops it.** Switching away from the Oscilloscope tab, or from a continuous
-  FFT / Distortion / Hum & noise measurement or a gain test, stops the measurement and frees
-  the instrument.
+- **Leaving a tab stops it.** Switching away from the Oscilloscope tab, from a continuous
+  FFT / Distortion / Hum & noise measurement, a gain test, a THD vs power or THD vs frequency
+  sweep, an IMD measurement or the Square & stability tab stops the measurement and frees the
+  instrument. (Bode, Output impedance and Crosstalk sweeps run on.)
 - **The HS3 is released after each measurement**, so other programs (including TiePie's own
   software or a second copy of this program) can use it when this one is idle. While a program
-  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#19-troubleshooting).
+  *is* using the HS3, it is invisible to all others — see [Troubleshooting](#21-troubleshooting).
 - **Frequency fields** accept engineering notation: `10`, `1k`, `2.5M`, `1e6`, `250 Hz`,
   `1.5 kHz`.
 - **Stop** takes effect at once, also in the middle of a long capture (a Bode point at 1 Hz,
@@ -164,7 +167,7 @@ charger is unplugged, that is the measurement, not the amplifier.
 - **Closing the window** stops every running measurement, waits ("stopping measurements…",
   normally a fraction of a second) until each one has switched the generator output off and
   released the HS3, and then closes. If you changed any setting, the program first offers to
-  save the settings (see [Settings files](#15-settings-files-file-menu)).
+  save the settings (see [Settings files](#17-settings-files-file-menu)).
 - **Help → About** shows the program name and version (currently 0.1).
 
 ## 5. Amplifier tab
@@ -429,7 +432,97 @@ roll-off and a fixed delay of a few tens of ns between generator and trigger).
 100 kHz**, 0.03 dB / ±1–3° from 500 kHz to 1 MHz and −0.17 dB / −2.6° at 2 MHz. What remains
 above 100 kHz is trigger jitter, which varies from sweep to sweep and cannot be calibrated away.
 
-## 8. Output impedance tab
+## 8. Square & stability tab
+
+![Square & stability tab](screenshots/square_stability.png)
+
+*Screenshot: 1 kHz square wave in Simulate. CH2 is a simulated amplifier with a lightly damped
+HF resonance, as with a capacitive load.*
+
+Three checks of how stable an amplifier is. Wiring as for the gain test: generator to both inputs
+(T-piece), each output on its load to CH1 / CH2. The inputs are DC coupled: AC coupling (−3 dB at
+1.5 Hz) would tilt a 40 Hz square wave by itself.
+
+| Mode | What it does |
+|---|---|
+| **Square wave** | The generator's square wave (edges under 0.1 µs) at 40 Hz … 10 kHz. Rise and fall time, overshoot, ringing and its damping, and the tilt of the flat tops |
+| **Oscillation check** | 10 MSa/s captures with the input idle (generator at 0 V) and with a sine at the output level: lines from 20 kHz to 5 MHz that are not harmonics of the tone |
+| **Overload recovery** | A tone burst that drives the amplifier into clipping, then a quiet tone: how far the gain drops after the burst and how long it takes to come back (grid blocking) |
+
+### Settings
+| Setting | Meaning |
+|---|---|
+| Frequency | Square wave: 40 or 100 Hz for the tilt (output transformer, coupling capacitors), 1 kHz or 10 kHz for the edges and ringing. Any value from 10 Hz to 20 kHz can be typed |
+| Output level | Peak output voltage of the square wave or the sine (default 2 V pk). A square wave of V pk delivers V²/R, twice a sine's power: 2 V pk into 8 Ω is 0.5 W. The tab first measures the gain with 50 mV pk from the generator, then sets the generator |
+| Test tone | Oscillation check: the sine for the driven capture (default 1 kHz) |
+| Tone, Burst, Overdrive | Overload recovery: the tone (1 kHz), the burst length (20, 50 or 100 ms) and its level above the generator level that gives the **power limit** of the Amplifier tab (0, +6, +12, +20 dB) |
+| Channels | CH1 + CH2, CH1 or CH2 |
+| Averages | Square wave: records averaged (every period of each record is averaged as well). Overload recovery: bursts averaged |
+| Load | Your note on the load, e.g. `8 Ω ∥ 1 µF`: in the CSV and the reference label |
+| Repeat until Stop | Square wave and oscillation check: measure again and again, e.g. while adjusting a compensation capacitor. Leaving the tab stops it |
+
+### Square wave
+A record of 131 072 points holds at least 4 periods: 12 bit at 10 MSa/s from about 300 Hz, below
+that 14 bit at a lower rate (1.31 MSa/s at 40 Hz). The mid-level crossings of the rising edges
+give the period; every period is then folded onto one and averaged, which takes out noise and
+gives sub-sample timing. Per channel:
+- **Rise / fall time**, 10 to 90 % of the step, and its bandwidth equivalent 0.35 / t<sub>r</sub>
+  (first order; with ringing the real −3 dB point is lower).
+- **Overshoot** of the rising and the falling edge, in % of the step, measured against the
+  plateau that follows (a tilted plateau does not count as overshoot).
+- **Ringing**: frequency and damping ratio ζ from the decay of the successive swings
+  (logarithmic decrement). ζ below 0.2 is marked: little phase margin, close to oscillation.
+- **Tilt** (40 Hz … 1 kHz only): the droop of the flat tops, from a line fitted to each, in % of
+  the step, and the corner frequency of a first-order high-pass that gives the same tilt,
+  f<sub>L</sub> = 2 f · atanh(tilt) / π.
+
+The upper plot shows one averaged period, the lower one the rising edge in % of the step with the
+0, 10, 90 and 100 % levels. **Keep as reference** keeps the result (grey, dashed) to compare, for
+example, the resistive load with a capacitor across it.
+
+On the HS3 in loop-back the edges measure 0.09–0.2 µs (one or two samples: the generator is
+faster than the HS3 can resolve), with no overshoot or tilt. An amplifier's rise time of a few
+µs is measured well at 1 kHz and 10 kHz; at 40 Hz (a sample every 0.76 µs) only roughly.
+
+### Oscillation check
+Both captures are 12 bit at 10 MSa/s (13 ms). The spectrum from 20 kHz to 5 MHz is searched for the
+largest line that is not a harmonic of the test tone. An oscillation on part of the cycle (on the
+peaks, or on one half where one output tube conducts) is amplitude-modulated by the tone, so its
+power is spread into sidebands spaced by the tone; those within ±3 spacings are added up.
+
+| Level of the largest line (with sidebands) | Verdict |
+|---|---|
+| ≥ 10 mV rms | ⚠ oscillation |
+| 2 … 10 mV rms | check: often RF pickup (a radio transmitter) or a fault on the way |
+| < 2 mV rms | none |
+
+The upper plot shows both spectra (dotted: idle, solid: driven) with the two levels; the lower plot
+shows what is left above 20 kHz once the tone and its harmonics are removed, over 2.5 cycles of
+the tone: an oscillation shows as bursts at the point of the cycle where it happens. The HS3's
+own largest lines are 0.15 mV (idle, 0.2 V range) and 1 mV at 4.6 MHz (driven, 8 V range).
+
+### Overload recovery
+The generator plays a 0.503 s buffer in arbitrary mode at 520.8 kSa/s: the burst, then the tone at
+−20 dB re the power limit for the rest. The tab first measures the gain with a small tone, then
+the output with the quiet tone alone (the reference), then captures 1.34 s records (16 bit,
+97.7 kSa/s) that always hold one whole burst and its recovery. The tone's amplitude and mean are
+followed in 4-cycle Hann windows every 0.5 ms.
+
+- **Gain change** after the burst, against the reference; during the burst it shows how far the
+  amplifier compresses (clips).
+- **Dip** (the lowest gain after the burst) and the time until the gain stays within **1 dB** and
+  **0.2 dB**: grid blocking in a tube amplifier (the grid coupling capacitors charge through the
+  grid current during clipping) typically shows as a dip of 1–6 dB recovering in tens to hundreds
+  of ms.
+- **LF shift**: the low-frequency jump of the output after the burst (a "thump"), against the
+  level at the end of the record.
+
+**Drives the amplifier into clipping: a dummy load only.** Set the power limit on the Amplifier
+tab to about the clipping power: if the amplifier does not clip there, the burst delivers the
+limit times the overdrive (+6 dB: 4×). The measurement stops when a burst exceeds twice the limit.
+On the HS3 in loop-back nothing clips: no dip, LF shift 2–3 mV. A measurement takes about 15 s.
+
+## 9. Output impedance tab
 
 ![Output impedance tab](screenshots/output_impedance.png)
 
@@ -492,7 +585,7 @@ If every point reads open the status line says so.
 To check the set-up, measure a known resistor instead of the amplifier (for example 1 or 2.2 Ω,
 *Dummy load* 0): the reading should match its value. A sweep of 23 points takes about 15 s.
 
-## 9. Crosstalk tab
+## 10. Crosstalk tab
 
 ![Crosstalk tab](screenshots/crosstalk.png)
 
@@ -541,7 +634,7 @@ it is drawn as **▽**, an upper limit ("< −95 dB").
 The phase tells the path: near +90° capacitive coupling, near 0° or 180° a shared resistance
 (ground or supply). A sweep of 19 points with 4 averages takes about half a minute.
 
-## 10. FFT tab
+## 11. FFT tab
 
 ![THD](screenshots/thd.png)
 
@@ -620,7 +713,7 @@ DC within the analysis bandwidth. SNR excludes the harmonics.
 THD+N rises with frequency mostly because the analysis bandwidth grows; set a fixed THD+N
 bandwidth to compare like with like.
 
-## 11. THD vs power tab
+## 12. THD vs power tab
 
 ![THD vs power tab](screenshots/thd_vs_power.png)
 
@@ -645,7 +738,7 @@ to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier
 For each frequency it first measures the gain at 10 mV. Then it steps the **output power**: the
 generator level for each step is worked out from the gain at the previous one, so the steps stay
 even when the amplifier compresses. After every level change it waits 0.3 s plus 5 periods,
-ranges the inputs and analyses both channels (as in the [FFT tab](#10-fft-tab)). The x axis is
+ranges the inputs and analyses both channels (as in the [FFT tab](#11-fft-tab)). The x axis is
 each channel's own power, V<sub>rms</sub>² / R. A last step is aimed at the power limit itself.
 
 The sweep of a frequency ends at the first of:
@@ -672,7 +765,57 @@ their target and THD reads 0.02–0.05 % from 10 mW to the generator's 12 V pk (
 generator's own H2, the floor of this measurement. A sweep at 997 Hz with 6 steps per decade
 takes about half a minute.
 
-## 12. IMD tab
+## 13. THD vs frequency tab
+
+![THD vs frequency tab](screenshots/thd_vs_frequency.png)
+
+*Screenshot: Simulate, THD, H2 and H3 of both channels at 1 W. The simulated output transformer
+saturates below 60 Hz; at high frequencies THD rises as the feedback runs out.*
+
+Distortion across the audio band at one output power, or the **power bandwidth**: per frequency
+the largest power at a THD level. Wiring as for the gain test: generator to both inputs
+(T-piece), each output on its load to CH1 / CH2. The measurement is that of the [THD vs power
+tab](#12-thd-vs-power-tab).
+
+### Settings
+| Setting | Meaning |
+|---|---|
+| Mode | **THD at fixed power** or **Power bandwidth** |
+| Start / Stop frequency, Frequencies / decade | The sweep (default 20 Hz … 20 kHz, 6 per decade). Points are nudged by up to 4 % so that their first five harmonics miss the mains lines (as 997 / 43 / 23 Hz do) |
+| Output power | THD at fixed power: the power of the louder channel at every frequency (default 1 W, at most the power limit) |
+| THD level | Power bandwidth: the THD that defines the maximum power (1, 3, 5 or 10 %; not above Max. THD on the Amplifier tab) |
+| Ramp start power, Ramp steps / decade | Power bandwidth: each frequency's power ramp (default 0.1 W, 8 steps per decade) |
+| Channels, Harmonics, Averages | As on the THD vs power tab |
+| THD+N band high | Upper band edge for THD and THD+N (default 80 kHz, so that at high test frequencies the harmonics above 20 kHz still count; above 40 kHz no harmonic is left in the band and no THD is shown) |
+| Show | THD at fixed power: THD (thick), THD+N, H2, H3 |
+
+### How it measures
+**THD at fixed power**: for each frequency the generator is set from the gain measured at the
+previous one, then re-levelled (up to 4 times) until the louder channel is within 3 % of the
+power; THD, THD+N and the harmonics of both channels are then measured. The sweep stops when an
+input clips or THD exceeds Max. THD (lower the power then).
+
+**Power bandwidth**: for each frequency a power ramp as on the THD vs power tab, from the ramp
+start power up until every channel has passed the THD level (or one is past Max. THD, or the
+power or generator limit is reached). The power where THD crosses the level is interpolated
+(log–log). An output transformer shows as the power falling away at low frequencies, and the
+high-frequency end as slewing or feedback running out.
+
+### Results
+- **Plot**: THD / THD+N / H2 / H3 (%) or the power at the THD level (W) against frequency,
+  log–log. Moving the mouse over the plot reads out the nearest point.
+- **Result** box per channel: THD at 20 Hz, 1 kHz and 20 kHz, the highest THD and the power range
+  reached; or the power at 1 kHz and the **−3 dB (half-power) frequencies** of the power
+  bandwidth, with "&lt; / &gt;" when the power does not fall that far inside the sweep.
+- **Keep as reference** keeps a sweep on the plot (grey, dashed), e.g. before changing tubes.
+- **Export CSV…**: every point, or the power-bandwidth table.
+
+On the HS3 in loop-back at 1 W the THD is 0.01–0.03 % (the generator) and the steps land within
+1.5 % of the power; a 10-point sweep takes about 40 s. A power-bandwidth sweep in loop-back ends
+at the generator limit (8.9 W into 8 Ω) everywhere, since THD never reaches 1 %; with 8 points
+it takes under 2 minutes.
+
+## 14. IMD tab
 
 ![IMD tab](screenshots/imd.png)
 
@@ -746,7 +889,7 @@ tone levels. **Save CSV…** writes every component and result.
 
 A measurement takes about 11 s with 4 averages.
 
-## 13. Distortion tab
+## 15. Distortion tab
 
 ![Distortion](screenshots/distortion.png)
 
@@ -811,7 +954,7 @@ The floor of this mode is the mismatch between the two inputs: **about −80 dB 
 - The HS3 has no steep anti-alias filter at the slow 16-bit rates. Out-of-band content folding
   back raises THD+N, not THD. A 30–50 kHz RC low-pass on the generator output helps.
 
-## 14. Hum & noise tab
+## 16. Hum & noise tab
 
 ![Hum & noise tab](screenshots/hum.png)
 
@@ -886,7 +1029,7 @@ an amplifier whose noise is close to it needs the instrument floor subtracted, o
 preamplifier in front of the HS3. A quiet tube power amplifier gives 0.1 … 1 mV hum + noise
 at its output (≈ 90 … 70 dB S/N re 1 W into 8 Ω).
 
-## 15. Settings files (File menu)
+## 17. Settings files (File menu)
 
 All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options,
 simulate boxes…) plus the open tab and window size can be stored in an **XML settings file**.
@@ -910,13 +1053,13 @@ simulate boxes…) plus the open tab and window size can be stored in an **XML s
 - Not stored: measurement results and reference traces (save those with *Export CSV…*), and
   the theme, which the View menu remembers on its own.
 
-## 16. Light and dark theme
+## 18. Light and dark theme
 
 **View → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
 choice is remembered. In the dark theme CH1 / gain traces are yellow and CH2 / phase traces
 cyan, as on most bench oscilloscopes; panels are blue-grey, plot areas a shade darker.
 
-## 17. Command-line Bode sweep
+## 19. Command-line Bode sweep
 
 ```powershell
 python bode_hs3.py --fstart 10 --fstop 1e6 --points 60 --amplitude 1
@@ -926,7 +1069,7 @@ python bode_hs3.py --help
 
 Writes `bode.csv` and `bode.png` (matplotlib). Points are spaced evenly on a log axis.
 
-## 18. Measured performance of the HS3
+## 20. Measured performance of the HS3
 
 Measured on an HS3-10 with python-libtiepie 1.5.7.
 
@@ -936,6 +1079,9 @@ Measured on an HS3-10 with python-libtiepie 1.5.7.
 | Resolution / max. sample rate (set and read back) | 12 bit 10 MSa/s · 14 bit 3.125 MSa/s · 16 bit 195.3 kSa/s. No 8-bit mode: the HS3-10's driver offers 12/14/16 bit only and refuses 8 |
 | Max. record length | 131 072 samples per channel, at every resolution |
 | Generator | sine/square/triangle/DC/noise, up to 2 MHz, ±12 V, 50 Ω; amplitude accuracy 0.4 %; noise 0.9 / 1.3 / 1.5 mV rms on its 0.12 / 1.2 / 12 V ranges (datasheet), which limits single-channel THD+N to about −53 dB at 1 V pk; reference mode cancels it. Maximum output current not specified: keep the Output impedance tab's amplitude modest (12 V pk through 50 + 22 Ω is about 0.17 A) |
+| Generator, arbitrary mode | sample rate 50 MHz ÷ an integer; buffer up to 262 144 points, rounded up to a power of two and stretched to fit; the data is **scaled to peak 1** (a buffer at 0.25 plays at full amplitude, so levels are set with the amplitude) |
+| Generator square wave | edges faster than 0.1 µs (one sample at 10 MSa/s); the inputs settle by 1–2 % in the first µs after a step |
+| Wideband floor, 20 kHz – 5 MHz, 10 MSa/s | largest line 0.15 mV (idle, 0.2 V range), 1 mV at 4.6 MHz (1 kHz sine, 8 V range) |
 | Generator and sampling clock | shared (measured frequency equals the setting to 2·10⁻⁹) |
 | Bode loop-back flatness, 10 Hz – 2 MHz | ±0.12 dB, ±0.4° |
 | Single-channel THD (generator + input), 1 kHz, 1 V | −70 dB (mostly the generator's H2) |
@@ -951,20 +1097,22 @@ gives no higher rate or longer record. The datasheet's 256 k record at 8 bit doe
 here, because this unit has no 8-bit mode. The instrument also rounds requested sample rates
 *down*; the program compensates for that.
 
-## 19. Troubleshooting
+## 21. Troubleshooting
 
 | Problem | Cause and remedy |
 |---|---|
 | *No TiePie instrument found* | Another program is using the HS3 — while it does, the HS3 is invisible to every other program. Close the other program (or stop its measurement) and try again. Otherwise check the USB cable and the WinUSB driver. |
 | Hum & noise: hum changes when cables are moved or the laptop charger is unplugged | A ground loop through the measurement setup (HS3 → USB → PC → charger → mains earth). Run the laptop on battery, or use one ground point. |
 | Gain test or Bode stereo gain slightly low with a low-impedance input | The generator's 50 Ω output loads down into the input (0.7 dB into 600 Ω). Use Bode *Transfer* mode with CH1 on the amplifier input. |
+| Overload recovery stops: *the burst reached … more than twice the power limit* | The amplifier does not clip near the power limit of the Amplifier tab. Set that limit to about the clipping power, or lower the overdrive. |
+| Square & stability: *coarse: a sample every …* under the rise time | At 40–100 Hz the sample rate is lowered to fit 4 periods. Measure the edges at 1 kHz or 10 kHz. |
 | *Instrument busy* | Another tab in this window is using the HS3. Stop it there (switching away from the scope tab stops it automatically). |
 | Bode gain not flat in loop-back | Up to ±0.12 dB / ±0.4° is the instrument's channel mismatch. More than that: check the cables and the T-piece. |
 | Scope shows nothing in *Normal* trigger mode | The trigger level is outside the signal. Drag the trigger line into the signal or use *Auto*. |
 | Distortion tab: high THD+N, normal THD | Aliased out-of-band content (generator images) or too large an input range; use a smaller range and/or an RC low-pass on the generator. |
 | Distortion tab: "upper limit" instead of a value | The harmonics are below the noise of the average. Increase the number of captures. |
 
-## 20. Project structure
+## 22. Project structure
 
 | File | Contents |
 |---|---|
@@ -978,6 +1126,8 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `hs3_common.py` | Shared HS3 helpers: stop on request, generator ramp-down, safe release (generator off, device freed) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and its pure-numpy analysis |
 | `power_tab.py` | THD vs power tab (level-stepping sweep, simulated tube amplifier) |
+| `freq_tab.py` | THD vs frequency tab (fixed power or power bandwidth, mains-avoiding frequency grid) |
+| `step_tab.py`, `step_analysis.py` | Square & stability tab (square wave, oscillation check, overload recovery, simulated amplifier) and its analysis (period folding, rise time / overshoot / ringing / tilt, wideband lines, burst envelope) |
 | `impedance_tab.py` | Output impedance tab (current injection, damping factor, simulated amplifier) |
 | `crosstalk_tab.py` | Crosstalk tab (synchronous detection, noise-limit detection, simulated amplifier) |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab (arbitrary two-tone buffer, simulated amplifier) and its analysis (phase-aligned averaging, SMPTE / DIN / CCIF figures, reference subtraction) |
@@ -989,20 +1139,24 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `si_units.py` | Frequency/time parsing and formatting |
 | `hs3_*.csv/png` | Example loop-back measurements of an HS3-10 |
 
-## 21. Running the tests
+## 23. Running the tests
 
 ```powershell
 python -m pytest tests diana/tests -q
 ```
 
-39 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+52 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
 (round trip with and without a load, complex Zout, "open" detection); the crosstalk helpers
 (complex averaging, upper limit in the noise, generator level); the IMD analysis (frequency
 plan on the scope grid, products of a known non-linearity against theory, upper limits,
-reference subtraction); and the Bode response summary
+reference subtraction); the THD-vs-frequency helpers (frequency grid clear of the mains lines,
+half-power edges of the power bandwidth); the square-wave and stability analysis (overshoot,
+ringing frequency and ζ of a 2nd-order system, tilt and f<sub>L</sub> of a high-pass, an
+oscillation on half the cycle found with its sidebands, the burst buffer, gain recovery with a
+known time constant); and the Bode response summary
 (−1 / −3 dB points of a band-pass, a 2nd-order peak, polarity, CH1 − CH2 balance, clipped
 points left out).
 
