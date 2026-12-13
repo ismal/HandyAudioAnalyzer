@@ -1,4 +1,4 @@
-# HandyAudioAnalyzer
+# HandyAudioAnalyzer (H2A)
 
 A Python measurement suite that turns a **[TiePie Handyscope HS3](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3)** USB oscilloscope with its
 built-in generator into an audio and analog test lab: oscilloscope, Bode plotter (network

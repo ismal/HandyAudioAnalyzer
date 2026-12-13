@@ -1,4 +1,4 @@
-# HandyAudioAnalyzer — User Manual
+# HandyAudioAnalyzer (H2A) — User Manual
 
 HandyAudioAnalyzer turns a **[TiePie Handyscope HS3](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3)** USB oscilloscope with its built-in
 arbitrary waveform generator (AWG) into a small audio and analog measurement lab:

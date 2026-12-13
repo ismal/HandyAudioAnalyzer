@@ -1145,7 +1145,11 @@ class MainWindow(QMainWindow):
             "down, switches it off and releases the HS3. Shortcut F12, from anywhere.")
         theme.set_role(self.stop_all_btn, "stop")   # white bold text in both themes
         self.stop_all_btn.clicked.connect(self.stop_all)
-        tabs.setCornerWidget(self.stop_all_btn, Qt.TopRightCorner)
+        corner = QWidget()                      # 8 px between the button and the window edge
+        corner_lay = QHBoxLayout(corner)
+        corner_lay.setContentsMargins(0, 0, 8, 0)
+        corner_lay.addWidget(self.stop_all_btn)
+        tabs.setCornerWidget(corner, Qt.TopRightCorner)
         QShortcut(QKeySequence("F12"), self, self.stop_all, context=Qt.ApplicationShortcut)
         # the Amplifier tab's setup is used by the others
         for t in (self.seq, self.bode, self.step, self.xy, self.balance, self.zout, self.xtalk, self.imd, self.freq, self.thd,
