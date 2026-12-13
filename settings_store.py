@@ -107,7 +107,10 @@ def _set(w, kind, text):
         want = int(float(text)) if kind == "int" else float(text)
         w.setValue(want)
         if abs(w.value() - want) > 1e-9 * max(1.0, abs(want)):
-            return f"{want:g} is outside {w.minimum():g} … {w.maximum():g}; set to {w.value():g}"
+            lo, hi = getattr(w, "minimum", None), getattr(w, "maximum", None)
+            rng = f" outside {lo():g} … {hi():g};" if callable(lo) and callable(hi) else \
+                " out of range;"
+            return f"{want:g} is{rng} set to {w.value():g}"
     else:
         w.setText(text)
         try:
@@ -121,9 +124,20 @@ def _tabs(window):
     return [(t.tabText(i), t.widget(i)) for i in range(t.count())]
 
 
+def _user_values(window):
+    """Values a running test sequence has set only for its step: {id(widget): user's value}."""
+    fn = getattr(getattr(window, "seq", None), "temporary_values", None)
+    try:
+        return fn() if fn is not None else {}
+    except Exception:
+        return {}
+
+
 def snapshot(window):
     """All settings as {tab title: {name: value}} plus window state, for comparing."""
-    snap = {title: {n: _get(w, k) for n, w, k in _widgets(tab)} for title, tab in _tabs(window)}
+    tmp = _user_values(window)
+    snap = {title: {n: tmp.get(id(w), _get(w, k)) for n, w, k in _widgets(tab)}
+            for title, tab in _tabs(window)}
     snap["_window"] = {"tab": window.tabs.tabText(window.tabs.currentIndex())}
     return snap
 
@@ -133,11 +147,12 @@ def save(window, path):
                       saved=datetime.datetime.now().isoformat(timespec="seconds"))
     ET.SubElement(root, "window", tab=window.tabs.tabText(window.tabs.currentIndex()),
                   width=str(window.width()), height=str(window.height()))
+    tmp = _user_values(window)
     for title, tab in _tabs(window):
         el = ET.SubElement(root, "tab", name=title)
         for name, w, kind in _widgets(tab):
             p = ET.SubElement(el, "param", name=name, type=kind)
-            v = _get(w, kind)
+            v = tmp.get(id(w), _get(w, kind))
             p.text = ("true" if v else "false") if kind == "bool" else \
                      repr(v) if kind == "float" else str(v)
     ET.indent(root)

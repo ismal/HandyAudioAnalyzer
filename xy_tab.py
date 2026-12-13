@@ -106,7 +106,7 @@ class XYWorker(StepWorker):
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
         outs = [1] if c.mode == 0 else c.channels
         self.status.emit("Measuring the gain…")
-        f = dev.standard("Sine", c.freq, PROBE_VPK)
+        f = dev.standard("Sine", c.freq, self._probe())
         self._settle(0.3 + 5 / f)
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
         m = xa.bins_for(fs, f)
@@ -328,6 +328,8 @@ class XYTab(QWidget):
         self.cfg = cfg
         self.level_label.setText("")
         self.progress.setValue(0)
+        self.result = None                # a failed run must not leave the old result to export
+        self.export_btn.setEnabled(False)
         self.worker = XYWorker(cfg)
         self.worker.result.connect(lambda r: self._on_result(r) if r["run"] == self._run else None)
         self.worker.level.connect(lambda a, g, r=cfg.run: self._on_level(r, a, g))

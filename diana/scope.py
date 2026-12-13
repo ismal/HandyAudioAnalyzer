@@ -200,7 +200,12 @@ class HS3Scope(_Base):
         M = None
         gf = None
         if s.gen_on:
-            gen.amplitude = s.gen_amp
+            # a lower amplitude goes in first, a higher one after the frequency: never a
+            # moment of full amplitude at the old (e.g. a high gain-step) frequency
+            amp_now = getattr(self, "_amp_on", None)   # amplitude playing now, None if off
+            raise_amp = amp_now is not None and s.gen_amp > amp_now
+            if not raise_amp:
+                gen.amplitude = s.gen_amp
             gf = self._set_freq(s.gen_freq)
             if s.coherent:
                 for Mc in coherent_candidates(s.gen_freq, fs, N):
@@ -211,7 +216,10 @@ class HS3Scope(_Base):
                         break
                 if M is None:
                     gf = self._set_freq(s.gen_freq)
+            if raise_amp:
+                gen.amplitude = s.gen_amp
             gen.output_enable = True
+            self._amp_on = s.gen_amp
             if not gen.is_running:
                 gen.start()
         else:
@@ -220,6 +228,7 @@ class HS3Scope(_Base):
             except Exception:
                 pass
             gen.output_enable = False
+            self._amp_on = None
         self.cur = dict(fs=fs, N=N, ranges=ranges, res=s.resolution, gf=gf, M=M, key=s.key())
         return self.cur
 
@@ -252,6 +261,7 @@ class HS3Scope(_Base):
     def close(self):
         if self.gen is not None:
             generator_off(self.gen)     # ramp down, stop, output off (each step on its own)
+            self._amp_on = None
         # a capture is usually still in flight: halt it before letting go (stop() right
         # after start() can fail on the HS3 while the measurement keeps running: retry)
         for _ in range(100):

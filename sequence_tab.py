@@ -129,8 +129,19 @@ def table_csv(tw, path, extra_rows=()):
 
 
 def step_ok(status):
+    """False when the tab's status shows a problem: the step is marked 'check'."""
     s = status.lower()
-    return not any(k in s for k in ("stop", "error", "fail", "busy", "invalid", "hardly any"))
+    return not any(k in s for k in ("stop", "error", "fail", "busy", "invalid", "hardly any",
+                                    "⚠", "clip", "not measured", "not valid", "reads open",
+                                    "above the"))
+
+
+def step_halts(status):
+    """True when the step ended on an error or a safety limit: the sequence stops there
+    (the tab may also show a message box) instead of driving the amplifier on."""
+    s = status.lower()
+    return any(k in s for k in ("error", "fail", "hardly any", "above the limit",
+                                "above the max"))
 
 
 def thump_metrics(xs, fs, load, rng):
@@ -392,7 +403,7 @@ class SequenceTab(QWidget):
             self._restore.append((w, w.isChecked()))
             w.setChecked(bool(value))
         elif isinstance(w, QComboBox):
-            self._restore.append((w, w.currentIndex()))
+            self._restore.append((w, w.currentText()))     # by text: editable boxes too
             if isinstance(value, int):
                 w.setCurrentIndex(value)
             else:
@@ -406,10 +417,19 @@ class SequenceTab(QWidget):
             if isinstance(w, QCheckBox):
                 w.setChecked(v)
             elif isinstance(w, QComboBox):
-                w.setCurrentIndex(v)
+                i = w.findText(v)
+                if i >= 0:
+                    w.setCurrentIndex(i)
+                if w.isEditable():
+                    w.setCurrentText(v)
             else:
                 w.setValue(v)
         self._restore = []
+
+    def temporary_values(self):
+        """{id(widget): the user's own value} for the widgets a running step has set, so
+        saving the settings during a sequence stores the user's values, not the step's."""
+        return {id(w): v for w, v in reversed(self._restore)}
 
     def _ask_wiring(self, title, text):
         """'continue', 'skip' or 'stop'. Replaced in the tests."""
@@ -476,7 +496,9 @@ class SequenceTab(QWidget):
             self.status.setText("Stopping…")
             for t in self.main._measuring_tabs():
                 if t is not self and t.is_running():
-                    getattr(t, "request_stop", t.stop)()
+                    fn = getattr(t, "request_stop", None) or getattr(t, "stop", None)
+                    if fn is not None:
+                        fn()
             if not self._poll.isActive():
                 QTimer.singleShot(0, self._next)
         if self.thump_worker is not None and self.thump_worker.isRunning():
@@ -488,6 +510,8 @@ class SequenceTab(QWidget):
         self.stop()
         if self.thump_worker is not None and self.thump_worker.isRunning():
             self.thump_worker.wait(15000)
+            if self.thump_worker.isRunning():
+                return                    # still using the HS3: keep the lock
         self._release()
 
     def _release(self):
@@ -533,14 +557,17 @@ class SequenceTab(QWidget):
                 " (F12 stops it)")
             self._t_step = time.monotonic()
             self._note = note
+            pre_status = tab.status.text() if hasattr(tab, "status") else ""
             if tab is self.main.bode:
                 tab.start_sweep()
             else:
                 tab.start()
             if not tab.is_running():
                 st = tab.status.text() if hasattr(tab, "status") else ""
+                if st == pre_status:              # the tab didn't update it (e.g. a dialog)
+                    st = ""
                 self._record(self._queue[self._i], "failed",
-                             st or "did not start (see the message)", 0.0)
+                             st or "did not start (see the message on the tab)", 0.0)
                 self._restore_settings()
                 self._i += 1
                 continue
@@ -584,9 +611,11 @@ class SequenceTab(QWidget):
             self._set(tab.power, P)
             self._set(tab.repeat, False)
         elif key in ("xt_lr", "xt_rl"):
+            tab.clear()                               # the report holds only this step's sweep
             self._set(tab.direction, 0 if key == "xt_lr" else 1)
             self._set(tab.power, P)
         elif key in ("zout_l", "zout_r"):
+            tab.clear()
             self._set(tab.channel, 0 if key == "zout_l" else 1)
         return ""
 
@@ -606,6 +635,10 @@ class SequenceTab(QWidget):
             self._record(self._queue[self._i], state, st, dt, tab)
         except Exception as e:                    # the report must never stall the sequence
             self._log(f"✗ {html.escape(title)}: result not stored ({html.escape(str(e))})")
+        if not self._stopping and step_halts(st):
+            self._log(f"✗ <b>Sequence stopped</b> after {html.escape(title)}: check the "
+                      "amplifier and the message on that tab before going on.")
+            self._stopping = True
         self._restore_settings()
         self._i += 1
         QTimer.singleShot(300, self._next)
@@ -616,6 +649,9 @@ class SequenceTab(QWidget):
                    note=getattr(self, "_note", "") if tab is not None else "", html="",
                    image=None, csv=None)
         self._note = ""
+        if tab is not None and (getattr(tab, "last", 0) is None or
+                                getattr(tab, "result", 0) is None):
+            tab = None                    # the run gave no result: the tab still shows an old one
         if tab is not None:
             parts = []
             for name in widgets:
@@ -710,7 +746,7 @@ class SequenceTab(QWidget):
             h.append(f"<tr><td>{i}</td><td>{e(r['title'])}</td><td>{e(r['state'])}</td>"
                      f"<td>{r['dt']:.0f} s</td><td>{link}</td></tr>")
         h.append("</table>")
-        if self.thump is not None:
+        if self._thump_for_report() is not None:
             h.append(self._thump_html())
         for i, r in enumerate(self._records, 1):
             h.append(f"<h2>{i}. {e(r['title'])}</h2>")
@@ -726,6 +762,12 @@ class SequenceTab(QWidget):
         h.append("</body></html>")
         return "".join(h)
 
+    def _thump_for_report(self):
+        """The thump recorded for the device now named on the Amplifier tab, else None."""
+        th = self.thump
+        name = self.setup.dut_name() if self.setup else ""
+        return th if th is not None and th.get("device", "") == name else None
+
     def _thump_html(self):
         th = self.thump
         rows = []
@@ -739,10 +781,10 @@ class SequenceTab(QWidget):
                 + (f"<p><img src='{th['image']}' width='640'></p>" if th.get("image") else ""))
 
     def _write_report(self):
-        if not self._records and self.thump is None:
+        if not self._records and self._thump_for_report() is None:
             return None
         base = os.path.join(self.folder, "report")
-        if self.thump is not None and self.plot.isVisible():
+        if self._thump_for_report() is not None and self.plot.isVisible():
             ok = self.plot.grab().save(os.path.join(self.folder, "thump.png"))
             self.thump["image"] = "thump.png" if ok else None
         with open(base + ".html", "w", encoding="utf-8") as fh:
@@ -760,7 +802,7 @@ class SequenceTab(QWidget):
             if r["image"]:
                 doc.addResource(QTextDocument.ImageResource, QUrl(r["image"]),
                                 QImage(os.path.join(self.folder, r["image"])))
-        if self.thump is not None and self.thump.get("image"):
+        if self._thump_for_report() is not None and self.thump.get("image"):
             doc.addResource(QTextDocument.ImageResource, QUrl(self.thump["image"]),
                             QImage(os.path.join(self.folder, self.thump["image"])))
         doc.setHtml(self._report_html(for_pdf=True))
@@ -781,8 +823,9 @@ class SequenceTab(QWidget):
             box = QMessageBox(self)
             box.setWindowTitle("Power-up thump")
             box.setText("Amplifier <b>off</b>, input shorted, dummy loads on both outputs, the "
-                        "outputs to CH1 / CH2.<br><br>Click OK, then switch the amplifier on "
-                        "within 2 s. The record lasts 10.7 s.")
+                        "outputs to CH1 / CH2.<br><br>Click OK, wait for the status line to "
+                        "say <b>switch the amplifier on now</b> (about a second, while the HS3 "
+                        "opens), then switch it on within 2 s. The record lasts 10.7 s.")
             box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
             if box.exec() != QMessageBox.Ok:
                 return
@@ -826,4 +869,5 @@ class SequenceTab(QWidget):
                          + (" (clipped: use a larger range)" if m["clip"] else ""))
         self._log("<b>Power-up thump</b><br>" + "<br>".join(lines))
         r["image"] = None
+        r["device"] = self.setup.dut_name() if self.setup else ""
         self.thump = r

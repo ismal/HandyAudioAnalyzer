@@ -603,7 +603,9 @@ class BalanceTab(QWidget):
                 QMessageBox.warning(self, "Invalid settings", str(e))
                 return
             cfg = SimpleNamespace(
-                run=self._run, mode=mode, freqs=freqs, amplitude=self.amplitude.value(),
+                run=self._run, mode=mode, freqs=freqs,
+                amplitude=min(self.amplitude.value(), self.setup.gen_limit_vpk())
+                if self.setup is not None else self.amplitude.value(),
                 rs=self.rs.value(), c_in=self.c_in.value() * 1e-12,
                 open_cal=self.open_cal, calibrating=calibrate, probe1=probes[0],
                 probe2=probes[1], averages=self.averages.value(),

@@ -10,6 +10,7 @@ input needed for 1 W and (extrapolated) for the rated power, and the channel bal
 """
 
 import math
+import re
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -54,6 +55,21 @@ def polarity(phase_deg):
 # --------------------------------------------------------------------------- #
 # Worker
 # --------------------------------------------------------------------------- #
+
+def parse_load(text):
+    """Load resistance in Ω from '4', '4.5', '4,5', '4 Ω', '4 ohm(s)', '4R', '4R7'; None when
+    it is not a positive number."""
+    t = text.strip().lower().replace(",", ".").replace("Ω", "").replace("ω", "")
+    t = re.sub(r"\s*ohms?$", "", t).strip()
+    m = re.fullmatch(r"(\d+)r(\d*)", t)                # 4R, 4R7 (resistor notation)
+    if m:
+        t = m.group(1) + ("." + m.group(2) if m.group(2) else "")
+    try:
+        r = float(t)
+    except ValueError:
+        return None
+    return r if 0 < r < 1e6 else None
+
 class GainWorker(QThread):
     step = Signal(object)          # dict: one measured level
     status = Signal(str)
@@ -339,11 +355,8 @@ class AmpTab(QWidget):
 
     # ------------------------------------------------------------------ setup getters
     def load_ohm(self):
-        try:
-            r = float(self.load.currentText().replace(",", ".").replace("Ω", "").strip())
-            return r if r > 0 else 8.0
-        except ValueError:
-            return 8.0
+        r = parse_load(self.load.currentText())
+        return r if r is not None else 8.0
 
     def rated_w(self):
         return self.rated.value()
@@ -377,7 +390,11 @@ class AmpTab(QWidget):
         hs3_common.RAMP_SECONDS = self.ramp.value()
         r = self.load_ohm()
         v1, vr = math.sqrt(r), math.sqrt(self.rated_w() * r)
+        bad = parse_load(self.load.currentText()) is None
+        self.load.setStyleSheet("QComboBox { color: #d62728; }" if bad else "")
         self.summary.setText(
+            (f"⚠ Load “{self.load.currentText()}” is not a resistance: 8 Ω is used. "
+             if bad else "") +
             f"Into {r:g} Ω: 1 W = {v1:.3g} V rms ({v1 * math.sqrt(2):.3g} V pk); "
             f"rated {self.rated_w():g} W = {vr:.3g} V rms ({vr * math.sqrt(2):.3g} V pk). "
             + ("The HS3's ±80 V range covers it." if vr * math.sqrt(2) * 1.15 <= 80 else

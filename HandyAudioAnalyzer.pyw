@@ -23,12 +23,13 @@ def _log_path():
 
 def _report(exc_type, exc, tb):
     text = "".join(traceback.format_exception(exc_type, exc, tb))
-    path = _log_path()
+    path = "(no log: the log folder could not be created)"
     try:
+        path = _log_path()
         with open(path, "a", encoding="utf-8") as fh:
             import datetime
             fh.write(f"\n===== {datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n{text}")
-    except OSError:
+    except Exception:
         pass
     try:
         from PySide6.QtWidgets import QApplication, QMessageBox

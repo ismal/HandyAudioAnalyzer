@@ -41,6 +41,17 @@ OWNER = "THD vs power"
 THD_MARKS = (1.0, 3.0, 5.0, 10.0)                   # % : horizontal marks and power table
 CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 PROBE_VRMS = 0.01                                    # first generator level: gain estimate
+MIN_GAIN = 0.1        # below this the probe found no amplifier (off, standby, volume at 0)
+MAX_STEP = 4.0        # the generator level rises at most 4× (12 dB) from one step to the next
+
+
+def check_probe_gain(gain):
+    """A gain this small means no working amplifier is connected (or it is still warming up):
+    levelling with it would put the generator straight at its limit."""
+    if not gain >= MIN_GAIN:
+        raise RuntimeError(
+            f"Hardly any signal at the output (gain {gain:.3g} at the probe level): is the "
+            "amplifier on (not on standby), warmed up, with the volume up? Check the wiring.")
 SYMBOLS = ("o", "s", "t", "d", "+")                  # one per test frequency
 QUANTITIES = [("thd", "THD", Qt.SolidLine), ("thdn", "THD+N", Qt.DashLine),
               ("h2", "H2", Qt.DotLine), ("h3", "H3", Qt.DashDotLine)]
@@ -270,7 +281,7 @@ class PowerSweepWorker(QThread):
         rng = [dev.set_range(0.8, ch) for ch in chs]
 
         # 1. small level: gain estimate
-        vin = PROBE_VRMS
+        vin = min(PROBE_VRMS, c.gen_limit / math.sqrt(2))
         if fi == 0:
             f_act = dev.start_gen("Sine", f, vin * math.sqrt(2))
         else:                                # running: level down first, then frequency
@@ -279,8 +290,7 @@ class PowerSweepWorker(QThread):
         wait(settle, self._stopping)
         p = self._measure(dev, f_act, fs_act, rng, vin)
         gain = max(p["v1"][ch] for ch in chs) / vin
-        if gain <= 0:
-            raise RuntimeError("No output signal: check the wiring.")
+        check_probe_gain(gain)
 
         # 2. power steps from the start power up
         k = 0
@@ -294,6 +304,9 @@ class PowerSweepWorker(QThread):
                     return f"power limit {fmt_w(c.max_power)} reached"
                 target, final = c.max_power, True
             vin = math.sqrt(target * c.load) / gain
+            # never more than MAX_STEP above the level measured last: a wrong gain estimate
+            # then costs a few steps, not an overdriven amplifier
+            vin = min(vin, max(last_vin, PROBE_VRMS) * MAX_STEP)
             at_gen_limit = vin * math.sqrt(2) > c.gen_limit
             if at_gen_limit:
                 vin = c.gen_limit / math.sqrt(2)
@@ -344,23 +357,26 @@ class PowerSweepWorker(QThread):
         clip = [any(np.max(np.abs(x[i])) >= CLIP_FRACTION * rng[i] for x in caps)
                 for i in range(len(chs))]
         p = dict(freq=f, vin=vin, ch=chs, v1=[], power=[], thd=[], thdn=[], h=[], clip=clip,
-                 range=list(rng))
+                 range=list(rng), thd_limit=[])
         f_low = min(20.0, 0.5 * f)
         for i in range(len(chs)):
             res = ta.analyze([x[i] for x in caps], fs, f0_hint=f, n_harmonics=c.n_harm,
                              bandwidth=c.bandwidth, f_low=f_low, full_scale=rng[i])
-            hp = {h.order: (h.pct if h.available else float("nan")) for h in res.harmonics}
+            # a harmonic not above the noise is only an upper limit: not plotted or exported
+            hp = {h.order: (h.pct if h.available and not h.upper_limit else float("nan"))
+                  for h in res.harmonics}
             p["v1"].append(res.v1_rms)
             p["power"].append(res.v1_rms ** 2 / c.load)
             p["thd"].append(res.thd_pct)
             p["thdn"].append(res.thdn_pct)
             p["h"].append(hp)
+            p["thd_limit"].append(bool(res.thd_upper_limit))
         # results are indexed by channel number (0/1); fill the unmeasured one with NaN
         out = dict(freq=f, vin=vin, clip=[False, False], range=[0.0, 0.0],
                    v1=[float("nan")] * 2, power=[float("nan")] * 2, thd=[float("nan")] * 2,
-                   thdn=[float("nan")] * 2, h=[{}, {}], chs=chs)
+                   thdn=[float("nan")] * 2, h=[{}, {}], chs=chs, thd_limit=[False, False])
         for i, ch in enumerate(chs):
-            for key in ("v1", "power", "thd", "thdn", "h", "clip", "range"):
+            for key in ("v1", "power", "thd", "thdn", "h", "clip", "range", "thd_limit"):
                 out[key][ch] = p[key][i]
         self.status.emit(f"{fmt_freq(f)}: {', '.join(f'CH{ch + 1} {fmt_w(out['power'][ch])} THD {out['thd'][ch]:.3g} %' for ch in chs)}")
         return out
@@ -750,13 +766,15 @@ class PowerTab(QWidget):
                             f"load {c.load:g} ohm", f"harmonics H2-H{c.n_harm}",
                             f"THD+N band high {c.bandwidth:g} Hz"])
                 w.writerow(["freq_hz", "channel", "gen_vrms", "out_vrms", "power_w", "thd_pct",
-                            "thdn_pct"] + [f"h{k}_pct" for k in range(2, 6)] + ["clipped"])
+                            "thdn_pct"] + [f"h{k}_pct" for k in range(2, 6)]
+                           + ["clipped", "thd_upper_limit"])
                 for p in self.points:
                     for ch in p["chs"]:
                         w.writerow([p["freq"], ch + 1, p["vin"], p["v1"][ch], p["power"][ch],
                                     p["thd"][ch], p["thdn"][ch]]
                                    + [p["h"][ch].get(k, "") for k in range(2, 6)]
-                                   + ["yes" if p["clip"][ch] else "no"])
+                                   + ["yes" if p["clip"][ch] else "no",
+                                      "yes" if p.get("thd_limit", [0, 0])[ch] else "no"])
                 w.writerow([])
                 w.writerow(["freq_hz", "channel"] + [f"power_at_{lvl:g}pct_w" for lvl in THD_MARKS])
                 for f in sorted({p["freq"] for p in self.points}, reverse=True):

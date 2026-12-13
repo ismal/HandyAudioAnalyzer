@@ -160,14 +160,15 @@ class CrosstalkWorker(QThread):
 
             # level: measure the gain at 1 kHz with a small signal, then aim at the power
             self.status.emit("Measuring the gain…")
-            dev.start_generator(LEVEL_F, LEVEL_PROBE_VPK)
+            probe = min(LEVEL_PROBE_VPK, c.gen_limit)
+            dev.start_generator(LEVEL_F, probe)
             wait(0.03 if c.simulate else 0.3, stop)
             r = bode_hs3.measure_point(dev, LEVEL_F, c, rng)
-            gain = r["vin_pk"] / LEVEL_PROBE_VPK
+            gain = r["vin_pk"] / probe
             if gain < 0.1:
                 raise RuntimeError(
                     f"Hardly any signal on CH1 ({r['vin_pk'] * 1e3:.1f} mV pk for "
-                    f"{LEVEL_PROBE_VPK * 1e3:.0f} mV pk from the generator). CH1 belongs on "
+                    f"{probe * 1e3:.0f} mV pk from the generator). CH1 belongs on "
                     "the driven output; is the amplifier on?")
             vpk, p_act = generator_level(c.power, c.load, gain, c.gen_limit)
             dev.set_amplitude(vpk)

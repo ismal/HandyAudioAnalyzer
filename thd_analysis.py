@@ -156,7 +156,7 @@ class ThdResult:
 
     @property
     def thd_db(self):
-        return _db(self.thd_ratio)
+        return self.thd_ratio if self.thd_ratio != self.thd_ratio else _db(self.thd_ratio)
 
     @property
     def thdn_pct(self):
@@ -202,7 +202,8 @@ class ThdResult:
             ("DC", self.dc, "V"),
             ("THD", self.thd_pct, "%"),
             ("THD", self.thd_db, "dB"),
-            ("THD reading", "upper limit (below the noise)" if self.thd_upper_limit
+            ("THD reading", "none: no harmonic inside the band" if not self.harmonics_in_thd
+             else "upper limit (below the noise)" if self.thd_upper_limit
              else "measured (noise-corrected)", ""),
             ("Harmonics in THD", self.harmonics_label, ""),
             ("Harmonics requested", self.n_requested, ""),
@@ -227,6 +228,24 @@ class ThdResult:
             ("Lobe half-width", self.lobe_hz, "Hz"),
             ("Window", WINDOW_NAMES.get(self.window, self.window), ""),
         ]
+
+
+_RHO_CACHE = {}
+
+
+def lobe_rel_sigma(window, n, lobe_bins, n_avg=1):
+    """Relative standard deviation of the noise power summed over `lobe_bins` adjacent bins
+    of a `window`ed spectrum of white noise, averaged over n_avg records."""
+    L = max(1, int(round(lobe_bins)))
+    key = (window, n, L)
+    if key not in _RHO_CACHE:
+        w2 = make_window(window, n) ** 2
+        W = np.fft.rfft(w2)
+        rho = np.abs(W[:L]) / abs(W[0])
+        m = np.arange(L)
+        weights = np.where(m == 0, L, 2 * (L - m))
+        _RHO_CACHE[key] = math.sqrt(float(np.sum(weights * rho ** 2)) / L ** 2)
+    return _RHO_CACHE[key] / math.sqrt(max(1, n_avg))
 
 
 def _db(ratio):
@@ -274,6 +293,10 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
                  False gives the raw lobe power (as before).
     """
     raw = np.atleast_2d(np.asarray(x, dtype=float))
+    if not np.all(np.isfinite(raw)):
+        raise ValueError("The record holds invalid samples (NaN or infinite).")
+    if not np.any(raw - raw.mean(axis=-1, keepdims=True)):
+        raise ValueError("The record is flat: no signal. Check the input and the range.")
     dc = float(raw.mean())
     pbin, tone, n, n_avg, s1, s2 = power_spectrum(raw, window)
     nb = len(pbin)
@@ -366,12 +389,13 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     p_noise = noise_mean * int(rest.sum())
 
     # ---- harmonic levels, noise-corrected (B15) ----
-    # Expected noise in a lobe: local density x lobe width. Its scatter: the lobe sum
-    # has about n_avg * lobe_bins / enbw independent (chi-square 2) terms.
+    # Expected noise in a lobe: local density x lobe width. Its scatter: the bins of a
+    # windowed spectrum are correlated (rho(m) = |FFT(w^2)[m]| / sum(w^2)), so the relative
+    # variance of a sum of L bins is sum_m (L - |m|) rho(m)^2 / L^2, divided by n_avg.
     enbw = n * s2 / s1 ** 2
-    rel_sigma = 1 / math.sqrt(max(1.0, n_avg * lobe_bins / enbw))
+    rel_sigma = lobe_rel_sigma(window, n, lobe_bins, n_avg)
     halfwin = max(256, 8 * lobe_bins)
-    p_harm = floor_p = var_tot = 0.0
+    p_harm = floor_p = var_tot = p_sum = 0.0
     for h in harmonics:
         if not h.available:
             continue
@@ -392,6 +416,7 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
             pc = pn - e
             var_tot += sig ** 2
             p_harm += max(pc, 0.0)
+            p_sum += pc
             if pc > 3 * sig:
                 h.vrms = math.sqrt(pc)
             else:                                  # not clearly above the noise
@@ -400,9 +425,14 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
         h.dbc = _db(h.vrms / v1)
         h.pct = 100 * h.vrms / v1
     thd_upper = False
-    if noise_correct and lobes and p_harm <= 3 * math.sqrt(var_tot):
-        thd_upper = True
-        p_harm += 3 * math.sqrt(var_tot)
+    if noise_correct and lobes:
+        # the test uses the plain sum: the sum of the clipped (>= 0) values is biased up by
+        # about 0.4 sigma per harmonic and would call pure noise "measured" too often
+        if p_sum <= 3 * math.sqrt(var_tot):
+            thd_upper = True
+            p_harm += 3 * math.sqrt(var_tot)
+        else:
+            p_harm = p_sum
 
     # ---- window leakage (B4) ----
     # A pure tone at f0 / V1 through the same window: the skirt that lands in the noise
@@ -419,7 +449,7 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
         fs=float(fs), n_samples=n, n_averages=n_avg, window=window, df=df,
         enbw_bins=enbw, f_low=k_lo * df, f_high=k_hi * df,
         f0=f0, v1_rms=v1, dc=dc, harmonics=harmonics,
-        thd_ratio=math.sqrt(p_harm) / v1,
+        thd_ratio=math.sqrt(p_harm) / v1 if lobes else float("nan"),   # no harmonic in band
         thdn_ratio=math.sqrt(p_rest) / v1,
         snr_db=10 * math.log10(p1 / p_noise) if p_noise > 0 else float("inf"),
         noise_rms=math.sqrt(p_noise),

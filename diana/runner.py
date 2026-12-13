@@ -317,6 +317,8 @@ class Runner:
                         # the gain at the harmonics includes the input ranges: measure again
                         # when nothing is in flight (the worker calls pending_setup)
                         self.need_gains = s.wants_gains()
+                        if not self.need_gains:
+                            self.gains = None     # measured at the old ranges: not reusable
                         self._clip_run[ch] = 0
                 return False
             self._clip_run[ch] = 0

@@ -260,13 +260,17 @@ class StepWorker(QThread):
         clip = [float(np.max(np.abs(x))) >= CLIP_FRACTION * rng[ch] for ch, x in enumerate(xs)]
         return float(fs_act), xs, clip
 
+    def _probe(self):
+        """The probe level, never above the generator limit of the Amplifier tab."""
+        return min(PROBE_VPK, getattr(self.cfg, "gen_limit", PROBE_VPK))
+
     def _check_gain(self, amps):
         c = self.cfg
         v = max(amps[ch] for ch in c.channels)
-        gain = v / PROBE_VPK
+        gain = v / self._probe()
         if gain < 0.05 or v < 2e-3:
             raise RuntimeError(
-                f"Hardly any signal at the output ({v * 1e3:.2f} mV pk for {PROBE_VPK * 1e3:.0f} "
+                f"Hardly any signal at the output ({v * 1e3:.2f} mV pk for {self._probe() * 1e3:.0f} "
                 "mV pk from the generator). Check the wiring, and that the amplifier is on.")
         return gain
 
@@ -306,7 +310,7 @@ class StepWorker(QThread):
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
         settle = 0.3 + 5 / c.freq
         self.status.emit("Measuring the gain…")
-        f_act = dev.standard("Square", c.freq, PROBE_VPK)
+        f_act = dev.standard("Square", c.freq, self._probe())
         self._settle(settle)
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
         gain = self._check_gain([self._square_amp(x, fs) for x in xs])
@@ -354,7 +358,7 @@ class StepWorker(QThread):
         fs = dev.set_resolution(12)
         rng_idle = [dev.set_range(ch, 8) for ch in (0, 1)]
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
-        f_act = dev.standard("Sine", c.osc_freq, PROBE_VPK)
+        f_act = dev.standard("Sine", c.osc_freq, self._probe())
         self.status.emit("Measuring the gain…")
         self._settle(0.3)
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
@@ -367,11 +371,17 @@ class StepWorker(QThread):
             sfx = f" (round {rnd})…" if rnd > 1 else "…"
             self.status.emit("Idle: generator at 0 V" + sfx)
             dev.set_amplitude(0.0)
+            # the HS3 has one range per channel: put back the idle one (the driven capture
+            # changed it), so idle oscillations of a few mV are not lost on a large range
+            for ch in (0, 1):
+                rng_idle[ch] = dev.set_range(ch, rng_idle[ch])
             self._settle(0.3)
             fs, xs, clip_i = self._capture(dev, fs, N_REC, rng_idle)
             idle = {ch: sa.oscillation(xs[ch], fs, None) for ch in c.channels}
             self.progress.emit(1, 2)
             self.status.emit(f"Driven: {fmt_freq(f_act)} at {c.level:g} V pk" + sfx)
+            for ch in (0, 1):
+                rng[ch] = dev.set_range(ch, rng[ch])
             dev.set_amplitude(amp)
             self._settle(0.3)
             fs, xs, clip = self._capture(dev, fs, N_REC, rng)
@@ -404,7 +414,7 @@ class StepWorker(QThread):
         burst_s = c.burst_ms / 1000
         self.status.emit("Measuring the gain…")
         buf, f_t = sa.flat_buffer(REC_NBUF, REC_FA, c.rec_freq, 1.0)
-        fa = dev.arbitrary(buf, REC_FA, PROBE_VPK)
+        fa = dev.arbitrary(buf, REC_FA, self._probe())
         self._settle(0.7)
         fs, xs, _ = self._capture(dev, REC_FS, 32768, rng)
         amps = [float(np.median(sa.envelope(x, fs, f_t)[1])) for x in xs]
@@ -414,6 +424,11 @@ class StepWorker(QThread):
         burst_in = min(vin_lim * 10 ** (c.overdrive / 20), c.gen_limit)
         od_act = 20 * math.log10(burst_in / vin_lim)
         quiet_rel = quiet_in / burst_in
+        if quiet_rel > 0.5:
+            raise RuntimeError(
+                f"The generator limit ({c.gen_limit:g} V pk, Amplifier tab) puts the burst at "
+                f"{20 * math.log10(1 / quiet_rel):+.1f} dB from the quiet tone; an overload test "
+                "needs at least +6 dB. Raise the generator limit.")
         self.level.emit(burst_in, gain)
 
         self.status.emit("Quiet tone: reference level…")
@@ -747,6 +762,8 @@ class StepTab(QWidget):
         self.cfg = cfg
         self.level_label.setText("")
         self.progress.setValue(0)
+        self.result = None                # a failed run must not leave the old result to export
+        self.export_btn.setEnabled(False)
         self.worker = StepWorker(cfg)
         run = cfg.run
         self.worker.result.connect(lambda r: self._on_result(r) if r["run"] == self._run else None)

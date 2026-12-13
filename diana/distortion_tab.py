@@ -116,7 +116,13 @@ class DianaWorker(QThread):
                     pend, self._pending = self._pending, None
                     rst, self._reset = self._reset, False
                 if run.need_gains:
-                    # nothing in flight: measure the device gain again (range changed)
+                    # nothing in flight: measure the device gain again (range changed). A
+                    # settings change or Reset that came in meanwhile is kept for the next turn
+                    if pend is not None or rst:
+                        with self._lock:
+                            if self._pending is None:
+                                self._pending = pend
+                            self._reset = self._reset or rst
                     msg = run.pending_setup()
                     if msg:
                         self.status.emit(f"{name}: {msg}")
@@ -387,7 +393,9 @@ class DistortionTab(QWidget):
     def _ref_toggled(self, *_):
         on = self.reference.isChecked()
         self.measure_gains.setEnabled(on)
-        self.polarity.setEnabled(on and not self.measure_gains.isChecked())
+        # also with "Measure device gain": the polarity is used when the gain can't be
+        # measured (generator off, or the gain step failed)
+        self.polarity.setEnabled(on)
 
     def _settings_changed(self, *_):
         if self.is_running():
@@ -653,7 +661,8 @@ class DistortionTab(QWidget):
             if self.setup.power(single["fund_vrms"]) > self.setup.max_power_w():
                 hints.insert(0, f"⚠ Output {self.setup.power_text(single['fund_vrms'])} is above "
                                 f"the power limit ({self.setup.max_power_w():g} W, Amplifier tab).")
-            if 100 * r["thd"] > self.setup.max_thd_pct():
+            if (100 * r["thd"] > self.setup.max_thd_pct() and r.get("n", 0) >= 2
+                    and not r.get("thd_is_limit")):
                 hints.insert(0, f"⚠ THD above the limit ({self.setup.max_thd_pct():g} %, "
                                 "Amplifier tab).")
         self.hints.setText("\n".join(hints))

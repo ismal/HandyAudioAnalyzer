@@ -568,6 +568,9 @@ class HumTab(QWidget):
                 QMessageBox.warning(self, "Instrument busy", msg)
                 return
             self._holding = True
+        if not floor:
+            self.last = None              # a failed run must not leave the old result to export
+            self.export_btn.setEnabled(False)
         self.worker = HumWorker(cfg)
         self.worker.result.connect(self._on_result)
         self.worker.floor.connect(self._on_floor)

@@ -892,6 +892,8 @@ class ThdTab(QWidget):
     def _set_tile(self, key, value, sub=" "):
         """value / sub: a string, or a list of (channel, text) for one line per channel."""
         val, s = self.tiles[key]
+        val.setTextFormat(Qt.RichText)            # values may hold '&lt;' and colour spans
+        s.setTextFormat(Qt.RichText)
         if isinstance(value, list):
             f = val.font()
             f.setPointSize(16 if len(value) == 1 else 12)
@@ -1133,7 +1135,8 @@ class ThdTab(QWidget):
             win = ta.WINDOW_NAMES.get(res.window, res.window)
             thd = warn + _limit(fmt_pct(res.thd_pct), "<", res.thd_upper_limit)
             thd_sub = ("CLIPPED: not valid" if warn else
-                       f"{'<' if res.thd_upper_limit else ''}{res.thd_db:.2f} dB · "
+                       res.harmonics_label if not res.harmonics_in_thd else
+                       f"{'&lt;' if res.thd_upper_limit else ''}{res.thd_db:.2f} dB · "
                        f"{res.harmonics_label}   (floor {fmt_pct(res.thd_floor_pct)})")
             if res.thd_upper_limit:
                 tips["thd"].append(f"{name}THD is not above the noise in the harmonic lobes: "
@@ -1149,14 +1152,14 @@ class ThdTab(QWidget):
                 for key, on in (("thdn", wl), ("sinad", wl), ("snr", sl)):
                     if on:
                         tips[key].append(why)
-            enob = f"ENOB {'>' if wl else ''}{res.enob:.2f} bit{enob_fs}"
+            enob = f"ENOB {'&gt;' if wl else ''}{res.enob:.2f} bit{enob_fs}"
             for key, v, sb in (
                     ("thd", thd, thd_sub),
                     ("thdn", warn + _limit(fmt_pct(res.thdn_pct), "<", wl),
-                     f"{'<' if wl else ''}{res.thdn_db:.2f} dB   {band}"),
+                     f"{'&lt;' if wl else ''}{res.thdn_db:.2f} dB   {band}"),
                     ("sinad", _limit(f"{res.sinad_db:.2f} dB", ">", wl), enob),
                     ("snr", _limit(f"{res.snr_db:.2f} dB", ">", sl),
-                     f"noise {'<' if sl else ''}{fmt_volt(res.noise_rms)} rms"),
+                     f"noise {'&lt;' if sl else ''}{fmt_volt(res.noise_rms)} rms"),
                     ("f0", fmt_freq_precise(res.f0), f"{fmt_volt(res.v1_rms)} rms   ({res.v1_dbv:.2f} dBV)"
                      + (f" · {self.setup.power_text(res.v1_rms)}" if self.setup else ""))):
                 tile[key][0].append((ch, v))
@@ -1570,6 +1573,7 @@ def _shown_v(h):
 
 def _limit(text, sign, on):
     """A tile value that is only a limit: grey, with '<' or '>'."""
+    sign = {"<": "&lt;", ">": "&gt;"}.get(sign, sign)      # the tiles are rich text
     return f'<span style="color:#888888">{sign} {text}</span>' if on else text
 
 

@@ -140,13 +140,13 @@ MIN_SWING_LSB = 4         # below this peak (in LSB) the trace counts as flat
 PERIOD_SPREAD_MAX = 0.05  # periods more irregular than this (std / mean): no frequency
 
 
-def rising_crossings(a, h):
+def rising_crossings(a, h, h_lo=None):
     """Interpolated (fractional) sample indices where `a` rises through 0, with
     hysteresis: a crossing counts only once `a` reaches +h after having been
-    below -h, so noise and ripple near 0 don't add false crossings. The time is
-    that of the last 0 crossing before the +h point (linear interpolation)."""
+    below -h_lo (default -h), so noise and ripple near 0 don't add false crossings.
+    The time is that of the last 0 crossing before the +h point (linear interpolation)."""
     a = np.asarray(a, dtype=np.float64)
-    k = schmitt_rising(a, -h, h)
+    k = schmitt_rising(a, -(h if h_lo is None else h_lo), h)
     if not len(k):
         return np.zeros(0)
     last_le = np.where(a <= 0, np.arange(len(a)), -1)
@@ -168,8 +168,10 @@ def edge_crossings(x, lsb):
     pk = (a.max() - a.min()) / 2
     if pk < MIN_SWING_LSB * lsb:
         return None
-    h = HYSTERESIS * pk
-    return rising_crossings(a, h), rising_crossings(-a, h)
+    # each threshold a fraction of that side's own swing from the mean, so a pulse train
+    # with a small duty cycle (mean close to the low level) still crosses both
+    h_hi, h_lo = HYSTERESIS * a.max(), HYSTERESIS * -a.min()
+    return rising_crossings(a, h_hi, h_lo), rising_crossings(-a, h_lo, h_hi)
 
 
 def _lsq_period(tc):
@@ -189,7 +191,10 @@ def period_from_crossings(rising, falling):
     Least-squares fit over all rising crossings, and over all falling crossings
     when there are enough, averaged: a slow ripple or drift on the signal delays
     the rising crossings while it advances the falling ones (and the other way
-    round), so the average cancels most of its effect on the period."""
+    round), so the average cancels most of its effect on the period. With fewer
+    than 3 rising crossings the falling ones are used on their own."""
+    if (rising is None or len(rising) < 3) and falling is not None and len(falling) >= 3:
+        rising, falling = falling, None
     if rising is None or len(rising) < 3:
         return None
     d = np.diff(rising)
@@ -236,7 +241,9 @@ def measure(x, fs, rng, bits):
     lsb = 2 * rng / 2 ** bits
     c = edge_crossings(x, lsb)
     rising, falling = c if c is not None else (None, None)
-    win = whole_period_window(rising)
+    # whole periods between rising crossings, or between falling ones (a record that
+    # starts on a rising edge misses its first rising crossing)
+    win = whole_period_window(rising) or whole_period_window(falling)
     seg = x[win[0]:win[1]] if win else x
     t = period_from_crossings(rising, falling)
     return dict(vpp=float(np.ptp(x)), vrms=float(seg.std()), mean=float(seg.mean()),
@@ -370,9 +377,9 @@ class HwScope:
         for item in lt.device_list:
             if item.can_open(lt.DEVICETYPE_OSCILLOSCOPE) and \
                item.can_open(lt.DEVICETYPE_GENERATOR):
+                self.serial = item.serial_number      # first: close() frees the device by it
                 self.scp = item.open_oscilloscope()
                 self.gen = item.open_generator()
-                self.serial = item.serial_number
                 name = f"{item.name} (serial {item.serial_number})"
                 break
         else:
@@ -1114,11 +1121,18 @@ class ScopeTab(QWidget):
         self._push()
 
     def _on_gen_freq_edited(self):
+        """A value outside the generator's range is set to the nearest limit (also for a
+        settings file of an older version, e.g. 0.5 Hz), so the scope can always start."""
         try:
-            f = self._gen_freq_value()
+            f = parse_freq(self.gen_freq.text())
         except ValueError as e:
             self._set_status(str(e), error=True)
             return
+        lo, hi = self.gen_limits["freq_min"], self.gen_limits["freq_max"]
+        if not lo <= f <= hi:
+            f = min(max(f, lo), hi)
+            self._set_status(f"Generator frequency limited to {fmt_freq(f)} "
+                             f"(range {fmt_freq(lo)} … {fmt_freq(hi)}).", error=True)
         self.gen_freq.setText(fmt_freq(f))
         self._push()
 
@@ -1395,7 +1409,7 @@ class ScopeTab(QWidget):
                     partial = True
                     pa, pz = "<span style='color:#999'>", "*</span>"
                     if not m["freq"]:
-                        f = "<span style='color:#999'>* &lt; 1 period</span>"
+                        f = "<span style='color:#999'>* too few periods</span>"
                 else:
                     pa, pz = "", "&nbsp;"
                 cells = (f"<td align=right>&nbsp;&nbsp;{m['vpp']:.4f} V</td>"

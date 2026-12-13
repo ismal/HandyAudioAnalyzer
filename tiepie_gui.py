@@ -16,6 +16,7 @@ import math
 import re
 import sys
 import time
+import traceback
 from types import SimpleNamespace
 
 import numpy as np
@@ -206,7 +207,6 @@ class BodeTab(QWidget):
         self.cal_folder = settings_store.default_folder()
         self._calibrating = False
         self._cfg = None
-        self._base_brush = {}                  # curve id -> its own symbol brush
         self._running = False
 
         # ---- settings panel ----
@@ -419,6 +419,15 @@ class BodeTab(QWidget):
                 m.setZValue(10)
                 (p.getPlotItem() if side == 0 else self.vb2[p]).addItem(m)
                 self.clip_marks[p, side] = m
+        # points a calibration in use did not correct (outside its frequencies): drawn hollow,
+        # an open circle over the point (x as log10 f)
+        self.uncal_marks = {}
+        for p in (self.gain_plot, self.phase_plot):
+            for side in (0, 1):
+                m = pg.ScatterPlotItem(symbol="o", size=8)
+                m.setZValue(9)
+                (p.getPlotItem() if side == 0 else self.vb2[p]).addItem(m)
+                self.uncal_marks[p, side] = m
         # normalised view: CH2 on the main axes; difference view: ±0.5 dB band
         self.norm2_gain, self.norm2_phase = [
             p.plot(pen=pg.mkPen(CH_COLORS[1], width=2), symbol="o", symbolSize=5,
@@ -620,7 +629,7 @@ class BodeTab(QWidget):
         view = self.view.currentIndex()
         empty = ([], [])
         for c in (self.gain2_curve, self.phase2_curve, self.norm2_gain, self.norm2_phase,
-                  *self.marks.values(), *self.clip_marks.values()):
+                  *self.marks.values(), *self.clip_marks.values(), *self.uncal_marks.values()):
             c.setData(*empty)
         if view == VIEW_DIFF:
             self._draw_difference()
@@ -638,14 +647,16 @@ class BodeTab(QWidget):
             s = self._summ[side]
             off = s.gain_db if (view == VIEW_NORM and s is not None) else 0.0
             g = [v - off for v in g]
-            # points a calibration in use did not correct (outside its frequencies): hollow
-            gk = ("gain_db", "gain2_db")[side]
-            uncal = [not r.get("calibrated") for r in self.results if gk in r]
-            hollow = self.apply_cal.isChecked() and any(uncal) and not all(uncal)
-            for curve, ys in ((g_curve, g), (p_curve, p)):
-                base = self._base_brush.setdefault(id(curve), curve.opts.get("symbolBrush"))
-                curve.setData(f, ys, symbolBrush=([None if u else base for u in uncal]
-                                                  if hollow else base))
+            g_curve.setData(f, g)
+            p_curve.setData(f, p)
+            uncal = self._uncalibrated(side)
+            if any(uncal) and not all(uncal) and (view == VIEW_ABS or side == 0):
+                lf = [math.log10(x) for x, u in zip(f, uncal) if u]
+                pen = pg.mkPen(theme.map_color(self._side_color(side)), width=1.5)
+                brush = pg.mkBrush(theme.map_color("#ffffff"))      # the plot background
+                for plot, ys in ((self.gain_plot, g), (self.phase_plot, p)):
+                    self.uncal_marks[plot, side].setData(
+                        lf, [v for v, u in zip(ys, uncal) if u], pen=pen, brush=brush)
             if view == VIEW_ABS or side == 0:      # clip marks: on the trace's own axes
                 lf = [math.log10(x) for x, b in zip(f, bad) if b]
                 self.clip_marks[self.gain_plot, side].setData(
@@ -702,6 +713,20 @@ class BodeTab(QWidget):
 
     def _stereo_data(self):
         return any("gain2_db" in r for r in self.results)
+
+    def _uncalibrated(self, side):
+        """Per point of trace `side`: a calibration for its kind of data exists and is
+        applied, but the point is outside its frequencies (so it is shown uncorrected)."""
+        gk = ("gain_db", "gain2_db")[side]
+        sim = self._cfg.simulate if self._cfg is not None else None
+        out = []
+        for raw, r in zip(self.raw_results, self.results):
+            if gk not in r:
+                continue
+            cal = None if self._calibrating else self._active_calibration(
+                bode_cal.result_mode(raw), sim)
+            out.append(cal is not None and not r.get("calibrated"))
+        return out
 
     def _side_color(self, side):
         if self._stereo_data():
@@ -845,6 +870,12 @@ class BodeTab(QWidget):
         if n_clip:
             self.status.setText(f"{self.status.text()}  ⚠ {n_clip} point(s) clipped "
                                 "(orange ×): not valid. Lower the amplitude or use a probe.")
+        timed_out = [r["freq_hz"] for r in self.raw_results if r.get("trigger_timeouts")]
+        if timed_out:
+            self.status.setText(
+                f"{self.status.text()}  ⚠ the generator-period trigger timed out at "
+                f"{len(timed_out)} point(s) ({', '.join(fmt_freq(f) for f in timed_out[:3])}"
+                f"{' …' if len(timed_out) > 3 else ''}): their phase is not valid.")
         if self._calibrating:
             self._calibrating = False
             self._store_calibration()
@@ -889,6 +920,14 @@ class BodeTab(QWidget):
         cfg = self._cfg
         if cfg is None or len(self.raw_results) < len(cfg.freqs):
             self.status.setText("Calibration not stored: the sweep did not finish.")
+            return
+        bad = [r["freq_hz"] for r in self.raw_results
+               if r.get("trigger_timeouts") or r.get("clip_ch1") or r.get("clip_ch2")]
+        if bad:
+            self.status.setText(
+                f"Calibration not stored: {len(bad)} point(s) clipped or the trigger timed out "
+                f"(first at {fmt_freq(bad[0])}). Check the loop-back connection and the "
+                "amplitude, and calibrate again.")
             return
         cal = bode_cal.Calibration(cfg.mode, self.raw_results, cfg.amplitude, cfg.resolution,
                                    simulated=cfg.simulate)
@@ -949,11 +988,11 @@ class BodeTab(QWidget):
                      f"{self.resolution.currentText()} bit the sample rates and so the "
                      "correction differ. Calibrate again at this resolution.")
         if self.apply_cal.isChecked() and self.results and not self._calibrating:
-            outside = sum(1 for r in self.results if not r.get("calibrated"))
+            outside = sum(self._uncalibrated(0))
             ranges = sum(1 for r in self.results if r.get("cal_range_differs"))
             if outside:
                 text += (f"\n⚠ {outside} point(s) outside the calibrated frequencies: shown "
-                         "uncorrected (hollow).")
+                         "uncorrected" + (" (hollow)." if outside < len(self.results) else "."))
             if ranges:
                 text += (f"\n⚠ {ranges} point(s) on other input ranges than the calibration: "
                          "the correction may be off by up to ±0.1 dB there.")
@@ -1157,21 +1196,16 @@ class MainWindow(QMainWindow):
         """Stop every measurement; each worker ramps the generator down, switches it off and
         releases the HS3 (see hs3_common.generator_off)."""
         running = [t for t in self._measuring_tabs() if t.is_running()]
-        self.scope.stop_acquisition(wait=False)
-        self.bode.request_stop()
-        self.thd.stop()
-        self.dist.stop_measurement()
-        self.hum.stop()
-        self.amp.stop()
-        self.power.stop()
-        self.zout.stop()
-        self.xtalk.stop()
-        self.imd.stop()
-        self.freq.stop()
-        self.step.stop()
-        self.xy.stop()
-        self.balance.stop()
-        self.seq.stop()
+        # one failing stop must not keep the others (or the close) from running
+        for fn in (lambda: self.scope.stop_acquisition(wait=False), self.bode.request_stop,
+                   self.thd.stop, self.dist.stop_measurement, self.hum.stop, self.amp.stop,
+                   self.power.stop, self.zout.stop, self.xtalk.stop, self.imd.stop,
+                   self.freq.stop, self.step.stop, self.xy.stop, self.balance.stop,
+                   self.seq.stop):
+            try:
+                fn()
+            except Exception:
+                traceback.print_exc()
         self.statusBar().showMessage(
             "Stop all: stopping " + ", ".join(self.tabs.tabText(self.tabs.indexOf(t))
                                               .replace("&&", "&") for t in running) if running else
@@ -1180,7 +1214,8 @@ class MainWindow(QMainWindow):
     def _apply_setup(self):
         """Amplifier tab changed: generator limit for every tab, load/mains labels."""
         lim = self.amp.gen_limit_vpk()
-        for spin in (self.bode.amplitude, self.thd.amplitude, self.dist.amp):
+        for spin in (self.bode.amplitude, self.thd.amplitude, self.dist.amp,
+                     self.balance.amplitude):
             spin.setMaximum(lim)
             spin.setToolTip(f"Peak amplitude, at most {lim:g} V (generator limit, Amplifier tab).")
         self.scope.set_gen_amp_limit(lim)
@@ -1305,6 +1340,8 @@ class MainWindow(QMainWindow):
         w = self.tabs.widget(i)
         if w is not self.scope:
             self.scope.stop_acquisition(wait=True)
+        if self.seq.is_running():
+            return                      # the test sequence's step runs on (F12 stops it)
         # FFT and Hum & noise: only a continuous measurement stops (a single one, however
         # many averages, finishes); the Distortion tab always runs until stopped
         if w is not self.thd and self.thd.is_running() and _continuous(self.thd):

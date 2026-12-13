@@ -201,18 +201,19 @@ class ImdWorker(QThread):
 
             # level: gain at f2 with a small signal, then the equivalent sine of the power
             self.status.emit("Measuring the gain…")
-            dev.start(PROBE_VPK)
+            probe = min(PROBE_VPK, c.gen_limit)
+            dev.start(probe)
             wait(0.05 if c.simulate else SETTLE, stop)
             fs, xs, _ = self._capture(dev, N_PROBE, rng)
             v = [abs(ia.phasors(x, fs, [f2a])[0]) for x in xs]
             if c.reference:
                 gain = v[1] / max(v[0], 1e-12)
             else:
-                gain = max(v) / (PROBE_VPK * a2)
+                gain = max(v) / (probe * a2)
             if gain < 0.1 or max(v) < 1e-4:
                 raise RuntimeError(
                     f"Hardly any signal at the output ({max(v) * 1e3:.2f} mV at "
-                    f"{fmt_freq(f2a)} for {PROBE_VPK * 1e3:.0f} mV pk from the generator). "
+                    f"{fmt_freq(f2a)} for {probe * 1e3:.0f} mV pk from the generator). "
                     "Check the wiring, and that the amplifier is on.")
             vpk_eq = math.sqrt(2 * c.power * c.load)
             amp = min(vpk_eq / gain, c.gen_limit)
@@ -311,7 +312,9 @@ class ImdTab(QWidget):
         self.averages.setRange(1, 32)
         self.averages.setValue(4)
         self.averages.setToolTip("Captures of 1.34 s averaged as complex numbers (lined up on the\n"
-                                 "tones): noise and hum fall with √averages, the products stay.")
+                                 "tones): noise and hum fall with √averages, the products stay.\n"
+                                 "With 1 there is no scatter to test against: every product then\n"
+                                 "counts as measured. Use 2 or more to see the upper limits.")
         self.repeat = QCheckBox("Repeat until Stop")
         self.repeat.setToolTip("Measure again and again: watch the IMD while adjusting bias or\n"
                                "balance.")
@@ -468,6 +471,8 @@ class ImdTab(QWidget):
             self._holding = True
         self.cfg = cfg
         self.level = None
+        self.last = None                  # a failed run must not leave the old result to save
+        self.save_btn.setEnabled(False)
         self.progress.setRange(0, cfg.averages)
         self.progress.setValue(0)
         self.worker = ImdWorker(cfg)

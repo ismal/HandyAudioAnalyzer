@@ -273,7 +273,8 @@ The whole sequence takes 2–5 minutes plus the rewiring. Steps marked *check* i
 stopped early or reached a limit (clipping, the THD limit at a low power): read that section.
 
 **Power-up thump.** With the amplifier off, the input shorted and the dummy loads on CH1 / CH2,
-click **Record power-up thump…** and switch the amplifier on. The record (10.7 s) shows how
+click **Record power-up thump…**, and switch the amplifier on when the status line says
+*switch the amplifier on now*. The record (10.7 s) shows how
 far each output jumps when the B+ comes up, and the peak power a loudspeaker would get. A tube
 amplifier with a capacitor-coupled or transformer output typically jumps a few hundred mV to a
 volt or two and settles within a second; several volts, or a DC level left at the end, point to

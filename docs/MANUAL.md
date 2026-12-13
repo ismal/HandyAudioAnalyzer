@@ -198,7 +198,7 @@ sequence's report. Leave them empty to leave them out.
 ### Amplifier and limits
 | Setting | Meaning | Used by |
 |---|---|---|
-| Load | Load resistor on each output (4 / 8 / 16 Ω, or type a value). Never run a tube amplifier without a load | Output power in the FFT and Distortion tiles, S/N in Hum & noise, gain test |
+| Load | Load resistor on each output (4 / 8 / 16 Ω, or type a value: `4.7`, `4,7`, `4 Ω`, `4 ohm`, `4R7`). Something else turns red and 8 Ω is used, with a warning in the summary. Never run a tube amplifier without a load | Output power in the FFT and Distortion tiles, S/N in Hum & noise, gain test |
 | Rated power | Rated output power per channel | Gain test (input needed for rated power) |
 | Mains | 50 or 60 Hz | Hum lines (Hum & noise), hum rejection (Bode), test-tone tip (FFT) |
 | Generator limit | Largest generator amplitude (V peak) any tab may set. Default 12 V = no limit | Amplitude fields of Oscilloscope, Bode, FFT, Distortion; gain test |
@@ -281,22 +281,31 @@ sequence stops and shows what to connect: **Continue**, **Skip these steps** or
 Every step uses **the settings on its own tab** (frequency range, averages, limits): set them
 there once. The sequence only sets what the step needs — the mode, the test power, the
 direction or channel — and puts those back after the step. While a step runs its tab is shown,
-so you can watch it. **Stop** (or **F12**) stops the running step and ends the sequence; the
-report then holds the steps done so far.
+so you can watch it; clicking other tabs to look around does not stop it. **Stop** (or **F12**)
+stops the running step and ends the sequence; the report then holds the steps done so far.
+Saving the settings during a sequence saves your own values, not the step's temporary ones.
+
+The sequence **stops by itself** after a step that ends on an error or a safety limit (no
+signal, output above the power limit, an instrument error), so it never drives the amplifier
+on while the tab's message is waiting for you. The crosstalk and output impedance steps clear
+their tab's earlier sweeps first, so the report holds only the sequence's own; a step that
+gives no result has no table or CSV in the report (rather than the tab's previous one).
 
 **The report** goes to `Documents\HandyAudioAnalyzer\reports\<date>_<time>_<device>\`:
 `report.html`, `report.pdf`, `summary.csv` (step, result, status, time, file names) and per
 step `NN_<step>.csv` and `NN_<step>.png`. **Open report** and **Open folder** open them. A step
-whose status reports a problem (stopped, clipped, limit reached early) is marked *check* in the
-summary; read its section.
+whose status reports a problem (stopped, clipped, a ⚠ warning, not measured, limit reached
+early) is marked *check* in the summary; read its section.
 
 ### Power-up thump
 Records both outputs for 10.7 s while you switch the amplifier on: the turn-on thump that a
 loudspeaker would get. Wiring: amplifier **off**, input shorted, dummy loads on both outputs to
-CH1 / CH2. Click **Record power-up thump…**, confirm, and switch the amplifier on within a
+CH1 / CH2. Click **Record power-up thump…** and confirm; when the status line says **switch
+the amplifier on now** (about a second later, once the HS3 is open), switch it on within a
 second or two. Per channel: the largest swing from the starting level and when it happened, the
 peak power into the load and the DC left at the end. Choose the **Range** large enough: a
-clipped record says "≥". The picture is added to the next report.
+clipped record says "≥". The picture is added to the next report, as long as the device name
+on the Amplifier tab is still the same.
 
 ## 7. Oscilloscope tab
 
@@ -362,9 +371,11 @@ relative to the trigger point, so you can compare a new signal with an earlier o
 **Measurements** (below the plot, per enabled channel): Vpp, Vrms (AC), mean (DC) and
 frequency, plus an *OVER RANGE* warning.
 - **Vrms (AC)** and **mean (DC)** are taken over **whole periods** (from the first to the last
-  rising crossing), so they don't depend on where the trace starts. With less than one period
-  on screen they are over the whole trace, shown grey with "*", and the frequency column says
-  "* < 1 period": choose a longer time span. A flat (DC) or noise trace uses the whole trace.
+  rising crossing, or falling crossing), so they don't depend on where the trace starts. When
+  the trace holds no whole period between two such crossings (less than about 1.5 periods on
+  screen) they are over the whole trace, shown grey with "*", and the frequency column says
+  "* too few periods": choose a longer time span. A flat (DC) or noise trace uses the whole
+  trace.
 - **Frequency** is a least-squares fit over all rising and falling crossings of the mean level
   (hysteresis 20 % of the peak, so noise and ripple don't add crossings). It needs at least two
   whole periods; "–" when there is no clean periodic signal.
@@ -503,9 +514,10 @@ Four slots above the plots let you compare measurements:
 Reference traces are drawn dashed in their slot colour behind the live measurement; a stereo
 reference also has a dotted CH2 trace on the right axes. *Load CSV* accepts this program's
 files (also stereo ones) and those of other tools: comma,
-semicolon or tab separated, also with a decimal comma (`1000;-0,52;12,5`), with headers such as
-`Frequency (Hz);Gain (dB);Phase (deg)`, or no header at all (then the first three columns are
-frequency, gain, phase). Lines starting with `#` are skipped. A file with only frequency and
+semicolon or tab separated, also with a decimal comma (`1000;-0,52;12,5`) and thousands
+separators (`1.000,5` or `1,000.5`), with headers such as `Frequency (Hz);Gain (dB);Phase (deg)`
+or `Magnitude (dB)`, or no header at all. Without a header, or with column names it doesn't
+know (another language), the first three columns are frequency, gain, phase. Lines starting with `#` are skipped. A file with only frequency and
 gain gives a gain trace without phase.
 
 ### Accuracy
@@ -920,8 +932,11 @@ folder used).
   fund., CH1 H2, CH2 H2, CH1 H3 …) and a time view of four periods.
 - **Harmonics and THD are noise-corrected**: the noise expected within each harmonic's lobe
   (from the noise density next to it) is subtracted. A harmonic not clearly (3 σ) above the
-  noise is shown grey as "< value", an upper limit; so is THD when it rests on such harmonics.
-  The THD tile names the harmonics actually included, e.g. "H2–H4 of H10".
+  noise is shown grey as "< value", an upper limit; so is THD when the harmonics together are
+  not 3 σ above their noise. σ follows from the window: neighbouring bins of a windowed
+  spectrum are correlated, which the test takes into account. The THD tile names the harmonics
+  actually included, e.g. "H2–H4 of H10"; with no harmonic inside the band (a high fundamental,
+  a low bandwidth) THD shows "–" and the CSV says so.
 - A harmonic counts whole in THD and THD+N when its centre lies at or below the bandwidth's
   upper edge, and not at all when above it; harmonics above Nyquist are reported as
   unavailable, never aliased.
@@ -991,9 +1006,12 @@ to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier
 | Show | Curves of THD (thick), THD+N (dashed), H2 (dotted), H3 (dash-dot) |
 
 ### How it measures
-For each frequency it first measures the gain at 10 mV. Then it steps the **output power**: the
-generator level for each step is worked out from the gain at the previous one, so the steps stay
-even when the amplifier compresses. After every level change it waits 0.3 s plus 5 periods,
+For each frequency it first measures the gain at 10 mV (or at the generator limit, if that is
+lower). A gain below 0.1 there means no working amplifier (off, on standby, still warming up,
+volume at zero): the sweep stops with *Hardly any signal* instead of driving the generator to
+its limit. Then it steps the **output power**: the generator level for each step is worked out
+from the gain at the previous one, so the steps stay even when the amplifier compresses; it
+never rises more than 4× (12 dB) from one step to the next. After every level change it waits 0.3 s plus 5 periods,
 ranges the inputs and analyses both channels (as in the [FFT tab](#14-fft-tab)). The x axis is
 each channel's own power, V<sub>rms</sub>² / R. A last step is aimed at the power limit itself.
 
@@ -1046,10 +1064,12 @@ tab](#15-thd-vs-power-tab).
 | Show | THD at fixed power: THD (thick), THD+N, H2, H3 |
 
 ### How it measures
-**THD at fixed power**: for each frequency the generator is set from the gain measured at the
-previous one, then re-levelled (up to 4 times) until the louder channel is within 3 % of the
-power; THD, THD+N and the harmonics of both channels are then measured. The sweep stops when an
-input clips or THD exceeds Max. THD (lower the power then).
+**THD at fixed power**: at each new frequency the generator first goes down to half its level
+and the gain is measured there (a resonance or a peak in the response can raise the gain), then
+the level is set from that gain and re-levelled (up to 4 times, at most 4× per step) until the
+louder channel is within 3 % of the power; THD, THD+N and the harmonics of both channels are
+then measured. The sweep stops when an input clips, THD exceeds Max. THD (lower the power
+then), or the output is more than 5 % above **Max. output power** (Amplifier tab).
 
 **Power bandwidth**: for each frequency a power ramp as on the THD vs power tab, from the ramp
 start power up until every channel has passed the THD level (or one is past Max. THD, or the
@@ -1064,7 +1084,9 @@ high-frequency end as slewing or feedback running out.
   reached; or the power at 1 kHz and the **−3 dB (half-power) frequencies** of the power
   bandwidth, with "&lt; / &gt;" when the power does not fall that far inside the sweep.
 - **Keep as reference** keeps a sweep on the plot (grey, dashed), e.g. before changing tubes.
-- **Export CSV…**: every point, or the power-bandwidth table.
+- **Export CSV…**: every point, or the power-bandwidth table. `thd_upper_limit` says *yes*
+  where THD was not above the noise (an upper limit); harmonics below the noise are left empty
+  (`nan`), here and on the THD vs power tab.
 
 On the HS3 in loop-back at 1 W the THD is 0.01–0.03 % (the generator) and the steps land within
 1.5 % of the power; a 10-point sweep takes about 40 s. A power-bandwidth sweep in loop-back ends
@@ -1106,7 +1128,7 @@ grid.
 | Method | SMPTE, DIN or CCIF / DFD |
 | Mode | Stereo or Reference (not for CCIF: there the generator's own floor is already 0.016 %) |
 | Output power | Level as the power of a **sine with the same peak** (IEC): at 1 W into 8 Ω the two tones together peak at 4 V. The tab first measures the gain at f2 with 50 mV pk, then sets the generator; limited on the Amplifier tab |
-| Averages | Captures of 1.34 s each (default 4), averaged as complex numbers |
+| Averages | Captures of 1.34 s each (default 4), averaged as complex numbers. With 1 there is no scatter to test against, so every product counts as measured, also one in the noise: use at least 2 to see which are upper limits |
 | Repeat until Stop | Measure again and again, to watch the IMD while adjusting bias or balance. Leaving the tab stops it |
 
 ### How it measures
@@ -1432,7 +1454,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-155 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+186 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -1452,8 +1474,10 @@ points left out); the FFT analysis (lobes of mains sidebands, harmonics at the b
 leakage flagged, noise-corrected harmonics and upper limits); the oscilloscope readout (Vrms and
 mean over whole periods, frequency with ripple and noise, fewer than one period); the Bode
 calibration (a delay interpolated exactly, other input ranges flagged) and the reference CSV
-reader (decimal comma, `#` lines, gain-only files); and the test sequence's report helpers
-(tables, CSV with the device lines, power-up thump figures).
+reader (decimal comma, thousands separators, headerless and foreign-language files, `#` lines,
+gain-only files); the test sequence's report helpers (tables, CSV with the device lines,
+power-up thump figures) and step status rules; the load parser, the probe-gain check, the
+lobe σ of each window and the "no harmonic in the band" case.
 
 39 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

@@ -23,16 +23,33 @@ N_SLOTS = 4
 
 # column names accepted when loading a CSV (first match wins, case-insensitive)
 _FREQ_COLS = ("freq_hz", "frequency_hz", "frequency", "freq", "f")
-_GAIN_COLS = ("gain_db", "gain", "magnitude_db", "mag_db", "db")
+_GAIN_COLS = ("gain_db", "gain", "magnitude_db", "mag_db", "magnitude", "mag", "db")
 _PHASE_COLS = ("phase_deg", "phase", "phase_degrees", "deg")
 
 
 def _number(s, comma_decimal):
-    s = s.strip().replace("\u2212", "-")
-    if comma_decimal:
-        s = s.replace(".", "").replace(",", ".") if s.count(",") == 1 and "." in s else \
-            s.replace(",", ".")
+    """A number as written in a CSV cell. With `comma_decimal` (a ';' or tab separated file)
+    a comma is the decimal mark; when a cell has both '.' and ',' the later one is the
+    decimal mark and the other a thousands separator ('1.000,5' and '1,000.5')."""
+    s = s.strip().replace("\u2212", "-").replace(" ", "").replace("\u00a0", "")
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s and comma_decimal:
+        s = s.replace(",", ".")
     return float(s)
+
+
+def _delimiter(lines):
+    """';' or tab when most lines have one, else ','. (csv.Sniffer takes '10;-0,5;-2,1' for
+    a comma-separated file.)"""
+    n = max(1, len(lines))
+    for d in (";", "\t"):
+        if sum(1 for ln in lines if d in ln) >= 0.8 * n:
+            return d
+    return ","
 
 
 def load_bode_csv(path):
@@ -46,15 +63,16 @@ def load_bode_csv(path):
                  not ln.lstrip().startswith("#")]
     if not lines:
         raise ValueError("File is empty.")
-    sample = "\n".join(lines[:50])
-    try:
-        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
-    except csv.Error:
-        dialect = csv.excel
-        if ";" in sample:
-            dialect.delimiter = ";"
-    rows = [r for r in csv.reader(lines, dialect) if r and any(c.strip() for c in r)]
-    comma_decimal = dialect.delimiter != "," and any("," in c for r in rows[1:6] for c in r)
+    delim = _delimiter(lines[:50])
+    rows = []
+    for r in csv.reader(lines, delimiter=delim):
+        while r and not r[-1].strip():            # a trailing separator
+            r = r[:-1]
+        if r:
+            rows.append(r)
+    if not rows:
+        raise ValueError("File is empty.")
+    comma_decimal = delim != ","
 
     def is_num(s):
         try:
@@ -79,6 +97,9 @@ def load_bode_csv(path):
         return fallback if fallback < n_cols else None
 
     fi, gi, pi = pick(_FREQ_COLS, 0), pick(_GAIN_COLS, 1), pick(_PHASE_COLS, 2)
+    if header and (fi is None or gi is None):     # unknown names (e.g. "Frequenz;Verstärkung")
+        fi, gi = 0, 1
+        pi = 2 if n_cols > 2 else None
     if fi is None or gi is None:
         raise ValueError("No frequency and gain columns found.")
     # a stereo measurement of this program also has CH2 columns

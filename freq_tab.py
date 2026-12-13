@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 import theme
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
-from power_tab import (CHANNEL_CHOICES, PROBE_VRMS, QUANTITIES, LogAxis, PowerSweepWorker,
+from power_tab import (CHANNEL_CHOICES, MAX_STEP, PROBE_VRMS, check_probe_gain, QUANTITIES, LogAxis, PowerSweepWorker,
                        SimAmp, fmt_pct_axis, fmt_w, power_at_thd)
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, Hs3Backend
@@ -150,6 +150,7 @@ class FreqSweepWorker(PowerSweepWorker):
         c = self.cfg
         chs = list(c.channels)
         gain = None
+        vin = PROBE_VRMS
         rng = [dev.set_range(0.8, ch) for ch in chs]   # kept from frequency to frequency
         for i, f in enumerate(c.freqs):
             if self._stop:
@@ -157,18 +158,26 @@ class FreqSweepWorker(PowerSweepWorker):
             fs = self._acquisition(dev, rates, f)
             settle = 0.3 + 5.0 / f
             if gain is None:                           # first frequency: small level, gain
-                vin = PROBE_VRMS
+                vin = min(PROBE_VRMS, c.gen_limit / math.sqrt(2))
                 f_act = dev.start_gen("Sine", f, vin * math.sqrt(2))
                 wait(settle, self._stopping)
                 p = self._measure(dev, f_act, fs, rng, vin)
                 gain = max(p["v1"][ch] for ch in chs) / vin
-                if gain <= 0:
-                    raise RuntimeError("No output signal: check the wiring.")
+                check_probe_gain(gain)
             else:
+                # the gain at the new frequency may be higher (a peak, a resonance): level
+                # down to half first (at most ¼ of the power at the same gain), then measure
+                vin = max(vin / 2, PROBE_VRMS)
+                self._set_amp(dev, vin * math.sqrt(2))
                 f_act = self._set_freq(dev, f)
+                wait(settle, self._stopping)
+                p = self._measure(dev, f_act, fs, rng, vin)
+                g = max(p["v1"][ch] for ch in chs) / vin
+                if g > 0:
+                    gain = g
             limited = False
             for attempt in range(LEVEL_TRIES):
-                vin = math.sqrt(c.power * c.load) / gain
+                vin = min(math.sqrt(c.power * c.load) / gain, vin * MAX_STEP)
                 limited = vin * math.sqrt(2) > c.gen_limit
                 if limited:
                     vin = c.gen_limit / math.sqrt(2)
@@ -181,9 +190,14 @@ class FreqSweepWorker(PowerSweepWorker):
                     gain = g
                 if limited or abs(pw / c.power - 1) <= LEVEL_TOL or any(p["clip"]):
                     break
+                if pw > c.max_power * 1.05:
+                    break
             p["target"] = c.power
             p["gen_limited"] = limited
             self.point.emit(p)
+            if pw > c.max_power * 1.05:
+                return (f"{fmt_freq(f_act)}: output {fmt_w(pw)} above the max. output power "
+                        f"{fmt_w(c.max_power)} (Amplifier tab)")
             if any(p["clip"]):
                 return f"{fmt_freq(f_act)}: an input clipped"
             if max(p["thd"][ch] for ch in chs) > c.max_thd:
@@ -700,7 +714,7 @@ class FreqTab(QWidget):
                 if self.mode_of_points == 0:
                     w.writerow(["freq_hz", "channel", "vin_rms", "vout_rms", "power_w",
                                 "thd_pct", "thdn_pct", "h2_pct", "h3_pct", "h4_pct", "h5_pct",
-                                "clipped", "gen_limited"])
+                                "clipped", "gen_limited", "thd_upper_limit"])
                     for p in self.points:
                         for ch in p["chs"]:
                             h = p["h"][ch]
@@ -708,7 +722,8 @@ class FreqTab(QWidget):
                                         p["power"][ch], p["thd"][ch], p["thdn"][ch],
                                         *(h.get(k, "") for k in (2, 3, 4, 5)),
                                         "yes" if p["clip"][ch] else "no",
-                                        "yes" if p.get("gen_limited") else "no"])
+                                        "yes" if p.get("gen_limited") else "no",
+                                        "yes" if p.get("thd_limit", [0, 0])[ch] else "no"])
                 else:
                     w.writerow(["freq_hz", "channel", "power_at_level_w", "highest_power_w",
                                 "ramp_end"])
