@@ -2,7 +2,8 @@
 HandyAudioAnalyzer: GUI for the TiePie Handyscope HS3.
 
 Tabs: Oscilloscope (scope_tab.py), Bode plot (here + bode_hs3.py, reference traces in
-bode_refs.py), THD (thd_tab.py), Distortion (diana/). Light/dark theme: theme.py,
+bode_refs.py), FFT (thd_tab.py), Distortion (diana/), Hum & noise (hum_tab.py).
+Light/dark theme: theme.py,
 View → Theme.
 
     pip install -r requirements.txt
@@ -38,6 +39,7 @@ from bode_refs import RefPanel
 from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
 from thd_tab import ThdTab
 from diana.distortion_tab import DistortionTab
+from hum_tab import HumTab
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
 
 GEN_FMIN = 0.1      # Hz
@@ -778,10 +780,12 @@ class MainWindow(QMainWindow):
         self.bode = BodeTab(self.guard)
         self.thd = ThdTab(self.guard)
         self.dist = DistortionTab(self.guard)
+        self.hum = HumTab(self.guard)
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
         tabs.addTab(self.thd, "FFT")
         tabs.addTab(self.dist, "Distortion")
+        tabs.addTab(self.hum, "Hum && noise")
         tabs.setCurrentWidget(self.bode)
         # leaving a tab that streams continuously stops it and releases the device
         tabs.currentChanged.connect(self._on_tab_changed)
@@ -932,6 +936,8 @@ class MainWindow(QMainWindow):
             self.thd.stop()
         if w is not self.dist and self.dist.is_running():
             self.dist.stop_measurement()
+        if w is not self.hum and self.hum.is_running():
+            self.hum.stop()
 
     def add_help_menu(self):
         m = self.menuBar().addMenu("&Help")
@@ -964,7 +970,8 @@ class MainWindow(QMainWindow):
             self.bode.request_stop()
             self.thd.stop()
             self.dist.stop_measurement()
-        tabs = (self.scope, self.bode, self.thd, self.dist)
+            self.hum.stop()
+        tabs = (self.scope, self.bode, self.thd, self.dist, self.hum)
         if any(t.is_running() for t in tabs) and time.monotonic() < self._close_deadline:
             e.ignore()
             self.setWindowTitle(f"{app_info.NAME} – stopping measurements…")

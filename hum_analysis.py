@@ -1,0 +1,248 @@
+"""
+Hum and noise analysis of an amplifier output with no signal (pure numpy, no Qt).
+
+    res = analyze(captures, fs, mains=50)
+    res.lines        hum lines at k x mains (k = 1 … n_harmonics), V rms each
+    res.hum_rms      all hum lines together (noise under them removed)
+    res.noise_rms    noise without the hum lines, unweighted, in the band
+    res.total_rms    everything in the band (hum + noise)
+    res.a_rms        everything in the band, A-weighted (IEC 61672)
+
+Method
+------
+Power spectrum with the 7-term Blackman-Harris window (thd_analysis.power_spectrum,
+several captures power-averaged), scaled so that summing a line's main lobe gives
+its power. The mains frequency is not locked to the HS3's clock, so it is measured:
+the strongest of the first three hum lines is located and refined with the
+power-weighted centroid of its lobe.
+
+Each hum line is the power in its main lobe minus the noise expected in those bins
+(local noise density: median of the neighbouring bins, outside any hum lobe).
+A line counts as present when its lobe holds at least 4x the expected noise, and only
+if hum was found at 1-3 x mains at all.
+"Noise without hum" replaces the lobes of all mains harmonics in the band that are
+present (not only the first n_harmonics: rectifier buzz has many) by the local noise.
+
+A-weighting: R_A(f) = 12194² f⁴ / ((f² + 20.6²) sqrt((f² + 107.7²)(f² + 737.9²))
+(f² + 12194²)), +2.00 dB so that 1 kHz reads 0 dB; applied to the power per bin.
+"""
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+import thd_analysis as ta
+
+LINE_FACTOR = 4.0          # lobe power / expected noise power for a line to count
+
+
+def a_weight_db(f):
+    """IEC 61672 A-weighting in dB (0 dB at 1 kHz)."""
+    f = np.asarray(f, dtype=float)
+    f2 = f * f
+    ra = (12194.0 ** 2 * f2 * f2) / ((f2 + 20.6 ** 2) *
+                                    np.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) *
+                                    (f2 + 12194.0 ** 2))
+    with np.errstate(divide="ignore"):
+        return 20 * np.log10(ra) + 2.0
+
+
+def likely_cause(k):
+    """What usually causes hum at k x mains in a (tube) amplifier."""
+    if k == 1:
+        return "heaters (AC), ground loop, magnetic pick-up"
+    if k == 2:
+        return "rectifier ripple: B+ filtering, filter caps"
+    if k % 2 == 1:
+        return "power transformer stray field, magnetising current"
+    return "ripple harmonics: rectifier buzz, ground return"
+
+
+@dataclass
+class HumLine:
+    k: int
+    freq: float
+    vrms: float                 # noise under the lobe removed (0 if not present)
+    present: bool
+    floor_vrms: float           # noise expected in the lobe: the smallest readable line
+    cause: str = ""
+
+    @property
+    def dbv(self):
+        return 20 * math.log10(self.vrms) if self.vrms > 0 else float("-inf")
+
+
+@dataclass
+class HumNoiseResult:
+    fs: float
+    n_samples: int
+    n_averages: int
+    df: float
+    f_low: float
+    f_high: float
+    mains_nominal: float
+    mains: float                # measured (or nominal if no hum line was found)
+    mains_found: bool
+    lines: list
+    hum_rms: float
+    noise_rms: float            # without hum lines, unweighted
+    total_rms: float            # hum + noise, unweighted
+    a_rms: float                # hum + noise, A-weighted
+    a_noise_rms: float          # without hum lines, A-weighted
+    dc: float
+    peak: float                 # largest |sample| (AC part), V
+    freqs: np.ndarray = field(default=None, repr=False)
+    spectrum_vrms: np.ndarray = field(default=None, repr=False)
+
+    def summary(self):
+        return [
+            ("Mains frequency", self.mains, "Hz"),
+            ("Hum (all lines)", self.hum_rms, "V rms"),
+            ("Noise without hum, unweighted", self.noise_rms, "V rms"),
+            ("Hum + noise, unweighted", self.total_rms, "V rms"),
+            ("Hum + noise, A-weighted", self.a_rms, "V rms"),
+            ("Noise without hum, A-weighted", self.a_noise_rms, "V rms"),
+            ("DC", self.dc, "V"),
+            ("Peak (AC)", self.peak, "V"),
+            ("Bandwidth low", self.f_low, "Hz"),
+            ("Bandwidth high", self.f_high, "Hz"),
+            ("Sample rate", self.fs, "Sa/s"),
+            ("Record length", self.n_samples, "samples"),
+            ("Averages", self.n_averages, ""),
+            ("Bin width", self.df, "Hz"),
+        ]
+
+
+def _median_correction(n_avg):
+    """Mean / median of an averaged noise power bin (chi² with 2 n_avg degrees of
+    freedom, Wilson–Hilferty): turns a robust median into a mean density."""
+    return 1.0 / (1.0 - 1.0 / (9.0 * n_avg)) ** 3
+
+
+def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="bh7"):
+    raw = np.atleast_2d(np.asarray(x, dtype=float))
+    dc = float(raw.mean())
+    peak = float(np.max(np.abs(raw - raw.mean(axis=1, keepdims=True))))
+    pbin, tone, n, n_avg, _s1, _s2 = ta.power_spectrum(raw, window)
+    nb = len(pbin)
+    df = fs / n
+    L = ta.lobe_halfwidth(window) + 1
+    if mains / df < 2 * L + 6:
+        # the lobes of neighbouring hum lines would overlap: no noise left between them
+        raise ValueError(f"Record too short to separate the hum lines: needs at least "
+                         f"{(2 * L + 6) / mains:.2f} s ({fs * (2 * L + 6) / mains:.0f} samples "
+                         f"at {fs:g} Sa/s).")
+    f_high = min(float(f_high), fs / 2)
+    k_hi = min(nb - 1, int(math.floor(f_high / df + 1e-9)))
+    k_lo = max(L + 1, int(math.ceil(f_low / df - 1e-9)))
+    if k_hi <= k_lo:
+        raise ValueError("Band too narrow for this record (low edge above high edge).")
+    freqs = np.arange(nb) * df
+    corr = _median_correction(n_avg)
+
+    # ---- mains frequency: strongest of the first three lines, centroid of its lobe ----
+    def lobe_at(f):
+        c = int(round(f / df))
+        return max(c - L, 1), min(c + L, nb - 1)
+
+    best, f_mains = None, float(mains)
+    for k in (1, 2, 3):
+        lo = int(math.floor(k * mains * 0.97 / df))
+        hi = int(math.ceil(k * mains * 1.03 / df))
+        if hi + L >= nb or lo <= L:
+            continue
+        c = lo + int(np.argmax(pbin[lo:hi + 1]))
+        a, b = max(c - L, 1), min(c + L, nb - 1)
+        p = pbin[a:b + 1]
+        fk = float(np.dot(p, freqs[a:b + 1]) / p.sum())
+        near = np.r_[pbin[max(a - 6 * L, 1):a], pbin[b + 1:b + 1 + 6 * L]]
+        noise = float(np.median(near)) * corr * (b - a + 1) if len(near) else 0.0
+        snr = p.sum() / noise if noise > 0 else float("inf")
+        if snr > 10 * LINE_FACTOR and (best is None or snr > best[0]):
+            best = (snr, fk / k)
+    found = best is not None
+    if found:
+        f_mains = best[1]
+
+    # ---- lobes of all mains harmonics up to the band edge (and Nyquist) ----
+    lobes = {}
+    k = 1
+    while True:
+        f = k * f_mains
+        a, b = lobe_at(f)
+        if f > fs / 2 or b >= nb - 1:
+            break
+        lobes[k] = (a, b)
+        k += 1
+    in_lobe = np.zeros(nb, dtype=bool)
+    for a, b in lobes.values():
+        in_lobe[a:b + 1] = True
+
+    def local_density(a, b):
+        """Mean noise power per bin around [a, b], outside hum lobes and DC."""
+        for span in (8 * L, 20 * L, 60 * L):
+            lo, hi = max(a - span, L + 1), min(b + span, nb - 1)
+            idx = np.r_[lo:a, b + 1:hi + 1]
+            idx = idx[~in_lobe[idx]] if len(idx) else idx
+            if len(idx) >= 8:
+                return float(np.median(pbin[idx])) * corr
+        return float(np.median(pbin[L + 1:])) * corr
+
+    band = slice(k_lo, k_hi + 1)
+    wa = 10 ** (a_weight_db(np.maximum(freqs, 1e-9)) / 10)
+    lines, hum_p, removed, a_removed = [], 0.0, 0.0, 0.0
+    for k, (a, b) in lobes.items():
+        nbins = b - a + 1
+        p = float(pbin[a:b + 1].sum())
+        expect = local_density(a, b) * nbins
+        # no line at 1-3 x mains: no hum, so a stray tone at a multiple of the nominal
+        # frequency (e.g. 1 kHz = 20 x 50 Hz) is not counted as one
+        present = found and p >= LINE_FACTOR * expect
+        if present:
+            # the part of the lobe inside the band, minus the noise expected there
+            ia, ib = max(a, k_lo), min(b, k_hi)
+            if ib >= ia:
+                excess = float(pbin[ia:ib + 1].sum()) - expect * (ib - ia + 1) / nbins
+                hum_p += max(excess, 0.0)
+                removed += excess
+                a_removed += float(np.dot(pbin[ia:ib + 1], wa[ia:ib + 1])) \
+                    - expect / nbins * float(wa[ia:ib + 1].sum())
+        if k <= n_harmonics:
+            lines.append(HumLine(k=k, freq=k * f_mains,
+                                 vrms=math.sqrt(max(p - expect, 0.0)) if present else 0.0,
+                                 present=present, floor_vrms=math.sqrt(expect),
+                                 cause=likely_cause(k)))
+
+    total_p = float(pbin[band].sum())
+    noise_p = max(total_p - removed, 0.0)
+    a_p = float((pbin * wa)[band].sum())
+    a_noise_p = max(a_p - a_removed, 0.0)
+
+    return HumNoiseResult(
+        fs=fs, n_samples=n, n_averages=n_avg, df=df, f_low=k_lo * df, f_high=k_hi * df,
+        mains_nominal=float(mains), mains=f_mains, mains_found=found, lines=lines,
+        hum_rms=math.sqrt(hum_p), noise_rms=math.sqrt(noise_p), total_rms=math.sqrt(total_p),
+        a_rms=math.sqrt(a_p), a_noise_rms=math.sqrt(a_noise_p), dc=dc, peak=peak,
+        freqs=freqs, spectrum_vrms=tone)
+
+
+# --------------------------------------------------------------------------- #
+# Simulated amplifier output (tests and the Simulate mode)
+# --------------------------------------------------------------------------- #
+SIM_HUM = {1: 1.5e-3, 2: 2.5e-3, 3: 0.4e-3, 4: 0.3e-3, 5: 0.15e-3, 6: 0.12e-3, 8: 0.05e-3}
+
+
+def synth(fs, n, mains=50.03, hum=None, noise_rms=150e-6, scale=1.0, rng=None):
+    """A tube-amp output with no signal: hum lines (V rms per harmonic of mains),
+    white noise (V rms over 0 … fs/2), a little 1/f noise."""
+    rng = np.random.default_rng() if rng is None else rng
+    hum = SIM_HUM if hum is None else hum
+    t = np.arange(n) / fs
+    x = rng.normal(0.0, noise_rms * scale, n)
+    pink = np.cumsum(rng.normal(0.0, 1.0, n))
+    pink -= np.convolve(pink, np.ones(256) / 256, mode="same")      # crude 1/f below ~fs/256
+    x += pink * noise_rms * scale * 0.02
+    for k, v in hum.items():
+        x += math.sqrt(2) * v * scale * np.cos(2 * np.pi * k * mains * t + rng.uniform(0, 2 * np.pi))
+    return x

@@ -2,7 +2,8 @@
 
 A Python measurement suite that turns a **[TiePie Handyscope HS3](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3)** USB oscilloscope with its
 built-in generator into an audio and analog test lab: oscilloscope, Bode plotter (network
-analyzer), THD meter and a high-resolution averaging distortion analyzer — in one window, with
+analyzer), THD meter, a high-resolution averaging distortion analyzer and a hum & noise meter
+for (tube) amplifiers — in one window, with
 light and dark themes.
 
 ![Distortion analyzer, dark theme](docs/screenshots/distortion.png)
@@ -26,6 +27,10 @@ light and dark themes.
   captures, so noise falls by √N while distortion stays; coherent sampling (the HS3's generator
   and sampling share one clock); a statistical test so noise is never reported as distortion;
   residual waveform; **two-channel reference mode** that cancels the generator's own distortion.
+- **Hum & noise** — the residual hum and noise of an amplifier at rest, both channels: hum lines
+  at 50/100/150 Hz … (mains frequency measured) with their likely causes, noise without the
+  hum lines, A-weighted (IEC 61672) and unweighted, S/N re a power into the load, live hum bars
+  for adjusting a hum-balance pot, and a stored instrument floor.
 - **Light / dark theme** (View → Theme, follows Windows by default).
 - **Settings files** (File menu): every parameter saved as XML; the last settings are restored
   at start, and the program offers to save changes on close.
@@ -38,6 +43,8 @@ light and dark themes.
 | ![Oscilloscope](docs/screenshots/oscilloscope.png) | ![Bode](docs/screenshots/bode.png) |
 | **FFT** | **Distortion** |
 | ![THD](docs/screenshots/thd.png) | ![Distortion](docs/screenshots/distortion.png) |
+| **Hum & noise** (simulated amplifier) | |
+| ![Hum & noise](docs/screenshots/hum.png) | |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
 inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
@@ -81,11 +88,13 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `scope_tab.py` | Oscilloscope tab, shared instrument lock |
 | `hs3_common.py` | Shared HS3 helpers (stop on request, safe release) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
+| `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |
+| `tests/` | Tests of the hum & noise analysis |
 | `theme.py` | Light/dark themes |
 | `docs/` | User manual and screenshots |
 
-Tests: `python -m pytest diana/tests -q`.
+Tests: `python -m pytest tests diana/tests -q`.
 
 ## Credits
 
