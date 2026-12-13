@@ -163,8 +163,10 @@ charger is unplugged, that is the measurement, not the amplifier.
 - **One user of the HS3 at a time.** The tabs share the instrument through a lock. If you start
   a measurement while another tab is using the HS3, you get an *Instrument busy* message.
 - **Button colours**: buttons that start something (a measurement, a sweep, the sequence, the
-  generator) are green, buttons that stop it are red; faded in the same colour while they cannot
-  be clicked (a Stop button while nothing runs).
+  generator) are green, buttons that stop it are red; the second way to start a tab's
+  measurement is blue (*Single* on the Oscilloscope, *Continuous* on FFT and Hum & noise,
+  *Measure calibration…* on Bode, *Record power-up thump…* on Sequence). All are faded in the
+  same colour while they cannot be clicked (a Stop button while nothing runs).
 - **Stop all** (red button at the top right, or **F12** from anywhere) stops every running
   measurement on every tab and the test sequence: each ramps the generator down, switches it
   off and releases the HS3.

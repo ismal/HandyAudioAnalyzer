@@ -358,7 +358,7 @@ class HumTab(QWidget):
         self.measure_btn = QPushButton("Measure")
         theme.set_role(self.measure_btn, "start")
         self.cont_btn = QPushButton("Continuous")
-        theme.set_role(self.cont_btn, "start")
+        theme.set_role(self.cont_btn, "alt")       # blue: a second way to start
         self.cont_btn.setToolTip("Repeat until stopped: the hum bars become a live meter, e.g.\n"
                                  "for a hum-balance pot or heater elevation.")
         self.stop_btn = QPushButton("Stop")

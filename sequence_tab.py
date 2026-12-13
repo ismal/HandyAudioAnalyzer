@@ -363,7 +363,7 @@ class SequenceTab(QWidget):
         self.thump_range.setToolTip("Input range (V) for the record. Too small clips the thump;\n"
                                     "the result then says 'at least'.")
         self.thump_btn = QPushButton("Record power-up thump…")
-        theme.set_role(self.thump_btn, "start")
+        theme.set_role(self.thump_btn, "alt")       # blue: a second way to start
         self.thump_btn.setToolTip(
             "Amplifier off, input shorted, dummy loads on both outputs → CH1 / CH2.\n"
             "Click, then switch the amplifier on: records 10.7 s of both outputs.")

@@ -853,7 +853,7 @@ class ScopeTab(QWidget):
         self.run_btn = QPushButton("Run")
         theme.set_role(self.run_btn, "start")
         self.single_btn = QPushButton("Single")
-        theme.set_role(self.single_btn, "start")
+        theme.set_role(self.single_btn, "alt")       # blue: a second way to start
         self.stop_btn = QPushButton("Stop")
         theme.set_role(self.stop_btn, "stop")
         self.stop_btn.setEnabled(False)

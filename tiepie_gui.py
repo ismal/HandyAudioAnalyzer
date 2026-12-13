@@ -298,7 +298,7 @@ class BodeTab(QWidget):
         self.cal_label = QLabel()
         self.cal_label.setWordWrap(True)
         self.cal_measure_btn = QPushButton("Measure calibration…")
-        theme.set_role(self.cal_measure_btn, "start")
+        theme.set_role(self.cal_measure_btn, "alt")       # blue: a second way to start
         self.cal_measure_btn.setToolTip(
             "Connect the generator straight to CH1 and CH2 (no device) and sweep with the\n"
             "current settings. The result is stored for this mode and subtracted from\n"
