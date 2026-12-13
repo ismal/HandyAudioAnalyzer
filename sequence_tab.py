@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 
 import settings_store
 import theme
+from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error
 from power_tab import fmt_w
@@ -314,7 +315,7 @@ class SequenceTab(QWidget):
         all_row.addWidget(b_none)
         sv.addLayout(all_row)
 
-        self.power = QDoubleSpinBox()
+        self.power = PowerSpin()
         self.power.setRange(0.01, 100)
         self.power.setDecimals(2)
         self.power.setValue(1.0)
@@ -731,6 +732,7 @@ class SequenceTab(QWidget):
             self._set(tab.power, P)
         elif key in ("zout_l", "zout_r"):
             tab.clear()
+            self._set(tab.method, 0)                   # injection: no load swapping
             self._set(tab.channel, 0 if key == "zout_l" else 1)
         return ""
 

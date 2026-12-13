@@ -203,7 +203,7 @@ class BiasWorker(StepWorker):
         dev = None
         try:
             self.status.emit("Opening instrument…")
-            dev = SimBias(c) if c.simulate else StepHS3()
+            dev = SimBias(c) if c.simulate else StepHS3(probe=False)   # own probe setting
             dev.should_stop = self._stopping
             dev.set_resolution(16)
             rng = [dev.set_range(ch, 8) for ch in (0, 1)]
@@ -249,7 +249,7 @@ class SweepWorker(QThread):
         stop = lambda: self._stop                     # noqa: E731
         try:
             self.status.emit("Opening instrument…")
-            dev = SimBalance(c) if c.simulate else BalanceHS3(c.resolution)
+            dev = SimBalance(c) if c.simulate else BalanceHS3(c.resolution, probe=False)
             dev.should_stop = stop
             dev.set_coupling(c.mode == 1)
             rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
@@ -982,4 +982,4 @@ class BalanceTab(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)

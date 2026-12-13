@@ -89,7 +89,9 @@ numbers in them are examples, not measurements.
   connected directly, without an attenuator.
 - Inside the amplifier (B+, plates, splitter outputs, 250–500 V DC plus signal) use only a
   **1:10 probe rated for the voltage** (600 V or more), with AC coupling, and never with the
-  ground clip anywhere but ground.
+  ground clip anywhere but ground. Enter its factor (10) under *Probes and units* on the
+  Amplifier tab: every tab then reads volts at the probe tip (Bias & balance has its own
+  probe setting).
 
 **The generator can deliver far more than an amplifier input needs**
 - The HS3 generator outputs up to **±12 V** (about 8.5 V rms). A typical power amplifier reaches
@@ -662,6 +664,12 @@ gets a few dB louder. Details: [MANUAL: Output impedance tab](MANUAL.md#12-outpu
 
 Start the sweep (2 V pk is enough: a few millivolts at the output). Measure Left, rewire, set
 *Channel* to Right and measure again; both curves stay on the plot.
+
+*Two loads* is the alternative without Rs: the generator drives the amplifier input (0.1 V pk)
+and CH1, the output on an 8 Ω load goes to CH2; after the first sweep the generator switches
+off and you are asked to change the load to 16 Ω. It needs two dummy loads and is less precise
+for a very low Zout. Under *On a speaker*, choose the typical speaker model or load your
+speaker's impedance file (from REW, ARTA, LIMP …) to see how Zout changes the response on it.
 
 **Reading it**
 - Mid-band (1 kHz): push-pull with feedback about 0.5–2 Ω (DF 4–16 into 8 Ω); single-ended

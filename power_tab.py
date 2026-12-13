@@ -35,8 +35,9 @@ import thd_analysis as ta
 from hs3_common import driver_error, wait, Aborted
 from si_units import fmt_freq, parse_freq
 from thd_tab import (CH_COLORS, CLIP_FRACTION, HS3_RANGES, NOMINAL_RATES, Hs3Backend,
-                     pick_range, theme_color)
+                     pick_range, range_list, theme_color)
 import theme
+from levels import PowerSpin
 
 OWNER = "THD vs power"
 THD_MARKS = (1.0, 3.0, 5.0, 10.0)                   # % : horizontal marks and power table
@@ -353,7 +354,7 @@ class PowerSweepWorker(QThread):
             changed = False
             for i, (x, ch) in enumerate(zip(xs, chs)):
                 peak = float(np.max(np.abs(x)))
-                new = pick_range(dev.ranges, peak, rng[i], peak >= CLIP_FRACTION * rng[i])
+                new = pick_range(range_list(dev, ch), peak, rng[i], peak >= CLIP_FRACTION * rng[i])
                 if new != rng[i]:
                     rng[i] = dev.set_range(new, ch)
                     changed = True
@@ -413,7 +414,7 @@ class PowerTab(QWidget):
         self.channel = QComboBox()
         for name, chs in CHANNEL_CHOICES:
             self.channel.addItem(name, chs)
-        self.p_start = QDoubleSpinBox()
+        self.p_start = PowerSpin()
         self.p_start.setRange(0.0001, 10)
         self.p_start.setDecimals(4)
         self.p_start.setValue(0.01)
@@ -795,4 +796,4 @@ class PowerTab(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}")
             return
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)

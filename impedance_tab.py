@@ -13,13 +13,20 @@ Rs·H / (1 − H) with H = V2 / V1, and Zout = 1 / (1/Z_node − 1/R_L). H comes
 transfer measurement (bode_hs3.measure_point: sine fit with mains-hum terms), complex, so
 Zout has its phase too. Damping factor = nominal load / |Zout|.
 
-Each sweep is stored as "Left" or "Right", so both channels can be compared.
+Two loads (method 1, as in many audio analyzers): the amplifier is driven at its input,
+its output measured on load R1, then on R2 (the user swaps them when asked). With the
+outputs relative to the same input, H1 and H2: Zout = (H2 − H1) / (H1/R1 − H2/R2).
+
+Each sweep is stored as "Left" or "Right", so both channels can be compared. A speaker
+impedance curve (a file, or a typical two-way model) gives the response the amplifier would
+have on that speaker, relative to its response on the nominal resistive load.
 """
 
 import cmath
 import csv
 import math
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -35,7 +42,8 @@ from PySide6.QtWidgets import (
 import bode_hs3
 import theme
 from dut_info import dut_rows
-from hs3_common import Aborted, driver_error, wait
+from bode_refs import _number
+from hs3_common import Aborted, driver_error, generator_off, wait
 from power_tab import LogAxis
 from scope_tab import CH_COLORS
 from si_units import fmt_freq, parse_freq
@@ -47,6 +55,10 @@ OPEN_Y = 1e-4          # |1/Z_node − 1/R_L| below this (S): Zout above ~10 kΩ
 NODE_MAX_RS = 10.0     # |Z_node| above 10 × Rs: hardly any current flows, nothing to measure
 OPEN_LOAD = 20.0       # Zout above 20 × the load can't be told from no amplifier at all
 REPORT_FREQS = (20.0, 1e3, 20e3)
+METHODS = ["Injection (series resistor)", "Two loads"]
+INJECTION, TWO_LOADS = 0, 1
+SPEAKERS = ["None", "Typical 2-way 8 Ω (model)", "From file…"]
+SAME_OUTPUT = 0.002    # |H2/H1 − 1| below this nearly everywhere: the load was not changed
 
 
 def fmt_ohm(z):
@@ -97,6 +109,82 @@ def output_impedance(H, rs, load):
     return 1 / y
 
 
+def two_load_impedance(H1, H2, r1, r2):
+    """Output impedance from the output on load r1 (H1) and on r2 (H2), both relative to
+    the same input (complex). r2 0 or None = no load (open). None when the two outputs
+    cannot give one (both loads' terms cancel)."""
+    H1, H2 = complex(H1), complex(H2)
+    den = H1 / r1 - (H2 / r2 if r2 else 0)
+    if abs(den) < 1e-15:
+        return None
+    return (H2 - H1) / den
+
+
+def speaker_model(f):
+    """A typical two-way 8 Ω speaker: voice coil 6 Ω with 0.15 mH, bass resonance at 45 Hz
+    (about 45 Ω), a crossover bump near 2.5 kHz."""
+    s = f / 45.0 - 45.0 / f
+    x = f / 2500.0 - 2500.0 / f
+    return (6.0 + 2j * math.pi * f * 0.15e-3 + 40.0 / (1 + 1j * 3.0 * s)
+            + 4.0 / (1 + 1j * 1.5 * x))
+
+
+def load_speaker(path):
+    """A speaker impedance file: frequency (Hz), |Z| (Ω) and, optionally, phase (°) per line
+    (.zma / .txt / .csv as written by REW, ARTA, LIMP, DATS and others: spaces, tabs,
+    commas or semicolons; lines that do not start with numbers are skipped). Returns
+    (sorted list of (f, complex Z), has_phase)."""
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        lines = [ln.strip() for ln in fh.read().splitlines()]
+    lines = [ln for ln in lines if ln and ln[0] not in "*#;!\"'"]
+    out, has_phase = [], True
+    for ln in lines:
+        # "20 6.1 -3", "20;6,1;-3", "20,6.1,-3", "20, 6.1, -3", "20\t6,1": spaces, tabs and
+        # semicolons separate (a comma inside a cell is then a decimal comma), else commas
+        cells = [c.strip(",") for c in ln.replace(";", " ").replace("\t", " ").split()]
+        comma_decimal = len(cells) >= 2
+        if not comma_decimal:
+            cells = ln.split(",")
+        try:
+            f = _number(cells[0], comma_decimal)
+            m = _number(cells[1], comma_decimal)
+        except (ValueError, IndexError):
+            continue
+        try:
+            ph = _number(cells[2], comma_decimal)
+        except (ValueError, IndexError):
+            ph, has_phase = 0.0, False
+        if f > 0 and m > 0:
+            out.append((f, m * cmath.exp(1j * math.radians(ph))))
+    if len(out) < 2:
+        raise ValueError("No frequency / impedance lines found.")
+    out.sort(key=lambda t: t[0])
+    return out, has_phase
+
+
+def speaker_at(curve, f):
+    """Speaker impedance at f from a curve (callable, or list of (f, Z)): |Z| interpolated
+    in log f / log |Z|, the phase linearly. None outside the curve."""
+    if callable(curve):
+        return complex(curve(f))
+    fs = [c[0] for c in curve]
+    if not fs[0] * 0.98 <= f <= fs[-1] * 1.02:
+        return None
+    lf = math.log10(f)
+    lfs = np.log10(fs)
+    mag = 10 ** np.interp(lf, lfs, np.log10([abs(c[1]) for c in curve]))
+    ph = np.interp(lf, lfs, np.unwrap([cmath.phase(c[1]) for c in curve]))
+    return complex(mag * cmath.exp(1j * ph))
+
+
+def speaker_response_db(zout, zs, r_nom):
+    """Level on the speaker relative to the level on the nominal resistive load (dB), for
+    an amplifier with output impedance zout."""
+    if zout is None or zs is None:
+        return None
+    return 20 * math.log10(abs(zs / (zs + zout))) - 20 * math.log10(abs(r_nom / (r_nom + zout)))
+
+
 def h_from_point(r):
     """Complex H from a Bode transfer result."""
     return 10 ** (r["gain_db"] / 20) * cmath.exp(1j * math.radians(r["phase_deg"]))
@@ -136,6 +224,21 @@ class SimInjection(bode_hs3.Simulated):
         return zn / (self.rs + zn)
 
 
+class SimTwoLoad(bode_hs3.Simulated):
+    """bode_hs3.Simulated in transfer mode: a ×20 amplifier (4 Hz … 60 kHz) with the tube
+    output impedance of sim_zout on `load` (changed by the worker when the loads swap)."""
+
+    def __init__(self, load, channel, resolution=12):
+        super().__init__(noise=0.3e-3, resolution=resolution)
+        self.load, self.channel = load, channel
+
+    def transfer_h(self, f):
+        s = 1j * f
+        g = 20 * (s / 4) / (1 + s / 4) / (1 + s / 60e3)
+        z = sim_zout(f, self.channel)
+        return g * (self.load / (self.load + z) if self.load else 1)
+
+
 # --------------------------------------------------------------------------- #
 # Worker
 # --------------------------------------------------------------------------- #
@@ -144,14 +247,37 @@ class ZoutWorker(QThread):
     progress = Signal(int, int)
     status = Signal(str)
     failed = Signal(str)
+    swap = Signal(float, float)        # two loads: change R1 for R2, then call proceed()
 
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
         self._stop = False
+        self._go = threading.Event()
 
     def stop(self):
         self._stop = True
+
+    def proceed(self):
+        self._go.set()
+
+    def _sweep(self, dev, rng):
+        """One sweep: (f, H, v1, v2, clip, captures) per frequency; ends early on Stop."""
+        c = self.cfg
+        stop = lambda: self._stop                     # noqa: E731
+        for f in c.freqs:
+            if self._stop:
+                return
+            f_act = dev.set_frequency(f)
+            wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
+            H, v1, v2, clip, caps = 0j, 0.0, 0.0, False, 0
+            for _ in range(c.averages):
+                r = bode_hs3.measure_point(dev, f_act, c, rng)
+                H += h_from_point(r)
+                v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
+                clip = clip or r["clip_ch1"] or r["clip_ch2"]
+                caps += r["captures"]
+            yield f_act, H / c.averages, v1 / c.averages, v2 / c.averages, clip, caps
 
     def run(self):
         c = self.cfg
@@ -159,32 +285,60 @@ class ZoutWorker(QThread):
         stop = lambda: self._stop                     # noqa: E731
         try:
             self.status.emit("Opening instrument…")
-            dev = (SimInjection(c.rs, c.load, c.channel, c.resolution) if c.simulate
-                   else bode_hs3.HS3(c.resolution))
+            two = c.method == TWO_LOADS
+            if c.simulate:
+                dev = (SimTwoLoad(c.r1, c.channel, c.resolution) if two else
+                       SimInjection(c.rs, c.load, c.channel, c.resolution))
+            else:
+                dev = bode_hs3.HS3(c.resolution)
             dev.should_stop = stop
-            rng = [dev.set_range(0, 8), dev.set_range(1, 0.8)]
+            # injection: CH2 sees a few mV; two loads: CH1 the small input, CH2 the output
+            rng = ([dev.set_range(0, 0.8), dev.set_range(1, 8)] if two else
+                   [dev.set_range(0, 8), dev.set_range(1, 0.8)])
             dev.set_generator_trigger(False)
             dev.start_generator(c.freqs[0], c.amplitude)
-            self.status.emit("Sweeping…")
-            for i, f in enumerate(c.freqs):
-                if self._stop:
-                    break
-                f_act = dev.set_frequency(f)
-                wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
-                H, v1, v2, clip, caps = 0j, 0.0, 0.0, False, 0
-                for _ in range(c.averages):
-                    r = bode_hs3.measure_point(dev, f_act, c, rng)
-                    H += h_from_point(r)
-                    v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
-                    clip = clip or r["clip_ch1"] or r["clip_ch2"]
-                    caps += r["captures"]
-                H, v1, v2 = H / c.averages, v1 / c.averages, v2 / c.averages
-                zn = node_impedance(H, c.rs)
-                self.point.emit(dict(
-                    ch=c.channel, run=c.run, freq=f_act, H=H, v1=v1, v2=v2, znode=zn,
-                    zout=output_impedance(H, c.rs, c.load), clip=clip, captures=caps,
-                    range1=rng[0], range2=rng[1]))
-                self.progress.emit(i + 1, len(c.freqs))
+            n = len(c.freqs)
+            if not two:
+                self.status.emit("Sweeping…")
+                for i, (f_act, H, v1, v2, clip, caps) in enumerate(self._sweep(dev, rng)):
+                    self.point.emit(dict(
+                        ch=c.channel, run=c.run, freq=f_act, H=H, v1=v1, v2=v2,
+                        znode=node_impedance(H, c.rs), zout=output_impedance(H, c.rs, c.load),
+                        clip=clip, captures=caps, range1=rng[0], range2=rng[1]))
+                    self.progress.emit(i + 1, n)
+            else:
+                self.status.emit(f"Sweep 1 of 2, load R1 = {c.r1:g} Ω…")
+                first = []
+                for i, m in enumerate(self._sweep(dev, rng)):
+                    first.append(m)
+                    self.progress.emit(i + 1, 2 * n)
+                if not self._stop:
+                    # no signal while the loads are swapped (a tube amplifier must not run
+                    # open with signal); asked in the GUI, which calls proceed() or stop()
+                    if c.simulate:
+                        dev.amp = 0.0
+                    else:
+                        generator_off(dev.gen)
+                    self.status.emit(f"Generator off: change the load to R2 = "
+                                     f"{c.r2:g} Ω" if c.r2 else "Generator off: remove the load")
+                    self.swap.emit(c.r1, c.r2)
+                    while not self._go.wait(0.1):
+                        if self._stop:
+                            raise Aborted
+                    if c.simulate:
+                        dev.load = c.r2
+                    dev.start_generator(c.freqs[0], c.amplitude)
+                    wait(0.03 if c.simulate else 0.5, stop)     # the amplifier settles
+                    self.status.emit(f"Sweep 2 of 2, load R2 = {c.r2:g} Ω…" if c.r2 else
+                                     "Sweep 2 of 2, no load…")
+                    for i, (f_act, H2, v1, v2, clip, caps) in enumerate(self._sweep(dev, rng)):
+                        f1, H1, _a, v2a, clip1, caps1 = first[i]
+                        self.point.emit(dict(
+                            ch=c.channel, run=c.run, freq=f_act, H=H2, H1=H1, v1=v1, v2=v2,
+                            v2_r1=v2a, znode=None, zout=two_load_impedance(H1, H2, c.r1, c.r2),
+                            clip=clip or clip1, captures=caps + caps1, range1=rng[0],
+                            range2=rng[1]))
+                        self.progress.emit(n + i + 1, 2 * n)
             self.status.emit("Stopped" if self._stop else "Done")
         except Aborted:
             self.status.emit("Stopped")
@@ -208,9 +362,21 @@ class ZoutTab(QWidget):
         self._runs = {}                  # ch -> number of its latest sweep
         self._run_count = 0
         self.data = {0: [], 1: []}        # channel -> points
+        self.meta = {0: None, 1: None}    # channel -> how its sweep was measured
         self.cfg = None
+        self._speaker = None              # None, callable model, or list of (f, Z)
+        self._speaker_name = ""
+        self._swap_box = None
+        self._amp_by_method = {INJECTION: 2.0, TWO_LOADS: 0.1}
 
         # ---- settings ----
+        self.method = QComboBox()
+        self.method.addItems(METHODS)
+        self.method.setToolTip(
+            "Injection: the amplifier's input shorted, a small current pushed into its output\n"
+            "through Rs; one sweep, no load switching (recommended).\n"
+            "Two loads: the amplifier driven at its input, its output measured on R1, then on\n"
+            "R2 (you are asked to swap them, with the generator off).")
         self.channel = QComboBox()
         self.channel.addItems(CHANNELS)
         self.channel.setToolTip("The channel being measured; its sweep replaces the stored one.\n"
@@ -232,6 +398,21 @@ class ZoutTab(QWidget):
         self.load.setToolTip("The dummy load on the amplifier output during the measurement,\n"
                              "measured with a multimeter (0 = none). It is taken out of the\n"
                              "result, so Zout is the amplifier alone.")
+        self.r1 = QDoubleSpinBox()
+        self.r1.setRange(0.5, 1000)
+        self.r1.setDecimals(2)
+        self.r1.setValue(8.0)
+        self.r1.setSuffix(" Ω")
+        self.r1.setToolTip("Load for the first sweep, measured with a multimeter.")
+        self.r2 = QDoubleSpinBox()
+        self.r2.setRange(0, 1000)
+        self.r2.setDecimals(2)
+        self.r2.setValue(16.0)
+        self.r2.setSuffix(" Ω")
+        self.r2.setSpecialValueText("none (open)")
+        self.r2.setToolTip("Load for the second sweep, measured with a multimeter. Two loads\n"
+                           "a factor 2 apart (8 and 16 Ω, 4 and 8 Ω) are safe for a tube\n"
+                           "amplifier; 'none' only at a very small level.")
         self.fstart = QLineEdit("20")
         self.fstop = QLineEdit("100k")
         for w in (self.fstart, self.fstop):
@@ -245,9 +426,6 @@ class ZoutTab(QWidget):
         self.amplitude.setDecimals(2)
         self.amplitude.setValue(2.0)
         self.amplitude.setSuffix(" V pk")
-        self.amplitude.setToolTip("Generator level. 2 V pk through 22 Ω gives ~20 mA into the\n"
-                                  "output: a few mV at the output, harmless for the amplifier.\n"
-                                  "More gives less noise; limited on the Amplifier tab.")
         self.averages = QSpinBox()
         self.averages.setRange(1, 16)
         self.averages.setValue(2)
@@ -261,9 +439,13 @@ class ZoutTab(QWidget):
                                    "too slow (195 kSa/s) above ~10 kHz.")
         self.simulate = QCheckBox("Simulate (tube amplifier, no hardware)")
         form = QFormLayout()
+        self.form = form
+        form.addRow("Method", self.method)
         form.addRow("Channel", self.channel)
         form.addRow("Series resistor Rs", self.rs)
         form.addRow("Dummy load", self.load)
+        form.addRow("Load R1", self.r1)
+        form.addRow("Load R2", self.r2)
         form.addRow("Start frequency", self.fstart)
         form.addRow("Stop frequency", self.fstop)
         form.addRow("Points / decade", self.ppd)
@@ -274,16 +456,9 @@ class ZoutTab(QWidget):
         box = QGroupBox("Sweep")
         box.setLayout(form)
 
-        wiring = QLabel(
-            "<b>Wiring</b> (one channel at a time): amplifier on, its <b>input shorted</b>, "
-            "dummy load on the output.<br>Generator → CH1, and through Rs → amplifier "
-            "output → CH2.")
+        self.wiring = wiring = QLabel()
         wiring.setWordWrap(True)
-        sketch = QLabel("<pre style='font-family: Consolas, monospace;'>"
-                        "AWG ─┬──────────► CH1\n"
-                        "     └─ Rs ─┬───► CH2\n"
-                        "            ├─ amp output\n"
-                        "            └─ load ─ ⏚</pre>")
+        self.sketch = sketch = QLabel()
 
         self.start_btn = QPushButton("Start sweep")
         theme.set_role(self.start_btn, "start")
@@ -314,6 +489,18 @@ class ZoutTab(QWidget):
         sl = QVBoxLayout(sum_box)
         sl.addWidget(self.summary)
 
+        self.speaker = QComboBox()
+        self.speaker.addItems(SPEAKERS)
+        self.speaker.setToolTip(
+            "Predicted response on a real speaker: the level on the speaker relative to the\n"
+            "level on the nominal resistive load (Amplifier tab), from the measured Zout.\n"
+            "From file: frequency, |Z| and phase per line (.zma / .txt / .csv from REW, ARTA,\n"
+            "LIMP, DATS …). The model is a typical two-way 8 Ω speaker.")
+        self.speaker.activated.connect(self._on_speaker)
+        spk_box = QGroupBox("On a speaker")
+        spl = QVBoxLayout(spk_box)
+        spl.addWidget(self.speaker)
+
         left = QVBoxLayout()
         for w in (wiring, sketch, box):
             left.addWidget(w)
@@ -322,6 +509,7 @@ class ZoutTab(QWidget):
         left.addWidget(self.progress)
         left.addWidget(self.status)
         left.addWidget(sum_box)
+        left.addWidget(spk_box)
         left.addStretch()
         inner = QWidget()
         inner.setLayout(left)
@@ -339,7 +527,14 @@ class ZoutTab(QWidget):
         self.zplot.setLogMode(x=True, y=True)
         self.pplot.setLogMode(x=True, y=False)
         self.pplot.setXLink(self.zplot)
-        for p in (self.zplot, self.pplot):
+        self.splot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_freq)})
+        self.splot.setLogMode(x=True, y=False)
+        self.splot.setXLink(self.zplot)
+        self.splot.setLabel("left", "On the speaker", units="dB")
+        self.splot.getAxis("left").enableAutoSIPrefix(False)
+        self.splot.setLabel("bottom", "Frequency")
+        self.splot.hide()
+        for p in (self.zplot, self.pplot, self.splot):
             p.showGrid(x=True, y=True, alpha=0.3)
             p.getAxis("left").setWidth(70)
         self.zplot.setLabel("left", "|Zout|")
@@ -354,19 +549,66 @@ class ZoutTab(QWidget):
                                                symbolBrush=CH_COLORS[ch], name=CHANNELS[ch])
             self.pcurves[ch] = self.pplot.plot(pen=pen, symbol="o", symbolSize=5,
                                                symbolBrush=CH_COLORS[ch])
+        self.scurves = {ch: self.splot.plot(pen=pg.mkPen(CH_COLORS[ch], width=2))
+                        for ch in (0, 1)}
         self.cursor = QLabel(" ")
         self.cursor.setStyleSheet("font-family: Consolas, monospace;")
-        for p in (self.zplot, self.pplot):
+        for p in (self.zplot, self.pplot, self.splot):
             p.scene().sigMouseMoved.connect(lambda pos, p=p: self._on_mouse(p, pos))
         right = QVBoxLayout()
         right.addWidget(self.zplot, 3)
         right.addWidget(self.pplot, 2)
+        right.addWidget(self.splot, 2)
         right.addWidget(self.cursor)
 
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
         layout.addLayout(right, 1)
+        self.method.currentIndexChanged.connect(self._on_method)
+        self._method_shown = INJECTION
+        self._on_method()
         self.update_from_setup()
+
+    # ------------------------------------------------------------------ method
+    def _on_method(self, *_):
+        m = self.method.currentIndex()
+        if m != self._method_shown:                   # each method keeps its own level
+            self._amp_by_method[self._method_shown] = self.amplitude.value()
+            self.amplitude.setValue(self._amp_by_method[m])
+            self._method_shown = m
+        two = m == TWO_LOADS
+        for w in (self.rs, self.load):
+            self.form.setRowVisible(w, not two)
+        for w in (self.r1, self.r2):
+            self.form.setRowVisible(w, two)
+        if two:
+            self.wiring.setText(
+                "<b>Wiring</b> (one channel at a time): amplifier on, generator → its "
+                "<b>input</b> and CH1; its output on load R1 → CH2. After the first sweep the "
+                "generator goes off and you are asked to change the load to R2.")
+            self.sketch.setText("<pre style='font-family: Consolas, monospace;'>"
+                                "AWG ─┬────────► CH1\n"
+                                "     └─► amp input\n"
+                                "amp output ─┬─► CH2\n"
+                                "            └─ R1 / R2 ─ ⏚</pre>")
+            self.amplitude.setToolTip(
+                "Generator level at the amplifier input: small, so the output stays well\n"
+                "below clipping on both loads (0.1 V pk is about 1 W from a ×20 amplifier\n"
+                "into 8 Ω). Limited on the Amplifier tab.")
+        else:
+            self.wiring.setText(
+                "<b>Wiring</b> (one channel at a time): amplifier on, its <b>input shorted</b>, "
+                "dummy load on the output.<br>Generator → CH1, and through Rs → amplifier "
+                "output → CH2.")
+            self.sketch.setText("<pre style='font-family: Consolas, monospace;'>"
+                                "AWG ─┬──────────► CH1\n"
+                                "     └─ Rs ─┬───► CH2\n"
+                                "            ├─ amp output\n"
+                                "            └─ load ─ ⏚</pre>")
+            self.amplitude.setToolTip(
+                "Generator level. 2 V pk through 22 Ω gives ~20 mA into the\n"
+                "output: a few mV at the output, harmless for the amplifier.\n"
+                "More gives less noise; limited on the Amplifier tab.")
 
     # ------------------------------------------------------------------ setup
     def _nominal(self):
@@ -397,7 +639,14 @@ class ZoutTab(QWidget):
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
             return
+        method = self.method.currentIndex()
+        if method == TWO_LOADS and abs(self.r1.value() - self.r2.value()) < 0.05 * self.r1.value():
+            QMessageBox.warning(self, "Invalid settings",
+                                "R1 and R2 must differ (e.g. 8 and 16 Ω): Zout comes from the "
+                                "difference between the two outputs.")
+            return
         cfg = SimpleNamespace(
+            method=method, r1=self.r1.value(), r2=self.r2.value(),
             freqs=freqs, channel=self.channel.currentIndex(), rs=self.rs.value(),
             load=self.load.value(), amplitude=self.amplitude.value(),
             averages=self.averages.value(), resolution=int(self.resolution.currentText()),
@@ -415,14 +664,17 @@ class ZoutTab(QWidget):
         cfg.run = self._runs[cfg.channel] = self._run_count
         self.cfg = cfg
         self.data[cfg.channel] = []
+        self.meta[cfg.channel] = dict(method=method, rs=cfg.rs, load=cfg.load, r1=cfg.r1,
+                                      r2=cfg.r2)
         self._redraw()
-        self.progress.setRange(0, len(freqs))
+        self.progress.setRange(0, len(freqs) * (2 if method == TWO_LOADS else 1))
         self.progress.setValue(0)
         self.worker = ZoutWorker(cfg)
         self.worker.point.connect(self._on_point)
         self.worker.progress.connect(lambda i, n: self.progress.setValue(i))
         self.worker.status.connect(self.status.setText)
         self.worker.failed.connect(self._on_failed)
+        self.worker.swap.connect(self._on_swap)
         self.worker.finished.connect(self._on_finished)
         self._set_running(True)
         self.worker.start()
@@ -431,6 +683,35 @@ class ZoutTab(QWidget):
         if self.is_running():
             self.worker.stop()
             self.status.setText("Stopping…")
+        self._close_swap_box()
+
+    def _on_swap(self, r1, r2):
+        """Two loads: the first sweep is done and the generator is off."""
+        todo = (f"Change the load on the amplifier output to R2 = {r2:g} Ω" if r2 else
+                "Remove the load from the amplifier output")
+        box = QMessageBox(QMessageBox.Information, "Change the load",
+                          f"The first sweep (R1 = {r1:g} Ω) is done and the generator is off."
+                          f"\n\n{todo}, then click OK for the second sweep.",
+                          QMessageBox.Ok | QMessageBox.Cancel, self)
+        box.setWindowModality(Qt.WindowModal)
+        box.finished.connect(lambda res, box=box: self._swap_answer(box, res))
+        self._swap_box = box
+        box.open()
+
+    def _swap_answer(self, box, res):
+        if box is not self._swap_box:
+            return
+        self._swap_box = None
+        if self.is_running():
+            if box.standardButton(box.clickedButton()) == QMessageBox.Ok:
+                self.worker.proceed()
+            else:
+                self.stop()
+
+    def _close_swap_box(self):
+        box, self._swap_box = self._swap_box, None
+        if box is not None:
+            box.done(0)
 
     request_stop = stop
 
@@ -450,8 +731,9 @@ class ZoutTab(QWidget):
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self.clear_btn.setEnabled(not running)
-        for w in (self.channel, self.rs, self.load, self.fstart, self.fstop, self.ppd,
-                  self.amplitude, self.averages, self.resolution, self.simulate):
+        for w in (self.method, self.channel, self.rs, self.load, self.r1, self.r2, self.fstart,
+                  self.fstop, self.ppd, self.amplitude, self.averages, self.resolution,
+                  self.simulate):
             w.setEnabled(not running)
 
     def _on_failed(self, msg):
@@ -459,13 +741,18 @@ class ZoutTab(QWidget):
         QMessageBox.critical(self, "Output impedance sweep failed", msg)
 
     def _on_finished(self):
+        self._close_swap_box()
         self._release()
         self._set_running(False)
         self.save_btn.setEnabled(any(self.data.values()))
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
         pts = self.data[self.cfg.channel] if self.cfg else []
-        if pts and all(p["zout"] is None for p in pts):
+        if pts and self.cfg.method == TWO_LOADS and sum(
+                abs(p["H"] / p["H1"] - 1) < SAME_OUTPUT for p in pts if p.get("H1")) > 0.8 * len(pts):
+            self.status.setText(self.status.text() + "  ⚠ the output hardly changed between "
+                                "the two sweeps: was the load changed to R2?")
+        elif pts and all(p["zout"] is None for p in pts):
             self.status.setText(self.status.text() + "  ⚠ Zout reads open everywhere: is the "
                                 "amplifier on and connected to Rs and CH2?")
         elif any(p["clip"] for p in pts):
@@ -475,6 +762,7 @@ class ZoutTab(QWidget):
     def clear(self):
         self._runs = {}
         self.data = {0: [], 1: []}
+        self.meta = {0: None, 1: None}
         self._redraw()
         self.save_btn.setEnabled(False)
 
@@ -488,12 +776,67 @@ class ZoutTab(QWidget):
         self._redraw()
 
     def _redraw(self):
+        nom = self._nominal()
         for ch in (0, 1):
             pts = [p for p in self.data[ch] if p["zout"] is not None and not p["clip"]]
             self.zcurves[ch].setData([p["freq"] for p in pts], [abs(p["zout"]) for p in pts])
             self.pcurves[ch].setData([p["freq"] for p in pts],
                                      [math.degrees(cmath.phase(p["zout"])) for p in pts])
+            sp = self._speaker_points(ch, nom)
+            self.scurves[ch].setData([f for f, _ in sp], [d for _, d in sp])
+        self.splot.setVisible(self._speaker is not None)
         self._update_summary()
+
+    # ------------------------------------------------------------------ speaker
+    def _speaker_points(self, ch, nom):
+        """(f, dB on the speaker re the nominal load) for channel ch's valid points."""
+        if self._speaker is None:
+            return []
+        out = []
+        for p in self.data[ch]:
+            if p["zout"] is None or p["clip"]:
+                continue
+            d = speaker_response_db(p["zout"], speaker_at(self._speaker, p["freq"]), nom)
+            if d is not None:
+                out.append((p["freq"], d))
+        return out
+
+    def _on_speaker(self, idx):
+        if idx == 0:
+            self._speaker, self._speaker_name = None, ""
+        elif idx == 1:
+            self._speaker, self._speaker_name = speaker_model, "typical 2-way 8 Ω (model)"
+        else:
+            import settings_store
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Speaker impedance", settings_store.default_folder(),
+                "Impedance (*.zma *.txt *.csv *.frd *.dat);;All files (*)")
+            if not path:
+                self._restore_speaker_choice()
+                return
+            try:
+                curve, has_phase = load_speaker(path)
+            except (OSError, ValueError) as e:
+                QMessageBox.warning(self, "Speaker impedance", f"Could not read {path}:\n{e}")
+                self._restore_speaker_choice()
+                return
+            self.set_speaker(curve, os.path.basename(path), has_phase)
+            return
+        self._redraw()
+
+    def set_speaker(self, curve, name, has_phase=True):
+        """Use a speaker impedance curve (list of (f, complex Z)) for the predicted response."""
+        self._speaker, self._speaker_name = curve, name
+        self.speaker.setItemText(2, f"File: {name}")
+        self.speaker.setCurrentIndex(2)
+        if not has_phase:
+            self.status.setText(f"{name}: no phase column, taken as 0°: the predicted "
+                                "response is only approximate.")
+        self._redraw()
+
+    def _restore_speaker_choice(self):
+        self.speaker.setCurrentIndex(0 if self._speaker is None else
+                                     1 if callable(self._speaker) else 2)
 
     def _update_summary(self):
         nom = self._nominal()
@@ -503,7 +846,13 @@ class ZoutTab(QWidget):
             if not pts:
                 continue
             col = theme.map_color(CH_COLORS[ch])
-            lines.append(f"<b style='color:{col}'>{CHANNELS[ch]}</b>")
+            m = self.meta.get(ch) or {}
+            how = ("" if not m else
+                   f" · two loads {m['r1']:g} / {m['r2']:g} Ω" if m["method"] == TWO_LOADS and m["r2"]
+                   else f" · two loads {m['r1']:g} Ω / open" if m["method"] == TWO_LOADS
+                   else f" · Rs {m['rs']:g} Ω")
+            lines.append(f"<b style='color:{col}'>{CHANNELS[ch]}</b>"
+                         f"<span style='color:gray'>{how}</span>")
             for f in REPORT_FREQS:
                 z = interp_abs(pts, f)
                 if z is not None:
@@ -513,12 +862,19 @@ class ZoutTab(QWidget):
             if band:
                 lines.append(f"&nbsp;&nbsp;20 Hz – 20 kHz: {fmt_ohm(min(band))} … "
                              f"{fmt_ohm(max(band))}")
+            sp = [d for f, d in self._speaker_points(ch, nom) if 19.6 <= f <= 20.4e3]
+            if sp:
+                lines.append(f"&nbsp;&nbsp;On the speaker: {min(sp):+.2f} … {max(sp):+.2f} dB "
+                             f"({max(sp) - min(sp):.2f} dB p-p)")
         z0 = interp_abs(self.data[0], 1e3)
         z1 = interp_abs(self.data[1], 1e3)
         if z0 and z1:
             lines.append(f"Right / Left at 1 kHz: {z1 / z0:.2f}×")
         if lines:
             lines.append(f"<span style='color:gray'>DF = {nom:g} Ω (Amplifier tab) ÷ |Zout|</span>")
+            if self._speaker is not None:
+                lines.append(f"<span style='color:gray'>Speaker: {self._speaker_name}; level "
+                             f"re the {nom:g} Ω resistor</span>")
         self.summary.setText("<br>".join(lines))
 
     def _on_mouse(self, plot, pos):
@@ -532,8 +888,11 @@ class ZoutTab(QWidget):
                 continue
             p = min(pts, key=lambda p: abs(math.log10(p["freq"] / x)))
             z = p["zout"]
+            d = (speaker_response_db(z, speaker_at(self._speaker, p["freq"]), self._nominal())
+                 if self._speaker is not None else None)
             parts.append(f"{CHANNELS[ch]} {fmt_freq(p['freq'])}: {fmt_ohm(abs(z))} "
-                         f"{math.degrees(cmath.phase(z)):+.0f}° DF {fmt_df(self._nominal() / abs(z))}")
+                         f"{math.degrees(cmath.phase(z)):+.0f}° DF {fmt_df(self._nominal() / abs(z))}"
+                         + (f" spk {d:+.2f} dB" if d is not None else ""))
         self.cursor.setText("   ".join(parts) or " ")
 
     def changeEvent(self, e):
@@ -556,23 +915,42 @@ class ZoutTab(QWidget):
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
                 w.writerows(dut_rows(getattr(self, "setup", None)))
-                w.writerow(["# Output impedance (injection)", time.strftime("%Y-%m-%d %H:%M:%S"),
-                            f"Rs {self.rs.value():g} ohm", f"load {self.load.value():g} ohm",
+                w.writerow(["# Output impedance", time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"nominal {nom:g} ohm"])
+                for ch in (0, 1):                 # each sweep's own settings
+                    m = self.meta.get(ch)
+                    if not self.data[ch] or not m:
+                        continue
+                    if m["method"] == TWO_LOADS:
+                        w.writerow([f"# {CHANNELS[ch]}: two loads", f"R1 {m['r1']:g} ohm",
+                                    f"R2 {m['r2']:g} ohm" if m["r2"] else "R2 open"])
+                    else:
+                        w.writerow([f"# {CHANNELS[ch]}: injection", f"Rs {m['rs']:g} ohm",
+                                    f"load {m['load']:g} ohm"])
+                spk = self._speaker is not None
+                if spk:
+                    w.writerow([f"# speaker: {self._speaker_name}",
+                                "speaker_db = level on the speaker re the nominal resistor"])
                 w.writerow(["channel", "freq_hz", "zout_ohm", "zout_phase_deg", "damping_factor",
-                            "znode_ohm", "h_db", "h_deg", "v1_pk", "v2_pk", "clipped"])
+                            "znode_ohm", "h_db", "h_deg", "h1_db", "h1_deg", "v1_pk", "v2_pk",
+                            "clipped"] + (["speaker_db"] if spk else []))
                 for ch in (0, 1):
                     for p in self.data[ch]:
-                        z, zn, H = p["zout"], p["znode"], p["H"]
+                        z, zn, H, H1 = p["zout"], p["znode"], p["H"], p.get("H1")
+                        d = (speaker_response_db(z, speaker_at(self._speaker, p["freq"]), nom)
+                             if spk else None)
                         w.writerow([CHANNELS[ch], p["freq"],
                                     abs(z) if z is not None else "open",
                                     math.degrees(cmath.phase(z)) if z is not None else "",
                                     nom / abs(z) if z else "",
                                     abs(zn) if zn is not None else "",
                                     20 * math.log10(max(abs(H), 1e-15)),
-                                    math.degrees(cmath.phase(H)), p["v1"], p["v2"],
-                                    "yes" if p["clip"] else "no"])
+                                    math.degrees(cmath.phase(H)),
+                                    20 * math.log10(max(abs(H1), 1e-15)) if H1 else "",
+                                    math.degrees(cmath.phase(H1)) if H1 else "",
+                                    p["v1"], p["v2"], "yes" if p["clip"] else "no"]
+                                   + ([d if d is not None else ""] if spk else []))
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)

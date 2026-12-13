@@ -10,6 +10,21 @@ import time
 RAMP_SECONDS = 0.3
 RAMP_STEPS = 15
 
+# Probe / attenuator factor per channel (CH1, CH2); set from the Amplifier tab. A 10:1
+# probe or divider gives 10: the instrument sees a tenth of the voltage at the tip.
+# python-libtiepie has no probe gain, so each hardware driver scales by hand: the range
+# list and set_range in volts at the tip, the data × factor. A driver reads the factors
+# when it opens, so a change applies from the next measurement on. Simulators ignore them.
+PROBE = [1.0, 1.0]
+
+
+def set_probe_factors(k1, k2):
+    PROBE[:] = [float(k1) if k1 > 0 else 1.0, float(k2) if k2 > 0 else 1.0]
+
+
+def probe_factors():
+    return tuple(PROBE)
+
 
 # Real limits of the HS3-10, set and read back on the instrument (libtiepie 1.5.7.3). The
 # driver's sample_rate_max and record_length_max report twice these (390.6 kSa/s, 6.25 MSa/s,

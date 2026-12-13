@@ -17,8 +17,11 @@ from dataclasses import dataclass, field
 import numpy as np
 
 try:
-    from hs3_common import generator_off
+    from hs3_common import generator_off, probe_factors
 except ImportError:                     # diana used on its own
+    def probe_factors():
+        return (1.0, 1.0)
+
     def generator_off(gen):
         for step in (gen.stop, lambda: setattr(gen, "output_enable", False)):
             try:
@@ -109,15 +112,18 @@ def choose_rate(f, K, N, fs_max=None, res=None):
     return res, grid_rate(fs_max[res], need)
 
 
-def coherent_candidates(f, fs, N, n_try=60):
-    """Odd M near f*N/fs (closest first)."""
-    M0 = int(round(f * N / fs))
-    out = []
-    for d in range(0, n_try):
-        for M in (M0 - d, M0 + d):
-            if M >= 5 and M % 2 == 1 and M not in out and 2 * M < N:
-                out.append(M)
-    return out
+def coherent_candidates(f, fs, N, n_try=60, rel_tol=config.COHERENT_MAX_REL):
+    """Odd M near f*N/fs, nearest first, at most n_try of them. Only M whose frequency
+    M*fs/N lies within one bin or rel_tol of f (whichever is wider): the nearest odd M is
+    always within one bin, and a candidate further off would silently test another frequency
+    (1 Hz asked at 48.8 kSa/s / 16 384 gave 14.9 Hz); with none left the caller falls back
+    to the requested frequency (path B)."""
+    x = f * N / fs
+    tol = max(1.0, rel_tol * x)                     # in bins
+    lo = max(5, math.ceil(x - tol))
+    hi = min(math.floor(x + tol), (N - 1) // 2)
+    out = sorted((M for M in range(lo, hi + 1) if M % 2 == 1), key=lambda M: abs(M - x))
+    return out[:n_try]
 
 
 class _Base:
@@ -193,10 +199,12 @@ class HS3Scope(_Base):
             req = min(req * 1.05, fmax)
             scp.sample_rate = req
         scp.record_length = s.N
-        for ch, r in zip(scp.channels, s.ranges):
-            ch.range = r
+        # probe / divider factors (Amplifier tab): ranges and data in volts at the tip
+        self.k = k = probe_factors()
+        for ch, r, ki in zip(scp.channels, s.ranges, k):
+            ch.range = r / ki
         fs, N = scp.sample_rate, scp.record_length
-        ranges = tuple(ch.range for ch in scp.channels)
+        ranges = tuple(ch.range * ki for ch, ki in zip(scp.channels, k))
         M = None
         gf = None
         if s.gen_on:
@@ -246,7 +254,8 @@ class HS3Scope(_Base):
                 return None
             time.sleep(0.001)
         d = scp.get_data()
-        return self._frame([np.asarray(d[0], float), np.asarray(d[1], float)])
+        k = getattr(self, "k", (1.0, 1.0))
+        return self._frame([np.asarray(d[0], float) * k[0], np.asarray(d[1], float) * k[1]])
 
     def _frame(self, volts):
         c = self.cur
@@ -313,7 +322,8 @@ class FakeScope(_Base):
 
     def _grid(self, f):
         # mimic the HS3: frequencies are multiples of 10 MHz / 2^24 near 1 kHz, finer below
-        step = 10e6 / 2 ** 24 * max(1, 2 ** round(math.log2(max(f, 1) / 1000)))
+        # (the HS3: 0.0298 Hz near 100 Hz), coarser above
+        step = 10e6 / 2 ** 24 * 2.0 ** round(math.log2(max(f, 1e-3) / 1000))
         return round(f / step) * step
 
     def configure(self, s: HwSettings):

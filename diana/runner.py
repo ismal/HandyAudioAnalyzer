@@ -170,8 +170,9 @@ class Runner:
         harmonics' exact frequencies), keep sample rate, resolution and ranges, and measure
         G(k f0) = output / input with the known frequency. Stored relative to G(f0):
         H_k = G(k f0) / G(f0); the analysis uses each capture's own G1 times H_k.
-        A step whose input tone is too small, or which still clips at 1/8 of the level, is
-        left nan (flat-gain model for that harmonic). Leaves the scope on the main settings."""
+        A step whose input tone is too small, or which still clips at a quarter of the step
+        level, is left nan (flat-gain model for that harmonic); if that happens at H1 the rest
+        is not measured. Leaves the scope on the main settings."""
         s, main_hw, main = self.s, self.hw, self.cur
         K = self.gain_K()
         if K < 2:
@@ -183,32 +184,42 @@ class Runner:
         t0 = time.time()
         level_cut = clipped_steps = 0
         f_err = 0.0
+        fail1 = None
         completed = False
+        steps = [(k, k * f0, self._step_N(k * f0, fs, main["N"])) for k in range(1, K + 1)
+                 if k * f0 <= config.GEN_FREQ_MAX]
+        # least record time still to come (long records: one capture each, else two)
+        secs = [N / fs * (1 if N / fs > config.GAIN_STEP_LONG_S else config.GAIN_STEP_CAPTURES)
+                for _, _, N in steps]
         try:
-            for k in range(1, K + 1):
-                fk = k * f0
-                if fk > config.GEN_FREQ_MAX:
-                    break
-                n_rec = config.GAIN_STEP_PERIODS * fs / fk
-                N = max(config.GAIN_STEP_MIN_N, 2 ** int(math.ceil(math.log2(max(n_rec, 2)))))
-                N = min(N, main["N"])
+            for i, (k, fk, N) in enumerate(steps):
+                left = sum(secs[i:])
                 self.progress(f"measuring the device gain at the harmonics: H{k} "
-                              f"({fk:.6g} Hz), {k}/{K}…")
+                              f"({fk:.6g} Hz), {k}/{K}"
+                              + (f", about {left:.0f} s left…" if left >= 5 else "…"))
                 amp = s.gen_amp * config.GAIN_STEP_LEVEL
                 for _try in range(3):
                     hw = replace(main_hw, N=N, gen_freq=fk, gen_amp=amp, coherent=False)
                     cur = self.scope.configure(hw)
+                    N2 = self._step_N(cur["gf"], fs, main["N"])
+                    if N2 > N:          # the generator's grid put the tone nearer Nyquist
+                        N = N2
+                        cur = self.scope.configure(replace(hw, N=N))
                     G, ok = self._gain_step(cur, a, b)
                     if ok != "clipped":
                         break
                     amp /= 2
-                    level_cut += 1
                 else:
                     clipped_steps += 1
-                    continue
                 if ok == "ok":
                     H[k - 1] = G
                     f_err = max(f_err, abs(cur["gf"] - fk) / fk)
+                    level_cut += _try > 0          # measured, but at a lower level
+                elif k == 1:
+                    # every H_k is relative to G(f0): without it the other steps are wasted
+                    fail1 = {"clipped": "the output clipped even at a quarter of the step level",
+                             "small": "the input tone was too small"}.get(ok)
+                    break
             completed = True
         finally:
             self.hw = main_hw
@@ -221,9 +232,10 @@ class Runner:
                 # Stop pressed (Aborted) or a driver error: report that one, not this
         if not np.isfinite(H[0]) or H[0] == 0:
             self.gains = None
+            why = f" ({fail1})" if fail1 else ""
             self.gain_info = dict(ok=False, K=K, secs=time.time() - t0,
-                                  msg="device gain at the fundamental could not be measured: "
-                                      "flat-gain model used")
+                                  msg=f"device gain at the fundamental could not be measured"
+                                      f"{why}: flat-gain model used at all harmonics")
             return None
         # deviation from the flat-gain model (gain, polarity and a pure delay from G(f0))
         flat, _ = E.model_gains(complex(H[0]), K)
@@ -240,12 +252,34 @@ class Runner:
                               if ok.any() else 0.0)
         return H
 
+    @staticmethod
+    def _step_N(fk, fs, N_main):
+        """Record length of the gain step at fk: GAIN_STEP_PERIODS periods or more (a power
+        of 2, at least GAIN_STEP_MIN_N, at most the main record)."""
+        n_rec = config.GAIN_STEP_PERIODS * fs / fk
+        N = max(config.GAIN_STEP_MIN_N, 2 ** int(math.ceil(math.log2(max(n_rec, 2)))))
+        # the tone's mirror image at fs - fk leaks into the windowed estimate unless it lies
+        # outside the window's main lobe: fk at least 2 bins below Nyquist, as kmax() keeps
+        # it for the main record (so the main length always does). H24 of 1016 Hz at
+        # 48.8 kSa/s lies 24 Hz below Nyquist, half a bin at N 1024: its gain read 20-75 % off.
+        while N < N_main and E.kmax(E.TWO_PI * fk / fs, N) < 1:
+            N *= 2
+        return min(N, N_main)
+
     def _gain_step(self, cur, a, b):
         """Captures at one stepped tone: at least GAIN_STEP_CAPTURES, more (up to
         GAIN_STEP_MAX_CAPTURES) while the last two still disagree by more than GAIN_STEP_TOL
         (the device is still settling after the frequency step); the last ones are averaged.
-        -> (G, 'ok' | 'clipped' | 'small')"""
+        A record longer than GAIN_STEP_LONG_S (only at a few Hz, where a step otherwise takes
+        tens of seconds) counts on its own when its two halves already agree.
+        -> (G, 'ok' | 'clipped' | 'small' | 'nyquist')"""
         w = E.TWO_PI * cur["gf"] / cur["fs"]
+        N = cur["N"]
+        if E.kmax(w, N) < 1:
+            return None, "nyquist"      # even the main length can't separate it from its image
+        # halves of >= 4 periods each keep the window's leakage from DC and the image small
+        halves = (N / cur["fs"] > config.GAIN_STEP_LONG_S
+                  and cur["gf"] * N / cur["fs"] >= config.GAIN_STEP_PERIODS)
         gs = []
         for i in range(config.GAIN_STEP_MAX_CAPTURES):
             fr = self._grab()
@@ -255,6 +289,13 @@ class Runner:
             if abs(cA) < config.MIN_FUND_LSB * fr.lsb[a]:
                 return None, "small"
             gs.append(cB / cA)
+            if halves and i == 0:
+                h = N // 2
+                g12 = [cb / ca for ca, cb in (E.tone_pair(fr.volts[a][j:j + h],
+                                                          fr.volts[b][j:j + h], w)
+                                              for j in (0, h))]
+                if abs(g12[0] - g12[1]) <= config.GAIN_STEP_TOL * max(abs(gs[0]), 1e-12):
+                    return complex(gs[0]), "ok"
             if len(gs) >= config.GAIN_STEP_CAPTURES and \
                     abs(gs[-1] - gs[-2]) <= config.GAIN_STEP_TOL * max(abs(gs[-1]), 1e-12):
                 break
@@ -423,10 +464,15 @@ class Runner:
                f"{gi['dev_db']:.2f} dB / {gi['dev_deg']:.1f}° from flat"]
         if gi["n_measured"] < gi["K"]:
             out.append(f"device gain known at {gi['n_measured']} of {gi['K']} harmonics "
-                       "(tone too small, clipped or above 2 MHz): flat-gain model for the rest")
+                       "(tone too small, clipped, above 2 MHz or too near Nyquist): flat-gain "
+                       "model for the rest")
         if gi["level_cut"]:
             out.append("the device clipped at some harmonic frequencies: their gain was "
                        "measured at a lower level")
+        if gi["clipped"]:
+            n = gi["clipped"]
+            out.append(f"the device clipped at {n} harmonic frequenc{'y' if n == 1 else 'ies'} "
+                       "even at a quarter of the step level: flat-gain model there")
         return out
 
     def _device_gains(self, r, use_gains):
@@ -503,8 +549,9 @@ def export_csv(r, path, comments=()):
         lines.append("harmonic,frequency_Hz,level_dB,noise_dB,power_avg_dB,phase_deg,found")
     for i, h in enumerate(r["harmonics"]):
         k = h["k"]
+        # reference mode: D_1 is zero by definition, so it has no noise level
         row = [str(k), _f(k * freq, "{:.6f}"), _f(h["level_db"], "{:.2f}"),
-               _f(h["noise_db"], "{:.2f}")]
+               "" if ref and k == 1 else _f(h["noise_db"], "{:.2f}")]
         if ref:
             row += [_f(out[i]["level_db"], "{:.2f}"), _f(src[i]["level_db"], "{:.2f}")]
         else:

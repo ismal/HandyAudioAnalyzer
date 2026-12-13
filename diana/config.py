@@ -45,3 +45,8 @@ GAIN_STEP_MIN_N = 1024     # shortest record for a step
 GAIN_STEP_CAPTURES = 2     # captures per step (at least; averaged)
 GAIN_STEP_MAX_CAPTURES = 5  # take more while consecutive captures still disagree (settling)
 GAIN_STEP_TOL = 1e-3       # relative agreement of two consecutive captures
+GAIN_STEP_LONG_S = 0.5     # a step record longer than this (only below ~16 Hz) counts on its own
+                           # when its two halves agree within GAIN_STEP_TOL
+
+# --- coherent generator frequency (path A) ---
+COHERENT_MAX_REL = 0.005   # farthest a coherent frequency may be from the request (or one bin)

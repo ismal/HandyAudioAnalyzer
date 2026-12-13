@@ -210,7 +210,18 @@ sequence's report. Leave them empty to leave them out.
 | Generator ramp-down | When the generator is switched off (Stop, end of a measurement, Stop all, closing), its amplitude is first lowered to 1 % over this time (default 0.3 s), so the sine stops without a click | All tabs |
 
 Below the settings the tab shows the voltages that belong to 1 W and to the rated power into
-the load, and whether the HS3's ±80 V range covers them.
+the load, and whether the HS3's ±80 V range (× the probe factor) covers them.
+
+### Probes and units
+| Setting | Meaning |
+|---|---|
+| CH1 / CH2 probe / divider | The attenuation in front of each input: 10 for a 10:1 probe or a 10:1 resistive divider (enter its measured ratio, e.g. 10.04), 1 for a straight cable. Every tab then reads, ranges and triggers in **volts at the probe tip**: the range lists become the HS3's ranges × the factor (with 10: ±2 V … ±800 V), and powers, gains and levels follow. A change applies from the next measurement (the Oscilloscope at once). *Bias & balance* has its own probe setting and ignores these; simulations ignore them too |
+| Show levels as | How output-level fields (*Output power* of THD vs frequency, Crosstalk, IMD, XY; *Test power* of the sequence; the start power of THD vs power; the reference power of Hum & noise) show their value: **W** into the load, **V rms** across it, **dBV** (re 1 V) or **dBu** (re 0.775 V). Any of these fields takes any unit typed with it — `2 W`, `500 mW`, `4 V`, `12 dBu` — and a bare number is in the unit shown. Results stay in W |
+
+A divider for more than ±80 V: e.g. 9 kΩ + 1 kΩ (factor 10, 10 kΩ load on the amplifier; use
+resistors rated for the voltage and power), or a 10:1 scope probe. The HS3's input impedance
+(1 MΩ) is in parallel with the lower resistor: measure the ratio with the HS3 connected, or
+use a low-value divider where 1 MΩ does not matter.
 
 > **Set the generator limit** once you know the amplifier's sensitivity: a power amplifier
 > reaches full power with 0.5 … 2 V rms at its input, while the generator can give ±12 V. The
@@ -781,16 +792,18 @@ a series resistor.
 
 ![Output impedance tab](screenshots/output_impedance.png)
 
-*Screenshot: Simulate, Left and Right measured one after the other (a simulated tube amplifier:
-1 / 1.4 Ω mid-band, rising at both ends).*
+*Screenshot: Simulate, Left by injection and Right with two loads (8 and 16 Ω), one after the
+other (a simulated tube amplifier: 1 / 1.4 Ω mid-band, rising at both ends), and the predicted
+response on the typical two-way speaker model.*
 
 The output impedance Zout of one amplifier channel against frequency, and its **damping
-factor** DF = nominal load ÷ |Zout|. Low Zout keeps the loudspeaker's response close to its
+factor** DF = nominal load ÷ |Zout|, by **injection** (recommended) or with **two loads**; and,
+from it, the response the amplifier would have on a real **speaker**. Low Zout keeps the loudspeaker's response close to its
 design; a tube amplifier has 0.5–3 Ω (DF 3–16) with feedback and several ohms without. Zout
 rises where the feedback falls off: at low frequencies (coupling capacitors, transformer primary
 inductance) and at high frequencies (leakage inductance).
 
-### Wiring (one channel at a time)
+### Wiring, injection (one channel at a time)
 ```
 AWG ─┬────────────────► CH1          generator side
      └── Rs ──┬───────► CH2          amplifier output
@@ -805,15 +818,32 @@ AWG ─┬────────────────► CH1          gener
 The generator pushes a small current through Rs into the output: 2 V pk through 22 Ω is about
 20 mA, a few millivolts at the output, harmless for the amplifier.
 
+### Wiring, two loads (one channel at a time)
+```
+AWG ─┬────────────────► CH1          amplifier input
+     └──► amplifier input
+amplifier output ──┬──► CH2
+                   └── R1, later R2 ── ground
+```
+The amplifier is driven at its input (a small level: 0.1 V pk default, so the output stays far
+below clipping on both loads) and its output measured on load **R1**. Then the generator is
+switched off and a message asks you to change the load to **R2**; click OK and the same sweep
+runs again. Use two loads a factor 2 apart (8 and 16 Ω, or 4 and 8 Ω): a tube amplifier must
+not run open with signal (*R2* = *none* only at a very small level). This is how many audio
+analyzers do it; it needs no series resistor, but the amplifier's gain must not drift between
+the two sweeps, and it is less precise for a very low Zout (the two outputs then differ little;
+the status line warns when they hardly differ at all — load not changed?).
 ### Settings
 | Setting | Meaning |
 |---|---|
-| Channel | Left or Right: which stored curve this sweep replaces. Measure Left, rewire, measure Right: both stay on the plot |
-| Series resistor Rs | The measured value of Rs; the result scales with it |
-| Dummy load | The measured load on the output during the measurement (0 = none). It is taken out of the result, so Zout is the amplifier alone |
+| Method | *Injection (series resistor)* or *Two loads* |
+| Channel | Left or Right: which stored curve this sweep replaces. Measure Left, rewire, measure Right: both stay on the plot (each may use its own method) |
+| Series resistor Rs | Injection: the measured value of Rs; the result scales with it |
+| Dummy load | Injection: the measured load on the output during the measurement (0 = none). It is taken out of the result, so Zout is the amplifier alone |
+| Load R1 / R2 | Two loads: the measured values of the two loads (R2 0 = none, open) |
 | Start / Stop frequency | Default 20 Hz – 100 kHz (1 Hz – 2 MHz possible) |
 | Points / decade | Default 6 |
-| Amplitude | Generator level, default 2 V pk (limited on the Amplifier tab) |
+| Amplitude | Generator level, default 2 V pk for injection, 0.1 V pk for two loads (each method keeps its own; limited on the Amplifier tab) |
 | Averages | Measurements averaged per frequency (complex). The amplifier's own hum and noise are at the output too: average more if the curve is noisy |
 | Resolution | 14 bit (default) up to 3.125 MSa/s |
 
@@ -825,17 +855,40 @@ in parallel with the load. Taking the load out, Zout = 1 / (1/Z − 1/R<sub>load
 complex: its phase is negative where it behaves like a capacitance and positive where it rises
 with an inductance (leakage inductance at high frequencies).
 
+With two loads the outputs H1 (on R1) and H2 (on R2), both relative to the input on CH1, give
+Zout = (H2 − H1) / (H1/R1 − H2/R2), complex as well: the amplifier is a source E behind Zout,
+so H = E·R / (R + Zout) on each load.
+
 Zout reads **open** (no point plotted) when it cannot be measured: Zout more than 20 × the load
 (amplifier off or not connected), or hardly any current flowing (CH2 straight on the generator).
 If every point reads open the status line says so.
 
 ### Results
 - **Plot**: |Zout| (log) and its phase against frequency, Left and Right.
-- **Result** box per channel: Zout and DF at 20 Hz, 1 kHz and 20 kHz, the range over
-  20 Hz – 20 kHz, and Right / Left at 1 kHz. DF uses the nominal load of the Amplifier tab.
+- **Result** box per channel: how it was measured, Zout and DF at 20 Hz, 1 kHz and 20 kHz, the
+  range over 20 Hz – 20 kHz, and Right / Left at 1 kHz. DF uses the nominal load of the
+  Amplifier tab.
 - The cursor line under the plot reads both channels at the nearest point.
-- **Save CSV…**: per channel and frequency |Zout|, phase, DF, the node impedance, H and the
-  levels.
+- **Save CSV…**: each channel's own settings (method, Rs and load, or R1 and R2), then per
+  channel and frequency |Zout|, phase, DF, the node impedance, H (and H1 for two loads), the
+  levels, and the speaker response when a speaker is chosen.
+
+### On a speaker
+A loudspeaker's impedance is far from the nominal 8 Ω: 30–50 Ω at the bass resonance, a few
+ohms in between, rising at high frequencies. With the amplifier's Zout in series, the level on
+the speaker follows that impedance. **On a speaker** gives the predicted response: the level on
+the speaker relative to the level on the nominal resistive load (the load the Bode plot and the
+other tabs measure on), 20·log|Zs/(Zs + Zout)| − 20·log|R/(R + Zout)|, as a third plot, its
+range in the Result box and a column in the CSV.
+- **Typical 2-way 8 Ω (model)**: 6 Ω voice coil, bass resonance at 45 Hz (≈ 45 Ω), a crossover
+  bump near 2.5 kHz.
+- **From file…**: a speaker impedance measurement — frequency, |Z| and phase per line (.zma,
+  .txt or .csv as REW, ARTA, LIMP, DATS and others write them; spaces, tabs, commas or
+  semicolons; header and comment lines are skipped). Without a phase column the phase is taken
+  as 0° and the status line says the prediction is only approximate.
+
+With 1 Ω Zout and a typical speaker the response varies by about ±0.7 dB; with 3 Ω (a tube
+amplifier with little feedback) several dB — audible as a bass and treble lift.
 
 To check the set-up, measure a known resistor instead of the amplifier (for example 1 or 2.2 Ω,
 *Dummy load* 0): the reading should match its value. A sweep of 23 points takes about 15 s.
@@ -864,7 +917,7 @@ frequencies it is capacitive (wiring, volume pot, shared ground).
 | Setting | Meaning |
 |---|---|
 | Direction | Left → Right, Right → Left or HS3 floor: which stored curve this sweep replaces. All three stay on the plot |
-| Output power | Power of the driven channel into its load (default 1 W). The tab first measures the gain at 1 kHz with 50 mV pk from the generator and sets the generator from it; limited by *Max. output power* and the generator limit on the Amplifier tab |
+| Output power | Power of the driven channel into its load (default 1 W). The tab first measures the gain at 1 kHz with 50 mV pk from the generator and sets the generator from it; at each frequency the driven output is measured and the generator re-levelled when it is more than ±0.5 dB off (the gain falls at the band edges), up to the generator limit. Limited by *Max. output power* and the generator limit on the Amplifier tab; the status line warns when points stay more than 1 dB below the power |
 | Start / Stop frequency | Default 20 Hz – 20 kHz |
 | Points / decade | Default 6 |
 | Averages | Measurements averaged per frequency (complex), default 4. Noise falls with √averages |
@@ -883,8 +936,8 @@ it is drawn as **▽**, an upper limit ("< −95 dB").
   (dashed); ▽ = in the noise.
 - **Result** box per direction: power and gain, crosstalk at 100 Hz, 1 kHz and 10 kHz, and the
   worst value in 20 Hz – 20 kHz. A warning when a direction is within 10 dB of the HS3 floor.
-- **Save CSV…**: per direction and frequency crosstalk, phase, measured or upper limit, the
-  standard error and the driven level.
+- **Save CSV…**: per direction and frequency the power and generator level used there,
+  crosstalk, phase, measured or upper limit, the standard error and the driven level.
 
 The phase tells the path: near +90° capacitive coupling, near 0° or 180° a shared resistance
 (ground or supply). A sweep of 19 points with 4 averages takes about half a minute.
@@ -942,15 +995,20 @@ folder used).
   frequency, V rms, dBc, %; with two channels the rows alternate per order: CH1 fund., CH2
   fund., CH1 H2, CH2 H2, CH1 H3 …) and a time view of four periods.
 - **Harmonics and THD are noise-corrected**: the noise expected within each harmonic's lobe
-  (from the noise density next to it) is subtracted. A harmonic not clearly (3 σ) above the
+  (from the noise density next to it) is subtracted. A harmonic not clearly above the
   noise is shown grey as "< value", an upper limit; so is THD when the harmonics together are
-  not 3 σ above their noise. σ follows from the window: neighbouring bins of a windowed
-  spectrum are correlated, which the test takes into account. The THD tile names the harmonics
+  not clearly above their noise. "Clearly" is the 3 σ point (0.135 %) of the noise power summed
+  over a lobe, which is skewed (Gamma-like), not Gaussian, and includes the error of the noise
+  estimate itself: in pure noise about 0.3 % of harmonics read "measured" (it was 1.8 % with a
+  Gaussian 3 σ). σ follows from the window: neighbouring bins of a windowed spectrum are
+  correlated, which the test takes into account. The THD tile names the harmonics
   actually included, e.g. "H2–H4 of H10"; with no harmonic inside the band (a high fundamental,
   a low bandwidth) THD shows "–" and the CSV says so.
 - A harmonic counts whole in THD and THD+N when its centre lies at or below the bandwidth's
-  upper edge, and not at all when above it; harmonics above Nyquist are reported as
-  unavailable, never aliased.
+  upper edge, and not at all when above it. A harmonic just below Nyquist counts with the part
+  of its lobe below Nyquist (the part above folds back onto the same bins, so the sum is still
+  the whole harmonic) down to 3 bins from Nyquist; closer it is "at Nyquist", above it "above
+  Nyquist" — reported as unavailable, never aliased.
 
 ### Mains lines in the spectrum
 Every measurement also looks for mains in the spectrum, with the mains frequency set on the
@@ -1324,9 +1382,13 @@ the DUT's own distortion.
 capacitors, the output transformer and the HF roll-off change it, and a flat model then leaves
 false harmonics (a 20 Hz high-pass gave a false H2 near −90 dB at 250 Hz). So before averaging,
 the generator is stepped to f, 2f … Kf at a quarter of the amplitude and the device's gain and
-phase are measured at each (the status line shows the progress; about 1.5 s at 1 kHz with
-K = 23, 6 s at 20 Hz, longer below 5 Hz). The input's harmonics are then removed with the real
-response. It is measured again when the range or the settings change; the hint line reads e.g.
+phase are measured at each (the status line shows the progress and, when it takes longer, the
+time left; about 1.5 s at 1 kHz with K = 23, 5 s at 20 Hz, about 40 s at 1 Hz: below ~16 Hz one
+long capture per step is enough when its two halves agree). A harmonic within 2 bins of Nyquist
+gets a longer step record; one that still cannot be told from its image is not measured
+("too near Nyquist") and uses the flat model. If the gain at the fundamental itself cannot be
+measured (it clipped even at a quarter of the step level), the other steps are skipped. The
+input's harmonics are then removed with the real response. It is measured again when the range or the settings change; the hint line reads e.g.
 "device gain measured at H1–H23: up to x dB / y° from flat". With the option off, a flat gain
 with a pure delay is assumed and the polarity (inverting or not) is decided from the phase and,
 when that is ambiguous, from the even harmonics; the basis of the decision is shown, and you
@@ -1520,7 +1582,8 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `bode_refs.py` | Bode reference-trace slots and CSV import/export |
 | `bode_cal.py` | Bode loop-back calibration (store, interpolate, apply, file) |
 | `scope_tab.py` | Oscilloscope tab and the shared instrument lock (`DeviceGuard`) |
-| `hs3_common.py` | Shared HS3 helpers: stop on request, generator ramp-down, safe release (generator off, device freed) |
+| `hs3_common.py` | Shared HS3 helpers: stop on request, generator ramp-down, probe factors, safe release (generator off, device freed) |
+| `levels.py` | Output-level fields (power in W, shown and typed as W, V rms, dBV or dBu) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and its pure-numpy analysis |
 | `power_tab.py` | THD vs power tab (level-stepping sweep, simulated tube amplifier) |
 | `freq_tab.py` | THD vs frequency tab (fixed power or power bandwidth, mains-avoiding frequency grid) |
@@ -1545,7 +1608,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-198 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+242 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -1570,10 +1633,17 @@ reader (decimal comma, thousands separators, headerless and foreign-language fil
 gain-only files); the test sequence's report helpers (tables, CSV with the device lines,
 power-up thump figures) and step status rules; the load parser, the probe-gain check, the
 lobe σ of each window and the "no harmonic in the band" case; and the FFT tab's mains lines
-(hum levels and the mains frequency, supply sidebands, a line on the fundamental, no hum).
+(hum levels and the mains frequency, supply sidebands, a line on the fundamental, no hum);
+the probe factors (ranges and data of the Bode and FFT drivers in volts at the tip) and the
+level units (W, V, dBV, dBu, typed and shown); the two-load output impedance (round trip,
+a simulated sweep with the load change) and the speaker prediction (file formats, interpolation,
+zero for an ideal amplifier); a harmonic just below Nyquist counted, at Nyquist left out; and
+the false-harmonic rate in pure noise.
 
-39 tests check the distortion engine against synthetic signals with known harmonics, noise and
+48 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel
 cancellation for normal and inverting devices, with a flat or a measured device gain at the
-harmonics), the record length at low frequencies, the single-capture case, and the tab offscreen
-(theme colours, export).
+harmonics), the record length at low frequencies, the single-capture case, the tab offscreen
+(theme colours, export), the gain step of a harmonic near Nyquist, single-capture gain steps at
+low frequencies, the simulator's frequency grid, the coherent frequency near the request, and
+the clipping hints, the reference CSV and the early stop when H1's gain step fails.

@@ -33,8 +33,9 @@ import hum_analysis as ha
 from hs3_common import driver_error, generator_off
 from si_units import fmt_freq, parse_freq
 from thd_tab import (CLIP_FRACTION, CH_COLORS, HS3_RANGES, NOMINAL_RATES, Hs3Backend, HzAxis,
-                     fmt_volt, pick_range, theme_color)
+                     fmt_volt, pick_range, range_list, theme_color)
 import theme
+from levels import PowerSpin
 
 OWNER = "Hum & noise"
 CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
@@ -208,7 +209,7 @@ class HumWorker(QThread):
                 changed = False
                 for i, ch in enumerate(chs):
                     if clip[i]:
-                        new = pick_range(dev.ranges, 0, rng[i], True)
+                        new = pick_range(range_list(dev, ch), 0, rng[i], True)
                         if new != rng[i]:
                             rng[i] = dev.set_range(new, ch)
                             changed = True
@@ -226,7 +227,7 @@ class HumWorker(QThread):
             done = True
             for i, (x, ch) in enumerate(zip(xs, chs)):
                 peak = float(np.max(np.abs(x)))
-                new = pick_range(dev.ranges, peak, rng[i], peak >= CLIP_FRACTION * rng[i])
+                new = pick_range(range_list(dev, ch), peak, rng[i], peak >= CLIP_FRACTION * rng[i])
                 if new != rng[i]:
                     rng[i] = dev.set_range(new, ch)
                     done = False
@@ -324,7 +325,7 @@ class HumTab(QWidget):
         self.setup = None               # the Amplifier tab: load and mains (set by the window)
         self.load_info = QLabel("8 Ω")
         self.load_info.setToolTip("Set on the Amplifier tab.")
-        self.ref_power = QDoubleSpinBox()
+        self.ref_power = PowerSpin()
         self.ref_power.setRange(0.001, 10000)
         self.ref_power.setDecimals(3)
         self.ref_power.setValue(1.0)
@@ -853,4 +854,4 @@ class HumTab(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}")
             return
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)

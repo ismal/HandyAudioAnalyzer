@@ -35,13 +35,16 @@ except ImportError:                     # diana used on its own
 from .scope import FakeScope, HS3Scope
 
 try:                                    # light / dark theme of the main program
-    from theme import map_color as _map_color, set_role as _set_role
+    from theme import map_color as _map_color, saved_status as _saved_status, set_role as _set_role
 except ImportError:                     # diana used on its own
     def _map_color(c):
         return c
 
     def _set_role(button, role):
         pass
+
+    def _saved_status(label, path):
+        label.setText(f"Saved {path}")
 
 try:
     from settings_store import default_folder as _default_folder
@@ -504,7 +507,7 @@ class DistortionTab(QWidget):
                 def dut_rows(_):
                     return []
             export_csv(self.latest, path, dut_rows(self.setup))
-            self.status.setText(f"Saved {path}")
+            _saved_status(self.status, path)
         except PermissionError:
             QMessageBox.warning(self, "Export failed",
                                 f"Could not write\n{path}\n\nThe file is probably open in another "

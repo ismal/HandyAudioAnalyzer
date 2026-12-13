@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 
 import bode_hs3
 import theme
+from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import LogAxis
@@ -79,6 +80,10 @@ def crosstalk_point(values):
     return db(m), math.degrees(cmath.phase(m)), True
 
 
+RELEVEL_TOL = 0.06      # driven output within ±6 % (±0.5 dB) of the target: no re-level
+RELEVEL_TRIES = 3
+
+
 def generator_level(target_w, load, gain, gen_limit):
     """Generator V pk for target_w into load at the driven output, given the gain
     (output V pk / generator V pk). Returns (V pk, power actually reached)."""
@@ -112,20 +117,34 @@ def sim_crosstalk(f, direction):
 
 
 class SimCrosstalk(bode_hs3.Simulated):
+    """The driven channel: ×20 at mid band, −3 dB at 8 Hz and 50 kHz."""
+
     def __init__(self, direction, resolution=12):
         super().__init__(noise=60e-6, hum=0.3e-3, resolution=resolution)
         self.direction = direction
-        self.amp_gain = 1.0 if direction == 2 else 20.0
+        self._a = 0.0
+
+    def amp_gain(self, f):
+        if self.direction == 2:
+            return 1.0
+        return 20.0 * abs(1 / ((1 + 8.0 / (1j * f)) * (1 + 1j * f / 50e3)))
 
     def transfer_h(self, f):
         return sim_crosstalk(f, self.direction)
 
     def start_generator(self, f, amplitude):
-        super().start_generator(f, amplitude * self.amp_gain)
+        self._a = amplitude
+        super().start_generator(f, amplitude * self.amp_gain(f))
+        return f
+
+    def set_frequency(self, f):
+        super().set_frequency(f)
+        self.amp = self._a * self.amp_gain(f)
         return f
 
     def set_amplitude(self, a):
-        self.amp = a * self.amp_gain
+        self._a = a
+        self.amp = a * self.amp_gain(self.f)
         return a
 
 
@@ -171,15 +190,11 @@ class CrosstalkWorker(QThread):
                     f"{probe * 1e3:.0f} mV pk from the generator). CH1 belongs on "
                     "the driven output; is the amplifier on?")
             vpk, p_act = generator_level(c.power, c.load, gain, c.gen_limit)
-            dev.set_amplitude(vpk)
+            vpk = dev.set_amplitude(vpk)
             self.level.emit(vpk, gain, p_act)
+            target = math.sqrt(2 * p_act * c.load)          # V pk at the driven output
 
-            self.status.emit("Sweeping…")
-            for i, f in enumerate(c.freqs):
-                if self._stop:
-                    break
-                f_act = dev.set_frequency(f)
-                wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
+            def measure(f_act):
                 hs, v1, clip, caps = [], 0.0, False, 0
                 for _ in range(c.averages):
                     r = bode_hs3.measure_point(dev, f_act, c, rng)
@@ -188,11 +203,33 @@ class CrosstalkWorker(QThread):
                     v1 += r["vin_pk"]
                     clip = clip or r["clip_ch1"] or r["clip_ch2"]
                     caps += r["captures"]
+                return hs, v1 / c.averages, clip, caps
+
+            self.status.emit("Sweeping…")
+            for i, f in enumerate(c.freqs):
+                if self._stop:
+                    break
+                f_act = dev.set_frequency(f)
+                wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
+                # the gain falls at the band edges: re-level each frequency to the same
+                # output power (the crosstalk is relative, but the supply coupling is not)
+                for attempt in range(RELEVEL_TRIES):
+                    hs, v1, clip, caps = measure(f_act)
+                    err = v1 / target if target > 0 else 1.0
+                    if clip or c.direction == 2 or abs(err - 1) <= RELEVEL_TOL \
+                            or attempt == RELEVEL_TRIES - 1:
+                        break
+                    new = min(vpk / max(err, 1e-3), c.gen_limit)
+                    if abs(new - vpk) <= 1e-3 * vpk:          # at the generator limit
+                        break
+                    vpk = dev.set_amplitude(new)
+                    wait(0.03 if c.simulate else 0.05 + 3.0 / f_act, stop)
                 xt_db, phase, measured = crosstalk_point(hs)
                 m, se = average_complex(hs)
                 self.point.emit(dict(
                     dir=c.direction, run=c.run, freq=f_act, db=xt_db, phase=phase,
-                    measured=measured, H=m, se=se, v1=v1 / c.averages, clip=clip,
+                    measured=measured, H=m, se=se, v1=v1, gen_vpk=vpk,
+                    power=v1 * v1 / 2 / c.load, clip=clip,
                     captures=caps, range1=rng[0], range2=rng[1]))
                 self.progress.emit(i + 1, len(c.freqs))
             self.status.emit("Stopped" if self._stop else "Done")
@@ -228,7 +265,7 @@ class CrosstalkTab(QWidget):
             "Left → Right: Left driven, CH1 on the Left output, CH2 on the Right output.\n"
             "Right → Left: the other way round. HS3 floor: generator straight to CH1, CH2\n"
             "shorted: the limit of the measurement. Each sweep replaces its own curve.")
-        self.power = QDoubleSpinBox()
+        self.power = PowerSpin()
         self.power.setRange(0.01, 100)
         self.power.setDecimals(2)
         self.power.setValue(1.0)
@@ -454,6 +491,14 @@ class CrosstalkTab(QWidget):
         if any(p["clip"] for p in pts):
             self.status.setText(self.status.text() + "  ⚠ some points clipped: lower the "
                                 "power.")
+        elif self.cfg and self.cfg.direction != 2:
+            low = [p for p in pts if p.get("power") and
+                   p["power"] < self.levels.get(self.cfg.direction, (0, 0, 0))[2] * 10 ** -0.1]
+            if low:
+                self.status.setText(
+                    self.status.text() + f"  ⚠ {len(low)} point(s) more than 1 dB below the "
+                    "power (generator limit where the gain falls): raise the generator limit "
+                    "or lower the power.")
 
     def clear(self):
         self._runs = {}
@@ -578,7 +623,8 @@ class CrosstalkTab(QWidget):
                 for d in (0, 1, 2):
                     vpk, gain, pw = self.levels.get(d, (float("nan"),) * 3)
                     for p in self.data[d]:
-                        w.writerow([DIRECTIONS[d].replace("→", "->"), pw, vpk, p["freq"],
+                        w.writerow([DIRECTIONS[d].replace("→", "->"), p.get("power", pw),
+                                    p.get("gen_vpk", vpk), p["freq"],
                                     p["db"], "" if p["phase"] is None else p["phase"],
                                     "yes" if p["measured"] else "upper limit",
                                     db(p["se"]) if p["se"] else "", p["v1"],
@@ -586,4 +632,4 @@ class CrosstalkTab(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)

@@ -19,11 +19,15 @@ Method
 * Harmonic n is the main-lobe power around n*f0. Each lobe is a unit: a harmonic
   whose centre lies at or below the bandwidth's upper edge counts whole (in THD
   and THD+N, even the bins just above the edge); one above the edge counts in
-  neither THD nor THD+N / noise. Harmonics whose lobe would reach past Nyquist
-  are reported as unavailable; they are never folded back.
+  neither THD nor THD+N / noise. A harmonic whose lobe reaches past Nyquist counts
+  with the part below it (the part above folds back onto the same bins, so the sum
+  is still the whole harmonic) when its centre is at least NYQ_MIN_BINS below
+  Nyquist; closer, or above, it is reported as unavailable.
 * Harmonics are noise-corrected: the noise power expected in the lobe (local
-  noise density x lobe width) is subtracted. A harmonic that is not clearly
-  (3 sigma) above that noise is reported as an upper limit, and so is THD.
+  noise density x lobe width) is subtracted. A harmonic that is not clearly above that
+  noise (beyond the 3-sigma point, 0.135 %, of the Gamma distribution of noise power
+  summed over a lobe, including the error of the noise estimate) is reported as an
+  upper limit, and so is THD.
 * The window's own leakage is checked: the spectrum of a pure tone at f0 with
   V1 through the same window is computed, and where its skirt is more than a
   tenth of the measured THD+N or noise power, THD+N / SINAD / ENOB (resp. SNR)
@@ -286,6 +290,11 @@ def _norm_quantile(p):
 _RHO_CACHE = {}
 
 
+def _gamma_quantile(shape, z):
+    """Upper quantile / mean of a Gamma distribution with this shape (Wilson-Hilferty)."""
+    return max(0.0, 1 - 1 / (9 * shape) + z * math.sqrt(1 / (9 * shape))) ** 3
+
+
 def lobe_rel_sigma(window, n, lobe_bins, n_avg=1):
     """Relative standard deviation of the noise power summed over `lobe_bins` adjacent bins
     of a `window`ed spectrum of white noise, averaged over n_avg records."""
@@ -299,6 +308,10 @@ def lobe_rel_sigma(window, n, lobe_bins, n_avg=1):
         weights = np.where(m == 0, L, 2 * (L - m))
         _RHO_CACHE[key] = math.sqrt(float(np.sum(weights * rho ** 2)) / L ** 2)
     return _RHO_CACHE[key] / math.sqrt(max(1, n_avg))
+
+
+NYQ_MIN_BINS = 3          # a harmonic closer to Nyquist than this (in bins) is not measured
+P_FALSE = 0.00135         # one-sided 3 sigma: chance of calling a harmonic in pure noise
 
 
 def _db(ratio):
@@ -407,16 +420,20 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
         lo, hi = cn - L, min(cn + L, nb - 1)
         spur[lo:hi + 1] = True
         # centre within the band (half a bin of slack: a harmonic exactly at the edge,
-        # e.g. H10 of 2 kHz at 20 kHz, counts even if its bin rounds up)
-        whole = order * f0 <= f_high + 0.5 * df and cn + L <= nb - 1
+        # e.g. H10 of 2 kHz at 20 kHz, counts even if its bin rounds up). Near Nyquist
+        # the lobe's upper part folds back onto the bins below: the cut lobe still sums
+        # to the whole harmonic, unless its centre is within a few bins (the two halves
+        # then interfere).
+        whole = order * f0 <= f_high + 0.5 * df and cn <= nb - 1 - NYQ_MIN_BINS
         if whole:
             band[max(lo, k_lo):hi + 1] = True
         else:
             band[lo:hi + 1] = False
         if order <= n_harmonics:
             fn = order * f0
-            if cn + L > nb - 1:
-                harmonics.append(Harmonic(order, fn, False, note="above Nyquist"))
+            if cn > nb - 1 - NYQ_MIN_BINS:
+                harmonics.append(Harmonic(order, fn, False, note="above Nyquist" if cn >= nb - 1
+                                          else "at Nyquist"))
             elif not whole:
                 harmonics.append(Harmonic(order, fn, False, note="above bandwidth"))
             else:
@@ -450,19 +467,31 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     # windowed spectrum are correlated (rho(m) = |FFT(w^2)[m]| / sum(w^2)), so the relative
     # variance of a sum of L bins is sum_m (L - |m|) rho(m)^2 / L^2, divided by n_avg.
     enbw = n * s2 / s1 ** 2
-    rel_sigma = lobe_rel_sigma(window, n, lobe_bins, n_avg)
     halfwin = max(256, 8 * lobe_bins)
-    p_harm = floor_p = var_tot = p_sum = 0.0
+    z_false = -_norm_quantile(P_FALSE)
+    p_harm = floor_p = var_tot = p_sum = e_tot = 0.0
     for h in harmonics:
         if not h.available:
             continue
         lo, hi = lobes[h.order]
+        bins = hi - lo                             # fewer for a lobe cut at Nyquist
+        rel_sigma = lobe_rel_sigma(window, n, bins, n_avg)
         pn = float(pbin[lo:hi].sum())
         a, b = max(0, lo - halfwin), min(nb, hi + halfwin)
         local = pbin[a:b][quiet[a:b]]
-        dens = float(np.median(local)) / wh if len(local) >= 32 else noise_density
-        e = dens * lobe_bins
+        if len(local) >= 32:
+            dens = float(np.median(local)) / wh
+            # error of that median: ~1.25 x a mean's, over ~len/ENBW independent bins
+            rel_var_d = 1.57 / (n_avg * max(1.0, len(local) / max(enbw, 1.0)))
+        else:
+            dens, rel_var_d = noise_density, 0.0
+        e = dens * bins
         sig = rel_sigma * e
+        # noise power summed over a lobe is Gamma-like (skewed): its 3-sigma point
+        # lies further out than a Gaussian's (a Gaussian 3 sigma flagged ~2 % of pure
+        # noise lobes as harmonics)
+        shape = 1 / max(rel_sigma ** 2 + rel_var_d, 1e-12)
+        thr = e * (_gamma_quantile(shape, z_false) - 1)
         floor_p += e
         h.vrms_raw, h.noise_vrms = math.sqrt(pn), math.sqrt(e)
         if not noise_correct:
@@ -471,13 +500,14 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
             p_harm += pn
         else:
             pc = pn - e
-            var_tot += sig ** 2
+            var_tot += sig ** 2 + e * e * rel_var_d
+            e_tot += e
             p_harm += max(pc, 0.0)
             p_sum += pc
-            if pc > 3 * sig:
+            if pc > thr:
                 h.vrms = math.sqrt(pc)
             else:                                  # not clearly above the noise
-                h.vrms = math.sqrt(max(pc, 0.0) + 3 * sig)
+                h.vrms = math.sqrt(max(pc, 0.0) + thr)
                 h.upper_limit = h.near_noise = True
         h.dbc = _db(h.vrms / v1)
         h.pct = 100 * h.vrms / v1
@@ -485,9 +515,12 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
     if noise_correct and lobes:
         # the test uses the plain sum: the sum of the clipped (>= 0) values is biased up by
         # about 0.4 sigma per harmonic and would call pure noise "measured" too often
-        if p_sum <= 3 * math.sqrt(var_tot):
+        # the same Gamma test for the sum (shape from its mean and variance)
+        thr_tot = (e_tot * (_gamma_quantile(e_tot ** 2 / var_tot, z_false) - 1)
+                   if var_tot > 0 else 0.0)
+        if p_sum <= thr_tot:
             thd_upper = True
-            p_harm += 3 * math.sqrt(var_tot)
+            p_harm += thr_tot
         else:
             p_harm = p_sum
 

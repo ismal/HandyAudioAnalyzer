@@ -87,6 +87,19 @@ def _norm(hexstr):
     return h
 
 
+def breakable(path):
+    """A file path a word-wrapped label can break: a zero-width space after each folder
+    separator (Qt only breaks lines at spaces and the like, so a long path ran off the
+    side of the status line)."""
+    return str(path).replace("\\", "\\\u200b").replace("/", "/\u200b")
+
+
+def saved_status(label, path, what="Saved"):
+    """'Saved <path>' in a status label, wrapping at the folders; the full path as tooltip."""
+    label.setText(f"{what} {breakable(path)}")
+    label.setToolTip(str(path))
+
+
 def map_color(hexstr):
     """'#rrggbb' as the active theme shows it."""
     if _active is LIGHT:

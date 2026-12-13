@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 import theme
+from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import (CHANNEL_CHOICES, MAX_STEP, PROBE_VRMS, check_probe_gain, QUANTITIES, LogAxis, PowerSweepWorker,
@@ -280,7 +281,7 @@ class FreqTab(QWidget):
         self.ppd.setRange(2, 20)
         self.ppd.setValue(6)
         self.ppd.setToolTip("Frequencies per decade (log-even, nudged off the mains lines)")
-        self.power = QDoubleSpinBox()
+        self.power = PowerSpin()
         self.power.setRange(0.001, 100)
         self.power.setDecimals(3)
         self.power.setValue(1.0)
@@ -292,7 +293,7 @@ class FreqTab(QWidget):
             self.level.addItem(f"{v:g} %", v)
         self.level.setToolTip("Power bandwidth: the THD level that defines the maximum power.\n"
                               "Never above Max. THD of the Amplifier tab.")
-        self.p_start = QDoubleSpinBox()
+        self.p_start = PowerSpin()
         self.p_start.setRange(0.001, 10)
         self.p_start.setDecimals(3)
         self.p_start.setValue(0.1)
@@ -737,4 +738,4 @@ class FreqTab(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)

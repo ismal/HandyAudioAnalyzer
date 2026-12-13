@@ -37,7 +37,7 @@ import time
 
 import numpy as np
 
-from hs3_common import HS3_FS_MAX, Aborted, close_instrument, halt, real_limits
+from hs3_common import HS3_FS_MAX, Aborted, close_instrument, halt, probe_factors, real_limits
 
 
 # --------------------------------------------------------------------------- #
@@ -108,10 +108,13 @@ def unwrap_deg(phases, freqs=None, ref_hz=1e3):
 # Hardware backend
 # --------------------------------------------------------------------------- #
 class HS3:
-    def __init__(self, resolution=12):
+    def __init__(self, resolution=12, probe=True):
         import libtiepie
         self.lt = libtiepie
         self.should_stop = None            # set by the caller: callable, True = abort
+        # probe / attenuator factors (Amplifier tab): ranges and data in volts at the tip.
+        # probe=False for a tab with its own probe setting (Bias & balance).
+        self.k = probe_factors() if probe else (1.0, 1.0)
 
         libtiepie.device_list.update()
         self.scp = self.gen = None
@@ -175,11 +178,11 @@ class HS3:
         return self._fs_max
 
     def ranges(self, ch):
-        return sorted(self.scp.channels[ch].ranges)
+        return sorted(r * self.k[ch] for r in self.scp.channels[ch].ranges)
 
     def set_range(self, ch, r):
-        self.scp.channels[ch].range = r
-        return self.scp.channels[ch].range
+        self.scp.channels[ch].range = r / self.k[ch]
+        return self.scp.channels[ch].range * self.k[ch]
 
     def start_generator(self, f, amplitude):
         self.gen.frequency = f
@@ -225,7 +228,7 @@ class HS3:
         self.last_timeout = bool(getattr(scp, "is_timeout_triggered", False)) and any(
             t.enabled for t in scp.trigger_inputs)
         data = scp.get_data()
-        return fs, np.asarray(data[0]), np.asarray(data[1])
+        return fs, np.asarray(data[0]) * self.k[0], np.asarray(data[1]) * self.k[1]
 
     def close(self):
         close_instrument(self)

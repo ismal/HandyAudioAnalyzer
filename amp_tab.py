@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 import bode_hs3
 import hs3_common
+import levels
 from dut_info import dut_rows  # noqa: F401  (re-exported)
 from hs3_common import Aborted, driver_error, wait
 from si_units import fmt_freq, parse_freq
@@ -206,6 +207,33 @@ class AmpTab(QWidget):
         amp_box = QGroupBox("Amplifier")
         amp_box.setLayout(amp_form)
 
+        # ---- probes and units ----
+        self.probe = []
+        for ch in (1, 2):
+            k = QDoubleSpinBox()
+            k.setRange(0.01, 1000)
+            k.setDecimals(3)
+            k.setValue(1.0)
+            k.setPrefix("× ")
+            k.setToolTip(
+                f"Probe or divider on CH{ch}: 10 for a 10:1 probe or a 10:1 resistive divider\n"
+                "(enter its measured ratio, e.g. 10.04). Every tab's readings, ranges and\n"
+                "trigger levels are then in volts at the probe tip. 1 = straight cable.\n"
+                "Bias & balance has its own probe setting. Simulations ignore it.")
+            self.probe.append(k)
+        self.level_unit = QComboBox()
+        self.level_unit.addItems(levels.UNITS)
+        self.level_unit.setToolTip(
+            "How output-level fields (Output power, Test power, …) show their value: power into\n"
+            "the load, or the voltage across it. Any field takes any unit typed with it\n"
+            "(“2 W”, “4 V”, “12 dBu”); results stay in W.")
+        pu_form = QFormLayout()
+        pu_form.addRow("CH1 probe / divider", self.probe[0])
+        pu_form.addRow("CH2 probe / divider", self.probe[1])
+        pu_form.addRow("Show levels as", self.level_unit)
+        pu_box = QGroupBox("Probes and units")
+        pu_box.setLayout(pu_form)
+
         # ---- limits ----
         self.gen_limit = QDoubleSpinBox()
         self.gen_limit.setRange(0.01, GEN_MAX_VPK)
@@ -318,7 +346,7 @@ class AmpTab(QWidget):
         dut_box.setLayout(dut_form)
 
         left = QVBoxLayout()
-        for w in (dut_box, amp_box, lim_box, self.summary, g_box):
+        for w in (dut_box, amp_box, pu_box, lim_box, self.summary, g_box):
             left.addWidget(w)
         left.addWidget(self.status)
         left.addStretch()
@@ -350,8 +378,9 @@ class AmpTab(QWidget):
         layout.addWidget(scroll)
         layout.addLayout(right, 1)
 
-        for w in (self.rated, self.gen_limit, self.max_power, self.max_thd, self.ramp):
+        for w in (self.rated, self.gen_limit, self.max_power, self.max_thd, self.ramp, *self.probe):
             w.valueChanged.connect(self._changed)
+        self.level_unit.currentIndexChanged.connect(self._changed)
         self.load.currentTextChanged.connect(self._changed)
         self.mains.currentIndexChanged.connect(self._changed)
         self._changed()
@@ -389,19 +418,28 @@ class AmpTab(QWidget):
     def power_text(self, vrms):
         return f"{fmt_w(self.power(vrms))} into {self.load_ohm():g} Ω"
 
+    def probe_factors(self):
+        return tuple(k.value() for k in self.probe)
+
     def _changed(self, *_):
         hs3_common.RAMP_SECONDS = self.ramp.value()
+        hs3_common.set_probe_factors(*self.probe_factors())
+        levels.configure(self.load_ohm(), self.level_unit.currentText())
         r = self.load_ohm()
         v1, vr = math.sqrt(r), math.sqrt(self.rated_w() * r)
         bad = parse_load(self.load.currentText()) is None
+        top = 80 * min(self.probe_factors())            # largest range, V at the tip
         self.load.setStyleSheet("QComboBox { color: #d62728; }" if bad else "")
         self.summary.setText(
             (f"⚠ Load “{self.load.currentText()}” is not a resistance: 8 Ω is used. "
              if bad else "") +
             f"Into {r:g} Ω: 1 W = {v1:.3g} V rms ({v1 * math.sqrt(2):.3g} V pk); "
             f"rated {self.rated_w():g} W = {vr:.3g} V rms ({vr * math.sqrt(2):.3g} V pk). "
-            + ("The HS3's ±80 V range covers it." if vr * math.sqrt(2) * 1.15 <= 80 else
-               "⚠ More than the HS3's ±80 V range: use a resistive divider for full power."))
+            + (f"The HS3's ±{top:g} V range covers it." if vr * math.sqrt(2) * 1.15 <= top else
+               f"⚠ More than the HS3's ±{top:g} V range: use a resistive divider (probe "
+               "factor above) for full power.")
+            + ("" if self.probe_factors() == (1.0, 1.0) else
+               f" Probes: CH1 × {self.probe[0].value():g}, CH2 × {self.probe[1].value():g}."))
         self.changed.emit()
 
     # ------------------------------------------------------------------ gain test

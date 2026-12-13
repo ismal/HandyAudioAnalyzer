@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 import bode_hs3
 import imd_analysis as ia
 import theme
+from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import LogAxis, fmt_pct_axis, fmt_w
@@ -368,7 +369,7 @@ class ImdTab(QWidget):
             "Reference: one channel; generator to its input and to CH1, its output → CH2. The\n"
             "generator's own products (≈ 0.1 % SMPTE) are subtracted: use it below ~0.3 %.\n"
             "SMPTE and DIN only.")
-        self.power = QDoubleSpinBox()
+        self.power = PowerSpin()
         self.power.setRange(0.01, 100)
         self.power.setDecimals(2)
         self.power.setValue(1.0)
@@ -388,7 +389,7 @@ class ImdTab(QWidget):
                               "to the end power, and plot the IMD against the power. Ends\n"
                               "early at 10 % IMD (past clipping), at the generator limit or\n"
                               "when the HS3 input clips.")
-        self.sweep_to = QDoubleSpinBox()
+        self.sweep_to = PowerSpin()
         self.sweep_to.setRange(0.01, 100)
         self.sweep_to.setDecimals(2)
         self.sweep_to.setValue(10.0)
@@ -939,4 +940,4 @@ class ImdTab(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)

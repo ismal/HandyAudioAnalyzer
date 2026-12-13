@@ -32,7 +32,8 @@ from PySide6.QtWidgets import (
 
 import thd_analysis as ta
 from dut_info import dut_rows
-from hs3_common import HS3_FS_MAX, HS3_RECORD_MAX, close_instrument, driver_error, real_limits
+from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, close_instrument, driver_error, probe_factors,
+                        real_limits)
 
 try:                                   # shared helpers (no Qt, no circular import)
     from si_units import fmt_freq, fmt_rate, parse_freq
@@ -130,6 +131,13 @@ def check_band(f0, f_low, bandwidth):
                          f"fundamental ({fmt_freq(f0)}).")
 
 
+def range_list(dev, ch):
+    """The input ranges of channel `ch` (V at the probe tip: they differ per channel with
+    different probe factors)."""
+    f = getattr(dev, "range_list", None)
+    return f(ch) if f is not None else dev.ranges
+
+
 def pick_range(ranges, peak, current, clipped):
     """Auto range: one step up when clipping, else the smallest range with headroom."""
     if clipped:
@@ -184,6 +192,7 @@ class Hs3Backend:
         self.chs = list(channels)
         self.scp = self.gen = None
         self.serial = None
+        self.k = probe_factors()            # V at the probe tip = V at the HS3 × k
         t0 = time.time()
         last = "no instrument found"
         while True:
@@ -219,7 +228,8 @@ class Hs3Backend:
                 if i in self.chs:
                     ch.coupling = lt.CK_ACV if coupling_ac else lt.CK_DCV
             scp.trigger.timeout = 0             # no trigger source -> start at once
-            self.ranges = sorted(scp.channels[self.chs[0]].ranges)
+            self._hw_ranges = sorted(scp.channels[self.chs[0]].ranges)
+            self.ranges = self.range_list(self.chs[0])
         except Exception:
             close_instrument(self)              # don't leave the HS3 claimed
             raise
@@ -249,10 +259,13 @@ class Hs3Backend:
         scp.record_length = n
         return float(scp.sample_rate), int(scp.record_length)
 
+    def range_list(self, ch):
+        return [r * self.k[ch] for r in self._hw_ranges]
+
     def set_range(self, v, ch):
         c = self.scp.channels[ch]
-        c.range = v
-        return float(c.range)
+        c.range = v / self.k[ch]
+        return float(c.range) * self.k[ch]
 
     def start_gen(self, kind, f, amplitude):
         lt, gen = self.lt, self.gen
@@ -281,7 +294,7 @@ class Hs3Backend:
                 raise TimeoutError("Capture did not complete.")
             time.sleep(0.005)
         data = scp.get_data()
-        return [np.asarray(data[ch], dtype=float) for ch in self.chs]
+        return [np.asarray(data[ch], dtype=float) * self.k[ch] for ch in self.chs]
 
     def close(self):
         close_instrument(self)
@@ -392,8 +405,9 @@ class ThdWorker(QThread):
             # input ranges (one per channel): a first guess, refined by auto ranging below
             if c.range is None:
                 guess = c.amplitude * HEADROOM if c.source == "gen" else 8.0
-                first = min([r for r in dev.ranges if r >= guess], default=dev.ranges[-1])
-                rng = [dev.set_range(first, ch) for ch in chs]
+                first = [min([r for r in range_list(dev, ch) if r >= guess],
+                             default=range_list(dev, ch)[-1]) for ch in chs]
+                rng = [dev.set_range(r, ch) for r, ch in zip(first, chs)]
             else:
                 rng = [dev.set_range(c.range, ch) for ch in chs]
 
@@ -453,7 +467,7 @@ class ThdWorker(QThread):
                         changed = []
                         for i, ch in enumerate(chs):
                             if clip[i]:
-                                new = pick_range(dev.ranges, 0, rng[i], True)
+                                new = pick_range(range_list(dev, ch), 0, rng[i], True)
                                 if new != rng[i]:
                                     rng[i] = dev.set_range(new, ch)
                                     changed.append(f"CH{ch + 1} {rng[i]:g} V")
@@ -484,7 +498,7 @@ class ThdWorker(QThread):
                 if c.range is None:                    # down-range if the signal shrank
                     for i, ch in enumerate(chs):
                         peak = max(np.max(np.abs(xs[i])) for xs in caps)
-                        new = pick_range(dev.ranges, peak, rng[i], False)
+                        new = pick_range(range_list(dev, ch), peak, rng[i], False)
                         if new < rng[i]:
                             rng[i] = dev.set_range(new, ch)
                 if not c.continuous:
@@ -511,7 +525,7 @@ class ThdWorker(QThread):
             done = True
             for i, (x, ch) in enumerate(zip(xs, chs)):
                 peak = float(np.max(np.abs(x)))
-                new = pick_range(dev.ranges, peak, rng[i], peak >= CLIP_FRACTION * rng[i])
+                new = pick_range(range_list(dev, ch), peak, rng[i], peak >= CLIP_FRACTION * rng[i])
                 if new != rng[i]:
                     rng[i] = dev.set_range(new, ch)
                     done = False
@@ -1562,7 +1576,7 @@ class ThdTab(QWidget):
             QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}")
             return
         self._export_dir = os.path.dirname(path)
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)
 
     def write_csv(self, path):
         """Write the last result with the settings it was measured with (not the tab's

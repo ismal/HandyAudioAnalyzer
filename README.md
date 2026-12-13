@@ -11,7 +11,9 @@ light and dark themes.
 ## Features
 
 - **Amplifier setup** — the amplifier under test set once for all tabs: load, rated power,
-  mains frequency, a generator amplitude limit, power and THD limits, generator ramp-down; a
+  mains frequency, a generator amplitude limit, power and THD limits, generator ramp-down,
+  probe / divider factors per channel (every tab reads volts at the tip), output levels shown
+  and typed as W, V rms, dBV or dBu; a
   **gain test** (gain, polarity, channel balance, input for 1 W and rated power); the device
   name and notes, written into every export; and a red **Stop all** button (F12) that stops
   every measurement at once and switches the generator off.
@@ -57,9 +59,11 @@ light and dark themes.
   from 180°); input impedance through a series resistor; the output transformer unpowered
   (turns ratio, reflected impedance, primary resonance, the balance of its halves).
 - **Output impedance** — Zout and damping factor of each channel from 20 Hz to 100 kHz by current
-  injection (a series resistor into the output, no load switching), magnitude and phase, Left
-  vs Right.
-- **Crosstalk** — leakage of one channel into the other against frequency, both directions, by
+  injection (a series resistor into the output, no load switching) or with two loads (R1, then
+  R2 when asked), magnitude and phase, Left vs Right; the predicted response on a real speaker
+  (an impedance file from REW, ARTA, LIMP … or a typical two-way model).
+- **Crosstalk** — leakage of one channel into the other against frequency at one output power
+  (re-levelled per frequency), both directions, by
   synchronous detection to about −100 dB, with the HS3's own floor; noise-limited points shown
   as upper limits.
 - **IMD** — two-tone intermodulation: SMPTE, DIN and CCIF / DFD, both channels, per order and
@@ -85,7 +89,7 @@ light and dark themes.
 | ![THD](docs/screenshots/thd.png) | ![Distortion](docs/screenshots/distortion.png) |
 | **Hum & noise** (simulated amplifier) | **Amplifier** (gain test, simulated) |
 | ![Hum & noise](docs/screenshots/hum.png) | ![Amplifier](docs/screenshots/amplifier.png) |
-| **THD vs power** (simulated tube amplifier, 1 kHz and 30 Hz) | **Output impedance** (simulated, Left and Right) |
+| **THD vs power** (simulated tube amplifier, 1 kHz and 30 Hz) | **Output impedance** (simulated, Left and Right, on a speaker) |
 | ![THD vs power](docs/screenshots/thd_vs_power.png) | ![Output impedance](docs/screenshots/output_impedance.png) |
 | **Crosstalk** (simulated, both directions and the HS3 floor) | **IMD** (SMPTE, simulated tube amplifier) |
 | ![Crosstalk](docs/screenshots/crosstalk.png) | ![IMD](docs/screenshots/imd.png) |
@@ -144,7 +148,8 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `bode_refs.py` | Bode reference traces |
 | `bode_cal.py` | Bode loop-back calibration |
 | `scope_tab.py` | Oscilloscope tab, shared instrument lock |
-| `hs3_common.py` | Shared HS3 helpers (stop on request, safe release) |
+| `hs3_common.py` | Shared HS3 helpers (stop on request, safe release, probe factors) |
+| `levels.py` | Output-level fields in W, V rms, dBV or dBu |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
 | `power_tab.py` | THD vs power tab |
 | `freq_tab.py` | THD vs frequency tab |

@@ -1,0 +1,173 @@
+"""
+Output levels (F0): a power into the load, shown and typed as W, V rms, dBV or dBu.
+
+PowerSpin is a QDoubleSpinBox whose value() stays the power in W (so every tab, the
+settings files and the sequence keep working in W); only its text changes. Any field takes
+any unit typed with it ("4 V", "12 dBu", "500 mW"); a bare number is in the unit shown. The
+load and the unit shown come from the Amplifier tab (configure()).
+"""
+
+import math
+import re
+import weakref
+
+from PySide6.QtGui import QValidator
+from PySide6.QtWidgets import QDoubleSpinBox
+
+UNITS = ("W", "V rms", "dBV", "dBu")
+DBU_REF = math.sqrt(0.6)              # 0 dBu = 0.7746 V rms (1 mW into 600 Ω)
+
+_state = {"load": 8.0, "unit": "W"}
+_boxes = weakref.WeakSet()
+
+_NUM = r"[-+−]?\d+(?:[.,]\d*)?(?:[eE][-+]?\d+)?|[-+−]?[.,]\d+(?:[eE][-+]?\d+)?"
+_RE = re.compile(rf"^\s*({_NUM})\s*([a-zA-Zµμ]*(?:\s*rms)?)\s*$")
+_SUFFIX = {"w": ("W", 1.0), "mw": ("W", 1e-3), "kw": ("W", 1e3),
+           "v": ("V", 1.0), "vrms": ("V", 1.0), "mv": ("V", 1e-3), "mvrms": ("V", 1e-3),
+           "dbv": ("dBV", 1.0), "dbu": ("dBu", 1.0)}
+
+
+def vrms_of(p, load):
+    return math.sqrt(max(p, 0.0) * load)
+
+
+def power_of(vrms, load):
+    return vrms * vrms / load
+
+
+def to_unit(p, unit, load):
+    """Power p (W) as a number in `unit`."""
+    if unit == "W":
+        return p
+    v = vrms_of(p, load)
+    if unit == "V rms":
+        return v
+    ref = 1.0 if unit == "dBV" else DBU_REF
+    return 20 * math.log10(v / ref) if v > 0 else -math.inf
+
+
+def from_unit(x, unit, load):
+    """A number in `unit` as a power (W)."""
+    if unit == "W":
+        return x
+    if unit == "V rms":
+        return power_of(x, load)
+    ref = 1.0 if unit == "dBV" else DBU_REF
+    return power_of(ref * 10 ** (x / 20), load)
+
+
+def format_level(p, unit, load):
+    if unit == "W":
+        return f"{p:.4g} W"
+    x = to_unit(p, unit, load)
+    if unit == "V rms":
+        return f"{x:.4g} V"
+    return "–∞ " + unit if not math.isfinite(x) else f"{x:+.2f} {unit}"
+
+
+def parse_level(text, unit, load):
+    """Text as typed -> W. Raises ValueError for anything else."""
+    m = _RE.match(text.replace(" ", " "))
+    if not m:
+        raise ValueError(f"“{text}” is not a level")
+    x = float(m.group(1).replace("−", "-").replace(",", "."))
+    suf = re.sub(r"\s+", "", m.group(2)).lower().replace("μ", "µ")
+    if not suf:
+        return from_unit(x, unit, load)
+    if suf not in _SUFFIX:
+        raise ValueError(f"unknown unit “{m.group(2)}”")
+    kind, scale = _SUFFIX[suf]
+    x *= scale
+    if kind == "W":
+        return x
+    if kind == "V":
+        return power_of(x, load)
+    return from_unit(x, kind, load)          # dBV / dBu
+
+
+def configure(load=None, unit=None):
+    """Amplifier tab: load (Ω) and the unit levels are shown in; refreshes every field."""
+    if load is not None and load > 0:
+        _state["load"] = float(load)
+    if unit in UNITS:
+        _state["unit"] = unit
+    for b in list(_boxes):
+        b.refresh()
+
+
+def unit():
+    return _state["unit"]
+
+
+def load():
+    return _state["load"]
+
+
+class PowerSpin(QDoubleSpinBox):
+    """A power (W) field shown in the Amplifier tab's unit. setDecimals / setSuffix are
+    ignored (the text carries its own unit and precision)."""
+
+    HINT = "Type W, V (rms), dBV or dBu, e.g. 2 W, 4 V, 12 dBu; Amplifier tab sets the unit shown."
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        super().setDecimals(6)
+        self.setKeyboardTracking(False)
+        _boxes.add(self)
+
+    def setDecimals(self, _n):
+        pass
+
+    def setSuffix(self, _s):
+        pass
+
+    def setToolTip(self, text):
+        super().setToolTip(f"{text}\n{self.HINT}" if text else self.HINT)
+
+    def textFromValue(self, v):
+        return format_level(v, _state["unit"], _state["load"])
+
+    def valueFromText(self, text):
+        try:
+            return parse_level(text, _state["unit"], _state["load"])
+        except ValueError:
+            return self.value()
+
+    def validate(self, text, pos):
+        t = text.strip()
+        if not t or re.fullmatch(r"[-+−]?[.,]?|[-+−]?\d+[.,eE]?[-+]?", t):
+            return QValidator.Intermediate, text, pos
+        try:
+            p = parse_level(t, _state["unit"], _state["load"])
+        except ValueError:
+            # a unit being typed ("12 d", "4 Vr") may still become valid
+            return (QValidator.Intermediate if re.match(rf"^\s*({_NUM})\s*[a-zA-Zµμ ]*$", t)
+                    else QValidator.Invalid), text, pos
+        ok = self.minimum() - 1e-12 <= p <= self.maximum() + 1e-12
+        return (QValidator.Acceptable if ok else QValidator.Intermediate), text, pos
+
+    def fixup(self, text):
+        return self.textFromValue(self.value())
+
+    def stepBy(self, steps):
+        """W and V: about 1/10 of a decade per step; dB: 0.5 dB."""
+        u, r = _state["unit"], _state["load"]
+        x = to_unit(self.value(), u, r)
+        if u in ("dBV", "dBu"):
+            x = (x if math.isfinite(x) else -60.0) + 0.5 * steps
+        else:
+            x = max(x, 1e-6)
+            step = 10 ** math.floor(math.log10(x)) / 10 if u == "V rms" else self.singleStep()
+            x = max(x + step * steps, 0.0)
+        self.setValue(from_unit(x, u, r))
+        self.selectAll()
+
+    def refresh(self):
+        le = self.lineEdit()
+        if le is not None and not self.hasFocus():
+            le.setText(self.textFromValue(self.value()))
+        self.updateGeometry()
+
+
+__all__ = ["UNITS", "PowerSpin", "configure", "format_level", "parse_level", "to_unit",
+           "from_unit", "unit", "load"]

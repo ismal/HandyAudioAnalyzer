@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 import step_analysis as sa
 import theme
+from levels import PowerSpin
 from dut_info import dut_rows
 import xy_analysis as xa
 from hs3_common import Aborted, driver_error
@@ -173,7 +174,7 @@ class XYTab(QWidget):
         self.freq = QLineEdit("1k")
         self.freq.setToolTip("Test frequency (20 Hz … 5 kHz). 1 kHz: clear of the output\n"
                              "transformer's low end and of the HF roll-off.")
-        self.power = QDoubleSpinBox()
+        self.power = PowerSpin()
         self.power.setRange(0.001, 100)
         self.power.setDecimals(3)
         self.power.setValue(1.0)
@@ -538,4 +539,4 @@ class XYTab(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)

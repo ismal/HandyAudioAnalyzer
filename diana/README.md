@@ -14,13 +14,14 @@ distortion stays (method from DiAna). Hardware facts: see `HARDWARE.md`.
 - `runner.py` – Qt-free measurement loop: auto range, device gain at the harmonics
   (`measure_gains`), drop-after-change, clip check, restarts, `export_csv`.
 - `distortion_tab.py` – `DistortionTab(busy=None)` Qt widget; `python -m diana` runs it alone.
-- `tests/` – `python -m pytest diana/tests -q -s` (39 tests; `test_tab_qt.py` runs the tab
+- `tests/` – `python -m pytest diana/tests -q -s` (48 tests; `test_tab_qt.py` runs the tab
   offscreen).
 
 ## Use
 1. Generator on, frequency (e.g. `1k`), amplitude; keep "Lock to sample clock" on: the HS3's
    generator and sampling share one clock, so the nearest frequency with a whole number of
-   periods per record is used and analysed exactly (path A).
+   periods per record is used and analysed exactly (path A); if none lies within one bin or
+   0.5 % of the request, the requested frequency is used (path B).
 2. Channel, range Auto (keeps the peak ≤ 60 % of full scale), harmonics K, captures (0 = until
    Stop), optional THD+N band (e.g. `20k`).
 3. Reference mode: put the other channel on the device's **input** and the selected channel on
@@ -28,9 +29,11 @@ distortion stays (method from DiAna). Hardware facts: see `HARDWARE.md`.
    the mismatch between the two inputs: about −80 dB THD on the HS3 (loop-back).
    With "Measure device gain at the harmonics" (default on) the generator is first stepped to
    f, 2f … Kf at a quarter of the amplitude, same rate and ranges, short records of ≥ 8
-   periods, 2–5 captures each until two agree, and G(kf)/G(f) is used instead of a flat gain
+   periods (and ≥ 2 bins below Nyquist), 2–5 captures each until two agree (a record longer
+   than 0.5 s, i.e. below ~16 Hz, counts alone when its two halves agree), and G(kf)/G(f) is used instead of a flat gain
    with a pure delay (a 20 Hz coupling high-pass at 250 Hz otherwise shows a false H2 near
-   −90 dB). About 1.5 s at 1 kHz / K = 23, 6 s at 20 Hz, longer below (≈ 6 main captures).
+   −90 dB). About 1.5 s at 1 kHz / K = 23, 6 s at 20 Hz, ≈ 40 s at 1 Hz (status line: time left);
+   if H1 can't be measured the other steps are skipped.
    THD and the harmonics are then the device's own; THD+N and noise are the whole output's.
 4. A harmonic counts as found only when it is significantly above the noise of the average:
    noise alone makes one of H2…HK look found in at most 1 update in 1000 (Bonferroni over

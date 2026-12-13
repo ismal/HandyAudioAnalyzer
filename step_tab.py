@@ -80,8 +80,8 @@ class StepHS3(bode_hs3.HS3):
     """bode_hs3.HS3 (both channels, DC, block mode) with the generator in sine, square or
     arbitrary mode."""
 
-    def __init__(self):
-        super().__init__(12)
+    def __init__(self, probe=True):
+        super().__init__(12, probe)
 
     def set_resolution(self, bits):
         self.scp.resolution = bits
@@ -1125,4 +1125,4 @@ class StepTab(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return
-        self.status.setText(f"Saved {path}")
+        theme.saved_status(self.status, path)

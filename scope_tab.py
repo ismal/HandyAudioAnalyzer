@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
-from hs3_common import HS3_FS_MAX, HS3_RECORD_MAX, generator_off, real_limits
+from hs3_common import HS3_FS_MAX, HS3_RECORD_MAX, generator_off, probe_factors, real_limits
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
 import theme
@@ -371,6 +371,7 @@ class HwScope:
         self.s = None
         self.pre_ratio = 0.0
         self.trig_on = False
+        self.k = (1.0, 1.0)            # probe factors: ranges and data in V at the tip
 
     def open(self):
         lt = self.lt
@@ -403,14 +404,16 @@ class HwScope:
         lt, scp = self.lt, self.scp
         if scp.resolution != s.resolution:
             scp.resolution = s.resolution
+        # read here, not at open: the tab's range lists follow the Amplifier tab at once
+        self.k = k = probe_factors()
         ranges = []
         for i, ch in enumerate(scp.channels):
             # the trigger source must be enabled even if its trace isn't shown
             ch.enabled = bool(s.enabled[i] or s.trig_source == i)
-            ch.range = s.ranges[i]
+            ch.range = s.ranges[i] / k[i]
             ch.coupling = lt.CK_ACV if s.ac[i] else lt.CK_DCV
             ch.trigger.enabled = False
-            ranges.append(ch.range)
+            ranges.append(ch.range * k[i])
         sr_max, rl_max = real_limits(scp)        # the driver's own maxima are 2x too high
         scp.sample_rate = min(s.record_length / s.span, sr_max)
         fs = scp.sample_rate
@@ -432,7 +435,7 @@ class HwScope:
             ch = scp.channels[s.trig_source]
             tr = ch.trigger
             tr.kind = lt.TK_RISINGEDGE if s.trig_rising else lt.TK_FALLINGEDGE
-            r = ch.range
+            r = ch.range * k[s.trig_source]                # V at the tip
             tr.levels[0] = float(np.clip((s.trig_level / r + 1) / 2, 0, 1))   # 0..1 of range
             # hysteresis is a fraction of the full scale (2 × range); the 0.05
             # default (0.8 V on ±8 V) misses e.g. a falling edge at 0.5 V on a 1 V sine
@@ -515,6 +518,8 @@ class HwScope:
             time.sleep(0.002)
         timeout = self.trig_on and scp.is_timeout_triggered
         d = scp.get_data_numpy()
+        if self.k != (1.0, 1.0):
+            d = d * np.asarray(self.k, dtype=d.dtype)[:d.shape[0], None]
         if self.trig_on:
             # get_data drops pre-samples that weren't recorded; the trigger is
             # always `post` samples before the end of the record
@@ -750,6 +755,8 @@ class ScopeTab(QWidget):
         self.gen_limits = dict(GEN_DEFAULT_LIMITS)
         self.gen_amp_limit = GEN_DEFAULT_LIMITS["amp_max"]
         self.ac_supported = True
+        self._hw_ranges = list(DEFAULT_RANGES)   # the HS3's own ranges (V at its input)
+        self._probe_k = (1.0, 1.0)
         self.last_frame = None
         self._holding_guard = False
 
@@ -764,6 +771,8 @@ class ScopeTab(QWidget):
             en.setStyleSheet(f"QCheckBox {{ color: {CH_COLORS[i]}; font-weight: bold; }}")
             rng = QComboBox()
             self._fill_ranges(rng, DEFAULT_RANGES, 8.0)
+            rng.setToolTip("Input range, in volts at the probe tip: with a probe or divider\n"
+                           "factor (Amplifier tab) the HS3's ranges are multiplied by it.")
             cpl = QComboBox()
             cpl.addItems(["DC", "AC"])
             for w, row in ((en, 0), (rng, 1), (cpl, 2)):
@@ -1319,9 +1328,27 @@ class ScopeTab(QWidget):
         self.simulate.setEnabled(not running)
 
     # ------------------------------------------------------- worker signals
-    def _on_info(self, info):
+    def set_probe_factors(self, k):
+        """Amplifier tab: probe / divider factor per channel. The range lists are the HS3's
+        ranges × the factor (V at the tip); the same position in the list is kept."""
+        k = tuple(k)
+        if k == self._probe_k:
+            return
         for i in range(2):
-            self._fill_ranges(self.ch_range[i], info["ranges"], self.ch_range[i].currentData())
+            c = self.ch_range[i]
+            idx = max(c.currentIndex(), 0)
+            self._fill_ranges(c, [r * k[i] for r in self._hw_ranges], 0)
+            c.blockSignals(True)
+            c.setCurrentIndex(min(idx, c.count() - 1))
+            c.blockSignals(False)
+        self._probe_k = k
+        self._on_range_changed()
+
+    def _on_info(self, info):
+        self._hw_ranges = list(info["ranges"])
+        for i in range(2):
+            self._fill_ranges(self.ch_range[i], [r * self._probe_k[i] for r in self._hw_ranges],
+                              self.ch_range[i].currentData())
         self.ac_supported = info["ac"]
         for c in self.ch_coupling:
             c.model().item(1).setEnabled(self.ac_supported)

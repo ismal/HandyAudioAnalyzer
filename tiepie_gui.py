@@ -585,7 +585,7 @@ class BodeTab(QWidget):
                                     f"Could not write {path}:\n{e}\n\n"
                                     "Is the file open in another program?")
                 return
-            self.status.setText(f"Saved {path}")
+            theme.saved_status(self.status, path)
 
     # ---- worker callbacks ----
     def _on_point(self, raw):
@@ -1220,6 +1220,7 @@ class MainWindow(QMainWindow):
             spin.setMaximum(lim)
             spin.setToolTip(f"Peak amplitude, at most {lim:g} V (generator limit, Amplifier tab).")
         self.scope.set_gen_amp_limit(lim)
+        self.scope.set_probe_factors(self.amp.probe_factors())
         self.hum.update_from_setup()
         self.power.update_from_setup()
         self.zout.update_from_setup()
