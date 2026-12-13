@@ -267,7 +267,8 @@ def measure_point(dev, f, args, rng_state):
     if stereo:
         # the generator-period trigger jitters by a fraction of a sample: average more
         # captures at high frequencies, where that is a larger part of a period
-        n_avg = 1 if f < 20e3 else 3 if f < 200e3 else 8
+        n_avg = (1 if f < 20e3 else 4 if f < 100e3 else 16 if f < 500e3
+                 else 32 if f < 1.5e6 else 64)
         for _ in range(n_avg - 1):
             fs_act, x1, x2 = dev.acquire(fs, args.record_length)
             p1 += sine_fit(x1, fs_act, f)

@@ -91,7 +91,8 @@ impedance and cable effects cancel out of the result.
 ```
 
 No channel measures the input here: the program assumes the generator delivers an ideal sine
-of the set amplitude (see *Accuracy* in the Bode section).
+of the set amplitude. A *loop-back calibration* (Bode section) removes the generator's own
+response: for it, connect the generator straight to CH1 and CH2 (as in the self-test below).
 
 **Self-test / loop-back** — both inputs directly on the generator (no DUT). A Bode sweep should
 then read about 0 dB / 0°, and the distortion tabs measure the HS3's own floor.
@@ -217,8 +218,8 @@ noise are largely rejected. The phase is unwrapped, so it does not jump at ±180
 **Stereo mode** compares each channel with an *ideal* sine of the set amplitude instead:
 gain = channel amplitude / set amplitude. For the phase, every capture starts at the start of
 a generator period (the HS3's *Generator new period* trigger), so the phase is measured against
-the generator itself. Above 20 kHz several captures are averaged (3, and 8 above 200 kHz),
-because the trigger jitters by a fraction of a sample.
+the generator itself. Above 20 kHz several captures are averaged (4; 16 above 100 kHz, 32
+above 500 kHz, 64 above 1.5 MHz), because the trigger jitters by a fraction of a sample.
 
 ### Reading the plots
 - Gain in dB (top) and phase in degrees (bottom) on a log frequency axis labelled in Hz /
@@ -231,7 +232,30 @@ because the trigger jitters by a fraction of a sample.
   including the input/output voltages and the ranges used.
 - **Save CSV…** saves `freq_hz, gain_db, phase_deg, vin_pk, vout_pk, fs, range_ch1, range_ch2`;
   in stereo mode `gain_db, phase_deg, vout_pk` are CH1, plus `gain2_db, phase2_deg, vout2_pk`
-  for CH2 (and `vin_pk` is the set amplitude).
+  for CH2 (and `vin_pk` is the set amplitude). `calibrated` says whether a point was corrected
+  by the loop-back calibration.
+
+### Loop-back calibration
+A calibration is a sweep with the generator connected **straight to CH1 and CH2** (a BNC
+T-piece, no device). It records everything that is not the device, and later sweeps in the same
+mode are corrected by it (gain in dB and phase subtracted, interpolated over frequency):
+- **Stereo mode**: the generator's own roll-off and the small delay between the generator and
+  the trigger — the main error of this mode.
+- **Transfer mode**: the small CH1/CH2 front-end mismatch (see *Accuracy*).
+
+| Control | Function |
+|---|---|
+| Text | The stored calibration of the current mode: points, frequency range, amplitude, resolution, date. A ⚠ note appears when the amplitude now differs from the calibration's (the generator may then use another output range) |
+| **Measure calibration…** | Asks you to connect the loop-back, then sweeps with the current settings and stores the result |
+| **Clear** | Deletes the calibration of this mode |
+| **Apply to the results** | Correct the results with it (on by default). Switching it re-draws the last sweep, so you can compare corrected and raw |
+
+Calibrate with the same frequencies, amplitude and resolution you measure with; points outside
+the calibrated range stay uncorrected. Each mode has its own calibration. Real calibrations are
+saved in `Documents\HandyAudioAnalyzer\bode_calibration_stereo.csv` (and `…_transfer.csv`) and
+loaded again at the next start; calibrations made in Simulate mode are kept only until you close
+the program. Right after a calibration sweep the result is shown corrected — a flat line at
+0 dB / 0° confirms it was stored.
 
 ### Reference traces
 Four slots above the plots let you compare measurements:
@@ -256,12 +280,14 @@ phase bump around 12 kHz — is a small CH1/CH2 front-end mismatch; swapping the
 change it, so it is the instrument, not the cables. If you need better than that, measure a
 loop-back sweep and use it as a reference (or subtract it).
 
-**Stereo mode** includes the generator's own response, because nothing measures it. Loop-back
-on the HS3 (1 V): within **0.07 dB and 0.7° up to 10 kHz** (with a +5° outlier at 100 Hz),
-−0.13 dB / −2.4° at 100 kHz, −0.4 dB / −11° at 1 MHz and −1 dB / −34° at 2 MHz, the same in
-both channels (generator roll-off and a fixed delay of a few tens of ns between generator and
-trigger). For audio work this is good enough; above ~50 kHz use transfer mode, or compare with
-a stored loop-back sweep in a reference slot.
+**Stereo mode** without calibration includes the generator's own response, because nothing
+measures it. Loop-back on the HS3 (1 V): within 0.07 dB and 0.7° up to 10 kHz (with a +5°
+outlier at 100 Hz), but up to −1.4 dB and −30° at 2 MHz, the same in both channels (generator
+roll-off and a fixed delay of a few tens of ns between generator and trigger).
+
+**With the loop-back calibration** a new loop-back sweep reads within **0.01 dB and 0.4° up to
+100 kHz**, 0.03 dB / ±1–3° from 500 kHz to 1 MHz and −0.17 dB / −2.6° at 2 MHz. What remains
+above 100 kHz is trigger jitter, which varies from sweep to sweep and cannot be calibrated away.
 
 ## 7. FFT tab
 
@@ -476,6 +502,7 @@ instrument also rounds requested sample rates *down*; the program compensates fo
 | `tiepie_gui.py` | Main window, Bode tab, frequency axis, tab management |
 | `bode_hs3.py` | Bode measurement core (HS3 + simulated backend, sine fit) and command-line tool |
 | `bode_refs.py` | Bode reference-trace slots and CSV import/export |
+| `bode_cal.py` | Bode loop-back calibration (store, interpolate, apply, file) |
 | `scope_tab.py` | Oscilloscope tab and the shared instrument lock (`DeviceGuard`) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and its pure-numpy analysis |
 | `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |

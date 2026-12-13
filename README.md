@@ -17,7 +17,7 @@ light and dark themes.
 - **Bode plot** — stepped-sine gain/phase from 0.1 Hz to 2 MHz with automatic ranging, points
   per decade (round 1-2-3…9 × 10ⁿ or log-even), CH2/CH1 measurement that cancels generator and
   cable effects, or a stereo mode that measures both channels of a stereo device at once
-  (each on its own axis), and **4 reference
+  (each on its own axis) with a stored loop-back calibration, and **4 reference
   traces** (store, show/hide, recolour, CSV import/export).
 - **FFT** (THD analysis) — one or both channels (two independent level axes, a reference spectrum per
   channel); THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
@@ -77,6 +77,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `tiepie_gui.py` | Main window and Bode tab |
 | `bode_hs3.py` | Bode measurement core and command-line sweep tool |
 | `bode_refs.py` | Bode reference traces |
+| `bode_cal.py` | Bode loop-back calibration |
 | `scope_tab.py` | Oscilloscope tab, shared instrument lock |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 22 tests) |

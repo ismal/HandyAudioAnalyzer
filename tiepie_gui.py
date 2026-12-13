@@ -31,6 +31,7 @@ import settings_store
 import theme
 theme.install()                              # before any plot or widget is created
 
+import bode_cal
 import bode_hs3
 from bode_refs import RefPanel
 from scope_tab import CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
@@ -166,7 +167,12 @@ class BodeTab(QWidget):
         self._holding_guard = False
         self.results = []
         self.worker = None
-        self._prev_phase = {}
+        self.raw_results = []                   # as measured; self.results = calibrated
+        self.cal = {}                            # mode (+ "-sim") -> bode_cal.Calibration
+        self.cal_folder = settings_store.default_folder()
+        self._calibrating = False
+        self._cfg = None
+        self._running = False
 
         # ---- settings panel ----
         self.mode = QComboBox()
@@ -231,7 +237,7 @@ class BodeTab(QWidget):
         self.save_btn = QPushButton("Save CSV…")
         self.stop_btn.setEnabled(False)
         self.save_btn.setEnabled(False)
-        self.start_btn.clicked.connect(self.start_sweep)
+        self.start_btn.clicked.connect(lambda: self.start_sweep())
         self.stop_btn.clicked.connect(self.stop_sweep)
         self.save_btn.clicked.connect(self.save_csv)
 
@@ -244,6 +250,34 @@ class BodeTab(QWidget):
 
         left = QVBoxLayout()
         left.addWidget(box)
+
+        # ---- loop-back calibration ----
+        self.cal_label = QLabel()
+        self.cal_label.setWordWrap(True)
+        self.cal_measure_btn = QPushButton("Measure calibration…")
+        self.cal_measure_btn.setToolTip(
+            "Connect the generator straight to CH1 and CH2 (no device) and sweep with the\n"
+            "current settings. The result is stored for this mode and subtracted from\n"
+            "later sweeps: in stereo mode it removes the generator's own response and\n"
+            "trigger delay, in transfer mode the small CH1/CH2 mismatch.")
+        self.cal_measure_btn.clicked.connect(self.measure_calibration)
+        self.cal_clear_btn = QPushButton("Clear")
+        self.cal_clear_btn.setToolTip("Delete the calibration of this mode")
+        self.cal_clear_btn.clicked.connect(self.clear_calibration)
+        self.apply_cal = QCheckBox("Apply to the results")
+        self.apply_cal.setChecked(True)
+        self.apply_cal.setToolTip("Subtract the stored calibration (gain and phase) from the "
+                                  "results of this mode")
+        cal_lay = QVBoxLayout()
+        cal_lay.addWidget(self.cal_label)
+        cal_btns = QHBoxLayout()
+        cal_btns.addWidget(self.cal_measure_btn, 1)
+        cal_btns.addWidget(self.cal_clear_btn)
+        cal_lay.addLayout(cal_btns)
+        cal_lay.addWidget(self.apply_cal)
+        cal_box = QGroupBox("Loop-back calibration")
+        cal_box.setLayout(cal_lay)
+        left.addWidget(cal_box)
         btns = QHBoxLayout()
         btns.addWidget(self.start_btn)
         btns.addWidget(self.stop_btn)
@@ -323,6 +357,12 @@ class BodeTab(QWidget):
         right.addLayout(below)
         self.mode.currentIndexChanged.connect(self._apply_mode)
         self._apply_mode()
+        self._load_calibrations()
+        self.mode.currentIndexChanged.connect(self._calibration_context_changed)
+        self.simulate.toggled.connect(self._calibration_context_changed)
+        self.amplitude.valueChanged.connect(lambda *_: self._update_cal_label())
+        self.apply_cal.toggled.connect(self._calibration_context_changed)
+        self._update_cal_label()
 
         layout = QHBoxLayout(self)
         layout.addWidget(left_w)
@@ -354,7 +394,7 @@ class BodeTab(QWidget):
             record_length=10000, periods=20, settle=0.02, settle_periods=5,
         )
 
-    def start_sweep(self):
+    def start_sweep(self, calibrate=False):
         if self.worker is not None and self.worker.isRunning():
             return
         try:
@@ -371,6 +411,8 @@ class BodeTab(QWidget):
                 return
             self._holding_guard = True
         self.results.clear()
+        self.raw_results.clear()
+        self._calibrating, self._cfg = calibrate, cfg
         self._prev_phase = {}
         for c in (self.gain_curve, self.phase_curve, self.gain2_curve, self.phase2_curve):
             c.setData([], [])
@@ -405,17 +447,12 @@ class BodeTab(QWidget):
             self.status.setText(f"Saved {path}")
 
     # ---- worker callbacks ----
-    def _on_point(self, r):
-        # unwrap phase on the fly so it doesn't jump at ±180°
-        for key in ("phase_deg", "phase2_deg"):
-            if key not in r:
-                continue
-            p, prev = r[key], self._prev_phase.get(key)
-            if prev is not None:
-                p -= 360 * round((p - prev) / 360)
-            r[key] = self._prev_phase[key] = p
-        self.results.append(r)
+    def _on_point(self, raw):
+        self.raw_results.append(raw)
+        self._derive()
         self._draw_results()
+        r = self.results[-1]
+        cal = "cal     applied" if r.get("calibrated") else "cal     not applied"
         if "gain2_db" in r:
             self.readout.setText(
                 f"f       {fmt_freq(r['freq_hz'])}\n"
@@ -424,7 +461,7 @@ class BodeTab(QWidget):
                 f"Vgen    {r['vin_pk']:.3f} V pk (ideal)\n"
                 f"Vout    {r['vout_pk']:.4f} / {r['vout2_pk']:.4f} V pk\n"
                 f"range   {r['range_ch1']:g} / {r['range_ch2']:g} V\n"
-                f"captures {r['captures']}")
+                f"captures {r['captures']}\n{cal}")
         else:
             self.readout.setText(
                 f"f     {fmt_freq(r['freq_hz'])}\n"
@@ -432,7 +469,8 @@ class BodeTab(QWidget):
                 f"phase {r['phase_deg']:+.2f}°\n"
                 f"Vin   {r['vin_pk']:.3f} V pk\n"
                 f"Vout  {r['vout_pk']:.4f} V pk\n"
-                f"range {r['range_ch1']:g} / {r['range_ch2']:g} V")
+                f"range {r['range_ch1']:g} / {r['range_ch2']:g} V\n"
+                + cal.replace("cal     ", "cal   "))
 
     def _draw_results(self):
         f = [x["freq_hz"] for x in self.results]
@@ -488,14 +526,133 @@ class BodeTab(QWidget):
             self.guard.release(self.OWNER)
             self._holding_guard = False
         self._set_running(False)
+        if self._calibrating:
+            self._calibrating = False
+            self._store_calibration()
         self.save_btn.setEnabled(bool(self.results))
 
+    # ---- loop-back calibration ----
+    def _cal_key(self, mode=None, simulated=None):
+        mode = mode or ("stereo" if self.mode.currentText() == MODE_STEREO else "transfer")
+        simulated = self.simulate.isChecked() if simulated is None else simulated
+        return mode + ("-sim" if simulated else "")
+
+    def _cal_path(self, mode):
+        return os.path.join(self.cal_folder, bode_cal.file_name(mode))
+
+    def _load_calibrations(self):
+        """Calibrations of earlier sessions (simulated ones are never saved)."""
+        for mode in ("transfer", "stereo"):
+            path = self._cal_path(mode)
+            if os.path.exists(path):
+                try:
+                    self.cal[mode] = bode_cal.Calibration.load(path)
+                except Exception as e:                  # a broken file must not stop the app
+                    self.status.setText(f"Ignored calibration file {path}: {e}")
+
+    def measure_calibration(self):
+        stereo = self.mode.currentText() == MODE_STEREO
+        msg = ("Connect the generator output straight to <b>both CH1 and CH2</b> "
+               "(a BNC T-piece, no device in between).<br><br>"
+               f"Then a sweep with the current settings measures the "
+               f"{'generator and trigger' if stereo else 'CH1/CH2 front-end'} response "
+               f"and stores it as the {'stereo' if stereo else 'transfer'}-mode calibration. "
+               "Calibrate with the same frequencies, amplitude and resolution you will "
+               "measure with.")
+        if QMessageBox.question(self, "Loop-back calibration", msg,
+                                QMessageBox.Ok | QMessageBox.Cancel) != QMessageBox.Ok:
+            return
+        self.start_sweep(calibrate=True)
+        if self.worker is not None and self.worker.isRunning():
+            self.status.setText("Measuring the loop-back calibration…")
+
+    def _store_calibration(self):
+        cfg = self._cfg
+        if cfg is None or len(self.raw_results) < len(cfg.freqs):
+            self.status.setText("Calibration not stored: the sweep did not finish.")
+            return
+        cal = bode_cal.Calibration(cfg.mode, self.raw_results, cfg.amplitude, cfg.resolution,
+                                   simulated=cfg.simulate)
+        self.cal[self._cal_key(cfg.mode, cfg.simulate)] = cal
+        note = ""
+        if not cfg.simulate:
+            try:
+                cal.save(self._cal_path(cfg.mode))
+                note = f" and saved to {self._cal_path(cfg.mode)}"
+            except OSError as e:
+                note = f" (not saved: {e})"
+        self.apply_cal.setChecked(True)
+        self._calibration_context_changed()
+        self.status.setText(f"Calibration stored ({len(cal.points)} points){note}. "
+                            "This sweep is shown calibrated, so it should be flat now.")
+
+    def clear_calibration(self):
+        key = self._cal_key()
+        if key not in self.cal:
+            return
+        if QMessageBox.question(self, "Clear calibration",
+                                "Delete the calibration of this mode?",
+                                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        del self.cal[key]
+        if not key.endswith("-sim"):
+            try:
+                os.remove(self._cal_path(key))
+            except OSError:
+                pass
+        self._calibration_context_changed()
+
+    def _active_calibration(self, mode):
+        if not self.apply_cal.isChecked():
+            return None
+        return self.cal.get(self._cal_key(mode))
+
+    def _calibration_context_changed(self, *_):
+        self._update_cal_label()
+        if self.raw_results and not self._running:
+            self._derive()
+            self._draw_results()
+
+    def _update_cal_label(self):
+        cal = self.cal.get(self._cal_key())
+        self.cal_clear_btn.setEnabled(cal is not None and not self._busy_sweep())
+        self.apply_cal.setEnabled(cal is not None and not self._busy_sweep())
+        if cal is None:
+            self.cal_label.setText("None for this mode. Measure one with the generator "
+                                   "connected straight to CH1 and CH2.")
+            return
+        text = cal.describe()
+        if abs(cal.amplitude - self.amplitude.value()) > 1e-6:
+            text += (f"\n⚠ made at {cal.amplitude:g} V pk; at another amplitude the "
+                     "generator may use another output range.")
+        self.cal_label.setText(text)
+
+    def _busy_sweep(self):
+        return self._running
+
+    def _derive(self):
+        """self.results = raw results, calibrated (if wanted) and phase-unwrapped."""
+        out = []
+        for raw in self.raw_results:
+            cal = None if self._calibrating else self._active_calibration(
+                bode_cal.result_mode(raw))
+            out.append(cal.correct(raw) if cal else dict(raw, calibrated=False))
+        for key in ("phase_deg", "phase2_deg"):
+            idx = [i for i, x in enumerate(out) if key in x]
+            if idx:
+                ph = np.degrees(np.unwrap(np.radians([out[i][key] for i in idx])))
+                for i, p in zip(idx, ph):
+                    out[i][key] = float(p)
+        self.results[:] = out
+
     def _set_running(self, running):
+        self._running = running
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         for w in (self.mode, self.fstart, self.fstop, self.points, self.spacing,
-                  self.amplitude, self.resolution, self.simulate):
+                  self.amplitude, self.resolution, self.simulate, self.cal_measure_btn):
             w.setEnabled(not running)
+        self._update_cal_label()
 
     def _on_mouse(self, plot, pos):
         vb = plot.getPlotItem().vb

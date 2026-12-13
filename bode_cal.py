@@ -1,0 +1,114 @@
+"""
+Loop-back calibration for the Bode tab.
+
+A calibration is a sweep with the generator connected straight to CH1 and CH2 (no device).
+It records everything between the generator and the readings that is not the device: in
+stereo mode the generator's own roll-off and the small delay between the generator and the
+trigger, in transfer mode the small CH1/CH2 front-end mismatch. Later sweeps in the same mode
+are corrected by subtracting it (gain in dB and phase in degrees), interpolated on a log
+frequency axis. Points outside the calibrated range are left as measured.
+"""
+
+import csv
+import datetime
+import math
+import os
+
+import numpy as np
+
+from si_units import fmt_freq
+
+# (gain key, phase key) per channel; CH2 keys exist only in stereo results
+CHANNEL_KEYS = (("gain_db", "phase_deg"), ("gain2_db", "phase2_deg"))
+_HEADER = "# HandyAudioAnalyzer Bode loop-back calibration"
+
+
+def result_mode(r):
+    """'stereo' for a stereo result (has CH2 values), else 'transfer'."""
+    return "stereo" if "gain2_db" in r else "transfer"
+
+
+class Calibration:
+    def __init__(self, mode, points, amplitude, resolution, created=None, simulated=False):
+        self.mode = mode
+        self.points = sorted((dict(p) for p in points), key=lambda p: p["freq_hz"])
+        if len(self.points) < 2:
+            raise ValueError("A calibration needs at least two frequencies.")
+        self.amplitude = float(amplitude)
+        self.resolution = int(resolution)
+        self.created = created or datetime.datetime.now()
+        self.simulated = simulated
+        self._lf = np.log10([p["freq_hz"] for p in self.points])
+        self._curves = {}
+        for g, ph in CHANNEL_KEYS:
+            if all(g in p and ph in p for p in self.points):
+                phase = np.degrees(np.unwrap(np.radians([p[ph] for p in self.points])))
+                self._curves[g] = np.array([p[g] for p in self.points])
+                self._curves[ph] = phase
+
+    @property
+    def fmin(self):
+        return self.points[0]["freq_hz"]
+
+    @property
+    def fmax(self):
+        return self.points[-1]["freq_hz"]
+
+    def covers(self, f):
+        return self.fmin * (1 - 1e-6) <= f <= self.fmax * (1 + 1e-6)
+
+    def correct(self, r):
+        """Corrected copy of one result; 'calibrated' says whether it was corrected."""
+        out = dict(r)
+        if result_mode(r) != self.mode or not self.covers(r["freq_hz"]):
+            out["calibrated"] = False
+            return out
+        lf = math.log10(r["freq_hz"])
+        for g, ph in CHANNEL_KEYS:
+            if g in r and g in self._curves:
+                out[g] = r[g] - float(np.interp(lf, self._lf, self._curves[g]))
+                out[ph] = r[ph] - float(np.interp(lf, self._lf, self._curves[ph]))
+        out["calibrated"] = True
+        return out
+
+    def describe(self):
+        return (f"{len(self.points)} points, {fmt_freq(self.fmin)} – {fmt_freq(self.fmax)}, "
+                f"{self.amplitude:g} V pk, {self.resolution} bit"
+                + (", simulated" if self.simulated else "")
+                + f"\n{self.created:%d %b %Y %H:%M}")
+
+    # ---- file ----
+    def save(self, path):
+        keys = list(self.points[0])
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            fh.write(f"{_HEADER}; mode={self.mode}; amplitude={self.amplitude:g}; "
+                     f"resolution={self.resolution}; created={self.created.isoformat(timespec='seconds')}\n")
+            w = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(self.points)
+
+    @classmethod
+    def load(cls, path):
+        with open(path, newline="", encoding="utf-8") as fh:
+            first = fh.readline()
+            if not first.startswith(_HEADER):
+                raise ValueError("Not a Bode calibration file.")
+            meta = dict(part.strip().split("=", 1) for part in first.split(";")[1:]
+                        if "=" in part)
+            rows = list(csv.DictReader(fh))
+        points = []
+        for row in rows:
+            p = {}
+            for k, v in row.items():
+                try:
+                    p[k] = float(v)
+                except (TypeError, ValueError):
+                    p[k] = v
+            points.append(p)
+        return cls(meta["mode"], points, float(meta["amplitude"]), int(meta["resolution"]),
+                   datetime.datetime.fromisoformat(meta["created"]))
+
+
+def file_name(mode):
+    return f"bode_calibration_{mode}.csv"
