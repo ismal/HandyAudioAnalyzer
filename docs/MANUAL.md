@@ -726,7 +726,7 @@ Measured on an HS3-10 with python-libtiepie 1.5.7.
 | Quantity | Value |
 |---|---|
 | Inputs | 2, ±0.2 … ±80 V, 1 MΩ, DC/AC |
-| Resolution / max. sample rate (set and read back) | 12 bit 10 MSa/s · 14 bit 3.125 MSa/s · 16 bit 195.3 kSa/s |
+| Resolution / max. sample rate (set and read back) | 12 bit 10 MSa/s · 14 bit 3.125 MSa/s · 16 bit 195.3 kSa/s. No 8-bit mode: the HS3-10's driver offers 12/14/16 bit only and refuses 8 |
 | Max. record length | 131 072 samples per channel, at every resolution |
 | Generator | sine/square/triangle/DC/noise, up to 2 MHz, ±12 V, 50 Ω |
 | Generator and sampling clock | shared (measured frequency equals the setting to 2·10⁻⁹) |
@@ -740,7 +740,8 @@ These are the datasheet figures. The driver *reports* twice as much (`sample_rat
 6.25 MSa/s at 14 bit and 390.6 kSa/s at 16 bit, `record_length_max` 262 144), also with only one
 channel enabled, but the HS3 never sets more than the values above, so the program reads back
 what was really set instead of trusting the reported maxima. Using one channel instead of two
-gives no higher rate or longer record. The instrument also rounds requested sample rates
+gives no higher rate or longer record. The datasheet's 256 k record at 8 bit does not apply
+here, because this unit has no 8-bit mode. The instrument also rounds requested sample rates
 *down*; the program compensates for that.
 
 ## 16. Troubleshooting

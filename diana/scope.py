@@ -75,31 +75,29 @@ def clip_limits(bits):
     return -(2 ** (bits - 1)), 2047 * 2 ** (bits - 12), 2 ** (bits - 12)
 
 
+def grid_rate(fs_max, need):
+    """Slowest fs_max / 2^k that is still >= need (fs_max itself if none is)."""
+    fs = fs_max
+    while fs / 2 >= need:
+        fs /= 2
+    return fs
+
+
 def choose_rate(f, K, N, fs_max=None, res=None):
     """Slowest (resolution, fs) whose band (Nyquist minus 2 bins) covers K harmonics of f
     with >= 10 periods per record. Returns (resolution, fs_request).
+    Auto: 16 bit if its maximum rate covers the harmonics, else 14 bit, else 12 bit.
     res: force this resolution (12/14/16); the rate is then the slowest one at that
     resolution that covers the harmonics, or its maximum if none does (the analysis then
-    reports the harmonics above Nyquist as unavailable)."""
+    reports the harmonics above Nyquist as unavailable).
+    The rate is always max rate / 2^k, at every resolution: that keeps it on the clock's
+    binary grid, so a coherent generator frequency (path A) can be found; other dividers
+    rarely allow one (review B11)."""
     fs_max = fs_max or config.SAMPLE_RATE_MAX
     need = 2.0 * K * f / (1 - 4.0 / N) * 1.02
-    if res in (12, 14, 16):
-        # max rate / 2^k keeps the rate on the clock's binary grid, so a coherent
-        # generator frequency (path A) can be found; other dividers rarely allow one
-        fs = fs_max[res]
-        while fs / 2 >= need:
-            fs /= 2
-        return res, fs
-    if need <= fs_max[16]:
-        fs = fs_max[16]
-        while fs / 2 >= need:
-            fs /= 2
-        res = 16
-    elif need <= fs_max[14]:
-        res, fs = 14, need
-    else:
-        res, fs = 12, min(need, fs_max[12])
-    return res, fs
+    if res not in (12, 14, 16):
+        res = 16 if need <= fs_max[16] else 14 if need <= fs_max[14] else 12
+    return res, grid_rate(fs_max[res], need)
 
 
 def coherent_candidates(f, fs, N, n_try=60):
@@ -296,10 +294,9 @@ class FakeScope(_Base):
         return round(f / step) * step
 
     def configure(self, s: HwSettings):
-        fs = s.fs
-        if s.resolution == 16:
-            fs = config.SAMPLE_RATE_MAX[16] / 2 ** max(0, math.ceil(
-                math.log2(config.SAMPLE_RATE_MAX[16] / s.fs) - 1e-9))
+        # like the HS3: rates are the maximum / 2^k (rounded up to the next one)
+        fmax = config.SAMPLE_RATE_MAX[s.resolution]
+        fs = fmax / 2 ** max(0, math.ceil(math.log2(fmax / min(s.fs, fmax)) - 1e-9))
         ranges = tuple(min(r for r in config.RANGES_V if r >= x * 0.999) for x in s.ranges)
         M, gf = None, None
         if s.gen_on:

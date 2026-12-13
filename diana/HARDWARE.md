@@ -9,7 +9,7 @@ split with a T straight into CH1 and CH2. Constants live in `config.py`.
 |---|---|
 | How to talk to it | Vendor SDK: `libtiepie` (python-libtiepie), block mode, no trigger (`trigger.timeout = 0`). |
 | Record length | Up to **131 072** samples per channel at every resolution. `record_length_max` reports 262 144, but the HS3 sets 131 072 at most (read back, also with one channel enabled). Default here 16 384. |
-| A/D resolution | 12, 14, 16 bit. 14/16 are "enhanced" (oversampled 12-bit): at 16 bit the codes run −32768 … +32752 (= 2047·16), at 14 bit −8192 … +8188. |
+| A/D resolution | 12, 14, 16 bit (8 bit is refused: `InvalidValueError`). 14/16 are "enhanced" (oversampled 12-bit): at 16 bit the codes run −32768 … +32752 (= 2047·16), at 14 bit −8192 … +8188. |
 | Raw codes | `ch.data_raw_value_min/zero/max` read **0** through the Python bindings and `get_data_raw()` needs ctypes buffers. Instead: `get_data()` volts are exact multiples of range/2^(bits−1) (checked at 12/14/16 bit), so codes = round(volts/lsb) is exact. Clip check uses these codes against −2^(bits−1) … 2047·2^(bits−12), margin one 12-bit step. |
 | Sample rates | 16 bit: max **195.3 kS/s** (195 312.5/2^k), 14 bit: max **3.125 MS/s**, 12 bit: max 10 MS/s, as in the datasheet. `sample_rate_max` reports 390.6 kS/s and 6.25 MS/s, but setting those gives 195.3 k and 3.125 M (read back 2026-12-13, with one and with two channels enabled), so `HS3Scope.fs_max` reads back the real maximum. Requests are rounded **down** to the grid, so the driver steps the request up until the actual rate covers what is needed. |
 | Input ranges | ±0.2, 0.4, 0.8, 2, 4, 8, 20, 40, 80 V. **2 V and up switch in an attenuator** (see below). |

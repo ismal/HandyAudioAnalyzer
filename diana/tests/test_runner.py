@@ -85,3 +85,20 @@ def test_export_csv(tmp_path):
     run, r = _run(FakeScope(device=dict(G=1.0), seed=6), s, 6)
     R.export_csv(r, p)
     assert "polarity_basis," in open(p).read()
+
+
+def test_auto_rate_on_binary_grid_at_every_resolution():
+    """Review B11: the Auto rate is max / 2^k at 16, 14 and 12 bit, the slowest that
+    covers the K harmonics, so a coherent generator frequency can be found."""
+    import math
+    from diana import config
+    from diana.scope import choose_rate
+    fm = config.SAMPLE_RATE_MAX
+    for f, want_res in ((1e3, 16), (5e3, 14), (10e3, 14), (20e3, 14), (100e3, 12)):
+        res, fs = choose_rate(f, 23, 16384, fm)
+        assert res == want_res, (f, res)
+        k = math.log2(fm[res] / fs)
+        assert abs(k - round(k)) < 1e-9, (f, fs)                 # on the 2^k grid
+        need = 2.0 * 23 * f / (1 - 4.0 / 16384) * 1.02
+        assert fs >= need or fs == fm[res]                       # covers the harmonics ...
+        assert fs / 2 < need                                     # ... and is the slowest
