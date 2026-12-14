@@ -1038,13 +1038,13 @@ class ScopeTab(QWidget):
         refs = QHBoxLayout()
         for slot in self.ref_slots:
             refs.addWidget(slot, 1)
-        for b in self.cur_btns:
-            refs.addWidget(b, 0)
         right.addLayout(refs)
         right.addWidget(self.plot, 1)
         right.addWidget(self.cursor_info)
         below = QHBoxLayout()
         below.addWidget(self.meas, 1)
+        for b in self.cur_btns:                     # as on the Bode tab: next to the axes button
+            below.addWidget(b, 0, Qt.AlignTop)
         below.addWidget(self.reset_y_btn, 0, Qt.AlignTop)
         right.addLayout(below)
 

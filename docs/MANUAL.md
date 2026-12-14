@@ -381,8 +381,8 @@ numbers in the channel's colour and each spanning its own input range. They are 
 References are drawn dashed on their channel's axis, behind the live traces, positioned
 relative to the trigger point, so you can compare a new signal with an earlier one.
 
-**Y-cursors** — the **CH1 Y-cursor** and **CH2 Y-cursor** buttons at the right of the
-reference row measure a level and a voltage difference on that channel's axis (each channel
+**Y-cursors** — the **CH1 Y-cursor** and **CH2 Y-cursor** buttons below the plot,
+next to *Reset Y axes* (as on the Bode tab), measure a level and a voltage difference on that channel's axis (each channel
 has its own scale, so each has its own pair of lines):
 1. Click the button (it turns the accent colour); the mouse pointer becomes a cross.
 2. Click in the plot: a dotted horizontal line in the channel's colour marks that level, *Y1*.
