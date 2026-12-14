@@ -81,7 +81,7 @@ MAINS_COLOR = "#ff7f0e"                    # hum lines and supply sidebands
 CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: yellow / cyan)
 from ref_slot import REF_COLORS, ChannelRefSlot
 from scope_tab import AxisOnlyViewBox
-from plot_cursors import CursorSet, SpectrumXCursor, YCursor
+from plot_cursors import CursorSet, SpectrumXCursor, YCursor, info_label
 import theme
 
 CHANNEL_CHOICES = [("CH1", [0]), ("CH2", [1]), ("CH1 + CH2", [0, 1])]
@@ -863,10 +863,7 @@ class ThdTab(QWidget):
         self.ycursors = [YCursor(ch, self.spec_vb, lambda: None, fmt=self._fmt_level,
                                  delta="Δ") for ch in (0, 1)]
         self.xcursor = SpectrumXCursor(self.spec_vb, lambda: None)
-        self.cursor_info = QLabel("&nbsp;")
-        self.cursor_info.setTextFormat(Qt.RichText)
-        self.cursor_info.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
-        self.cursor_info.setWordWrap(True)
+        self.cursor_info = info_label()   # fixed height: the plot stays put
         self.cset = CursorSet([(self.spec_plot, self.spec_vb)], self.cursor_info.setText)
         y_tip = ("Measure a level and a level difference on CH{n}'s axis (in the units\n"
                  "shown, dBV or dBc): click in the spectrum for the first line, move the\n"

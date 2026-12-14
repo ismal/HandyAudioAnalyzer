@@ -602,7 +602,9 @@ above 100 kHz is trigger jitter, which varies from sweep to sweep and cannot be 
 ![Square & stability tab](screenshots/square_stability.png)
 
 *Screenshot: 1 kHz square wave in Simulate. CH2 is a simulated amplifier with a lightly damped
-HF resonance, as with a capacitive load.*
+HF resonance, as with a capacitive load. Ref 1 (dashed) holds the same at half the level; the
+CH2 Y-cursor measures the overshoot (+49.6 %) and the X-cursor one ringing period (1/Δt
+44.1 kHz, as in the Result box).*
 
 Three checks of how stable an amplifier is. Wiring as for the gain test: generator to both inputs
 (T-piece), each output on its load to CH1 / CH2. The inputs are DC coupled: AC coupling (−3 dB at
@@ -613,6 +615,21 @@ Three checks of how stable an amplifier is. Wiring as for the gain test: generat
 | **Square wave** | The generator's square wave (edges under 0.1 µs) at 40 Hz … 10 kHz. Rise and fall time, overshoot, ringing and its damping, and the tilt of the flat tops |
 | **Oscillation check** | 10 MSa/s captures with the input idle (generator at 0 V) and with a sine at the output level: lines from 20 kHz to 5 MHz that are not harmonics of the tone |
 | **Overload recovery** | A tone burst that drives the amplifier into clipping, then a quiet tone: how far the gain drops after the burst and how long it takes to come back (grid blocking) |
+
+**Reference slots** — two slots above the plots, **Ref 1** and **Ref 2**, as on the
+Oscilloscope tab (colour swatch, show box, **Store**, **Clear**). **Store** keeps the result
+shown, both channels; it is drawn dashed in the slot's colour on the plots of the mode it was
+measured in (a square-wave reference on the square-wave plots, an overload-recovery one on
+those), with its mode, frequency, load note and time in the label and the key. So you can
+compare up to three loads or settings at once: e.g. 8 Ω in Ref 1, 8 Ω ∥ 1 µF in Ref 2 and
+8 Ω ∥ 2.2 µF live.
+
+**Cursors** — **CH1 Y-cursor**, **CH2 Y-cursor** and **X-cursor** at the right of the slots,
+used as on the [Oscilloscope](#7-oscilloscope-tab). A pair goes in the plot you click, upper or
+lower, in that plot's units: V and % of the step (square wave), dBV and V (oscillation check),
+dB and V (overload recovery). The X-cursor gives Δt and 1/Δt (e.g. one ringing period gives the
+ringing frequency), on the oscillation spectrum two frequencies and their ratio. Another mode
+takes the pairs away. The values are read below the plots.
 
 ### Settings
 | Setting | Meaning |
@@ -645,7 +662,7 @@ gives sub-sample timing. Per channel:
   f<sub>L</sub> = 2 f · atanh(tilt) / π.
 
 The upper plot shows one averaged period, the lower one the rising edge in % of the step with the
-0, 10, 90 and 100 % levels. **Keep as reference** keeps the result (grey, dashed) to compare, for
+0, 10, 90 and 100 % levels. Keep a result in a reference slot (see below) to compare, for
 example, the resistive load with a capacitor across it.
 
 On the HS3 in loop-back the edges measure 0.09–0.2 µs (one or two samples: the generator is
@@ -1792,7 +1809,7 @@ crosstalk threshold, the speaker choice restored, and the probe-range rounding; 
 layout (vertical axis titles next to their tick labels, the left margin), the progress-bar
 text colours and the selected tab in the dark theme, and the Qt message filter (the
 harmless "precise timer" start-up warning), the THD vs frequency progress and empty-plot
-range, and the cursors on the Oscilloscope, Bode and FFT tabs.
+range, and the cursors on the Oscilloscope, Bode, FFT and Square & stability tabs.
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

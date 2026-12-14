@@ -8,7 +8,7 @@ Bode tab's gain and phase plots)."""
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QLabel, QPushButton
 
 from si_units import fmt_freq, fmt_time
 
@@ -39,6 +39,28 @@ def fmt_db(v):
 
 def fmt_deg(v):
     return f"{v:+.1f}°"
+
+
+def fmt_pct(v):
+    return f"{v:+.1f} %"
+
+
+def fmt_dbv(v):
+    return f"{v:+.1f} dBV"
+
+
+class CursorViewBox(pg.ViewBox):
+    """A plain view box that lets a CursorSet take a left drag in the plot (drag_hook
+    returns True); otherwise it pans and zooms as usual."""
+
+    drag_hook = None
+
+    def mouseDragEvent(self, ev, axis=None):
+        if (axis is None and self.drag_hook is not None and ev.button() == Qt.LeftButton
+                and self.drag_hook(ev)):
+            ev.accept()
+            return
+        super().mouseDragEvent(ev, axis)
 
 
 def fmt_dt(t):
@@ -303,6 +325,18 @@ class SpectrumXCursor(XCursor):
 def fmt_df(d):
     """A signed frequency difference."""
     return ("−" if d < 0 else "+") + fmt_freq(abs(d)) if d else "0 Hz"
+
+
+def info_label(lines=2):
+    """The readout below a plot: rich text, wrapped, and of a fixed height, so that the plot
+    above does not shrink while a pair is placed (the text grows with the first click)."""
+    lb = QLabel("&nbsp;")
+    lb.setTextFormat(Qt.RichText)
+    lb.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
+    lb.setWordWrap(True)
+    lb.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+    lb.setFixedHeight(lines * lb.fontMetrics().lineSpacing() + 6)
+    return lb
 
 
 class _Kind:

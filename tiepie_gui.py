@@ -42,7 +42,7 @@ import bode_hs3
 from hs3_common import HS3_FS_MAX, Aborted, driver_error, wait
 from bode_refs import RefPanel
 from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
-from plot_cursors import CursorSet, FreqXCursor, YCursor, fmt_db, fmt_deg
+from plot_cursors import CursorSet, FreqXCursor, YCursor, fmt_db, fmt_deg, info_label
 from thd_tab import ThdTab
 from diana.distortion_tab import DistortionTab
 from hum_tab import HumTab
@@ -474,10 +474,7 @@ class BodeTab(QWidget):
         self.ycursors = [[YCursor(ch, p.getPlotItem().vb, lambda: None, fmt=f, delta="Δ")
                           for p, f in zip(self._plots, (fmt_db, fmt_deg))] for ch in range(2)]
         self.xcursors = [FreqXCursor(p.getPlotItem().vb, lambda: None) for p in self._plots]
-        self.cursor_info = QLabel("&nbsp;")
-        self.cursor_info.setTextFormat(Qt.RichText)
-        self.cursor_info.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
-        self.cursor_info.setWordWrap(True)
+        self.cursor_info = info_label()   # fixed height: the plot stays put
         self.cset = CursorSet([(p, p.getPlotItem().vb) for p in self._plots],
                               self.cursor_info.setText)
         y_tip = ("Measure a level and a difference on CH{n}'s axis, in the gain (dB) or the\n"

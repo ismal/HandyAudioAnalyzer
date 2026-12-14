@@ -40,7 +40,7 @@ def _themed(c):
         return c
 
 from plot_cursors import (CH_COLORS, X_CURSOR_COLOR, CursorSet, XCursor,  # noqa: E402,F401
-                          YCursor, fmt_dt, fmt_volt)
+                          YCursor, fmt_dt, fmt_volt, info_label)
 DEFAULT_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]
 SPANS = [k * 10.0 ** e for e in range(-5, 1) for k in (1, 2, 5)]          # 10 µs … 5 s
 RECORD_LENGTHS = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 131072]   # HS3 max 131 072
@@ -1019,10 +1019,7 @@ class ScopeTab(QWidget):
                         "1/Δt (the frequency of one period between the lines).\n"
                         "Click the button again to remove the lines.", [self.xcursor])
         self.cur_btns = self.cset.buttons
-        self.cursor_info = QLabel("")
-        self.cursor_info.setTextFormat(Qt.RichText)
-        self.cursor_info.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
-        self.cursor_info.setWordWrap(True)            # three cursors do not fit one line
+        self.cursor_info = info_label()   # fixed height: the plot stays put
         self.cset.refresh()
 
         self.reset_y_btn = QPushButton("Reset Y axes")

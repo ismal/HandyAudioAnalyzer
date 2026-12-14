@@ -11,9 +11,11 @@ class ChannelRefSlot(QFrame):
     """One stored reference for one channel: colour swatch, show box, Store, Clear.
     data: any dict with a 'name' (the tab decides what it holds and how to draw it)."""
 
-    def __init__(self, ch, on_store, on_change, color=None, what="measurement"):
+    def __init__(self, ch, on_store, on_change, color=None, what="measurement", label=None,
+                 tip=None):
         super().__init__()
         self.ch = ch
+        self.label = label or f"Ref CH{ch + 1}"      # e.g. "Ref 1" for a whole result
         self.data = None
         self.color = color or REF_COLORS[ch]
         self._on_store, self._on_change = on_store, on_change
@@ -26,7 +28,7 @@ class ChannelRefSlot(QFrame):
         self.show_box.setChecked(True)
         self.show_box.toggled.connect(lambda _: self._on_change())
         self.store_btn = QPushButton("Store")
-        self.store_btn.setToolTip(f"Keep the current CH{ch + 1} {what} as its reference")
+        self.store_btn.setToolTip(tip or f"Keep the current CH{ch + 1} {what} as its reference")
         self.store_btn.clicked.connect(lambda: self._on_store(self.ch))
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.clicked.connect(self.clear)
@@ -50,7 +52,7 @@ class ChannelRefSlot(QFrame):
         self._on_change()
 
     def pick_color(self):
-        c = QColorDialog.getColor(QColor(self.color), self, f"Reference CH{self.ch + 1} colour")
+        c = QColorDialog.getColor(QColor(self.color), self, f"{self.label} colour")
         if c.isValid():
             self.color = c.name()
             self._refresh()
@@ -63,7 +65,6 @@ class ChannelRefSlot(QFrame):
         self.swatch.setStyleSheet(f"QPushButton {{ background: {self.color}; "
                                   "border: 1px solid #888888; border-radius: 3px; }")
         name = self.data["name"] if self.data else "(empty)"
-        self.show_box.setText(f"Ref CH{self.ch + 1} · {name}" if self.data
-                              else f"Ref CH{self.ch + 1} {name}")
+        self.show_box.setText(f"{self.label} · {name}" if self.data else f"{self.label} {name}")
         self.show_box.setEnabled(self.data is not None)
         self.clear_btn.setEnabled(self.data is not None)

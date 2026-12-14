@@ -4,7 +4,8 @@ oscillation, and tone-burst overload recovery (grid blocking). Analysis in step_
 
 Wiring as for the gain test: generator to both amplifier inputs (T-piece), each output on its
 load to CH1 / CH2, DC coupled. For the capacitive-load test put a capacitor (0.1 … 2.2 µF)
-across the load resistor; "Keep as reference" overlays the previous result for comparison.
+across the load resistor; two reference slots overlay earlier results for comparison, and
+Y- / X-cursors (plot_cursors) measure on any of the plots.
 
   Square wave        the generator's square wave (edges < 0.1 µs) at 40 Hz … 10 kHz; every period
                      of a record is folded into one and averaged. Rise / fall time, overshoot,
@@ -44,6 +45,9 @@ from hs3_common import HS3_FS_MAX, Aborted, driver_error, wait
 from power_tab import CHANNEL_CHOICES, LogAxis, fmt_w
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, HS3_RANGES
+from plot_cursors import (CursorSet, CursorViewBox, FreqXCursor, XCursor, YCursor, fmt_dbv,
+                          fmt_db, fmt_pct, fmt_volt, info_label)
+from ref_slot import ChannelRefSlot
 
 OWNER = "Square & stability"
 MODES = ["Square wave", "Oscillation check", "Overload recovery"]
@@ -552,8 +556,11 @@ class StepWorker(QThread):
 # --------------------------------------------------------------------------- #
 # Tab
 # --------------------------------------------------------------------------- #
+MODE_SHORT = ("Square", "Oscillation", "Recovery")
+
+
 def _plot(label_b, unit_b, label_l, unit_l, axis=None):
-    p = pg.PlotWidget(axisItems={"bottom": axis} if axis else None)
+    p = pg.PlotWidget(viewBox=CursorViewBox(), axisItems={"bottom": axis} if axis else None)
     p.showGrid(x=True, y=True, alpha=0.3)
     p.setLabel("bottom", label_b, units=unit_b)
     p.setLabel("left", label_l, units=unit_l)
@@ -570,7 +577,6 @@ class StepTab(QWidget):
         self._holding = False
         self._run = 0
         self.result = None
-        self.reference = None
         self.open_timeout = 15.0
         self.cfg = None
         self.items = []
@@ -657,20 +663,14 @@ class StepTab(QWidget):
         self.stop_btn.setEnabled(False)
         self.export_btn = QPushButton("Export CSV…")
         self.export_btn.setEnabled(False)
-        self.ref_btn = QPushButton("Keep as reference")
-        self.ref_btn.setEnabled(False)
-        self.ref_btn.setToolTip("Keep this square-wave result on the plots (grey, dashed), e.g.\n"
-                                "the resistive load, to compare with the capacitive one.")
         self.start_btn.clicked.connect(self.start)
         self.stop_btn.clicked.connect(self.stop)
         self.export_btn.clicked.connect(self.export_csv)
-        self.ref_btn.clicked.connect(self._toggle_reference)
         r1 = QHBoxLayout()
         r1.addWidget(self.start_btn)
         r1.addWidget(self.stop_btn)
         r2 = QHBoxLayout()
         r2.addWidget(self.export_btn)
-        r2.addWidget(self.ref_btn)
         self.progress = QProgressBar()
         self.status = QLabel("Ready")
         self.status.setWordWrap(True)
@@ -729,8 +729,49 @@ class StepTab(QWidget):
         self.key = QLabel(" ")
         self.key.setTextFormat(Qt.RichText)
         self.key.setWordWrap(True)
+
+        # two reference slots: each keeps a whole result (both channels), drawn dashed in its
+        # colour on the plots of the mode it was measured in
+        tip = ("Keep the current result as this reference (both channels), e.g. the resistive\n"
+               "load to compare with the capacitive one. It is shown, dashed in its colour, on\n"
+               "the plots of the mode it was measured in.")
+        self.ref_slots = [ChannelRefSlot(i, self._store_ref, self._refs_changed,
+                                         label=f"Ref {i + 1}", tip=tip) for i in (0, 1)]
+
+        # cursors, as on the Oscilloscope tab: a pair goes in the plot clicked, in its units
+        fmts = ((fmt_volt, fmt_pct), (fmt_dbv, fmt_volt), (fmt_db, fmt_volt))
+        deltas = (("ΔV", "Δ"), ("Δ", "ΔV"), ("Δ", "ΔV"))
+        plots = [p for pair in self.plots for p in pair]
+        vbs = [p.getPlotItem().vb for p in plots]
+        self.ycursors = [[YCursor(ch, vb, lambda: None, fmt=fmts[k // 2][k % 2],
+                                  delta=deltas[k // 2][k % 2]) for k, vb in enumerate(vbs)]
+                         for ch in (0, 1)]
+        self.xcursors = [(FreqXCursor if k == 2 else XCursor)(vb, lambda: None)
+                         for k, vb in enumerate(vbs)]
+        self.cursor_info = info_label()   # fixed height: the plot stays put
+        self.cset = CursorSet(list(zip(plots, vbs)), self.cursor_info.setText)
+        y_tip = ("Measure levels and their difference for CH{n} in either plot, in that plot's\n"
+                 "units: click for the first line, move the mouse up or down, click again to\n"
+                 "fix the second (or press, drag and release). Afterwards both lines can be\n"
+                 "dragged; a new click starts again. Click the button again to remove them.")
+        self.ycur_btns = [self.cset.add(f"CH{ch + 1} Y-cursor", y_tip.format(n=ch + 1),
+                                        self.ycursors[ch]) for ch in (0, 1)]
+        self.xcur_btn = self.cset.add(
+            "X-cursor", "Measure along the horizontal axis of either plot: a time difference\n"
+                        "and 1/Δt (e.g. the ringing period), or on the oscillation spectrum\n"
+                        "two frequencies and their ratio. Click, move, click (or press, drag\n"
+                        "and release). Click the button again to remove the lines.",
+            self.xcursors)
+        self.cset.refresh()
+        top_row = QHBoxLayout()
+        for slot in self.ref_slots:
+            top_row.addWidget(slot, 1)
+        for b in self.cset.buttons:                 # next to the references, as on all tabs
+            top_row.addWidget(b)
         right = QVBoxLayout()
+        right.addLayout(top_row)
         right.addWidget(self.pages, 1)
+        right.addWidget(self.cursor_info)
         right.addWidget(self.key)
 
         layout = QHBoxLayout(self)
@@ -763,12 +804,14 @@ class StepTab(QWidget):
             self.form.labelForField(w).setVisible(on)
         self.repeat.setVisible(mode in (0, 1))
         self.pages.setCurrentIndex(mode)
-        self.ref_btn.setVisible(mode == 0)
+        if hasattr(self, "cset"):
+            self.cset.clear_all()                  # the cursors belong to the plots left
+        self._update_ref_buttons()
         wiring = ("<b>Wiring</b>: generator to both amplifier inputs (T-piece); each output on "
                   "its load to CH1 / CH2 — as for the gain test.")
         if mode == 0:
             wiring += (" For the capacitive load put 0.1 … 2.2 µF across the load resistor and "
-                       "compare with <i>Keep as reference</i>.")
+                       "compare with a reference slot (<i>Store</i>).")
         elif mode == 1:
             wiring += " Try it with the capacitive load too, and at several levels."
         else:
@@ -780,7 +823,8 @@ class StepTab(QWidget):
         else:
             self._clear_plots()
             self.summary.setText("")
-            self.key.setText(" ")
+            ref_key = self._draw_refs(mode) if hasattr(self, "ref_slots") else []
+            self.key.setText(" &nbsp;&nbsp; ".join(ref_key) or " ")
 
     # ------------------------------------------------------------------ run
     def is_running(self):
@@ -874,7 +918,7 @@ class StepTab(QWidget):
         self._set_running(False)
         has = self.result is not None
         self.export_btn.setEnabled(has)
-        self.ref_btn.setEnabled((has and self.result["mode"] == 0) or self.reference is not None)
+        self._update_ref_buttons()
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
 
@@ -894,20 +938,76 @@ class StepTab(QWidget):
     def _on_result(self, r):
         self.result = r
         self.export_btn.setEnabled(True)
+        self._update_ref_buttons()
         if r["mode"] == self.mode.currentIndex():
             self._redraw()
 
-    def _toggle_reference(self):
-        if self.reference is not None:
-            self.reference = None
-            self.ref_btn.setText("Keep as reference")
-        elif self.result is not None and self.result["mode"] == 0:
-            self.reference = self.result
-            self.ref_btn.setText("Clear reference")
-        self.ref_btn.setEnabled(self.reference is not None or
-                                (self.result is not None and self.result["mode"] == 0))
+    # ---- reference slots
+    def _update_ref_buttons(self):
+        """Store: only with a result of the mode shown. A channel's Y-cursor: only while
+        that channel is in the result shown."""
+        if not hasattr(self, "ref_slots"):
+            return
+        mode = self.mode.currentIndex()
+        r = self.result if (self.result is not None and self.result["mode"] == mode) else None
+        for slot in self.ref_slots:
+            slot.store_btn.setEnabled(r is not None)
+        for ch, b in enumerate(self.ycur_btns):
+            on = r is None or ch in r["chans"]
+            if not on and b.isChecked():
+                b.setChecked(False)
+            b.setEnabled(on)
+
+    def _store_ref(self, i):
+        r = self.result
+        if r is None or r["mode"] != self.mode.currentIndex():
+            return
+        name = f"{MODE_SHORT[r['mode']]} {fmt_freq(r['f'])}"
+        if r.get("load"):
+            name += f", {r['load']}"
+        self.ref_slots[i].set_data({"name": f"{name} · {time.strftime('%H:%M:%S')}",
+                                    "result": r})
+
+    def _refs_changed(self):
         if self.result is not None and self.result["mode"] == self.mode.currentIndex():
             self._redraw()
+        else:
+            self._clear_plots()
+            self._draw_refs(self.mode.currentIndex())
+
+    def _refs_for(self, mode, r=None):
+        """(slot, result) of the shown references of this mode (not the result itself)."""
+        return [(s, s.data["result"]) for s in self.ref_slots
+                if s.visible() and s.data["result"]["mode"] == mode
+                and s.data["result"] is not r]
+
+    def _draw_refs(self, mode, r=None, window=None):
+        """References of this mode, dashed in their slot's colour; returns key entries."""
+        top, bot = self.plots[mode]
+        key = []
+        for slot, ref in self._refs_for(mode, r):
+            col = theme.map_color(slot.color)
+            for ch in sorted(ref["chans"]):
+                d = ref["chans"][ch]
+                if mode == 0:
+                    t, y, step, _ = self._square_traces(ref, ch)
+                    self._curve(top, t, y, col, 1.5, Qt.DashLine)
+                    if step is not None:
+                        lo, hi = window or self._zoom_window(ref)
+                        sel = (t >= lo) & (t <= hi)
+                        self._curve(bot, t[sel], step[sel], col, 1.5, Qt.DashLine)
+                elif mode == 1:
+                    fd, sd = d["plot"]
+                    self._curve(top, fd, 20 * np.log10(np.maximum(sd, 1e-9)), col, 1.2,
+                                Qt.DashLine)
+                    t = np.arange(len(d["residual"])) / ref["fs"]
+                    self._curve(bot, t, d["residual"], col, 1.0, Qt.DashLine)
+                else:
+                    self._curve(top, d["grid"], d["gain_plot"], col, 1.5, Qt.DashLine)
+                    self._curve(bot, d["grid"], d["lf_plot"], col, 1.5, Qt.DashLine)
+            key.append(f"<span style='color:{col}'>– – {slot.label}: "
+                       f"{slot.data['name']}</span>")
+        return key
 
     def _clear_plots(self):
         for p, item in self.items:
@@ -963,14 +1063,7 @@ class StepTab(QWidget):
     def _draw_square(self, r):
         top, bot = self.plots[0]
         lo, hi = self._zoom_window(r)
-        ref = self.reference if (self.reference is not None and self.reference is not r) else None
-        if ref is not None:
-            for ch in ref["chans"]:
-                t, y, step, _ = self._square_traces(ref, ch)
-                self._curve(top, t, y, REF_COLOR, 1.5, Qt.DashLine)
-                if step is not None:
-                    sel = (t >= lo) & (t <= hi)
-                    self._curve(bot, t[sel], step[sel], REF_COLOR, 1.5, Qt.DashLine)
+        ref_key = self._draw_refs(0, r, (lo, hi))
         for ch in sorted(r["chans"]):
             col = theme.map_color(CH_COLORS[ch])
             t, y, step, m = self._square_traces(r, ch)
@@ -987,9 +1080,7 @@ class StepTab(QWidget):
                for ch in sorted(r["chans"])]
         key.append(f"{fmt_freq(r['f'])} square, {r['bits']} bit · {r['fs'] / 1e6:.4g} MSa/s, "
                    f"load {r['load']}")
-        if ref is not None:
-            key.append(f"<span style='color:{REF_COLOR}'>– – reference: {fmt_freq(ref['f'])}, "
-                       f"load {ref['load']}</span>")
+        key += ref_key
         key.append("Bottom: the rising edge as % of the step (0, 10, 90, 100 % dashed)")
         self.key.setText(" &nbsp;&nbsp; ".join(key))
         lines = []
@@ -1037,6 +1128,7 @@ class StepTab(QWidget):
     # ---- oscillation check
     def _draw_osc(self, r):
         top, bot = self.plots[1]
+        ref_key = self._draw_refs(1, r)
         db = lambda v: 20 * np.log10(np.maximum(v, 1e-9))   # noqa: E731
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
@@ -1060,6 +1152,7 @@ class StepTab(QWidget):
         key.append(f"····· idle &nbsp; —— driven ({fmt_freq(r['f'])}); lines below 20 kHz "
                    "(grey) are not checked. Bottom: what is left above 20 kHz with the tone and "
                    "its harmonics removed — where in the cycle it oscillates")
+        key += ref_key
         self.key.setText(" &nbsp;&nbsp; ".join(key))
 
         def verdict(o):
@@ -1093,6 +1186,7 @@ class StepTab(QWidget):
     # ---- overload recovery
     def _draw_recovery(self, r):
         top, bot = self.plots[2]
+        ref_key = self._draw_refs(2, r)
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
             col = theme.map_color(CH_COLORS[ch])
@@ -1114,6 +1208,7 @@ class StepTab(QWidget):
                    f"then the tone at {r['quiet_db']:g} dB. Gain change re the small-signal gain; "
                    "during the burst it shows the compression (clipping). Load "
                    f"{r['load']}")
+        key += ref_key
         self.key.setText(" &nbsp;&nbsp; ".join(key))
         lines = []
         for ch in sorted(r["chans"]):
