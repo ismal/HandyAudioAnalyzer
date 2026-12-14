@@ -747,21 +747,20 @@ class YCursor:
     next to it (CH1 near the left edge, CH2 near the right one, so the two never meet)."""
 
     ARROW_X = (0.14, 0.86)                 # arrow position, fraction of the time axis
+    ANGLE = 0                              # horizontal lines
 
     def __init__(self, ch, vb, on_change):
         self.ch, self.vb, self.on_change = ch, vb, on_change
         self.state = 0                    # 0 no lines, 1 second line follows the mouse, 2 fixed
-        col = CH_COLORS[ch]
+        col = self._color()
         self.lines = []
         for k in range(2):
-            ln = pg.InfiniteLine(angle=0, movable=True,
+            ln = pg.InfiniteLine(angle=self.ANGLE, movable=True,
                                  pen=pg.mkPen(col, width=1.5, style=Qt.DotLine),
                                  hoverPen=pg.mkPen(col, width=3, style=Qt.DotLine))
             ln.setZValue(20)
-            ln.label = pg.InfLineLabel(ln, "", position=0.04 if ch == 0 else 0.96,
-                                       anchors=[(0, 1), (0, 1)] if ch == 0 else [(1, 1), (1, 1)],
-                                       color=CH_COLORS[ch])
-            ln.setToolTip(f"CH{ch + 1} Y-cursor (drag to move)")
+            ln.label = pg.InfLineLabel(ln, "", color=col, **self._label_opts())
+            ln.setToolTip(f"{self._name()} (drag to move)")
             ln.sigPositionChanged.connect(self._changed)
             self.lines.append(ln)
         # the arrow: a shaft with a small triangle at each end (theme-coloured like any
@@ -769,7 +768,7 @@ class YCursor:
         self.arrow = pg.PlotDataItem([], [], pen=pg.mkPen(col, width=1.2), symbol=["t1", "t"],
                                      symbolSize=9, symbolPen=pg.mkPen(col), symbolBrush=col)
         self.arrow.setZValue(21)
-        self.delta = pg.TextItem("", color=col, anchor=(0, 0.5) if ch == 0 else (1, 0.5))
+        self.delta = pg.TextItem("", color=col, anchor=self._delta_anchor())
         self.delta.setZValue(22)
         f = self.delta.textItem.font()
         f.setBold(True)
@@ -777,10 +776,40 @@ class YCursor:
         self.extras = [self.arrow, self.delta]
         vb.sigRangeChanged.connect(self._place_arrow)
 
+    # what differs between the Y- and the X-cursor
+    def _color(self):
+        return CH_COLORS[self.ch]
+
+    def _name(self):
+        return f"CH{self.ch + 1} Y-cursor"
+
+    def _label_opts(self):
+        left = self.ch == 0
+        return dict(position=0.04 if left else 0.96,
+                    anchors=[(0, 1), (0, 1)] if left else [(1, 1), (1, 1)])
+
+    def _delta_anchor(self):
+        return (0, 0.5) if self.ch == 0 else (1, 0.5)
+
+    def _texts(self, a, b):
+        name = f"CH{self.ch + 1}"
+        return (f"{name} Y1 {fmt_volt(a)}", f"{name} Y2 {fmt_volt(b)}",
+                f" ΔV {fmt_volt(b - a)} ")
+
+    def readout(self):
+        """One line for the label below the plot (rich text), '' without lines."""
+        v = self.values()
+        if v is None:
+            return ""
+        a, b = v
+        col = _themed(CH_COLORS[self.ch])
+        return (f"<b style='color:{col}'>CH{self.ch + 1}</b> Y1 {fmt_volt(a)} · "
+                f"Y2 {fmt_volt(b)} · <b>ΔV {fmt_volt(b - a)}</b>")
+
     def _style(self):
         """Pens and colours through the theme hooks, so a pair placed after a theme switch
         (its items were not in a plot then, so nothing restyled them) has the current one."""
-        col = CH_COLORS[self.ch]
+        col = self._color()
         for ln in self.lines:
             ln.setPen(pg.mkPen(col, width=1.5, style=Qt.DotLine))
             ln.setHoverPen(pg.mkPen(col, width=3, style=Qt.DotLine))
@@ -791,7 +820,7 @@ class YCursor:
         self.delta.setColor(col)
 
     def values(self):
-        """(Y1, Y2) in volts, None without lines; Y2 is None until it is placed."""
+        """(first, second) line position on the axis, None without lines."""
         if self.state == 0:
             return None
         return self.lines[0].value(), self.lines[1].value()
@@ -825,11 +854,10 @@ class YCursor:
 
     def _changed(self, *_):
         if self.state:
-            y1, y2 = self.values()
-            name = f"CH{self.ch + 1}"
-            self.lines[0].label.setFormat(f"{name} Y1 {fmt_volt(y1)}")
-            self.lines[1].label.setFormat(f"{name} Y2 {fmt_volt(y2)}")
-            self.delta.setText(f" ΔV {fmt_volt(y2 - y1)} ")
+            t1, t2, td = self._texts(*self.values())
+            self.lines[0].label.setFormat(t1)
+            self.lines[1].label.setFormat(t2)
+            self.delta.setText(td)
             self._place_arrow()
         self.on_change()
 
@@ -844,6 +872,60 @@ class YCursor:
         lo, hi = min(y1, y2), max(y1, y2)
         self.arrow.setData([x, x], [hi, lo], symbol=["t1", "t"])   # up at the top, down below
         self.delta.setPos(x, 0.5 * (y1 + y2))
+
+
+X_CURSOR_COLOR = "#202020"      # dark grey on the light plot, white in the dark theme (DARK_MAP)
+
+
+def fmt_dt(t):
+    return "0 s" if t == 0 else fmt_time(t)
+
+
+class XCursor(YCursor):
+    """Two vertical lines on the time axis: T1, T2, Δt and 1/Δt (the frequency of a period
+    between them). Same use as the Y-cursors; white (dark grey in the light theme)."""
+
+    ANGLE = 90
+    ARROW_Y = 0.88                          # arrow height, fraction of the voltage axis
+
+    def __init__(self, vb, on_change):
+        super().__init__(2, vb, on_change)
+
+    def _color(self):
+        return X_CURSOR_COLOR
+
+    def _name(self):
+        return "X-cursor"
+
+    def _label_opts(self):
+        return dict(position=0.97, anchors=[(0, 0), (0, 0)])     # right of the line, top
+
+    def _delta_anchor(self):
+        return (0.5, 1)                                          # above the arrow
+
+    def _texts(self, a, b):
+        dt = b - a
+        f = f" · 1/Δt {fmt_freq(1 / abs(dt))}" if dt else ""
+        return f"T1 {fmt_dt(a)}", f"T2 {fmt_dt(b)}", f" Δt {fmt_dt(dt)}{f} "
+
+    def readout(self):
+        v = self.values()
+        if v is None:
+            return ""
+        a, b = v
+        dt = b - a
+        f = f" · 1/Δt {fmt_freq(1 / abs(dt))}" if dt else ""
+        return f"<b>X</b> T1 {fmt_dt(a)} · T2 {fmt_dt(b)} · <b>Δt {fmt_dt(dt)}</b>{f}"
+
+    def _place_arrow(self, *_):
+        if not self.state:
+            return
+        a, b = self.values()
+        _, (y0, y1) = self.vb.viewRange()
+        y = y0 + self.ARROW_Y * (y1 - y0)
+        lo, hi = min(a, b), max(a, b)
+        self.arrow.setData([lo, hi], [y, y], symbol=["t3", "t2"])   # left and right
+        self.delta.setPos(0.5 * (a + b), y)
 
 
 class AxisOnlyViewBox(pg.ViewBox):
@@ -1114,7 +1196,10 @@ class ScopeTab(QWidget):
         # Y-cursors: one pair of horizontal lines per channel, on that channel's axis
         self.ycursors = [YCursor(i, vb, self._show_cursors)
                          for i, vb in enumerate((self.vb1, self.vb2))]
-        self._armed = None                          # channel whose cursor a click places
+        self.xcursor = XCursor(self.vb1, self._show_cursors)
+        self.cursors = self.ycursors + [self.xcursor]   # index 2: the X-cursor
+        self._armed = None                          # index of the cursor a click places
+        self._arm_order = []                        # cursors switched on, last = armed
         self.ycur_btns = []
         for i in range(2):
             b = QPushButton(f"CH{i + 1} Y-cursor")
@@ -1125,14 +1210,25 @@ class ScopeTab(QWidget):
                          "click again to fix the second (or press, drag and release).\n"
                          "Afterwards both lines can be dragged; a new click starts again.\n"
                          "Click the button again to remove the lines.")
-            b.toggled.connect(lambda on, i=i: self._ycursor_toggled(i, on))
+            b.toggled.connect(lambda on, i=i: self._cursor_toggled(i, on))
             self.ycur_btns.append(b)
+        self.xcur_btn = QPushButton("X-cursor")
+        self.xcur_btn.setCheckable(True)
+        theme.set_role(self.xcur_btn, "toggle")
+        self.xcur_btn.setToolTip("Measure a time difference: click in the plot for the first\n"
+                                 "vertical line, move the mouse left or right, click again to\n"
+                                 "fix the second (or press, drag and release). Shows Δt and\n"
+                                 "1/Δt (the frequency of one period between the lines).\n"
+                                 "Click the button again to remove the lines.")
+        self.xcur_btn.toggled.connect(lambda on: self._cursor_toggled(2, on))
+        self.cur_btns = self.ycur_btns + [self.xcur_btn]
         self.vb1.drag_hook = self._cursor_drag
         self.plot.scene().sigMouseClicked.connect(self._cursor_click)
         self.plot.scene().sigMouseMoved.connect(self._cursor_move)
         self.cursor_info = QLabel("")
         self.cursor_info.setTextFormat(Qt.RichText)
         self.cursor_info.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
+        self.cursor_info.setWordWrap(True)            # three cursors do not fit one line
         self._show_cursors()
 
         self.reset_y_btn = QPushButton("Reset Y axes")
@@ -1148,7 +1244,7 @@ class ScopeTab(QWidget):
         refs = QHBoxLayout()
         for slot in self.ref_slots:
             refs.addWidget(slot, 1)
-        for b in self.ycur_btns:
+        for b in self.cur_btns:
             refs.addWidget(b, 0)
         right.addLayout(refs)
         right.addWidget(self.plot, 1)
@@ -1395,31 +1491,41 @@ class ScopeTab(QWidget):
                 curve.setData([], [])
 
     # ------------------------------------------------------------------ Y-cursors
-    def _ycursor_toggled(self, ch, on):
+    def _cursor_toggled(self, i, on):
+        """Cursor i (0 CH1 Y, 1 CH2 Y, 2 X) on or off; clicks place the one switched on last."""
+        self.cursors[i].clear()
+        if i in self._arm_order:
+            self._arm_order.remove(i)
         if on:
-            self._armed = ch
-            self.ycursors[ch].clear()
-        else:
-            self.ycursors[ch].clear()
-            if self._armed == ch:
-                other = 1 - ch
-                self._armed = other if self.ycur_btns[other].isChecked() else None
+            self._arm_order.append(i)
+        self._armed = self._arm_order[-1] if self._arm_order else None
         self.plot.viewport().setCursor(Qt.CrossCursor if self._armed is not None
                                        else Qt.ArrowCursor)
 
-    def _cursor_y(self, ch, scene_pos):
-        return self.ycursors[ch].vb.mapSceneToView(scene_pos).y()
+    _ycursor_toggled = _cursor_toggled
 
-    def _on_a_line(self, scene_pos, px=4):
-        """A click within px pixels of a shown trigger or cursor line: it is for that line."""
+    def _cursor_pos(self, i, scene_pos):
+        p = self.cursors[i].vb.mapSceneToView(scene_pos)
+        return p.x() if i == 2 else p.y()
+
+    _cursor_y = _cursor_pos
+
+    def _on_a_line(self, scene_pos, px=4, angle=0):
+        """A click within px pixels of a shown trigger or cursor line of this direction (0
+        horizontal, 90 vertical): it is for that line. A line across the other way does
+        not hide the place (e.g. the trigger line for the X-cursor)."""
         lines = [ln for ln in self.trig_lines if ln.isVisible() and ln.scene() is not None]
-        lines += [ln for c in self.ycursors if c.state for ln in c.lines]
+        lines += [ln for c in self.cursors if c.state for ln in c.lines]
         for ln in lines:
             vb = ln.getViewBox()
-            if vb is not None:
-                y = vb.mapViewToScene(QPointF(0, ln.value())).y()
-                if abs(y - scene_pos.y()) <= px:
-                    return True
+            if vb is None or ln.angle != angle:
+                continue
+            if ln.angle == 90:
+                d = vb.mapViewToScene(QPointF(ln.value(), 0)).x() - scene_pos.x()
+            else:
+                d = vb.mapViewToScene(QPointF(0, ln.value())).y() - scene_pos.y()
+            if abs(d) <= px:
+                return True
         return False
 
     def _cursor_click(self, ev):
@@ -1428,42 +1534,38 @@ class ScopeTab(QWidget):
             return
         if not self.vb1.sceneBoundingRect().contains(ev.scenePos()):
             return                                   # on an axis or outside the plot
-        cur = self.ycursors[ch]
+        cur = self.cursors[ch]
         if cur.state == 1:
-            cur.follow(self._cursor_y(ch, ev.scenePos()))
+            cur.follow(self._cursor_pos(ch, ev.scenePos()))
             cur.fix()
-        elif not self._on_a_line(ev.scenePos()):    # a click on a line is for dragging it
-            cur.begin(self._cursor_y(ch, ev.scenePos()))
+        elif not self._on_a_line(ev.scenePos(), angle=cur.ANGLE):   # it is for dragging it
+            cur.begin(self._cursor_pos(ch, ev.scenePos()))
 
     def _cursor_move(self, pos):
         ch = self._armed
-        if ch is not None and self.ycursors[ch].state == 1:
-            self.ycursors[ch].follow(self._cursor_y(ch, pos))
+        if ch is not None and self.cursors[ch].state == 1:
+            self.cursors[ch].follow(self._cursor_pos(ch, pos))
 
     def _cursor_drag(self, ev):
         """Press, drag, release in the plot: the same two lines. False: not ours."""
         ch = self._armed
         if ch is None:
             return False
-        cur = self.ycursors[ch]
+        cur = self.cursors[ch]
         if ev.isStart():
-            cur.begin(self._cursor_y(ch, ev.buttonDownScenePos()))
-        cur.follow(self._cursor_y(ch, ev.scenePos()))
+            cur.begin(self._cursor_pos(ch, ev.buttonDownScenePos()))
+        cur.follow(self._cursor_pos(ch, ev.scenePos()))
         if ev.isFinish():
             cur.fix()
         return True
 
     def _show_cursors(self):
         parts = []
-        for c in self.ycursors:
-            v = c.values()
-            if v is None:
-                continue
-            y1, y2 = v
-            col = _themed(CH_COLORS[c.ch])
-            parts.append(f"<b style='color:{col}'>CH{c.ch + 1}</b> Y1 {fmt_volt(y1)} · "
-                         f"Y2 {fmt_volt(y2)} · <b>ΔV {fmt_volt(y2 - y1)}</b>"
-                         + ("" if c.state == 2 else " <span style='color:gray'>(click to fix)</span>"))
+        for c in getattr(self, "cursors", self.ycursors):
+            line = c.readout()
+            if line:
+                parts.append(line + ("" if c.state == 2 else
+                                     " <span style='color:gray'>(click to fix)</span>"))
         self.cursor_info.setText("&nbsp;&nbsp;&nbsp;&nbsp;".join(parts) or "&nbsp;")
 
     def _sync_vb2(self):

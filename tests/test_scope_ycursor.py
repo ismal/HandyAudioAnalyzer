@@ -151,3 +151,59 @@ def test_dragged_line_keeps_the_channel_colour_in_dark_theme(app):
         assert ln.pen.color().name() == scope_tab.CH_COLORS[0]
     finally:
         theme.apply("light")
+
+
+def _view_x(t, x):
+    sp = t.vb1.mapViewToScene(QPointF(x, 0))
+    vp = t.plot.mapFromScene(QPointF(sp.x(), t.vb1.sceneBoundingRect().center().y()))
+    return QPoint(vp.x(), vp.y())
+
+
+def test_x_cursor_time_difference_and_frequency(app, tab):
+    (x0, x1), _ = tab.vb1.viewRange()
+    a, b = x0 + 0.3 * (x1 - x0), x0 + 0.7 * (x1 - x0)
+    tab.xcur_btn.setChecked(True)
+    assert tab._armed == 2
+    _click(tab, _view_x(tab, a))                        # at mid height: on the trigger line,
+    QTest.mouseMove(tab.plot.viewport(), _view_x(tab, b))   # which must not block it
+    app.processEvents()
+    assert tab.xcursor.state == 1
+    _click(tab, _view_x(tab, b))
+    t1, t2 = tab.xcursor.values()
+    px = (x1 - x0) / tab.vb1.width()                    # one pixel in seconds
+    assert t1 == pytest.approx(a, abs=2 * px) and t2 == pytest.approx(b, abs=2 * px)
+    assert tab.xcursor.lines[0].angle == 90
+    text = tab.cursor_info.text()
+    assert "Δt" in text and "1/Δt" in text
+    xs, ys = tab.xcursor.arrow.getData()
+    assert ys[0] == ys[1] and list(xs) == [min(t1, t2), max(t1, t2)]
+    tab.xcur_btn.setChecked(False)
+    assert tab.xcursor.state == 0 and tab._armed is None
+
+
+def test_x_cursor_is_white_in_dark_theme(app):
+    import theme
+    theme.apply("dark")
+    try:
+        t = scope_tab.ScopeTab()
+        t.xcursor.begin(0.0)
+        assert t.xcursor.lines[0].pen.color().name() == "#ffffff"
+        assert t.xcursor.lines[0].hoverPen.color().name() == "#ffffff"
+    finally:
+        theme.apply("light")
+
+
+def test_last_switched_on_cursor_is_armed(app, tab):
+    tab.ycur_btns[0].setChecked(True)
+    tab.xcur_btn.setChecked(True)
+    tab.ycur_btns[1].setChecked(True)
+    assert tab._armed == 1
+    tab.ycur_btns[1].setChecked(False)
+    assert tab._armed == 2                              # back to the X-cursor
+    tab.xcur_btn.setChecked(False)
+    assert tab._armed == 0
+
+
+def test_fmt_dt():
+    assert scope_tab.fmt_dt(0) == "0 s"
+    assert scope_tab.fmt_dt(2.5e-3) == "2.5 ms"

@@ -67,6 +67,7 @@ DARK_MAP = {
     "#d5dde6": "#2f3743",
     "#ffffff": "#12161b",   # white -> plot background
     "#000000": "#d8dee6",   # black -> text
+    "#202020": "#ffffff",   # oscilloscope X-cursor: dark grey -> white
 }
 _NAMED = {"w": "#ffffff", "white": "#ffffff", "k": "#000000", "black": "#000000"}
 

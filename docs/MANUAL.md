@@ -391,9 +391,16 @@ The levels are written on the lines, ΔV beside the arrow, and all of them again
 below the plot. Afterwards drag either line to move it; a
 click elsewhere in the plot starts a new pair. With both buttons on, both pairs stay visible
 and clicks place the pair of the button pressed last. Click the button again to remove its
-lines. While a Y-cursor is on, dragging in the plot draws cursors instead of moving the time
+lines. While a cursor is on, dragging in the plot draws cursors instead of moving the time
 axis; dragging on an axis still moves that axis. The values are on the channel's axis, so
 they include its probe factor (volts at the probe tip).
+
+**X-cursor** — the **X-cursor** button does the same on the time axis: two white vertical
+lines (dark grey in the light theme), *T1* and *T2*, with an arrow between them near the top
+showing **Δt = T2 − T1** and **1/Δt**, the frequency of one period between the lines (put the
+lines on two successive rising edges to read a frequency, or on the edges of a pulse to read
+its width). It can be on together with the Y-cursors; clicks place the cursor whose button
+was switched on last, and switching it off hands the clicks back to the one before.
 
 **Generator**
 - **Start Generator / Stop Generator** button (green while it starts the generator, red while it stops it). Starting the generator while the scope is
@@ -1682,7 +1689,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-366 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+370 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -1722,7 +1729,7 @@ crosstalk threshold, the speaker choice restored, and the probe-range rounding; 
 layout (vertical axis titles next to their tick labels, the left margin), the progress-bar
 text colours and the selected tab in the dark theme, and the Qt message filter (the
 harmless "precise timer" start-up warning), the THD vs frequency progress and empty-plot
-range, and the oscilloscope's Y-cursors.
+range, and the oscilloscope's Y- and X-cursors.
 
 60 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel
