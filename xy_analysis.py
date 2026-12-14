@@ -104,6 +104,8 @@ def metrics(t):
     u, y, e = t["u"], t["y"], t["e"]
     up, un = float(u.max()), float(u.min())
     peak = max(up, -un)
+    if not peak > 0:
+        raise ValueError("no signal at the output: the transfer is zero (review XY5-1)")
     top = u >= up - PEAK_ZONE * peak
     bot = u <= un + PEAK_ZONE * peak
     mid = np.abs(u) <= ZERO_ZONE * peak

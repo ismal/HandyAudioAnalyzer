@@ -91,16 +91,24 @@ class XYWorker(StepWorker):
             dev = SimXY(c) if c.simulate else StepHS3()
             dev.should_stop = self._stopping
             self._p_actual = None
+            self._dead = []
             self._measure(dev)
             if self._stop:
                 self.status.emit("Stopped")
-            elif self._p_actual is not None and self._p_actual < 0.999 * c.power:
-                # the generator limit cut the level: say what was really delivered, and
-                # the '⚠' marks the sequence step 'check' (review SEQ4-5)
-                self.status.emit(f"Done · ⚠ generator limit: {fmt_w(self._p_actual)} instead "
-                                 f"of {fmt_w(c.power)}")
             else:
-                self.status.emit("Done")
+                notes = []
+                if self._dead:
+                    # "Both outputs": one output has no signal; the other is still shown,
+                    # and the '⚠' marks the sequence step 'check' (review XY5-1)
+                    notes.append("Hardly any signal at "
+                                 + ", ".join(f"CH{ch + 1}" for ch in self._dead)
+                                 + " (check the wiring)")
+                if self._p_actual is not None and self._p_actual < 0.999 * c.power:
+                    # the generator limit cut the level: say what was really delivered, and
+                    # the '⚠' marks the sequence step 'check' (review SEQ4-5)
+                    notes.append(f"generator limit: {fmt_w(self._p_actual)} instead "
+                                 f"of {fmt_w(c.power)}")
+                self.status.emit("Done" + (" · ⚠ " + "; ".join(notes) if notes else ""))
         except Aborted:
             self.status.emit("Stopped")
         except Exception as e:
@@ -123,6 +131,18 @@ class XYWorker(StepWorker):
         amps = [abs(xa.fundamental(xa.fold(x, fs, f, m))) for x in xs]
         self.cfg.channels = outs
         gain = self._check_gain(amps)
+        probe = self._probe()
+        if c.mode == 0 and amps[0] < 2e-3:
+            # the generator is wired straight to CH1: nothing there means it is unplugged
+            raise RuntimeError(
+                f"Hardly any signal at CH1 ({amps[0] * 1e3:.2f} mV pk from the generator at "
+                f"{probe * 1e3:.0f} mV pk). Check the wiring.")
+        # "Both outputs": a channel with hardly any signal (the same criterion as
+        # _check_gain, per channel) is named and left out: its own fundamental as the
+        # reference is zero and the transfer divides by zero (review XY5-1)
+        dead = [ch for ch in outs if c.mode == 1
+                and (amps[ch] < 2e-3 or amps[ch] / probe < 0.05)]
+        self._dead = dead
         target = math.sqrt(2 * c.power * c.load)
         amp = min(target / gain, c.gen_limit)
         self._p_actual = (gain * amp) ** 2 / (2 * c.load)
@@ -148,13 +168,16 @@ class XYWorker(StepWorker):
             folded = [s / c.averages for s in sums]
             chans = {}
             for ch in outs:
+                if ch in dead:
+                    continue
                 tr = (xa.transfer(folded[0], folded[1]) if c.mode == 0
                       else xa.transfer(None, folded[ch], self_ref=True))
                 chans[ch] = dict(t=tr, m=xa.metrics(tr), clip=clipped[ch] or
                                  (c.mode == 0 and clipped[0]), range=rng[ch])
             self.result.emit(dict(run=c.run, f=f, fs=fs, chans=chans, amp=amp, gain=gain,
                                   round=rnd, mode=c.mode, power=c.power,
-                                  power_achieved=self._p_actual, load=c.load))
+                                  power_achieved=self._p_actual, load=c.load,
+                                  dead=dead, amps=[float(a) for a in amps]))
             if not c.repeat:
                 break
 
@@ -503,6 +526,10 @@ class XYTab(QWidget):
         def g(v):
             return "–" if v is None else f"{v * 100:.0f} %"
 
+        for ch in r.get("dead", []):
+            amp_mv = r.get("amps", [float("nan")] * 2)[ch] * 1e3
+            lines.append(f"<span style='color:#d62728'>⚠ CH{ch + 1}: hardly any signal "
+                         f"({amp_mv:.2f} mV pk) — check the wiring; not measured</span>")
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
             m = d["m"]
