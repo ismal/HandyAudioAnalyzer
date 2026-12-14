@@ -227,7 +227,10 @@ use a low-value divider where 1 MΩ does not matter.
 
 > **Set the generator limit** once you know the amplifier's sensitivity: a power amplifier
 > reaches full power with 0.5 … 2 V rms at its input, while the generator can give ±12 V. The
-> gain test suggests a value. A lowered limit also lowers amplitudes that are already set.
+> gain test suggests a value. A lowered limit also lowers amplitudes that are already set,
+> and every tab lowers the drive of a measurement that is already running: the generator
+> amplitude comes down at once, and a sweep that cannot go on ends with a generator-limit
+> warning.
 
 The ramp-down removes the click of a sine that stops mid-wave. The HS3's output relay still
 makes a short step (measured up to 1.6 V pk-pk with only the HS3 inputs on the generator) when

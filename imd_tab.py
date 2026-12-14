@@ -33,7 +33,7 @@ import imd_analysis as ia
 import theme
 from levels import PowerSpin
 from dut_info import dut_rows
-from hs3_common import Aborted, driver_error, wait
+from hs3_common import Aborted, driver_error
 from power_tab import MAX_STEP, LogAxis, fmt_pct_axis, fmt_w
 from scope_tab import CH_COLORS
 from thd_tab import HS3_RANGES
@@ -168,12 +168,46 @@ class ImdWorker(QThread):
         super().__init__()
         self.cfg = cfg
         self._stop = False
+        self._new_limit = None
+        self._amp = None                 # generator V pk currently applied
 
     def stop(self):
         self._stop = True
 
+    def set_gen_limit(self, lim):
+        """Generator limit lowered while the run continues (Amplifier tab): adopted before
+        the next step/capture and the generator lowered at once (review BOD5-2/FFT5-1)."""
+        self._new_limit = float(lim)
+
+    def _set_amp(self, dev, amp):
+        dev.set_amplitude(amp)
+        self._amp = amp
+        return amp
+
+    def _adopt_limit(self, dev):
+        lim = self._new_limit
+        if lim is None:
+            return
+        if lim != self.cfg.gen_limit:
+            self.cfg.gen_limit = lim
+        if dev is not None and self._amp is not None and self._amp > lim:
+            self._set_amp(dev, lim)
+
+    def _wait(self, dev, seconds, stop):
+        """As hs3_common.wait, but adopts a lowered generator limit during the wait."""
+        end = time.monotonic() + seconds
+        while True:
+            if stop():
+                raise Aborted
+            self._adopt_limit(dev)
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return
+            time.sleep(min(rem, 0.02))
+
     def _capture(self, dev, n, rng, autorange=True):
         for attempt in range(7):
+            self._adopt_limit(dev)
             fs, x1, x2 = dev.acquire(FS, n)
             if not autorange or attempt == 6:
                 break
@@ -196,14 +230,17 @@ class ImdWorker(QThread):
         estimated low. Returns (amp, gain)."""
         c = self.cfg
         for _ in range(16):
+            self._adopt_limit(dev)
+            amp = self._amp
             want = target_vpk / gain
             nxt = min(want, max(amp, PROBE_VPK) * MAX_STEP, c.gen_limit)
             if nxt <= amp * 1.0005:            # there (or level down): the caller measures
                 return nxt, gain
-            amp = nxt
-            dev.set_amplitude(amp)
-            wait(0.05 if c.simulate else SETTLE, stop)
+            amp = self._set_amp(dev, nxt)
+            self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
             fs, xs, _ = self._capture(dev, N_PROBE, rng)
+            self._adopt_limit(dev)
+            amp = self._amp
             v = [abs(ia.phasors(x, fs, [f_ref])[0]) for x in xs]
             if c.reference:
                 g = v[1] / max(v[0], 1e-12)
@@ -243,8 +280,12 @@ class ImdWorker(QThread):
             self.status.emit("Measuring the gain…")
             probe = min(PROBE_VPK, c.gen_limit)
             dev.start(probe)
-            wait(0.05 if c.simulate else SETTLE, stop)
+            self._amp = probe
+            self._adopt_limit(dev)
+            self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
             fs, xs, _ = self._capture(dev, N_PROBE, rng)
+            self._adopt_limit(dev)
+            probe = self._amp
             v = [abs(ia.phasors(x, fs, [f_ref])[0]) for x in xs]
             if c.reference:
                 gain = v[1] / max(v[0], 1e-12)
@@ -260,19 +301,40 @@ class ImdWorker(QThread):
             total = len(levels) * c.averages
             w = ia.bh4(N_REC)
             amp = probe                             # generator peak the gain probe used
+            vpk_eq, at_limit, p_act = 0.0, False, 0.0
+
+            def recut(dev):
+                """Adopt a lowered limit; if it cut the generator, report the real level."""
+                nonlocal amp, at_limit, p_act
+                old_amp, old_lim = amp, c.gen_limit
+                self._adopt_limit(dev)
+                if self._amp is not None:
+                    amp = min(self._amp, c.gen_limit)
+                if amp != old_amp or c.gen_limit != old_lim:
+                    at_limit = vpk_eq / gain > c.gen_limit * 1.0001
+                    p_act = (amp * gain) ** 2 / 2 / c.load
+                    self.level.emit(amp, gain, p_act)
+
             for li, power in enumerate(levels):
                 if self._stop:
                     break
+                self._adopt_limit(dev)
+                if self._amp is not None:
+                    amp = min(self._amp, c.gen_limit)
                 vpk_eq = math.sqrt(2 * power * c.load)
                 amp, gain = self._level_to(dev, amp, gain, vpk_eq, a_ref, f_ref, rng, stop)
+                self._adopt_limit(dev)
+                amp = min(amp, c.gen_limit)
+                amp = self._set_amp(dev, amp)
                 at_limit = vpk_eq / gain > c.gen_limit * 1.0001
                 p_act = (amp * gain) ** 2 / 2 / c.load
-                dev.set_amplitude(amp)
                 self.level.emit(amp, gain, p_act)
                 if c.sweep:
                     self.status.emit(f"Level {li + 1} of {len(levels)}: {fmt_w(p_act)}…")
-                wait(0.05 if c.simulate else SETTLE, stop)
+                self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
+                recut(dev)
                 fs, xs, clip = self._capture(dev, N_PROBE, rng)
+                recut(dev)
 
                 rnd = 0
                 while not self._stop:
@@ -285,6 +347,7 @@ class ImdWorker(QThread):
                     clipped = [False, False]
                     for k in range(c.averages):
                         fs, xs, clip = self._capture(dev, N_REC, rng, autorange=False)
+                        recut(dev)
                         for ch in (0, 1):
                             if not multi:
                                 caps[ch].append(ia.phasors(xs[ch], fs, freqs, w))
@@ -324,6 +387,7 @@ class ImdWorker(QThread):
                             cc.update(mags=mags, ok=ok, ref_amp=v2,
                                       res=ia.results(c.method, comps, mags, ok),
                                       p_eq=(v2 / a2) ** 2 / 2 / c.load)
+                    recut(dev)
                     key = ia.MAIN[c.method]
                     point = dict(power=power, vpk=amp, at_limit=at_limit,
                                  p=[chans[ch]["p_eq"] for ch in (0, 1)],
@@ -569,6 +633,11 @@ class ImdTab(QWidget):
         if self.setup is not None:
             self.power.setMaximum(max(0.01, self.setup.max_power_w()))
             self.sweep_to.setMaximum(max(0.01, self.setup.max_power_w()))
+            if self.is_running():
+                lim_fn = getattr(self.setup, "gen_limit_vpk", None)
+                setter = getattr(self.worker, "set_gen_limit", None)
+                if callable(lim_fn) and callable(setter):
+                    setter(lim_fn())
 
     def _method_key(self):
         return self.method.currentData()

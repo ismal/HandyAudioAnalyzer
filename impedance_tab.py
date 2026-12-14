@@ -263,12 +263,25 @@ class ZoutWorker(QThread):
         self.cfg = cfg
         self._stop = False
         self._go = threading.Event()
+        self._new_amp = None
 
     def stop(self):
         self._stop = True
 
     def proceed(self):
         self._go.set()
+
+    def set_amplitude(self, amplitude):
+        """Generator limit lowered while the sweep runs (Amplifier tab): apply it at the
+        next capture / frequency, lowering the drive at once if it was above it."""
+        self._new_amp = float(amplitude)
+
+    def _take_new_amp(self, dev=None):
+        a = self._new_amp
+        if a is not None and a != self.cfg.amplitude:
+            self.cfg.amplitude = a
+            if dev is not None:
+                dev.set_amplitude(a)
 
     def _sweep(self, dev, rng):
         """One sweep: (f, H, v1, v2, clip, captures) per frequency; ends early on Stop."""
@@ -277,10 +290,12 @@ class ZoutWorker(QThread):
         for f in c.freqs:
             if self._stop:
                 return
+            self._take_new_amp(dev)
             f_act = dev.set_frequency(f)
             wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
             H, v1, v2, clip, caps = 0j, 0.0, 0.0, False, 0
             for _ in range(c.averages):
+                self._take_new_amp(dev)
                 r = bode_hs3.measure_point(dev, f_act, c, rng)
                 H += h_from_point(r)
                 v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
@@ -305,6 +320,7 @@ class ZoutWorker(QThread):
             rng = ([dev.set_range(0, 0.8), dev.set_range(1, 8)] if two else
                    [dev.set_range(0, 8), dev.set_range(1, 0.8)])
             dev.set_generator_trigger(False)
+            self._take_new_amp()
             dev.start_generator(c.freqs[0], c.amplitude)
             n = len(c.freqs)
             if not two:
@@ -338,6 +354,7 @@ class ZoutWorker(QThread):
                             raise Aborted
                     if c.simulate:
                         dev.load = c.r2
+                    self._take_new_amp()               # a limit change while waiting
                     dev.start_generator(c.freqs[0], c.amplitude)
                     wait(0.03 if c.simulate else 0.5, stop)     # the amplifier settles
                     self.status.emit(f"Sweep 2 of 2, load R2 = {c.r2:g} Ω…" if c.r2 else
@@ -440,6 +457,8 @@ class ZoutTab(QWidget):
         self.amplitude.setDecimals(2)
         self.amplitude.setValue(2.0)
         self.amplitude.setSuffix(" V pk")
+        # a lowered generator limit clamps the amplitude box: the running worker follows
+        self.amplitude.valueChanged.connect(self._on_amplitude_changed)
         self.averages = QSpinBox()
         self.averages.setRange(1, 16)
         self.averages.setValue(2)
@@ -639,8 +658,18 @@ class ZoutTab(QWidget):
     def update_from_setup(self):
         if self.setup is not None:
             lim = self.setup.gen_limit_vpk()
-            self.amplitude.setMaximum(min(12.0, lim))
+            before = self.amplitude.value()
+            self.amplitude.blockSignals(True)
+            self.amplitude.setMaximum(max(self.amplitude.minimum(), min(12.0, lim)))
+            self.amplitude.blockSignals(False)
+            if self.amplitude.value() != before:
+                self._on_amplitude_changed(self.amplitude.value())
         self._update_summary()
+
+    def _on_amplitude_changed(self, value):
+        """The Amplifier tab lowered the generator limit mid-run: lower the generator too."""
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.set_amplitude(value)
 
     # ------------------------------------------------------------------ run
     def _freqs(self):

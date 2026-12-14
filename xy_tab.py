@@ -116,6 +116,24 @@ class XYWorker(StepWorker):
             if dev is not None:
                 dev.close()
 
+    def _sync_xy_amp(self, dev, gain, target, amp, force=False):
+        """Adopt a lowered generator limit before a re-levelling / capture and lower the
+        generator at once if it is above the new target; update _p_actual too."""
+        self._adopt_limit()
+        new = min(target / gain, self.cfg.gen_limit)
+        c = self.cfg
+        if new < amp:
+            amp = new
+            self._p_actual = (gain * amp) ** 2 / (2 * c.load)
+            self._lower_if_above(dev, amp)
+            self.level.emit(amp, gain)
+        elif force and new != amp:
+            amp = new
+            self._p_actual = (gain * amp) ** 2 / (2 * c.load)
+            self._set_amp(dev, amp)
+            self.level.emit(amp, gain)
+        return amp
+
     def _measure(self, dev):
         c = self.cfg
         fs_max = dev.set_resolution(14)
@@ -123,9 +141,13 @@ class XYWorker(StepWorker):
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
         outs = [1] if c.mode == 0 else c.channels
         self.status.emit("Measuring the gain…")
-        f = dev.standard("Sine", c.freq, self._probe())
+        self._adopt_limit()
+        probe = self._probe()
+        f = dev.standard("Sine", c.freq, probe)
+        self._driven = probe
         self._settle(0.3 + 5 / f)
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
+        self._adopt_limit()
         m = xa.bins_for(fs, f)
         amps = [abs(xa.fundamental(xa.fold(x, fs, f, m))) for x in xs]
         self.cfg.channels = outs
@@ -143,20 +165,24 @@ class XYWorker(StepWorker):
                 and (amps[ch] < 2e-3 or amps[ch] / probe < 0.05)]
         self._dead = dead
         target = math.sqrt(2 * c.power * c.load)
+        self._adopt_limit()
         amp = min(target / gain, c.gen_limit)
         self._p_actual = (gain * amp) ** 2 / (2 * c.load)
-        dev.set_amplitude(amp)
+        self._set_amp(dev, amp)
         self.level.emit(amp, gain)
         self._settle(0.3 + 5 / f)
+        amp = self._sync_xy_amp(dev, gain, target, amp, force=True)
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
         rnd = 0
         while not self._stop:
             rnd += 1
+            amp = self._sync_xy_amp(dev, gain, target, amp, force=True)
             self.status.emit(f"14 bit · {fs / 1e6:.4g} MSa/s · measuring"
                              + (f" (round {rnd})…" if rnd > 1 else "…"))
             sums = [np.zeros(m), np.zeros(m)]
             clipped = [False, False]
             for k in range(c.averages):
+                amp = self._sync_xy_amp(dev, gain, target, amp)
                 fs, xs, clip = self._capture(dev, fs, N_REC, rng, autorange=False)
                 folded = [xa.fold(x, fs, f, m) for x in xs]
                 for ch in (0, 1):
@@ -323,6 +349,8 @@ class XYTab(QWidget):
         self.power.setMaximum(max(0.001, max_p))
         self.limits.setText(f"<span style='color:gray'>Amplifier tab: load {load:g} Ω · max. "
                             f"{max_p:g} W · generator ≤ {gen_lim:g} V pk</span>")
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.set_gen_limit(gen_lim)
 
     def _mode_changed(self, *_):
         if self.mode.currentIndex() == 0:

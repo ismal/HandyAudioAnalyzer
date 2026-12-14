@@ -30,10 +30,10 @@ def app():
 @pytest.fixture(autouse=True)
 def fast(monkeypatch):
     """No settling waits, no simulated capture time."""
-    clock = SimpleNamespace(sleep=lambda s: None, strftime=time.strftime)
+    clock = SimpleNamespace(sleep=lambda s: None, strftime=time.strftime,
+                            monotonic=time.monotonic)   # the IMD worker polls this
     monkeypatch.setattr(power_tab, "wait", lambda *a, **k: None)
     monkeypatch.setattr(freq_tab, "wait", lambda *a, **k: None)
-    monkeypatch.setattr(imd_tab, "wait", lambda *a, **k: None)
     monkeypatch.setattr(imd_tab, "time", clock)
     monkeypatch.setattr(hum_tab, "time", clock)
 

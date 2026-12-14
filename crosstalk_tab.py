@@ -38,7 +38,7 @@ import bode_hs3
 import theme
 from levels import PowerSpin
 from dut_info import dut_rows
-from hs3_common import Aborted, driver_error, wait
+from hs3_common import Aborted, driver_error
 from power_tab import LogAxis
 from scope_tab import CH_COLORS
 from si_units import fmt_freq, parse_freq
@@ -174,41 +174,99 @@ class CrosstalkWorker(QThread):
         super().__init__()
         self.cfg = cfg
         self._stop = False
+        self._new_limit = None
+        self._amp = None                 # generator V pk currently applied
 
     def stop(self):
         self._stop = True
 
+    def set_gen_limit(self, lim):
+        """Generator limit lowered while the sweep runs (Amplifier tab): adopted before the
+        next capture/step and the generator lowered at once (review BOD5-2/FFT5-1)."""
+        self._new_limit = float(lim)
+
+    def _set_amp(self, dev, amp):
+        r = dev.set_amplitude(amp)
+        # the instrument may read back a rounded value; keep the requested ceiling so a
+        # rounded-up readback does not make the limit check write to it on every capture
+        self._amp = amp if r is None else min(float(r), amp)
+        return self._amp
+
+    def _adopt_limit(self, dev):
+        lim = self._new_limit
+        if lim is None:
+            return
+        if lim != self.cfg.gen_limit:
+            self.cfg.gen_limit = lim
+        if dev is not None and self._amp is not None and self._amp > lim:
+            self._set_amp(dev, lim)
+
     def run(self):
         c = self.cfg
         dev = None
-        stop = lambda: self._stop                     # noqa: E731
         try:
             self.status.emit("Opening instrument…")
             dev = SimCrosstalk(c.direction, c.resolution) if c.simulate else bode_hs3.HS3(c.resolution)
-            dev.should_stop = stop
             rng = [dev.set_range(0, 8), dev.set_range(1, 0.8)]
             dev.set_generator_trigger(False)
+            state = {"gain": None, "target": 0.0}
+
+            def adopt():
+                old = self._amp
+                self._adopt_limit(dev)
+                if self._amp != old and state["gain"] is not None:
+                    p = (self._amp * state["gain"]) ** 2 / 2 / c.load
+                    self.level.emit(self._amp, state["gain"], p)
+                return self._amp
+
+            def should_stop():
+                if self._stop:
+                    return True
+                adopt()                 # before every capture inside measure_point
+                return False
+
+            def wait_here(seconds):
+                adopt()
+                end = time.monotonic() + seconds
+                while True:
+                    if self._stop:
+                        raise Aborted
+                    adopt()
+                    rem = end - time.monotonic()
+                    if rem <= 0:
+                        return
+                    time.sleep(min(rem, 0.02))
+
+            dev.should_stop = should_stop
 
             # level: measure the gain at 1 kHz with a small signal, then aim at the power
             self.status.emit("Measuring the gain…")
             probe = min(LEVEL_PROBE_VPK, c.gen_limit)
             dev.start_generator(LEVEL_F, probe)
-            wait(0.03 if c.simulate else 0.3, stop)
+            self._amp = probe
+            probe = adopt()
+            wait_here(0.03 if c.simulate else 0.3)
+            probe = adopt()
             r = bode_hs3.measure_point(dev, LEVEL_F, c, rng)
+            probe = self._amp
             gain = r["vin_pk"] / probe
             if gain < 0.1:
                 raise RuntimeError(
                     f"Hardly any signal on CH1 ({r['vin_pk'] * 1e3:.1f} mV pk for "
                     f"{probe * 1e3:.0f} mV pk from the generator). CH1 belongs on "
                     "the driven output; is the amplifier on?")
-            vpk, p_act = generator_level(c.power, c.load, gain, c.gen_limit)
-            vpk = dev.set_amplitude(vpk)
+            adopt()
+            vpk, _ = generator_level(c.power, c.load, gain, c.gen_limit)
+            vpk = self._set_amp(dev, min(vpk, c.gen_limit))
+            state["gain"] = gain
+            state["target"] = vpk * gain          # V pk at the driven output to hold
+            p_act = (vpk * gain) ** 2 / 2 / c.load
             self.level.emit(vpk, gain, p_act)
-            target = math.sqrt(2 * p_act * c.load)          # V pk at the driven output
 
             def measure(f_act):
                 hs, v1, clip, caps = [], 0.0, False, 0
                 for _ in range(c.averages):
+                    adopt()
                     r = bode_hs3.measure_point(dev, f_act, c, rng)
                     hs.append(10 ** (r["gain_db"] / 20)
                               * cmath.exp(1j * math.radians(r["phase_deg"])))
@@ -221,26 +279,30 @@ class CrosstalkWorker(QThread):
             for i, f in enumerate(c.freqs):
                 if self._stop:
                     break
+                adopt()
                 f_act = dev.set_frequency(f)
-                wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
+                wait_here(0.03 if c.simulate else 0.05 + 5.0 / f_act)
                 # the gain falls at the band edges: re-level each frequency to the same
                 # output power (the crosstalk is relative, but the supply coupling is not)
                 for attempt in range(RELEVEL_TRIES):
+                    adopt()
                     hs, v1, clip, caps = measure(f_act)
-                    err = v1 / target if target > 0 else 1.0
+                    adopt()
+                    err = v1 / state["target"] if state["target"] > 0 else 1.0
                     if clip or c.direction == 2 or abs(err - 1) <= RELEVEL_TOL \
                             or attempt == RELEVEL_TRIES - 1:
                         break
-                    new = min(vpk / max(err, 1e-3), c.gen_limit)
-                    if abs(new - vpk) <= 1e-3 * vpk:          # at the generator limit
+                    new = min(self._amp / max(err, 1e-3), c.gen_limit)
+                    if abs(new - self._amp) <= 1e-3 * self._amp:   # at the generator limit
                         break
-                    vpk = dev.set_amplitude(new)
-                    wait(0.03 if c.simulate else 0.05 + 3.0 / f_act, stop)
+                    self._set_amp(dev, new)
+                    wait_here(0.03 if c.simulate else 0.05 + 3.0 / f_act)
+                adopt()
                 xt_db, phase, measured = crosstalk_point(hs)
                 m, se = average_complex(hs)
                 self.point.emit(dict(
                     dir=c.direction, run=c.run, freq=f_act, db=xt_db, phase=phase,
-                    measured=measured, H=m, se=se, v1=v1, gen_vpk=vpk,
+                    measured=measured, H=m, se=se, v1=v1, gen_vpk=self._amp,
                     power=v1 * v1 / 2 / c.load, clip=clip,
                     captures=caps, range1=rng[0], range2=rng[1]))
                 self.progress.emit(i + 1, len(c.freqs))
@@ -408,6 +470,11 @@ class CrosstalkTab(QWidget):
     def update_from_setup(self):
         if self.setup is not None:
             self.power.setMaximum(max(0.01, self.setup.max_power_w()))
+            if self.is_running():
+                lim_fn = getattr(self.setup, "gen_limit_vpk", None)
+                setter = getattr(self.worker, "set_gen_limit", None)
+                if callable(lim_fn) and callable(setter):
+                    setter(lim_fn())
         self._update_summary()
 
     # ------------------------------------------------------------------ run

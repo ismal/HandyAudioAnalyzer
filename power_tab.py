@@ -241,12 +241,77 @@ class PowerSweepWorker(QThread):
         self.cfg = cfg
         self._stop = False
         self.reasons = []
+        self._gen_limit = None
+        self._applied_pk = 0.0
+        self._limit_lowered = False
 
     def stop(self):
         self._stop = True
 
+    def set_gen_limit(self, lim):
+        """Generator limit changed on the Amplifier tab while the run continues: the
+        sweep adopts it before its next step or capture (review LIVE5-1, as the Bode,
+        Balance and FFT workers)."""
+        self._gen_limit = float(lim)
+
     def _stopping(self):
         return self._stop
+
+    def _adopt_gen_limit(self, dev):
+        """Adopt a generator limit set by set_gen_limit into cfg.gen_limit. When the
+        generator is currently driven above the new limit, lower it to the limit at
+        once. Returns the current limit (V pk)."""
+        lim = self._gen_limit
+        if lim is None:
+            return getattr(self.cfg, "gen_limit", math.inf)
+        old = getattr(self.cfg, "gen_limit", None)
+        if old is None:
+            self.cfg.gen_limit = lim
+        elif lim != old:
+            if lim < old:
+                self._limit_lowered = True
+            self.cfg.gen_limit = lim
+        if lim < self._applied_pk:
+            self._set_amp(dev, lim)
+            self._applied_pk = lim
+        return lim
+
+    def _drive_vin(self, dev, vin):
+        """V rms now applied after adopting a changed limit (lowered at once if the drive
+        was above it)."""
+        lim = self._adopt_gen_limit(dev)
+        return min(vin, lim / math.sqrt(2))
+
+    def _set_drive(self, dev, vin):
+        """Set the generator to vin V rms, clamped to the current limit (adopted right
+        here, so a change cannot slip in before the amplitude is applied). Returns the
+        V rms actually applied."""
+        lim = self._adopt_gen_limit(dev)
+        vin = min(vin, lim / math.sqrt(2))
+        self._set_amp(dev, vin * math.sqrt(2))
+        self._applied_pk = vin * math.sqrt(2)
+        return vin
+
+    def _start_drive(self, dev, f, vin):
+        """Start the generator at f and vin V rms, clamped to the current limit."""
+        lim = self._adopt_gen_limit(dev)
+        vin = min(vin, lim / math.sqrt(2))
+        f_act = dev.start_gen("Sine", f, vin * math.sqrt(2))
+        self._applied_pk = vin * math.sqrt(2)
+        return f_act, vin
+
+    def _capture_vin(self, dev, vin):
+        """Before a capture: adopt a limit changed meanwhile and report the drive in use."""
+        lim = self._adopt_gen_limit(dev)
+        return min(vin, lim / math.sqrt(2))
+
+    def _settle(self, dev, seconds):
+        """Wait for the amplifier to settle, adopting a lowered generator limit during
+        the wait so the generator follows before the next capture."""
+        def should_stop():
+            self._adopt_gen_limit(dev)
+            return self._stopping()
+        wait(seconds, should_stop)
 
     def run(self):
         c = self.cfg
@@ -265,6 +330,8 @@ class PowerSweepWorker(QThread):
                 reason = self._sweep(dev, rates, fi, f)
                 self.reasons.append((f, reason))
                 self.status.emit(f"{fmt_freq(f)}: {reason}")
+                if self._limit_lowered and reason.startswith("generator limit"):
+                    break                # lowered mid-run: the ramp cannot go on safely
             self.status.emit("Stopped" if self._stop else "Done — " + "; ".join(
                 f"{fmt_freq(f)}: {r}" for f, r in self.reasons))
         except (InterruptedError, Aborted):
@@ -344,14 +411,17 @@ class PowerSweepWorker(QThread):
         rng = [dev.set_range(0.8, ch) for ch in chs]
 
         # 1. small level: gain estimate
-        vin = min(PROBE_VRMS, c.gen_limit / math.sqrt(2))
+        lim = self._adopt_gen_limit(dev)
+        vin = min(PROBE_VRMS, lim / math.sqrt(2))
         if fi == 0:
-            f_act = dev.start_gen("Sine", f, vin * math.sqrt(2))
+            f_act, vin = self._start_drive(dev, f, vin)
         else:                                # running: level down first, then frequency
-            self._set_amp(dev, vin * math.sqrt(2))
+            vin = self._set_drive(dev, vin)
             f_act = self._set_freq(dev, f)
-        wait(settle, self._stopping)
+        self._settle(dev, settle)
+        vin = self._drive_vin(dev, vin)
         p = self._measure(dev, f_act, fs_act, rng, vin)
+        vin = p["vin"]
         gain = max(p["v1"][ch] for ch in chs) / vin
         check_probe_gain(gain)
 
@@ -359,6 +429,11 @@ class PowerSweepWorker(QThread):
         k = 0
         last_vin, last_power, final = 0.0, 0.0, False
         while not self._stop:
+            was_pk = self._applied_pk
+            lim = self._adopt_gen_limit(dev)
+            if self._applied_pk < was_pk:
+                # lowered at once to a new limit: last_vin tracks the drive actually on
+                last_vin = lim / math.sqrt(2)
             target = c.p_start * 10 ** (k / c.ppd)
             limit_step = target > c.max_power * 1.0001
             if limit_step:
@@ -371,21 +446,42 @@ class PowerSweepWorker(QThread):
             # then costs a few steps, not an overdriven amplifier
             vin = min(want, max(last_vin, PROBE_VRMS) * MAX_STEP)
             levelling = vin < want * 0.999
-            at_gen_limit = vin * math.sqrt(2) > c.gen_limit
+            at_gen_limit = vin * math.sqrt(2) > lim * (1 + 1e-9)
             if at_gen_limit:
-                vin = c.gen_limit / math.sqrt(2)
+                vin = lim / math.sqrt(2)
                 if vin <= last_vin * 1.001:
-                    return f"generator limit {c.gen_limit:g} V pk reached"
+                    return f"generator limit {lim:g} V pk reached"
             if vin <= last_vin * 1.001:
                 k += 1                       # gain estimate rose: skip to a higher target
                 final = final or limit_step
                 continue
+            wanted_vin = vin
+            vin = self._set_drive(dev, vin)
+            if vin < wanted_vin * (1 - 1e-9):
+                # the limit was lowered just before applying: the drive is at the limit
+                at_gen_limit = True
+                if vin <= last_vin * 1.001:
+                    return f"generator limit {c.gen_limit:g} V pk reached"
             last_vin = vin
-            self._set_amp(dev, vin * math.sqrt(2))
-            wait(settle, self._stopping)
+            self._settle(dev, settle)
+            lim = self._adopt_gen_limit(dev)
+            if vin * math.sqrt(2) > lim * (1 + 1e-9):
+                # lowered while settling: the generator is already at the new limit and
+                # this step cannot go on
+                return f"generator limit {lim:g} V pk reached"
             p = self._measure(dev, f_act, fs_act, rng, vin)
             if p is None:
                 break
+            lim = self._adopt_gen_limit(dev)
+            if p["vin"] * math.sqrt(2) > lim * (1 + 1e-9):
+                # lowered during the capture: the drive is at the limit now, and the step
+                # is cut by it (the result reports the new limit)
+                at_gen_limit = True
+                p["vin"] = lim / math.sqrt(2)
+            elif p["vin"] < vin * (1 - 1e-9):
+                at_gen_limit = True         # lowered during the capture
+            vin = p["vin"]
+            last_vin = vin
             p["target"] = target
             p["levelling"] = levelling and not at_gen_limit
             last_power = max(p["power"][ch] for ch in chs)
@@ -399,7 +495,7 @@ class PowerSweepWorker(QThread):
             if not end and last_power > c.max_power * 1.05:
                 end = f"power limit {fmt_w(c.max_power)} reached"
             if not end and at_gen_limit:
-                end = f"generator limit {c.gen_limit:g} V pk reached"
+                end = f"generator limit {lim:g} V pk reached"
             p["ramp_end"] = end
             self._on_step(p)
             if end:
@@ -417,6 +513,7 @@ class PowerSweepWorker(QThread):
         c = self.cfg
         chs = list(c.channels)
         for _ in range(6):                               # auto range
+            vin = self._capture_vin(dev, vin)
             xs = dev.capture(self._stopping)
             changed = False
             for i, (x, ch) in enumerate(zip(xs, chs)):
@@ -432,10 +529,13 @@ class PowerSweepWorker(QThread):
             # (clipped, and averaged in it read the level low). Take one at the final
             # range; every capture from here on is at that range, so the clip test below
             # compares each against the range it was taken at (review FFT4-2).
+            vin = self._capture_vin(dev, vin)
             xs = dev.capture(self._stopping)
         caps = [xs]
         while len(caps) < c.n_avg:
+            vin = self._capture_vin(dev, vin)
             caps.append(dev.capture(self._stopping))
+        vin = self._drive_vin(dev, vin)      # limit lowered during the last capture
         clip = [any(np.max(np.abs(x[i])) >= CLIP_FRACTION * rng[i] for x in caps)
                 for i in range(len(chs))]
         p = dict(freq=f, vin=vin, ch=chs, v1=[], power=[], thd=[], thdn=[], h=[], clip=clip,
@@ -636,8 +736,19 @@ class PowerTab(QWidget):
         if s is None:
             self.limits.setText("Load 8 Ω · max. 15 W · max. THD 10 % · generator ≤ 12 V pk")
             return
+        lim = s.gen_limit_vpk()
         self.limits.setText(f"Load {s.load_ohm():g} Ω · stops at {s.max_power_w():g} W or "
-                            f"{s.max_thd_pct():g} % THD · generator ≤ {s.gen_limit_vpk():g} V pk")
+                            f"{s.max_thd_pct():g} % THD · generator ≤ {lim:g} V pk")
+        self._push_gen_limit(lim)
+
+    def _push_gen_limit(self, lim):
+        """Forward the Amplifier tab's generator limit to a running sweep (review LIVE5-1)."""
+        w = self.worker
+        if w is None or not getattr(w, "isRunning", lambda: False)():
+            return
+        setter = getattr(w, "set_gen_limit", None)
+        if callable(setter):
+            setter(lim)
 
     def _limits(self):
         s = self.setup
