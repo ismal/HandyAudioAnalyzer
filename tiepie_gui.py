@@ -485,9 +485,10 @@ class BodeTab(QWidget):
         self.xcursors = [FreqXCursor(p.getPlotItem().vb, lambda: None) for p in self._plots]
         # one line at 12 px: the two-channel readout with the X-cursor still fits beside the
         # buttons, and the readout line between the plot and the Nearest point row is small
-        self.cursor_info = info_label(1, size=12)
+        self.cursor_info = info_label(1, size=11)
+        self._cursor_html, self._hovering = " ", False
         self.cset = CursorSet([(p, p.getPlotItem().vb) for p in self._plots],
-                              self.cursor_info.setText)
+                              self._set_cursor_text)
         y_tip = ("Measure a level and a difference on CH{n}'s axis, in the gain (dB) or the\n"
                  "phase (°) plot: click in a plot for the first line, move the mouse up or\n"
                  "down, click again to fix the second (or press, drag and release).\n"
@@ -520,11 +521,10 @@ class BodeTab(QWidget):
         right.addLayout(top)
         right.addWidget(self.gain_plot, 1)
         right.addWidget(self.phase_plot, 1)
-        right.addWidget(self.cursor_info)
-        below = QHBoxLayout()                   # Nearest point and Fit axes on one level
-        below.addWidget(self.cursor_label, 1)
-        below.addWidget(self.fit_btn)
-        right.addLayout(below)
+        info_row = QHBoxLayout()                # readout and Fit axes, right under the plot
+        info_row.addWidget(self.cursor_info, 1)
+        info_row.addWidget(self.fit_btn, 0, Qt.AlignTop)
+        right.addLayout(info_row)
         self.mode.currentIndexChanged.connect(self._apply_mode)
         self.view.currentIndexChanged.connect(self._view_changed)
         self.ref_freq.editingFinished.connect(self._view_changed)
@@ -1172,16 +1172,30 @@ class BodeTab(QWidget):
             w.setEnabled(not running)
         self._update_cal_label()
 
+    def _set_cursor_text(self, html):
+        """Cursor readout from CursorSet; shown unless the nearest-point hover has the line."""
+        self._cursor_html = html
+        if not self._hovering:
+            self.cursor_info.setText(html or " ")
+
+    def _show_hover(self, text):
+        """The nearest-point readout shares the cursor line: it replaces the cursor values
+        while the mouse is over a plot and gives them back when it leaves."""
+        self._hovering = bool(text)
+        self.cursor_label.setText(text or " ")      # kept for compatibility, not shown
+        self.cursor_info.setText(text if text else (self._cursor_html or " "))
+
     def _on_mouse(self, plot, pos):
         vb = plot.getPlotItem().vb
         if not plot.sceneBoundingRect().contains(pos) or not self.results:
+            self._show_hover("")
             return
         x = 10 ** vb.mapSceneToView(pos).x()
         r = min(self.results, key=lambda r: abs(np.log10(r["freq_hz"]) - np.log10(x)))
         view = self.view.currentIndex()
         if view == VIEW_DIFF and "gain2_db" in r:
             opp = 180.0 if (self._bal and self._bal.opposite_polarity) else 0.0
-            self.cursor_label.setText(
+            self._show_hover(
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   CH1 − CH2 "
                 f"{r['gain_db'] - r['gain2_db']:+.3f} dB "
                 f"{bb.wrap_deg(r['phase_deg'] - r['phase2_deg'] - opp):+.2f}°")
@@ -1193,12 +1207,12 @@ class BodeTab(QWidget):
             if "gain2_db" in r:
                 r["gain2_db"] -= o2
         if "gain2_db" in r:
-            self.cursor_label.setText(
+            self._show_hover(
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
                 f"CH1 {r['gain_db']:+.3f} dB {r['phase_deg']:+.2f}°   "
                 f"CH2 {r['gain2_db']:+.3f} dB {r['phase2_deg']:+.2f}°")
         else:
-            self.cursor_label.setText(
+            self._show_hover(
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
                 f"{r['gain_db']:+.3f} dB   {r['phase_deg']:+.2f}°")
 
