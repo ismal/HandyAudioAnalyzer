@@ -510,6 +510,7 @@ class BodeTab(QWidget):
                              lambda: list(self.results))
 
         right = QVBoxLayout()
+        right.setSpacing(2)
         top = QHBoxLayout()
         top.addWidget(self.refs, 1)
         for b in self.cset.buttons:                 # next to the references, as on all tabs
@@ -517,10 +518,12 @@ class BodeTab(QWidget):
         right.addLayout(top)
         right.addWidget(self.gain_plot, 1)
         right.addWidget(self.phase_plot, 1)
-        right.addWidget(self.cursor_info)
+        info_row = QHBoxLayout()                # readout and Fit axes right below the plot
+        info_row.addWidget(self.cursor_info, 1)
+        info_row.addWidget(self.fit_btn, 0, Qt.AlignTop)
+        right.addLayout(info_row)
         below = QHBoxLayout()
         below.addWidget(self.cursor_label, 1)
-        below.addWidget(self.fit_btn)
         right.addLayout(below)
         self.mode.currentIndexChanged.connect(self._apply_mode)
         self.view.currentIndexChanged.connect(self._view_changed)

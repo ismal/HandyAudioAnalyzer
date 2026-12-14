@@ -769,7 +769,7 @@ class StepTab(QWidget):
                          for ch in (0, 1)]
         self.xcursors = [(FreqXCursor if k == 2 else XCursor)(vb, lambda: None)
                          for k, vb in enumerate(vbs)]
-        self.cursor_info = info_label()   # fixed height: the plot stays put
+        self.cursor_info = info_label(1)   # fixed height: the plot stays put
         self.cset = CursorSet(list(zip(plots, vbs)), self.cursor_info.setText)
         y_tip = ("Measure levels and their difference for CH{n} in either plot, in that plot's\n"
                  "units: click for the first line, move the mouse up or down, click again to\n"
@@ -790,6 +790,7 @@ class StepTab(QWidget):
         for b in self.cset.buttons:                 # next to the references, as on all tabs
             top_row.addWidget(b)
         right = QVBoxLayout()
+        right.setSpacing(2)
         right.addLayout(top_row)
         right.addWidget(self.pages, 1)
         right.addWidget(self.cursor_info)
