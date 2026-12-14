@@ -12,6 +12,8 @@ import time
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
+
+from ref_slot import ElidedCheckBox, compact
 from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QFileDialog, QFrame, QHBoxLayout, QMenu,
@@ -168,7 +170,7 @@ class RefSlot(QFrame):
         self.swatch.setToolTip("Change colour")
         self.swatch.clicked.connect(self.pick_color)
 
-        self.show_box = QCheckBox(self.name)
+        self.show_box = ElidedCheckBox(self.name, min_text=f"Ref {self.index + 1}…")
         self.show_box.setChecked(True)
         self.show_box.toggled.connect(self._apply_visibility)
 
@@ -190,6 +192,7 @@ class RefSlot(QFrame):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 3, 6, 3)
         lay.addWidget(self.swatch)
+        compact(self.store_btn)
         lay.addWidget(self.show_box, 1)
         lay.addWidget(self.store_btn)
         lay.addWidget(self.menu_btn)

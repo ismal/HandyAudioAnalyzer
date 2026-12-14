@@ -1,10 +1,75 @@
 """Per-channel reference slot (colour, show/hide, Store, Clear), shared by the
 Oscilloscope and THD tabs."""
 
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QCheckBox, QColorDialog, QFrame, QHBoxLayout, QPushButton
+from PySide6.QtWidgets import (QCheckBox, QColorDialog, QFrame, QHBoxLayout, QPushButton,
+                               QSizePolicy, QStyle, QStyleOption)
 
 REF_COLORS = ("#9467bd", "#ff7f0e")       # default reference colours per channel
+
+
+def compact(button, pad=22):
+    """A push button that may shrink to its text (Qt keeps one at about 80 px), wider when
+    there is room."""
+    pol = button.sizePolicy()
+    pol.setHorizontalPolicy(QSizePolicy.Preferred)
+    button.setSizePolicy(pol)
+    button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + pad)
+    return button
+
+
+class ElidedCheckBox(QCheckBox):
+    """A check box whose label is shortened with "…" when there is not room for all of it,
+    the whole label then in the tooltip. Its minimum width is that of `min_text`, so a long
+    label (a stored reference's name) does not set the window's minimum width."""
+
+    def __init__(self, text="", min_text="Ref 1…"):
+        super().__init__()
+        self._full, self._tip, self._min_text = "", "", min_text
+        # Qt's own policy for a check box keeps it at its full width (Minimum)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setText(text)
+
+    def setText(self, text):
+        self._full = text
+        self._elide()
+        self.updateGeometry()
+
+    def text(self):
+        return self._full
+
+    def setToolTip(self, tip):
+        self._tip = tip
+        self._elide()
+
+    def _extra(self):
+        opt = QStyleOption()
+        opt.initFrom(self)
+        st = self.style()
+        return (st.pixelMetric(QStyle.PM_IndicatorWidth, opt, self)
+                + st.pixelMetric(QStyle.PM_CheckBoxLabelSpacing, opt, self) + 6)
+
+    def _elide(self):
+        room = max(0, self.width() - self._extra())
+        shown = self.fontMetrics().elidedText(self._full, Qt.ElideRight, room)
+        super().setText(shown)
+        cut = shown != self._full
+        tip = (self._full + ("\n" + self._tip if self._tip else "")) if cut else self._tip
+        super().setToolTip(tip)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._elide()
+
+    def sizeHint(self):
+        h = super().sizeHint().height()
+        return QSize(self._extra() + self.fontMetrics().horizontalAdvance(self._full), h)
+
+    def minimumSizeHint(self):
+        h = super().minimumSizeHint().height()
+        w = self.fontMetrics().horizontalAdvance(min(self._full, self._min_text, key=len))
+        return QSize(self._extra() + w + 6, h)      # + slack: digits differ in width
 
 
 class ChannelRefSlot(QFrame):
@@ -24,7 +89,7 @@ class ChannelRefSlot(QFrame):
         self.swatch.setFixedSize(22, 22)
         self.swatch.setToolTip("Change colour")
         self.swatch.clicked.connect(self.pick_color)
-        self.show_box = QCheckBox()
+        self.show_box = ElidedCheckBox(min_text=f"{self.label}…")
         self.show_box.setChecked(True)
         self.show_box.toggled.connect(lambda _: self._on_change())
         self.store_btn = QPushButton("Store")
@@ -32,6 +97,8 @@ class ChannelRefSlot(QFrame):
         self.store_btn.clicked.connect(lambda: self._on_store(self.ch))
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.clicked.connect(self.clear)
+        compact(self.store_btn)
+        compact(self.clear_btn)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 3, 6, 3)
         lay.addWidget(self.swatch)
