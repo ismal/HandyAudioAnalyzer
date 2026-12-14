@@ -770,7 +770,8 @@ class StepTab(QWidget):
         self.xcursors = [(FreqXCursor if k == 2 else XCursor)(vb, lambda: None)
                          for k, vb in enumerate(vbs)]
         self.cursor_info = info_label(1)   # fixed height: the plot stays put
-        self.cset = CursorSet(list(zip(plots, vbs)), self.cursor_info.setText)
+        self.cursor_info.setVisible(False)   # no empty row until a cursor is switched on
+        self.cset = CursorSet(list(zip(plots, vbs)), self._set_cursor_text)
         y_tip = ("Measure levels and their difference for CH{n} in either plot, in that plot's\n"
                  "units: click for the first line, move the mouse up or down, click again to\n"
                  "fix the second (or press, drag and release). Afterwards both lines can be\n"
@@ -783,6 +784,8 @@ class StepTab(QWidget):
                         "two frequencies and their ratio. Click, move, click (or press, drag\n"
                         "and release). Click the button again to remove the lines.",
             self.xcursors)
+        for b in self.cset.buttons:
+            b.toggled.connect(self._cursor_row_visible)
         self.cset.refresh()
         top_row = QHBoxLayout()
         for slot in self.ref_slots:
@@ -816,6 +819,13 @@ class StepTab(QWidget):
         self.limits.setText(f"<span style='color:gray'>Amplifier tab: load {load:g} Ω · max. "
                             f"{max_p:g} W (square ≤ {vmax:.3g} V pk) · generator ≤ {gen_lim:g} "
                             f"V pk · quiet tone {QUIET_DB:g} dB re {max_p:g} W</span>")
+
+    def _set_cursor_text(self, html):
+        self.cursor_info.setText(html)
+
+    def _cursor_row_visible(self, *_):
+        """The readout line exists only while a cursor button is on."""
+        self.cursor_info.setVisible(self.cset.armed is not None)
 
     def _mode_changed(self, *_):
         mode = self.mode.currentIndex()

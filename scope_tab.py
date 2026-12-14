@@ -1021,6 +1021,9 @@ class ScopeTab(QWidget):
                         "Click the button again to remove the lines.", [self.xcursor])
         self.cur_btns = self.cset.buttons
         self.cursor_info = info_label()   # fixed height: the plot stays put
+        self.cursor_info.setVisible(False)   # no empty row until a cursor is switched on
+        for b in self.cset.buttons:
+            b.toggled.connect(self._cursor_row_visible)
         self.cset.refresh()
 
         self.reset_y_btn = QPushButton("Reset Y axes")
@@ -1314,6 +1317,11 @@ class ScopeTab(QWidget):
     def _set_cursor_text(self, html):
         if hasattr(self, "cursor_info"):
             self.cursor_info.setText(html)
+
+    def _cursor_row_visible(self, *_):
+        """The readout line exists only while a cursor button is on, so an unused tab has no
+        empty row (and switching one on reserves it before the first click)."""
+        self.cursor_info.setVisible(self.cset.armed is not None)
 
     def _sync_vb2(self):
         self.vb2.setGeometry(self.vb1.sceneBoundingRect())
