@@ -293,6 +293,9 @@ class Hs3Backend:
                 gen.symmetry = 0.5
             except Exception:
                 pass
+
+    def set_amplitude(self, amplitude):
+        self.gen.amplitude = amplitude
         gen.output_enable = True
         gen.start()
         return float(gen.frequency)
@@ -350,6 +353,9 @@ class SimBackend:
         self.kind, self.f, self.amp = kind, f, amplitude
         return f
 
+    def set_amplitude(self, amplitude):
+        self.amp = amplitude
+
     def capture(self, should_stop=None):
         time.sleep(min(self.n / self.fs, 0.15))
         c = self.cfg
@@ -395,9 +401,15 @@ class ThdWorker(QThread):
         super().__init__()
         self.cfg = cfg
         self._stop = False
+        self._new_amp = None
 
     def stop(self):
         self._stop = True
+
+    def set_amplitude(self, amplitude):
+        """Generator limit lowered while the run continues (Amplifier tab): the generator
+        follows before the next capture (review FFT5-1, as the Bode and Balance sweeps)."""
+        self._new_amp = float(amplitude)
 
     def _stopping(self):
         return self._stop
@@ -472,6 +484,10 @@ class ThdWorker(QThread):
             first = True
             self.status.emit("Measuring…" if not c.continuous else "Measuring continuously…")
             while not self._stop:
+                if (c.source == "gen" and self._new_amp is not None
+                        and self._new_amp != c.amplitude):
+                    c.amplitude = self._new_amp        # generator limit lowered mid-run
+                    dev.set_amplitude(c.amplitude)
                 caps, clipped = [], [False] * len(chs)     # caps: list of [x per channel]
                 while len(caps) < c.n_avg and not self._stop:
                     xs = dev.capture(self._stopping)
@@ -756,6 +772,9 @@ class ThdTab(QWidget):
         self.measure_btn.clicked.connect(lambda: self.start(False))
         self.cont_btn.clicked.connect(lambda: self.start(True))
         self.stop_btn.clicked.connect(self.stop)
+        # a lowered generator limit (Amplifier tab) clamps the amplitude box: the running
+        # generator follows (review FFT5-1)
+        self.amplitude.valueChanged.connect(self._on_amplitude_changed)
         self.export_btn.clicked.connect(self.export_csv)
         self.status = QLabel("Ready")
         self.status.setWordWrap(True)
@@ -1191,6 +1210,12 @@ class ThdTab(QWidget):
         if self._holding and self.busy is not None:
             self.busy.release(OWNER)
         self._holding = False
+
+    def _on_amplitude_changed(self, value):
+        """The Amplifier tab lowered the generator limit mid-run: lower the generator too
+        (review FFT5-1, as the Bode and Balance sweeps)."""
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.set_amplitude(value)
 
     def _set_running(self, running):
         self.measure_btn.setEnabled(not running)
