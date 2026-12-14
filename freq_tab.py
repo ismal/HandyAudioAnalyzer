@@ -509,10 +509,10 @@ class FreqTab(QWidget):
         self.plot.scene().sigMouseMoved.connect(self._on_mouse)
         self.key = QLabel(" ")
         self.key.setTextFormat(Qt.RichText)
+        self._key_text, self._hovering = " ", False
         right = QVBoxLayout()
         right.addWidget(self.plot, 1)
         right.addWidget(self.key)
-        right.addWidget(self.cursor)
 
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
@@ -797,7 +797,14 @@ class FreqTab(QWidget):
             if self._reference_mismatch():
                 text = "reference from other settings: " + text[len("reference ("):-1]
             parts.append(f"<span style='color:{REF_COLOR}'>– – {text}</span>")
-        self.key.setText("&nbsp;&nbsp;&nbsp;".join(parts))
+        self._set_key("&nbsp;&nbsp;&nbsp;".join(parts))
+
+    def _set_key(self, html):
+        """The key under the plot; hidden while it has no text (it takes a line of height)."""
+        self._key_text = html
+        self._hovering = False
+        self.key.setText(html)
+        self.key.setVisible(bool(html.strip()))
 
     def _interp(self, xs, ys, f):
         if len(xs) < 2 or not xs[0] * 0.97 <= f <= xs[-1] * 1.03:
@@ -895,6 +902,10 @@ class FreqTab(QWidget):
 
     def _on_mouse(self, pos):
         if not self.plot.sceneBoundingRect().contains(pos) or not self.points:
+            if self._hovering:                  # leave: the key comes back
+                self._hovering = False
+                self.key.setText(self._key_text)
+                self.key.setVisible(bool(self._key_text.strip()))
             return
         x = 10 ** self.plot.getPlotItem().vb.mapSceneToView(pos).x()
         p = min(self.points, key=lambda q: abs(math.log10(q["freq"] / x)))
@@ -910,7 +921,11 @@ class FreqTab(QWidget):
                 v, b = p["pmax"][ch], _below(p, ch)
                 parts.append(f"CH{ch + 1} " + (fmt_w(v) if v else f"< {fmt_w(b)}" if b else
                                                f"> {fmt_w(p['reached'][ch] or 0)}"))
-        self.cursor.setText("   ".join(parts))
+        text = "   ".join(parts)
+        self.cursor.setText(text)               # kept for compatibility, not shown
+        self._hovering = True                   # the nearest-point readout takes the key line
+        self.key.setText(text)
+        self.key.setVisible(True)
 
     def changeEvent(self, e):
         if e.type() == QEvent.PaletteChange and hasattr(self, "summary"):

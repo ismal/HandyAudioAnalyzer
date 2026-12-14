@@ -319,6 +319,7 @@ class DistortionTab(QWidget):
         self.hints = QLabel("")
         self.hints.setWordWrap(True)
         self.hints.setStyleSheet("color: #b35900;")
+        self.hints.setVisible(False)            # no empty line under the plot
 
         left = QVBoxLayout()
         for w in (src_box, inp_box, ana_box):
@@ -649,6 +650,7 @@ class DistortionTab(QWidget):
         self.res_used.setText("")
         self.details.setText(" ")
         self.hints.setText("")
+        self.hints.setVisible(False)
 
     def _redraw(self):
         if not self._dirty or self.latest is None:
@@ -749,3 +751,4 @@ class DistortionTab(QWidget):
                 hints.insert(0, f"⚠ THD above the limit ({self.setup.max_thd_pct():g} %, "
                                 "Amplifier tab).")
         self.hints.setText("\n".join(hints))
+        self.hints.setVisible(bool(hints))

@@ -393,8 +393,8 @@ class CrosstalkTab(QWidget):
         right.addWidget(self.plot, 1)
         self.key = QLabel()
         self.key.setTextFormat(Qt.RichText)
+        self._key_text, self._hovering = " ", False
         right.addWidget(self.key)
-        right.addWidget(self.cursor)
 
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
@@ -562,10 +562,16 @@ class CrosstalkTab(QWidget):
 
     def _update_key(self):
         colors = (CH_COLORS[0], CH_COLORS[1], FLOOR_COLOR)
-        self.key.setText("&nbsp;&nbsp;&nbsp;".join(
+        self._set_key("&nbsp;&nbsp;&nbsp;".join(
             f"<span style='color:{theme.map_color(colors[d])}'>{'– – ' if d == 2 else '——'}"
             f" {DIRECTIONS[d]}</span>" for d in (0, 1, 2)) + "&nbsp;&nbsp;&nbsp;▽ in the noise "
             "(upper limit)")
+
+    def _set_key(self, html):
+        self._key_text = html
+        self._hovering = False
+        self.key.setText(html)
+        self.key.setVisible(bool(html.strip()))
 
     def _update_summary(self):
         if hasattr(self, "key"):
@@ -605,6 +611,10 @@ class CrosstalkTab(QWidget):
 
     def _on_mouse(self, pos):
         if not self.plot.sceneBoundingRect().contains(pos):
+            if self._hovering:
+                self._hovering = False
+                self.key.setText(self._key_text)
+                self.key.setVisible(bool(self._key_text.strip()))
             return
         x = 10 ** self.plot.getPlotItem().vb.mapSceneToView(pos).x()
         parts = []
@@ -615,7 +625,11 @@ class CrosstalkTab(QWidget):
             p = min(pts, key=lambda p: abs(math.log10(p["freq"] / x)))
             parts.append(f"{DIRECTIONS[d]} {fmt_freq(p['freq'])}: "
                          f"{'< ' if not p['measured'] else ''}{p['db']:.1f} dB")
-        self.cursor.setText("   ".join(parts) or " ")
+        text = "   ".join(parts) or " "
+        self.cursor.setText(text)               # kept for compatibility, not shown
+        self._hovering = True
+        self.key.setText(text)
+        self.key.setVisible(True)
 
     def changeEvent(self, e):
         if e.type() == QEvent.PaletteChange and hasattr(self, "summary"):
