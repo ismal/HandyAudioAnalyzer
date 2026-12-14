@@ -483,7 +483,9 @@ class BodeTab(QWidget):
         self.ycursors = [[YCursor(ch, p.getPlotItem().vb, lambda: None, fmt=f, delta="Δ")
                           for p, f in zip(self._plots, (fmt_db, fmt_deg))] for ch in range(2)]
         self.xcursors = [FreqXCursor(p.getPlotItem().vb, lambda: None) for p in self._plots]
-        self.cursor_info = info_label()   # fixed height: the plot stays put
+        # one line at 12 px: the two-channel readout with the X-cursor still fits beside the
+        # buttons, and the readout line between the plot and the Nearest point row is small
+        self.cursor_info = info_label(1, size=12)
         self.cset = CursorSet([(p, p.getPlotItem().vb) for p in self._plots],
                               self.cursor_info.setText)
         y_tip = ("Measure a level and a difference on CH{n}'s axis, in the gain (dB) or the\n"
@@ -518,12 +520,10 @@ class BodeTab(QWidget):
         right.addLayout(top)
         right.addWidget(self.gain_plot, 1)
         right.addWidget(self.phase_plot, 1)
-        info_row = QHBoxLayout()                # readout and Fit axes right below the plot
-        info_row.addWidget(self.cursor_info, 1)
-        info_row.addWidget(self.fit_btn, 0, Qt.AlignTop)
-        right.addLayout(info_row)
-        below = QHBoxLayout()
+        right.addWidget(self.cursor_info)
+        below = QHBoxLayout()                   # Nearest point and Fit axes on one level
         below.addWidget(self.cursor_label, 1)
+        below.addWidget(self.fit_btn)
         right.addLayout(below)
         self.mode.currentIndexChanged.connect(self._apply_mode)
         self.view.currentIndexChanged.connect(self._view_changed)

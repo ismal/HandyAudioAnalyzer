@@ -327,12 +327,12 @@ def fmt_df(d):
     return ("−" if d < 0 else "+") + fmt_freq(abs(d)) if d else "0 Hz"
 
 
-def info_label(lines=2):
+def info_label(lines=2, size=13):
     """The readout below a plot: rich text, wrapped, and of a fixed height, so that the plot
     above does not shrink while a pair is placed (the text grows with the first click)."""
     lb = QLabel("&nbsp;")
     lb.setTextFormat(Qt.RichText)
-    lb.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
+    lb.setStyleSheet(f"font-family: Consolas, monospace; font-size: {size}px;")
     lb.setWordWrap(True)
     lb.setAlignment(Qt.AlignLeft | Qt.AlignTop)
     lb.setFixedHeight(lines * lb.fontMetrics().lineSpacing() + 6)
