@@ -119,3 +119,35 @@ def test_fmt_volt():
     assert scope_tab.fmt_volt(0.5) == "+500.0 mV"
     assert scope_tab.fmt_volt(-2.25) == "-2.250 V"
     assert scope_tab.fmt_volt(1.5, signed=False) == "1.500 V"
+
+
+def test_arrow_joins_the_lines_with_the_delta(app, tab):
+    tab.ycur_btns[1].setChecked(True)
+    _click(tab, _view_pt(tab, tab.vb2, 2.5))
+    _click(tab, _view_pt(tab, tab.vb2, -1.5))
+    cur = tab.ycursors[1]
+    y1, y2 = cur.values()
+    xs, ys = cur.arrow.getData()
+    assert list(ys) == [max(y1, y2), min(y1, y2)] and xs[0] == xs[1]
+    (x0, x1), _ = tab.vb2.viewRange()
+    assert xs[0] == pytest.approx(x0 + 0.86 * (x1 - x0))          # CH2 near the right edge
+    assert "ΔV" in cur.delta.toPlainText()
+    assert cur.lines[0].pen.style() == Qt.DotLine
+    tab.ycur_btns[1].setChecked(False)
+    assert cur.arrow.scene() is None and cur.delta.scene() is None
+
+
+def test_dragged_line_keeps_the_channel_colour_in_dark_theme(app):
+    import theme
+    theme.apply("dark")
+    try:
+        t = scope_tab.ScopeTab()
+        ln = t.ycursors[0].lines[0]
+        want = theme.map_color(scope_tab.CH_COLORS[0])
+        assert ln.hoverPen.color().name() == want.lower()          # not the light-theme blue
+        theme.apply("light")                       # switched while no pair is placed
+        t.ycursors[0].begin(1.0)
+        assert ln.hoverPen.color().name() == scope_tab.CH_COLORS[0]
+        assert ln.pen.color().name() == scope_tab.CH_COLORS[0]
+    finally:
+        theme.apply("light")

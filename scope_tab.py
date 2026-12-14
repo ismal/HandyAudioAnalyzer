@@ -730,9 +730,6 @@ class _TimeOnlyAreaViewBox(pg.ViewBox):
         super().mouseDragEvent(ev, 0 if axis is None else axis)
 
 
-CURSOR_COLOR = "#202020"        # the dark theme shows it white (theme.DARK_MAP)
-
-
 def fmt_volt(v, signed=True):
     """1.234 V, or -12.3 mV below 1 V."""
     sign = "+" if signed else ""
@@ -744,15 +741,22 @@ def fmt_volt(v, signed=True):
 class YCursor:
     """Two horizontal lines on one channel's voltage axis and the difference between them.
     Placed with click, move, click (or press, drag, release); afterwards both lines can
-    be dragged. Its values are in that channel's axis units (V at the probe tip)."""
+    be dragged. Its values are in that channel's axis units (V at the probe tip).
+
+    The lines are dotted in the channel's colour; a vertical arrow joins them, with ΔV
+    next to it (CH1 near the left edge, CH2 near the right one, so the two never meet)."""
+
+    ARROW_X = (0.14, 0.86)                 # arrow position, fraction of the time axis
 
     def __init__(self, ch, vb, on_change):
         self.ch, self.vb, self.on_change = ch, vb, on_change
         self.state = 0                    # 0 no lines, 1 second line follows the mouse, 2 fixed
+        col = CH_COLORS[ch]
         self.lines = []
         for k in range(2):
-            ln = pg.InfiniteLine(angle=0, movable=True, pen=pg.mkPen(CURSOR_COLOR, width=1.2),
-                                 hoverPen=pg.mkPen(CURSOR_COLOR, width=3))
+            ln = pg.InfiniteLine(angle=0, movable=True,
+                                 pen=pg.mkPen(col, width=1.5, style=Qt.DotLine),
+                                 hoverPen=pg.mkPen(col, width=3, style=Qt.DotLine))
             ln.setZValue(20)
             ln.label = pg.InfLineLabel(ln, "", position=0.04 if ch == 0 else 0.96,
                                        anchors=[(0, 1), (0, 1)] if ch == 0 else [(1, 1), (1, 1)],
@@ -760,6 +764,31 @@ class YCursor:
             ln.setToolTip(f"CH{ch + 1} Y-cursor (drag to move)")
             ln.sigPositionChanged.connect(self._changed)
             self.lines.append(ln)
+        # the arrow: a shaft with a small triangle at each end (theme-coloured like any
+        # curve), and the difference next to it
+        self.arrow = pg.PlotDataItem([], [], pen=pg.mkPen(col, width=1.2), symbol=["t1", "t"],
+                                     symbolSize=9, symbolPen=pg.mkPen(col), symbolBrush=col)
+        self.arrow.setZValue(21)
+        self.delta = pg.TextItem("", color=col, anchor=(0, 0.5) if ch == 0 else (1, 0.5))
+        self.delta.setZValue(22)
+        f = self.delta.textItem.font()
+        f.setBold(True)
+        self.delta.setFont(f)
+        self.extras = [self.arrow, self.delta]
+        vb.sigRangeChanged.connect(self._place_arrow)
+
+    def _style(self):
+        """Pens and colours through the theme hooks, so a pair placed after a theme switch
+        (its items were not in a plot then, so nothing restyled them) has the current one."""
+        col = CH_COLORS[self.ch]
+        for ln in self.lines:
+            ln.setPen(pg.mkPen(col, width=1.5, style=Qt.DotLine))
+            ln.setHoverPen(pg.mkPen(col, width=3, style=Qt.DotLine))
+            ln.label.setColor(col)
+        self.arrow.setPen(pg.mkPen(col, width=1.2))
+        self.arrow.setSymbolPen(pg.mkPen(col))
+        self.arrow.setSymbolBrush(col)
+        self.delta.setColor(col)
 
     def values(self):
         """(Y1, Y2) in volts, None without lines; Y2 is None until it is placed."""
@@ -769,9 +798,11 @@ class YCursor:
 
     def begin(self, y):
         """First line at y; the second follows the mouse until fix()."""
+        self._style()
+        for it in self.lines + self.extras:
+            if it.scene() is None:
+                self.vb.addItem(it, ignoreBounds=True)
         for ln in self.lines:
-            if ln.scene() is None:
-                self.vb.addItem(ln, ignoreBounds=True)
             ln.setValue(y)
         self.state = 1
         self._changed()
@@ -786,9 +817,9 @@ class YCursor:
             self._changed()
 
     def clear(self):
-        for ln in self.lines:
-            if ln.scene() is not None:
-                self.vb.removeItem(ln)
+        for it in self.lines + self.extras:
+            if it.scene() is not None:
+                self.vb.removeItem(it)
         self.state = 0
         self._changed()
 
@@ -797,8 +828,22 @@ class YCursor:
             y1, y2 = self.values()
             name = f"CH{self.ch + 1}"
             self.lines[0].label.setFormat(f"{name} Y1 {fmt_volt(y1)}")
-            self.lines[1].label.setFormat(f"{name} Y2 {fmt_volt(y2)}   ΔV {fmt_volt(y2 - y1)}")
+            self.lines[1].label.setFormat(f"{name} Y2 {fmt_volt(y2)}")
+            self.delta.setText(f" ΔV {fmt_volt(y2 - y1)} ")
+            self._place_arrow()
         self.on_change()
+
+    def _place_arrow(self, *_):
+        """Shaft from Y1 to Y2 at a fixed place on the time axis (it follows a pan or zoom),
+        a triangle pointing outwards at each end, ΔV beside the middle."""
+        if not self.state:
+            return
+        y1, y2 = self.values()
+        (x0, x1), _ = self.vb.viewRange()
+        x = x0 + self.ARROW_X[self.ch] * (x1 - x0)
+        lo, hi = min(y1, y2), max(y1, y2)
+        self.arrow.setData([x, x], [hi, lo], symbol=["t1", "t"])   # up at the top, down below
+        self.delta.setPos(x, 0.5 * (y1 + y2))
 
 
 class AxisOnlyViewBox(pg.ViewBox):

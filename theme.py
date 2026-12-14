@@ -67,7 +67,6 @@ DARK_MAP = {
     "#d5dde6": "#2f3743",
     "#ffffff": "#12161b",   # white -> plot background
     "#000000": "#d8dee6",   # black -> text
-    "#202020": "#ffffff",   # oscilloscope Y-cursor lines: dark grey -> white
 }
 _NAMED = {"w": "#ffffff", "white": "#ffffff", "k": "#000000", "black": "#000000"}
 
@@ -202,7 +201,8 @@ def install():
     PDI, IL, TI, BGI = pg.PlotDataItem, pg.InfiniteLine, pg.TextItem, pg.BarGraphItem
     _orig.update(setData=PDI.setData, setPen=PDI.setPen, setSymbolPen=PDI.setSymbolPen,
                  setSymbolBrush=PDI.setSymbolBrush, setFillBrush=PDI.setFillBrush,
-                 il_setPen=IL.setPen, ti_setColor=TI.setColor, bgi_setOpts=BGI.setOpts,
+                 il_setPen=IL.setPen, il_setHoverPen=IL.setHoverPen,
+                 ti_setColor=TI.setColor, bgi_setOpts=BGI.setOpts,
                  setStyleSheet=QWidget.setStyleSheet)
 
     def setData(self, *args, **kw):
@@ -226,6 +226,13 @@ def install():
         v = pg.mkPen(*args, **kw)
         _remember(self, "il_pen", v)
         return _orig["il_setPen"](self, map_pen(v))
+
+    def il_setHoverPen(self, *args, **kw):
+        # the pen while the mouse is on the line or drags it: without this, a line set up
+        # in light-theme colours turned dark while it was dragged in the dark theme
+        v = pg.mkPen(*args, **kw)
+        _remember(self, "il_hover", v)
+        return _orig["il_setHoverPen"](self, map_pen(v))
 
     def ti_setColor(self, color):
         _remember(self, "color", color)
@@ -286,6 +293,7 @@ def install():
     PDI.setSymbolBrush = single("setSymbolBrush", "symbolBrush")
     PDI.setFillBrush = single("setFillBrush", "fillBrush")
     IL.setPen = il_setPen
+    IL.setHoverPen = il_setHoverPen
     TI.setColor = ti_setColor
     BGI.setOpts = bgi_setOpts
     QWidget.setStyleSheet = setStyleSheet
@@ -302,8 +310,11 @@ def _restyle_item(item):
             if k in item.opts:
                 item.opts[k] = _mapped(k, v)
         item.updateItems(styleUpdate=True)
-    elif isinstance(item, pg.InfiniteLine) and "il_pen" in o:
-        _orig["il_setPen"](item, map_pen(o["il_pen"]))
+    elif isinstance(item, pg.InfiniteLine):
+        if "il_pen" in o:
+            _orig["il_setPen"](item, map_pen(o["il_pen"]))
+        if "il_hover" in o:
+            _orig["il_setHoverPen"](item, map_pen(o["il_hover"]))
     elif isinstance(item, pg.TextItem) and "color" in o:
         _orig["ti_setColor"](item, map_qcolor(pg.mkColor(o["color"])))
     elif isinstance(item, pg.BarGraphItem):

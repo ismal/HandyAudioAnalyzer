@@ -380,14 +380,15 @@ relative to the trigger point, so you can compare a new signal with an earlier o
 reference row measure a level and a voltage difference on that channel's axis (each channel
 has its own scale, so each has its own pair of lines):
 1. Click the button (it turns the accent colour); the mouse pointer becomes a cross.
-2. Click in the plot: a white horizontal line (dark in the light theme) marks that level, *Y1*.
-3. Move the mouse up or down: a second line, *Y2*, follows it and shows the difference
-   **ΔV = Y2 − Y1**.
+2. Click in the plot: a dotted horizontal line in the channel's colour marks that level, *Y1*.
+3. Move the mouse up or down: a second line, *Y2*, follows it. An arrow joins the two lines
+   (near the left edge for CH1, near the right one for CH2) with the difference
+   **ΔV = Y2 − Y1** next to it.
 4. Click again: both lines stay. Instead of click, move, click you can also press, drag and
    release.
 
-The levels and ΔV are written on the lines (CH1 on the left, CH2 on the right, in the
-channel's colour) and in a line below the plot. Afterwards drag either line to move it; a
+The levels are written on the lines, ΔV beside the arrow, and all of them again in a line
+below the plot. Afterwards drag either line to move it; a
 click elsewhere in the plot starts a new pair. With both buttons on, both pairs stay visible
 and clicks place the pair of the button pressed last. Click the button again to remove its
 lines. While a Y-cursor is on, dragging in the plot draws cursors instead of moving the time
@@ -1681,7 +1682,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-364 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+366 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
