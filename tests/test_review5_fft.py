@@ -90,3 +90,30 @@ def test_fft5_1_generator_follows_in_a_continuous_run(app, monkeypatch):
     tab.stop()
     _wait(app, lambda: not tab.is_running())
     tab.close()
+
+
+def test_start_gen_starts_the_hs3_generator(app):
+    """The FFT5-1 edit first put set_amplitude inside Hs3Backend.start_gen, leaving its
+    output_enable / start / return lines behind it: the HS3 generator was configured but
+    never started (pyflakes: undefined name 'gen'). Simulate never runs this class."""
+    class Gen:
+        def __init__(self):
+            self.started = False
+            self.output_enable = False
+
+        def start(self):
+            self.started = True
+
+    class Lt:
+        ST_SINE, ST_SQUARE, ST_TRIANGLE = 1, 2, 3
+
+    b = object.__new__(thd_tab.Hs3Backend)         # no HS3 opened
+    b.lt, b.gen = Lt(), Gen()
+    g = b.gen
+    assert b.start_gen("Sine", 997.0, 1.0) == 997.0
+    assert g.started and g.output_enable and g.signal_type == 1
+    assert (g.frequency, g.amplitude, g.offset) == (997.0, 1.0, 0)
+    b.set_amplitude(0.5)
+    assert g.amplitude == 0.5 and g.started
+    assert b.start_gen("Square", 1000.0, 2.0) == 1000.0
+    assert g.symmetry == 0.5 and g.amplitude == 2.0 and g.signal_type == 2

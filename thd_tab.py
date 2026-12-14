@@ -23,7 +23,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import QEvent, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog,
+    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
@@ -293,12 +293,13 @@ class Hs3Backend:
                 gen.symmetry = 0.5
             except Exception:
                 pass
-
-    def set_amplitude(self, amplitude):
-        self.gen.amplitude = amplitude
         gen.output_enable = True
         gen.start()
         return float(gen.frequency)
+
+    def set_amplitude(self, amplitude):
+        """Generator limit lowered mid-run (Amplifier tab): the HS3 generator follows."""
+        self.gen.amplitude = amplitude
 
     def capture(self, should_stop=None):
         scp = self.scp
