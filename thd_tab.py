@@ -81,6 +81,7 @@ MAINS_COLOR = "#ff7f0e"                    # hum lines and supply sidebands
 CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: yellow / cyan)
 from ref_slot import REF_COLORS, ChannelRefSlot
 from scope_tab import AxisOnlyViewBox
+from plot_cursors import CursorSet, SpectrumXCursor, YCursor
 import theme
 
 CHANNEL_CHOICES = [("CH1", [0]), ("CH2", [1]), ("CH1 + CH2", [0, 1])]
@@ -88,8 +89,10 @@ CHANNEL_CHOICES = [("CH1", [0]), ("CH2", [1]), ("CH1 + CH2", [0, 1])]
 
 class _SpectrumViewBox(pg.ViewBox):
     """With two Y axes, the mouse inside the plot moves/zooms only the frequency axis;
-    each channel's level axis is moved/zoomed by the mouse on that axis."""
+    each channel's level axis is moved/zoomed by the mouse on that axis. drag_hook: a
+    left drag in the plot that returns True is taken (the cursors)."""
     area_x_only = False
+    drag_hook = None
 
     def wheelEvent(self, ev, axis=None):
         if axis is None and self.area_x_only:
@@ -97,6 +100,10 @@ class _SpectrumViewBox(pg.ViewBox):
         super().wheelEvent(ev, axis)
 
     def mouseDragEvent(self, ev, axis=None):
+        if (axis is None and self.drag_hook is not None and ev.button() == Qt.LeftButton
+                and self.drag_hook(ev)):
+            ev.accept()
+            return
         if axis is None and self.area_x_only:
             axis = 0
         super().mouseDragEvent(ev, axis)
@@ -850,9 +857,37 @@ class ThdTab(QWidget):
         self.fit_y_btn.setToolTip("Auto-scale the level axes.\nTwo channels: scroll or drag "
                                   "on the left / right axis to move or zoom CH1 / CH2 only.")
         self.fit_y_btn.clicked.connect(self._fit_y)
+        # measuring cursors, as on the Oscilloscope and Bode tabs: levels and their
+        # difference on a channel's level axis, frequencies and Δf on the frequency axis
+        self._cursor_key = None
+        self.ycursors = [YCursor(ch, self.spec_vb, lambda: None, fmt=self._fmt_level,
+                                 delta="Δ") for ch in (0, 1)]
+        self.xcursor = SpectrumXCursor(self.spec_vb, lambda: None)
+        self.cursor_info = QLabel("&nbsp;")
+        self.cursor_info.setTextFormat(Qt.RichText)
+        self.cursor_info.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
+        self.cursor_info.setWordWrap(True)
+        self.cset = CursorSet([(self.spec_plot, self.spec_vb)], self.cursor_info.setText)
+        y_tip = ("Measure a level and a level difference on CH{n}'s axis (in the units\n"
+                 "shown, dBV or dBc): click in the spectrum for the first line, move the\n"
+                 "mouse up or down, click again to fix the second (or press, drag and\n"
+                 "release). Afterwards both lines can be dragged; a new click starts again.\n"
+                 "Click the button again to remove the lines.")
+        self.ycur_btns = [self.cset.add(f"CH{ch + 1} Y-cursor", y_tip.format(n=ch + 1),
+                                        [self.ycursors[ch]], vb_for=self._ycursor_vb(ch))
+                          for ch in (0, 1)]
+        self.xcur_btn = self.cset.add(
+            "X-cursor", "Measure frequencies and their difference: click in the spectrum for\n"
+                        "the first vertical line, move the mouse left or right, click again\n"
+                        "to fix the second (or press, drag and release). Shows f1, f2, Δf\n"
+                        "(e.g. the spacing of mains sidebands) and f2/f1.\n"
+                        "Click the button again to remove the lines.", [self.xcursor])
+        self.cset.refresh()
         refs = QHBoxLayout()
         for slot in self.ref_slots:
             refs.addWidget(slot, 1)
+        for b in self.cset.buttons:                 # next to the references, as elsewhere
+            refs.addWidget(b)
         refs.addWidget(self.fit_y_btn)
 
         # ---- harmonics bar chart ----
@@ -899,6 +934,7 @@ class ThdTab(QWidget):
         right.addLayout(opts)
         right.addLayout(refs)
         right.addWidget(self.spec_plot, 5)
+        right.addWidget(self.cursor_info)
         st = QHBoxLayout()
         self.status.setStyleSheet("font-weight: bold;")
         st.addWidget(self.status, 1)
@@ -1355,7 +1391,33 @@ class ThdTab(QWidget):
 
     def _on_logx(self, on):
         self.spec_plot.setLogMode(x=on, y=False)
+        self.xcursor.set_log(on)
         self._redraw(first=True)
+
+    # ---- cursors
+    def _fmt_level(self, v):
+        return f"{v:+.2f} {self.units.currentText()}"
+
+    def _ycursor_vb(self, ch):
+        """CH1 always on the left axis; CH2 on the right one with two channels, else left."""
+        return lambda _pi: self.spec_vb2 if (ch == 1 and self._dual()) else self.spec_vb
+
+    def _cursors_for_view(self):
+        """Other units or another axis layout: the Y-cursor pairs go (their buttons stay
+        on). A channel's button only while that channel is measured (or selected)."""
+        key = (self._dual(), self.units.currentText())
+        if key != self._cursor_key:
+            if self._cursor_key is not None:
+                for i in (0, 1):
+                    self.cset.clear(i)
+            self._cursor_key = key
+        chans = ([c["ch"] for c in self.last["chans"]] if self.last else
+                 dict(CHANNEL_CHOICES).get(self.channel.currentText(), [0, 1]))
+        for ch, b in enumerate(self.ycur_btns):
+            on = ch in chans
+            if not on and b.isChecked():
+                b.setChecked(False)
+            b.setEnabled(on)
 
     def _ref_level(self, res):
         return res.v1_dbv if self.units.currentText() == "dBc" else 0.0
@@ -1439,6 +1501,7 @@ class ThdTab(QWidget):
             self.spec_plot.setLabel("left", name, units=units)
         self._color_axes()
         self._redraw_refs()
+        self._cursors_for_view()
         logx = self.logx.isChecked()
         for vb, t in self._labels:
             vb.removeItem(t)

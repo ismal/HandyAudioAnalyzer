@@ -381,8 +381,8 @@ numbers in the channel's colour and each spanning its own input range. They are 
 References are drawn dashed on their channel's axis, behind the live traces, positioned
 relative to the trigger point, so you can compare a new signal with an earlier one.
 
-**Y-cursors** — the **CH1 Y-cursor** and **CH2 Y-cursor** buttons below the plot,
-next to *Reset Y axes* (as on the Bode tab), measure a level and a voltage difference on that channel's axis (each channel
+**Y-cursors** — the **CH1 Y-cursor** and **CH2 Y-cursor** buttons at the right of the
+reference row (as on the Bode and FFT tabs) measure a level and a voltage difference on that channel's axis (each channel
 has its own scale, so each has its own pair of lines):
 1. Click the button (it turns the accent colour); the mouse pointer becomes a cross.
 2. Click in the plot: a dotted horizontal line in the channel's colour marks that level, *Y1*.
@@ -498,7 +498,7 @@ timed out" in the readout and the status line.
   pans the frequency. **Fit axes** (below the plots) fits all axes to the data.
 - Hover over a plot to read the nearest point. The panel on the left shows the latest point,
   including the input/output voltages and the ranges used.
-- **Cursors** (buttons next to *Fit axes*), used as on the
+- **Cursors** (buttons at the right of the reference slots), used as on the
   [Oscilloscope](#7-oscilloscope-tab): **CH1 Y-cursor** and **CH2 Y-cursor** place two
   horizontal lines in the plot you click, the gain plot (levels and difference in dB, e.g. to
   find where a response is 3 dB down) or the phase plot (in °), on that channel's axis; each
@@ -1143,6 +1143,17 @@ can compare a new measurement with an earlier one directly. A reference stored w
 bin width or window gets "⚠ floor ±x dB" in its label (details in the tooltip): its tones still
 compare directly, its noise floor does not.
 
+### Cursors
+The buttons at the right of the reference slots work as on the
+[Oscilloscope](#7-oscilloscope-tab): **CH1 Y-cursor** and **CH2 Y-cursor** place two horizontal
+lines on that channel's level axis and show both levels and their difference in the units shown
+(dBV or dBc), e.g. a harmonic against the fundamental, or the noise floor before and after a
+change. With two channels CH2's pair is on the right-hand axis; a button is off while its
+channel is not measured. Changing dBV / dBc or the channels takes the pairs away. The
+**X-cursor** draws two white vertical lines and shows f1, f2, **Δf** (e.g. the spacing of the
+mains sidebands around a tone) and f2/f1; the lines keep their frequencies when the log axis is
+switched on or off. The values are read below the spectrum.
+
 Definitions: THD = √(V₂² + … + V_N²) / V₁, with noise-corrected harmonics. THD+N includes everything except the fundamental and
 DC within the analysis bandwidth. SNR excludes the harmonics.
 
@@ -1781,7 +1792,7 @@ crosstalk threshold, the speaker choice restored, and the probe-range rounding; 
 layout (vertical axis titles next to their tick labels, the left margin), the progress-bar
 text colours and the selected tab in the dark theme, and the Qt message filter (the
 harmless "precise timer" start-up warning), the THD vs frequency progress and empty-plot
-range, and the cursors on the Oscilloscope and Bode tabs.
+range, and the cursors on the Oscilloscope, Bode and FFT tabs.
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

@@ -265,6 +265,46 @@ class FreqXCursor(XCursor):
                 f"<b>f2/f1 {fmt_ratio(f2 / f1)}</b>")
 
 
+class SpectrumXCursor(XCursor):
+    """The X-cursor on the FFT's frequency axis, linear or log (then view x = log10 f):
+    f1, f2, Δf = f2 − f1 (e.g. the spacing of mains sidebands) and f2/f1."""
+
+    def __init__(self, vb, on_change, log=False):
+        self.log = log
+        super().__init__(vb, on_change)
+
+    def _hz(self, v):
+        return 10 ** v if self.log else v
+
+    def set_log(self, on):
+        """The axis switched between linear and log: the lines keep their frequencies."""
+        if on == self.log:
+            return
+        self.log = on
+        if self.state:
+            for ln in self.lines:
+                v = ln.value()
+                ln.setValue(np.log10(max(v, 0.1)) if on else 10 ** v)
+
+    def _texts(self, a, b):
+        f1, f2 = self._hz(a), self._hz(b)
+        return f"f1 {fmt_freq(f1)}", f"f2 {fmt_freq(f2)}", f" Δf {fmt_df(f2 - f1)} "
+
+    def readout(self):
+        v = self.values()
+        if v is None:
+            return ""
+        f1, f2 = self._hz(v[0]), self._hz(v[1])
+        ratio = f" · f2/f1 {fmt_ratio(f2 / f1)}" if f1 > 0 else ""
+        return (f"<b>X</b> f1 {fmt_freq(f1)} · f2 {fmt_freq(f2)} · "
+                f"<b>Δf {fmt_df(f2 - f1)}</b>{ratio}")
+
+
+def fmt_df(d):
+    """A signed frequency difference."""
+    return ("−" if d < 0 else "+") + fmt_freq(abs(d)) if d else "0 Hz"
+
+
 class _Kind:
     """One cursor button: its cursors (one per plot), linked = the same lines in every plot
     (the X-cursor on plots with a shared horizontal axis), vb_for(plot) = the view box its

@@ -504,14 +504,16 @@ class BodeTab(QWidget):
                              lambda: list(self.results))
 
         right = QVBoxLayout()
-        right.addWidget(self.refs)
+        top = QHBoxLayout()
+        top.addWidget(self.refs, 1)
+        for b in self.cset.buttons:                 # next to the references, as on all tabs
+            top.addWidget(b)
+        right.addLayout(top)
         right.addWidget(self.gain_plot, 1)
         right.addWidget(self.phase_plot, 1)
         right.addWidget(self.cursor_info)
         below = QHBoxLayout()
         below.addWidget(self.cursor_label, 1)
-        for b in self.cset.buttons:
-            below.addWidget(b)
         below.addWidget(self.fit_btn)
         right.addLayout(below)
         self.mode.currentIndexChanged.connect(self._apply_mode)
