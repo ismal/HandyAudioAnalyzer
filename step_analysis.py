@@ -3,7 +3,8 @@ Analysis for the Square & stability tab (step_tab.py): square-wave response, the
 parasitic oscillation check and tone-burst overload recovery. Pure numpy, no instrument code.
 
 Square wave
-  edges()    rising mid-level crossings with sub-sample interpolation (hysteresis against noise)
+  edges()    rising mid-level crossings with sub-sample interpolation (hysteresis against noise
+             and ringing)
   fold()     averages all periods of a record into one, the rising edge at 10 % of the period
   square_metrics()
              10–90 % rise and fall time, overshoot, ringing frequency and damping (ζ from the
@@ -52,9 +53,18 @@ def square_capture(f, fs_max, n, periods=4):
     return bits, min(fs_max[bits], n * f / periods)
 
 
+EDGE_HYST = 0.3           # edges(): hysteresis, fraction of the 2 … 98 % swing
+
+
 def edges(x, rising=True):
     """Mid-level crossings (fractional sample index) of a square wave, with hysteresis of
-    ±10 % of the swing."""
+    ±EDGE_HYST of the swing. The hysteresis is that wide because of ringing, not noise: a
+    lightly damped amplifier (ζ 0.05: 85 % overshoot) swings back by OS² ≈ 73 % of the step
+    after its overshoot, well below the mid level, and with ±10 % that trough was taken for a
+    falling edge (and the next lobe for another rising one) - the period fit, the fold and
+    every metric then came out wrong. The trough stays above mid − 0.3 of the swing down to
+    ζ ≈ 0.03, and a real edge always crosses both levels (the 2 and 98 % points are reached
+    in every period) (review STEP-R1)."""
     x = np.asarray(x, float)
     lo, hi = np.percentile(x, [2, 98])
     a = hi - lo
@@ -62,8 +72,8 @@ def edges(x, rising=True):
         return np.array([])
     mid = 0.5 * (lo + hi)
     state = np.zeros(len(x), dtype=np.int8)
-    state[x > mid + 0.1 * a] = 1
-    state[x < mid - 0.1 * a] = -1
+    state[x > mid + EDGE_HYST * a] = 1
+    state[x < mid - EDGE_HYST * a] = -1
     idx = np.where(state != 0, np.arange(len(x)), 0)
     np.maximum.accumulate(idx, out=idx)           # forward-fill the last decided state
     st = state[idx]
@@ -127,27 +137,48 @@ def _crossing(y, i0, i1, level, up):
 
 def _ringing(r, noise):
     """Lobes of a decaying ringing residual r: (frequency in 1/bins, zeta) or (None, None)."""
-    s = np.sign(r)
-    zc = np.where(s[1:] * s[:-1] < 0)[0] + 1
+    # a sample exactly at the plateau level (the median is one of the folded values) counts
+    # as positive: with np.sign() it was 0, the crossing through it was lost and two lobes
+    # merged into one (review STEP-R2)
+    s = np.where(np.asarray(r) >= 0, 1, -1)
+    zc = np.where(s[1:] != s[:-1])[0] + 1
     bounds = np.concatenate([[0], zc, [len(r)]])
     lobes = []
     for a, b in zip(bounds[:-1], bounds[1:]):
         if b - a < 2:
             continue
         k = a + int(np.argmax(np.abs(r[a:b])))
-        lobes.append((k, abs(r[k])))
+        lobes.append((k, abs(r[k]), r[k] > 0))
     lobes = [lb for lb in lobes if lb[1] > noise]
-    # keep the leading run of alternating, significant lobes
+    # keep the leading run of alternating, significant lobes, evenly spaced. Lobes below the
+    # noise are dropped first (noise wiggles at a zero crossing), so a gap - a real lobe lost
+    # in the noise, or the start of the next edge - shows as two lobes of the same sign or a
+    # spacing far from the first one, and ends the run: joined across it, the median spacing
+    # read 23.8 instead of 60.6 kHz (review STEP-R2)
     run = []
     for lb in lobes:
-        if run and lb[0] - run[-1][0] < 2:
-            break
+        if run:
+            d = lb[0] - run[-1][0]
+            if d < 2 or lb[2] == run[-1][2]:
+                break
+            if len(run) >= 2 and abs(d / (run[1][0] - run[0][0]) - 1) > 0.35:
+                break
+            if lb[1] > 1.2 * run[-1][1]:             # ringing decays: this is something else
+                break                                # (the bow of a tilted plateau, aliasing)
         run.append(lb)
     if len(run) < 3:
         return None, None
-    pos = np.array([k for k, _ in run], float)
-    amp = np.array([a for _, a in run])
-    half = float(np.median(np.diff(pos)))
+    pos = np.array([lb[0] for lb in run], float)
+    amp = np.array([lb[1] for lb in run])
+    # the half period from the spacings of the peaks and of the (interpolated) zero crossings
+    # between them, their median: the third lobe of a ζ 0.5 step is 0.4 % of it and so flat
+    # that the 12-bit steps moved its peak by 6 of 82 bins (+4 %), while an offset of the
+    # plateau line moves the crossings (most at low frequencies, few samples per cycle)
+    r = np.asarray(r, float)
+    zf = zc - 1 + r[zc - 1] / (r[zc - 1] - r[zc])
+    cross = [float(np.mean(z)) for z in (zf[(zf > p0) & (zf < p1)] for p0, p1 in
+                                           zip(pos[:-1], pos[1:])) if len(z)]
+    half = float(np.median(np.concatenate([np.diff(pos), np.diff(cross)])))
     dec = np.log(amp[:-1] / amp[1:])                 # per half cycle
     delta = 2 * float(np.median(dec))                # per cycle
     if delta <= 0:
@@ -160,6 +191,7 @@ GUARD_S = 3.5e-3          # envelope window (4 cycles Hann at 1 kHz) clear of a 
 ENV_CYCLES = 4            # envelope(): window length in cycles of the tone
 ENV_STEP = 5e-4           # envelope(): s between windows
 TILT_MAX_F = 1000.0       # tilt is reported up to this square-wave frequency
+RING_LEFT_WARN = 15.0     # % of the step still ringing at the next edge: metrics approximate
 
 
 def _plateau(y2, e0, e1, use_line):
@@ -189,17 +221,34 @@ def _edge(y2, e0, e1, before, after, dt):
         t10 = _crossing(y2, i_lo + below[-1], int(e0) + 2, lo + 0.1 * a, True)
     t90 = _crossing(y2, int(e0), int(e0 + 0.5 * hr), lo + 0.9 * a, True)
     rise = (t90 - t10) * dt if t10 is not None and t90 is not None else None
-    i1 = int(e0 + 0.95 * hr)
+    # the residual ends before the next edge starts (two rise times ahead of its mid
+    # crossing): at 10 kHz 0.95 of the half period already reached into it, which inflated
+    # the noise estimate from the tail and added a false lobe (review STEP-R2)
+    w = 0.95 * hr
+    if t10 is not None and t90 is not None:
+        w = min(w, max(0.5 * hr, hr - 2 * (t90 - t10)))
+    i1 = int(e0 + w)
     idx = np.arange(int(e0), i1)
     res = y2[int(e0):i1] - after(idx)                # what is left after the plateau
     k_pk = int(np.argmax(res[:max(2, int(0.5 * hr))]))
+    if a == 0:
+        return dict(rise=None, overshoot=0.0, ring_hz=None, zeta=None, tilt=0.0, step=a,
+                    ring_left=0.0)
     over = float(res[k_pk]) / a * 100
-    tail = res[int(0.8 * hr):]
-    noise = max(4 * float(np.std(tail)) if len(tail) > 4 else 0.0, 0.002 * a)
+    # noise from the sample-to-sample differences of the tail: its std() also held whatever
+    # ringing had not died away yet (a 10 kHz square with ζ 0.2 at 45 kHz: 4 std = 7 % of
+    # the step), which dropped the later lobes (review STEP-R2)
+    tail = res[int(0.8 * (i1 - e0)):]
+    sigma = float(np.std(np.diff(tail))) / math.sqrt(2) if len(tail) > 4 else 0.0
+    noise = max(4 * sigma, 0.002 * a)
     f_bins, zeta = _ringing(res[k_pk:], noise) if len(res) - k_pk > 8 else (None, None)
     tilt = (float(after(e0)) - float(after(e1))) / a * 100
+    # ringing still left at the end of the window, % of the step: a lightly damped amplifier
+    # at a high square-wave frequency rings into the next edge, and then the plateau, the
+    # overshoot (it holds the previous edge's ringing) and ζ are not those of one step
+    left = float(np.max(np.abs(tail))) / abs(a) * 100 if len(tail) else 0.0
     return dict(rise=rise, overshoot=over, ring_hz=f_bins / dt if f_bins else None, zeta=zeta,
-                tilt=tilt, step=a)
+                tilt=tilt, step=a, ring_left=left)
 
 
 def square_metrics(y, period_s):
@@ -209,13 +258,31 @@ def square_metrics(y, period_s):
     dt = period_s / m
     e_r = EDGE_AT * m
     lo0, hi0 = np.percentile(y, [5, 95])
-    mid = 0.5 * (lo0 + hi0)
-    seg = y[int(e_r) + 1:]
-    down = np.where((seg[:-1] > mid) & (seg[1:] <= mid))[0]
-    if len(down) == 0 or hi0 - lo0 <= 0:
+    if hi0 - lo0 <= 0:
         return None
-    j = int(e_r) + 1 + down[0]
-    e_f = j + (mid - y[j]) / (y[j + 1] - y[j])
+    mid = 0.5 * (lo0 + hi0)
+    # the falling edge: not simply the first dip below mid - after an overshoot above ≈ 71 %
+    # (ζ ≲ 0.11) the first ringing trough (OS² of the step) already dips below it, and every
+    # plateau, the tilt and the ringing were then taken from the wrong segments. It is where
+    # the signal goes below mid − EDGE_HYST of the swing (as in edges()), walked back to the
+    # mid crossing, and stays below mid over the next quarter period: a ringing trough is
+    # followed by the rest of the high plateau (review STEP-R1).
+    y_w = np.concatenate([y, y])
+    thr = mid - EDGE_HYST * (hi0 - lo0)
+    below = y < thr
+    i0 = int(e_r) + 1
+    starts = i0 + np.where(below[i0:] & ~below[i0 - 1:-1])[0]
+    e_f = None
+    for i in starts:
+        j = int(i)
+        while j > i0 and y[j - 1] <= mid:
+            j -= 1
+        if j <= i0 or np.median(y_w[j:j + m // 4]) >= mid:
+            continue
+        e_f = j - 1 + (mid - y[j - 1]) / (y[j] - y[j - 1]) if y[j] != y[j - 1] else float(j)
+        break
+    if e_f is None:
+        return None
     y2 = np.concatenate([y, y, y])
     tilt_ok = 1 / period_s <= TILT_MAX_F * 1.001
     high = _plateau(y2, e_r, e_f, tilt_ok)
@@ -236,7 +303,8 @@ def square_metrics(y, period_s):
         undershoot=f["overshoot"], ring_hz=float(np.mean([v[0] for v in rings])) if rings else None,
         zeta=float(np.mean([v[1] for v in rings])) if rings else None,
         tilt=tilt, f_l=f_l, f_h=0.35 / float(np.mean(rises)) if rises else None,
-        e_r=e_r, e_f=e_f, dt=dt, duty=(e_f - e_r) / m)
+        e_r=e_r, e_f=e_f, dt=dt, duty=(e_f - e_r) / m,
+        ring_left=max(r["ring_left"], f["ring_left"]))
 
 
 # --------------------------------------------------------------------------- #

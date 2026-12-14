@@ -65,8 +65,12 @@ class HumLine:
     freq: float
     vrms: float                 # noise under the lobe removed (0 if not present)
     present: bool
-    floor_vrms: float           # noise expected in the lobe: the smallest readable line
+    floor_vrms: float           # noise expected in the lobe (V rms)
     cause: str = ""
+    # a line that is not present may still be up to this large (V rms): it needs an
+    # excess of (LINE_FACTOR - 1) x the expected noise to count, so floor_vrms is no
+    # upper limit (review HUM-R3-1). For a present line: vrms.
+    upper_vrms: float = float("nan")
 
     @property
     def dbv(self):
@@ -213,10 +217,14 @@ def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="
                 a_removed += float(np.dot(pbin[ia:ib + 1], wa[ia:ib + 1])) \
                     - expect / nbins * float(wa[ia:ib + 1].sum())
         if k <= n_harmonics:
-            lines.append(HumLine(k=k, freq=k * f_mains,
-                                 vrms=math.sqrt(max(p - expect, 0.0)) if present else 0.0,
+            vrms = math.sqrt(max(p - expect, 0.0))
+            # not present: the measured excess plus the excess the test needs, as
+            # thd_analysis does for a harmonic not clearly above the noise (HUM-R3-1)
+            upper = vrms if present else math.sqrt(max(p - expect, 0.0)
+                                                    + (LINE_FACTOR - 1) * expect)
+            lines.append(HumLine(k=k, freq=k * f_mains, vrms=vrms if present else 0.0,
                                  present=present, floor_vrms=math.sqrt(expect),
-                                 cause=likely_cause(k)))
+                                 cause=likely_cause(k), upper_vrms=upper))
 
     total_p = float(pbin[band].sum())
     noise_p = max(total_p - removed, 0.0)

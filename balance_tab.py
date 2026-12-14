@@ -85,14 +85,31 @@ def balance(H):
 
 def scope_admittance(f, c_in, open_cal=None):
     """Admittance of what loads the amplifier input besides itself: the HS3 input (1 MΩ ∥
-    c_in), or the measured open calibration [(f, Y)] interpolated in log f."""
+    c_in), or the measured open calibration [(f, Y)] interpolated in log f. Outside the
+    calibrated frequencies it is extended as the R ∥ C of the nearest end (its G, and its C
+    = Im Y / 2πf): np.interp held Im Y constant there, but the HS3 and its cable are a
+    capacitance - at 10 × the last calibrated frequency the correction was 10 × too small
+    and |Zin| read 43 % low (review BAL-R1). See open_cal_covers()."""
     if open_cal:
-        fs = np.log10([p[0] for p in open_cal])
-        ys = [p[1] for p in open_cal]
+        pts = sorted(open_cal, key=lambda p: p[0])
+        fs = np.log10([p[0] for p in pts])
+        ys = [p[1] for p in pts]
+        if not pts[0][0] <= f <= pts[-1][0]:
+            f_end, y_end = pts[0] if f < pts[0][0] else pts[-1]
+            return complex(y_end.real, y_end.imag * f / f_end)
         lf = math.log10(f)
         return complex(float(np.interp(lf, fs, [y.real for y in ys])),
                        float(np.interp(lf, fs, [y.imag for y in ys])))
     return 1 / SCOPE_R + 2j * math.pi * f * c_in
+
+
+def open_cal_covers(f, open_cal):
+    """f is within the frequencies of the open calibration (2 % margin, as interp_complex).
+    Outside, scope_admittance() extends it with a model, and the point is marked."""
+    if not open_cal:
+        return True
+    fr = [p[0] for p in open_cal]
+    return min(fr) * 0.98 <= f <= max(fr) * 1.02
 
 
 def input_impedance(H, rs, y_scope):
@@ -280,6 +297,8 @@ class SweepWorker(QThread):
                     if not c.calibrating:
                         p["z"] = input_impedance(H, c.rs, scope_admittance(f_act, c.c_in,
                                                                            c.open_cal))
+                        # the open calibration extended by a model here (review BAL-R1)
+                        p["outside_cal"] = not open_cal_covers(f_act, c.open_cal)
                 self.point.emit(p)
                 self.progress.emit(i + 1, len(c.freqs))
             self.status.emit("Stopped" if self._stop else
@@ -930,6 +949,12 @@ class BalanceTab(QWidget):
             if not self.open_cal:
                 lines.append("<span style='color:gray'>no open calibration: the HS3 input is "
                              f"taken as 1 MΩ ∥ {self.c_in.value():g} pF</span>")
+            out = [p["freq"] for p in pts if p.get("outside_cal")]
+            if out:                                   # (review BAL-R1)
+                lines.append(f"<b>⚠ {len(out)} point(s) outside the open calibration</b> "
+                             f"({fmt_freq(min(out))} … {fmt_freq(max(out))}): the HS3 input "
+                             "is extended there as the R ∥ C of the nearest calibrated end - "
+                             "less exact; calibrate over the whole sweep")
         else:
             load = self._load()
             h1 = interp_complex(pts, 1e3, "H")
@@ -979,13 +1004,14 @@ class BalanceTab(QWidget):
                                         d["ripple1"], d["ripple2"], d["ripple"]])
                 else:
                     w.writerow(["freq_hz", "h_re", "h_im", "ch1_v_pk", "ch2_v_pk", "clipped"]
-                               + (["zin_re", "zin_im"] if mode == 2 else []))
+                               + (["zin_re", "zin_im", "outside_open_cal"] if mode == 2 else []))
                     for p in self.points[mode]:
                         row = [p["freq"], p["H"].real, p["H"].imag, p["v1"], p["v2"],
                                "yes" if p["clip"] else "no"]
                         if mode == 2:
                             z = p.get("z")
                             row += [z.real, z.imag] if z is not None else ["open", ""]
+                            row.append("yes" if p.get("outside_cal") else "no")
                         w.writerow(row)
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")

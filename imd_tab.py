@@ -280,8 +280,12 @@ class ImdWorker(QThread):
                             chans[ch].update(mt=mt, res=mt["res"], ref_amp=mt["ref"],
                                              p_eq=(mt["ref"] / a_tone) ** 2 / 2 / c.load)
                     else:
-                        timing = caps[0]                   # one time base for both channels
+                        # Reference mode subtracts the input (CH1) from the output, so both
+                        # need one time base: CH1's. In stereo each channel is lined up on
+                        # its own tone phases (only magnitudes are used), so a dead or noisy
+                        # left channel can't smear the right one's average (review IMD-R3-1).
                         for ch in (0, 1):
+                            timing = caps[0] if c.reference else None
                             m, se = ia.average(ia.align(caps[ch], comps, timing))
                             chans[ch].update(mean=m, se=se, raw_mean=m)
                         if c.reference:
@@ -677,6 +681,15 @@ class ImdTab(QWidget):
             self.status.setText("Stopped")
         if self.last is not None and any(c["clip"] for c in self.last["chans"].values()):
             self.status.setText(self.status.text() + "  ⚠ clipped: lower the power.")
+        elif self.last is not None and not self.cfg.sweep and self.level is not None:
+            # as crosstalk (XT-1): the worker's "Measuring…" / "Done" overwrote _on_level's
+            # warning, so a run held back by the generator limit ended "Done" and the
+            # sequence passed the step at the wrong power (review IMD-R3-2)
+            want, got = self.cfg.power, self.level[2]
+            if got < want * 0.98:
+                self.status.setText(
+                    self.status.text() + f"  ⚠ generator limit: {got:.3g} W instead of "
+                    f"{want:g} W: raise the generator limit or lower the power.")
 
     def _on_level(self, run, vpk, gain, p):
         if run != self._run:

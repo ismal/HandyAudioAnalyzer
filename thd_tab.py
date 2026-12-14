@@ -73,6 +73,10 @@ RECORD_LENGTHS = [8192, 16384, 32768, 65536, 131072]
 CLIP_FRACTION = 0.97      # |x| above this fraction of the range counts as clipping
 HEADROOM = 1.15           # auto range: range >= 1.15 x peak
 SIM_EXT_FREQ = 997.0      # simulated "external" source
+# External source without a hint: the peak found must hold at least this share of the
+# record's AC power to count as the fundamental (a square wave's holds 81 %), so a
+# noise bin is never taken for it (review FFT-R3-1).
+PROBE_TONE_SHARE = 0.25
 MAINS_COLOR = "#ff7f0e"                    # hum lines and supply sidebands
 CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: yellow / cyan)
 from ref_slot import REF_COLORS, ChannelRefSlot
@@ -547,9 +551,16 @@ class ThdWorker(QThread):
             x = dev.capture(self._stopping)[0]        # first measured channel
             try:
                 r = ta.analyze(x, fs_act, n_harmonics=2, window=self.cfg.window)
-                f0 = r.f0
-                if r.f0 / r.df > 200:
-                    return f0, rng
+                # A tone that sits inside the DC lobe at this rate (below ~95 Hz at
+                # 3.125 MSa/s) is not searched, so the largest bin left is just noise
+                # far from DC. Accept a peak only if it really is the signal: its lobe
+                # must hold a good share of the record's AC power. Otherwise try the
+                # next lower rate (review FFT-R3-1).
+                ac = float(np.var(x))
+                if ac > 0 and r.v1_rms ** 2 >= PROBE_TONE_SHARE * ac:
+                    f0 = r.f0
+                    if r.f0 / r.df > 200:
+                        return f0, rng
             except ValueError:
                 pass
             if fs_act / 10 < 200:

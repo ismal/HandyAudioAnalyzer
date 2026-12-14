@@ -32,6 +32,17 @@ import theme
 OWNER = "Gain test"
 GEN_MAX_VPK = 12.0                 # the HS3 generator's own maximum
 CH_COLORS = ("#1f77b4", "#d62728")
+F_MIN, F_MAX = 10.0, 100e3         # gain test frequency range
+RES16_F_MAX = 5e3                  # 16 bit up to here, 14 bit above (review AMP-1)
+
+
+def gain_resolution(freq):
+    """Resolution of the gain test at `freq`, the same in Simulate and on the HS3
+    (review AMP-1). At 16 bit the HS3 samples at only 195.3 kSa/s: 97.7 kHz is Nyquist
+    (the gain read 0.67 dB low there), and a trigger jitter of up to one sample (360·f/fs
+    degrees) shrinks the averaged phasor: 0.14 dB at 20 kHz, 0.9 dB at 50 kHz. Above 5 kHz
+    the test runs at 14 bit (3.125 MSa/s, under 12° and 0.02 dB at 100 kHz)."""
+    return 16 if freq <= RES16_F_MAX else 14
 
 
 def fmt_v(v):
@@ -91,10 +102,13 @@ class GainWorker(QThread):
         stop = lambda: self._stop          # noqa: E731
         try:
             self.status.emit("Opening instrument…")
+            # the same resolution (and so sample rate) in both, or Simulate hid the
+            # errors of the HS3 path (review AMP-1)
             if c.simulate:
-                dev = bode_hs3.Simulated(fc=40e3, noise=0.3e-3, gain=c.sim_gain)
+                dev = bode_hs3.Simulated(fc=40e3, noise=0.3e-3, gain=c.sim_gain,
+                                         resolution=c.resolution)
             else:
-                dev = bode_hs3.HS3(16)
+                dev = bode_hs3.HS3(c.resolution)
             dev.should_stop = stop
             dev.set_generator_trigger(True)
             rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
@@ -451,8 +465,14 @@ class AmpTab(QWidget):
             return
         try:
             freq = parse_freq(self.freq.text())
-            if not 10 <= freq <= 100e3:
+            if not F_MIN <= freq <= F_MAX:
                 raise ValueError("Frequency: 10 Hz … 100 kHz.")
+            # at least 20 samples per period at this resolution, never near Nyquist
+            # (review AMP-1)
+            res = gain_resolution(freq)
+            if freq > hs3_common.HS3_FS_MAX[res] / 20:
+                raise ValueError(f"Frequency: at most {fmt_freq(hs3_common.HS3_FS_MAX[res] / 20)} "
+                                 f"at {res} bit.")
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
             return
@@ -465,7 +485,8 @@ class AmpTab(QWidget):
         cfg = SimpleNamespace(freq=freq, level_rms=self.level.value(), at_1w=self.at_1w.isChecked(),
                               load=self.load_ohm(), max_power=self.max_power_w(),
                               gen_limit=self.gen_limit_vpk(), mains=self.mains_hz(),
-                              simulate=self.simulate.isChecked(), sim_gain=20.0, f_act=freq)
+                              simulate=self.simulate.isChecked(), sim_gain=20.0, f_act=freq,
+                              resolution=res)
         if not cfg.simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
                 msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."

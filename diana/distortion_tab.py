@@ -118,6 +118,7 @@ class DianaWorker(QThread):
             self.status.emit(f"{name}: measuring")
             scope.start()
             last = 0.0
+            waiting = ""                                # status shown while nothing is used
             while not self._stop:
                 fr = scope.fetch(lambda: self._stop)
                 if fr is None:
@@ -156,6 +157,12 @@ class DianaWorker(QThread):
                     r = run.results()
                     if r is not None:
                         self.update.emit(r)
+                    # every capture left out: say why, or 'measuring' stood for ever with
+                    # the clip / skip hint kept inside the runner (review DPF3-4)
+                    msg = run.waiting_text() if r is None else ""
+                    if msg != waiting:
+                        self.status.emit(f"{name}: {msg or 'measuring'}")
+                        waiting = msg
                     last = now
                 if run.done():
                     self.status.emit(f"{name}: done ({run.acc.n} captures)")
@@ -473,6 +480,7 @@ class DistortionTab(QWidget):
                 return
             self._holding = True
         self.latest = None
+        self._clear_display(s.reference)
         self.worker = DianaWorker(s, sim)
         self.worker.update.connect(self._on_update)
         self.worker.status.connect(self.status.setText)
@@ -614,6 +622,23 @@ class DistortionTab(QWidget):
         val, s = self.tiles[key]
         val.setText(value)
         s.setText(sub)
+
+    def _clear_display(self, ref=False):
+        """Empty tiles and plots for a new run: _redraw waits for the first result, so the
+        previous run's numbers stayed on screen as if measured now (review DPF3-4)."""
+        self._dirty = False
+        for key in self.tiles:
+            self._set_tile(key, "–")
+        self._set_titles(ref)
+        self.tile_frames["gain"].setVisible(bool(ref))
+        for item in (self.bar_found, self.bar_lim, self.bar_out):
+            item.setOpts(x=[], y0=[], height=[])
+        self.noise_marks.setData([], [])
+        self.res_curve.setData([], [])
+        self.cos_curve.setData([], [])
+        self.res_used.setText("")
+        self.details.setText(" ")
+        self.hints.setText("")
 
     def _redraw(self):
         if not self._dirty or self.latest is None:

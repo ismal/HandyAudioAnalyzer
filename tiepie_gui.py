@@ -39,9 +39,10 @@ theme.install()                              # before any plot or widget is crea
 import bode_balance as bb
 import bode_cal
 import bode_hs3
-from hs3_common import Aborted, driver_error, wait
+from hs3_common import HS3_FS_MAX, Aborted, driver_error, wait
 from bode_refs import RefPanel
 from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
+from plot_cursors import CursorSet, FreqXCursor, YCursor, fmt_db, fmt_deg
 from thd_tab import ThdTab
 from diana.distortion_tab import DistortionTab
 from hum_tab import HumTab
@@ -464,6 +465,39 @@ class BodeTab(QWidget):
         for p in (self.gain_plot, self.phase_plot):
             p.scene().sigMouseMoved.connect(lambda pos, p=p: self._on_mouse(p, pos))
 
+        # measuring cursors, as on the Oscilloscope tab: a CH1 and a CH2 Y-cursor in the
+        # gain and in the phase plot (a click places the pair in the plot clicked), and the
+        # X-cursor across both plots (they share the frequency axis)
+        self._plots = (self.gain_plot, self.phase_plot)
+        self._two_axes = False
+        self._cursor_view = None
+        self.ycursors = [[YCursor(ch, p.getPlotItem().vb, lambda: None, fmt=f, delta="Δ")
+                          for p, f in zip(self._plots, (fmt_db, fmt_deg))] for ch in range(2)]
+        self.xcursors = [FreqXCursor(p.getPlotItem().vb, lambda: None) for p in self._plots]
+        self.cursor_info = QLabel("&nbsp;")
+        self.cursor_info.setTextFormat(Qt.RichText)
+        self.cursor_info.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
+        self.cursor_info.setWordWrap(True)
+        self.cset = CursorSet([(p, p.getPlotItem().vb) for p in self._plots],
+                              self.cursor_info.setText)
+        y_tip = ("Measure a level and a difference on CH{n}'s axis, in the gain (dB) or the\n"
+                 "phase (°) plot: click in a plot for the first line, move the mouse up or\n"
+                 "down, click again to fix the second (or press, drag and release).\n"
+                 "Afterwards both lines can be dragged; a new click starts again.\n"
+                 "Click the button again to remove the lines.")
+        self.ycur_btns = [self.cset.add(f"CH{ch + 1} Y-cursor", y_tip.format(n=ch + 1),
+                                        self.ycursors[ch],
+                                        vb_for=self._ch2_vb if ch else None)
+                          for ch in range(2)]
+        self.xcur_btn = self.cset.add(
+            "X-cursor", "Measure a frequency ratio: click in either plot for the first\n"
+                        "vertical line, move the mouse left or right, click again to fix\n"
+                        "the second (or press, drag and release). The lines run through\n"
+                        "both plots; shows f1, f2 and f2/f1 (also in octaves).\n"
+                        "Click the button again to remove the lines.",
+            self.xcursors, linked=True)
+        self.cset.refresh()
+
         # reference traces: 4 slots above the plots
         self.refs = RefPanel((self.gain_plot, self.vb2[self.gain_plot]),
                              (self.phase_plot, self.vb2[self.phase_plot]),
@@ -473,8 +507,11 @@ class BodeTab(QWidget):
         right.addWidget(self.refs)
         right.addWidget(self.gain_plot, 1)
         right.addWidget(self.phase_plot, 1)
+        right.addWidget(self.cursor_info)
         below = QHBoxLayout()
         below.addWidget(self.cursor_label, 1)
+        for b in self.cset.buttons:
+            below.addWidget(b)
         below.addWidget(self.fit_btn)
         right.addLayout(below)
         self.mode.currentIndexChanged.connect(self._apply_mode)
@@ -519,6 +556,22 @@ class BodeTab(QWidget):
             record_length=10000, periods=20, settle=0.02, settle_periods=5,
         )
 
+    @staticmethod
+    def _nyquist_note(cfg):
+        """'' when the sweep stays below half the maximum sample rate of its resolution, else
+        what happens above it (review BODE-R1): stereo cannot measure the phase there,
+        transfer mode measures through aliasing (both channels alike, so the ratio holds)."""
+        half = HS3_FS_MAX.get(cfg.resolution, HS3_FS_MAX[12]) / 2
+        if cfg.fstop <= half:
+            return ""
+        if cfg.mode == "stereo":
+            return (f"The stop frequency {fmt_freq(cfg.fstop)} is above half the sample rate "
+                    f"at {cfg.resolution} bit ({fmt_freq(half)}): in stereo mode the phase "
+                    f"cannot be measured there. Use 12 bit for high frequencies, or a stop "
+                    f"frequency up to {fmt_freq(half)}.")
+        return (f"above {fmt_freq(half)} (half the sample rate at {cfg.resolution} bit) the "
+                f"points are measured through aliasing: use 12 bit for a better measurement")
+
     def start_sweep(self, calibrate=False):
         if self.worker is not None and self.worker.isRunning():
             return
@@ -526,6 +579,10 @@ class BodeTab(QWidget):
             cfg = self._read_settings()
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        nyq = self._nyquist_note(cfg)
+        if nyq and cfg.mode == "stereo":
+            QMessageBox.warning(self, "Stop frequency too high", nyq)
             return
         if not cfg.simulate:
             if not self.guard.acquire(self.OWNER):
@@ -845,8 +902,30 @@ class BodeTab(QWidget):
             curve.setSymbolBrush(color)
         self.band.setVisible(view == VIEW_DIFF)
         self.refs.set_suppressed(view != VIEW_ABS)
+        self._cursors_for_view(view, two_axes, (stereo or self._stereo_data())
+                               and view != VIEW_DIFF)
         if self.results:
             self._draw_results()
+
+    def _ch2_vb(self, pi):
+        """CH2's Y-cursor: on CH2's own axis (right) when it has one, else on the main axes
+        (normalised view)."""
+        p = self._plots[pi]
+        return self.vb2[p] if self._two_axes else p.getPlotItem().vb
+
+    def _cursors_for_view(self, view, two_axes, ch2):
+        """Another view puts other quantities on the level axes: the Y-cursor pairs go
+        (their buttons stay on); the X-cursor stays. CH2's only where there is a CH2 trace."""
+        self._two_axes = two_axes
+        if (view, two_axes) != self._cursor_view:
+            if self._cursor_view is not None:
+                for i in (0, 1):
+                    self.cset.clear(i)
+            self._cursor_view = (view, two_axes)
+        b = self.ycur_btns[1]
+        if not ch2 and b.isChecked():
+            b.setChecked(False)
+        b.setEnabled(ch2)
 
     @staticmethod
     def _sync_vb2(vb, vb2):
@@ -880,6 +959,10 @@ class BodeTab(QWidget):
                 f"{self.status.text()}  ⚠ the generator-period trigger timed out at "
                 f"{len(timed_out)} point(s) ({', '.join(fmt_freq(f) for f in timed_out[:3])}"
                 f"{' …' if len(timed_out) > 3 else ''}): their phase is not valid.")
+        n_alias = sum(1 for r in self.raw_results if r.get("aliased"))
+        if n_alias and self._cfg is not None:
+            self.status.setText(f"{self.status.text()}  ⚠ {n_alias} point(s) "
+                                f"{self._nyquist_note(self._cfg)}.")
         if self._calibrating:
             self._calibrating = False
             self._store_calibration()
@@ -970,10 +1053,13 @@ class BodeTab(QWidget):
         return self.cal.get(self._cal_key(mode, simulated))
 
     def _calibration_context_changed(self, *_):
-        self._update_cal_label()
+        # derive first: the label counts the points shown uncorrected in self.results, and
+        # before it those were still the ones from before the change - all of them right
+        # after a calibration sweep or re-ticking "Apply" (review BODE-R2)
         if self.raw_results and not self._running:
             self._derive()
             self._draw_results()
+        self._update_cal_label()
 
     def _update_cal_label(self):
         cal = self.cal.get(self._cal_key())

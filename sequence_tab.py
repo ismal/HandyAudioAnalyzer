@@ -89,8 +89,26 @@ def slug(text):
     return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")[:40] or "amplifier"
 
 
+# dark-theme colour -> the light-theme colour it stands for (the first one, where two map to
+# the same): the report is a white page whatever the theme (review SEQ-4)
+_LIGHT_OF = {}
+for _light, _dark in theme.DARK_MAP.items():
+    _LIGHT_OF.setdefault(_dark.lower(), _light)
+_HEX_RE = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])")
+
+
+def light_html(text):
+    """`text` with the dark theme's colours put back to the light theme's. Some tabs build
+    their summaries with theme.map_color(), so even the label's own text holds the dark
+    colours (yellow CH1 on the white report page; review SEQ-4)."""
+    return _HEX_RE.sub(lambda m: _LIGHT_OF.get(m.group(0).lower(), m.group(0)), text)
+
+
 def label_html(lbl):
-    t = lbl.text()
+    # in the dark theme QLabel.text() is the mapped text; the theme keeps the original as
+    # '_themeText' (review SEQ-4)
+    t = lbl.property("_themeText") or lbl.text()
+    t = light_html(t)
     if not t.strip():
         return ""
     if lbl.textFormat() == Qt.RichText or re.search(r"<[a-zA-Z/][^>]*>", t):
@@ -726,6 +744,13 @@ class SequenceTab(QWidget):
                 g = self._gain
                 vin = math.sqrt(2 * P * self.setup.load_ohm()) / max(g, 1e-6)
                 self._set(tab.amplitude, min(vin, tab.amplitude.maximum()))
+                if vin > tab.amplitude.maximum():
+                    # the generator limit cut the level: say what the sweep really ran at,
+                    # and the '⚠' marks the step 'check' (review SEQ-3)
+                    lim = tab.amplitude.value()
+                    p = (lim * g) ** 2 / (2 * self.setup.load_ohm())
+                    return (f"⚠ generator {lim:.3g} V pk (generator limit): about {fmt_w(p)} "
+                            f"instead of {fmt_w(P)}")
                 return f"generator {tab.amplitude.value():.3g} V pk for {fmt_w(P)}"
             return (f"generator {tab.amplitude.value():.3g} V pk as set on the Bode tab (no gain "
                     "measured in this sequence)")
@@ -764,6 +789,10 @@ class SequenceTab(QWidget):
         self._poll.stop()
         dt = time.monotonic() - self._t_step
         st = tab.status.text() if hasattr(tab, "status") else ""
+        if getattr(self, "_note", "").startswith("⚠"):
+            # the step ran, but not as asked (e.g. the Bode level cut by the generator
+            # limit): the tab's own 'Done' must not read as a clean pass (review SEQ-3)
+            st = f"{st} · ⚠ see the note" if st else "⚠ see the note"
         if self._stopping:
             state = "stopped"
         else:
@@ -997,8 +1026,11 @@ class SequenceTab(QWidget):
         t = np.arange(len(r["x"][0])) / r["fs"]
         step = max(1, len(t) // 20000)
         for ch in (0, 1):
+            # the light colour: the theme hook maps it and keeps it as the original, so a
+            # later theme switch shows the right one (a mapped colour stayed yellow / cyan
+            # in the light theme; review SEQ-5)
             self.plot.plot(t[::step], r["x"][ch][::step],
-                           pen=pg.mkPen(theme.map_color(CH_COLORS[ch]), width=1.5),
+                           pen=pg.mkPen(CH_COLORS[ch], width=1.5),
                            name=f"CH{ch + 1}")
         lines = []
         for ch, m in enumerate(r["m"]):

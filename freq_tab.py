@@ -37,7 +37,8 @@ from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import (CHANNEL_CHOICES, MAX_STEP, PROBE_VRMS, check_probe_gain, QUANTITIES, LogAxis, PowerSweepWorker,
-                       SimAmp, finite_max, fmt_pct_axis, fmt_w, power_at_thd)
+                       SimAmp, check_band, finite_max, fmt_pct_axis, fmt_w, no_thd_stop,
+                       power_at_thd)
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, Hs3Backend
 
@@ -49,6 +50,7 @@ LEVEL_TRIES = 4           # corrections at the target (steps held back by MAX_ST
 LEVEL_STEPS_MAX = 12      # all levelling steps of a frequency (10 mV to 12 V pk takes 6)
 REPORT_FREQS = (20.0, 1e3, 20e3)
 REF_COLOR = "#7f7f7f"
+NAN = float("nan")
 
 
 # --------------------------------------------------------------------------- #
@@ -212,6 +214,12 @@ class FreqSweepWorker(PowerSweepWorker):
                     break
                 if pw > c.max_power * 1.05:
                     break
+                # past Max. THD on the way to the set power: stop here, as the power ramp
+                # does at every step. Levelling on played up to 4 more steps ever deeper
+                # into clipping (15.8 % -> 32 % at 20 Hz; review DPF3-2). The THD check
+                # after the loop then ends the sweep
+                if finite_max(p["thd"][ch] for ch in chs) > c.max_thd:
+                    break
                 # only real tries at the target count: from the 10 mV probe the steps held
                 # back by MAX_STEP used up all tries, and the first frequency of a high
                 # power ended 12-18 % low (review DPF-4)
@@ -266,12 +274,15 @@ class FreqSweepWorker(PowerSweepWorker):
     def _thd_done(self, p, chs):
         """The ramp of a frequency ends when every channel is past the THD level, or one is
         past Max. THD of the Amplifier tab. Channels without a THD (no harmonic in the band)
-        are left out. Returns the reason, '' to go on."""
+        are left out; with no THD at all the ramp ends too, or it went on to Max. power
+        with nothing to stop it (review DPF3-1). Returns the reason, '' to go on."""
         c = self.cfg
         thd = [t for t in (p["thd"][ch] for ch in chs) if t == t]
-        if thd and max(thd) > c.max_thd:
+        if not thd:
+            return no_thd_stop(p, chs)
+        if max(thd) > c.max_thd:
             return f"THD limit {c.max_thd:g} % reached"
-        if thd and min(thd) > c.level:
+        if min(thd) > c.level:
             return f"THD level {c.level:g} % reached"
         return ""
 
@@ -396,6 +407,7 @@ class FreqTab(QWidget):
         box = QGroupBox("Sweep")
         box.setLayout(form)
         self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.level.currentIndexChanged.connect(self._mode_changed)     # empty plot's title
 
         self.limits = QLabel()
         self.limits.setWordWrap(True)
@@ -536,6 +548,12 @@ class FreqTab(QWidget):
             self.form.labelForField(w).setVisible(on)
         self.show_box.setVisible(fixed)
         if hasattr(self, "plot"):
+            if not self.points and not self.is_running():
+                # the axis title and tick format follow mode_of_points: without points it
+                # follows the combo, or Power bandwidth showed a W range as "Distortion"
+                # with % ticks (review DPF3-6)
+                self.mode_of_points = self.mode.currentIndex()
+                self._redraw()
             self._fit_empty()
 
     # ------------------------------------------------------------------ run
@@ -564,9 +582,20 @@ class FreqTab(QWidget):
             QMessageBox.warning(self, "Invalid settings", "The ramp start power is above the "
                                 "power limit (Amplifier tab).")
             return
+        freqs = freq_grid(f0, f1, self.ppd.value(), mains)
+        if mode == 1:
+            # power bandwidth ramps the power up until THD reaches the level: without a
+            # harmonic in the band there is no THD and nothing to stop the ramp (review
+            # DPF3-1). At fixed power the set power bounds the drive; there such frequencies
+            # just have no THD
+            try:
+                check_band(freqs, bw)
+            except ValueError as e:
+                QMessageBox.warning(self, "Invalid settings", str(e))
+                return
         self._run += 1
         cfg = SimpleNamespace(
-            run=self._run, mode=mode, freqs=freq_grid(f0, f1, self.ppd.value(), mains),
+            run=self._run, mode=mode, freqs=freqs,
             channels=list(self.channel.currentData()), power=min(self.power.value(), max_p),
             level=level, p_start=self.p_start.value(), ppd=self.pppd.value(),
             n_harm=self.n_harm.value(), n_avg=self.n_avg.value(), bandwidth=bw,
@@ -686,8 +715,10 @@ class FreqTab(QWidget):
         self.curves = []
         mode = self.mode_of_points
         self.left_axis.fmt = fmt_pct_axis if mode == 0 else fmt_w
+        level = self.cfg.level if self.cfg is not None and self.points else \
+            self.level.currentData()              # empty plot: the level set (DPF3-6)
         self.plot.setLabel("left", "Distortion" if mode == 0 else
-                           f"Power at {self.cfg.level:g} % THD" if self.cfg else "Power")
+                           f"Power at {level:g} % THD")
         styles = {k: s for k, _, s in QUANTITIES}
         styles["pmax"] = Qt.SolidLine
         if self.reference is not None and self.reference[0] == mode:
@@ -776,6 +807,23 @@ class FreqTab(QWidget):
                                  f"frequencies (up to {fmt_w(top)}: power or generator limit)")
         if mode == 0 and any(p.get("gen_limited") for p in self.points):
             lines.append("⚠ generator limit: some frequencies below the set power")
+        if mode == 0 and self.cfg is not None:
+            # low frequencies: the longest record can't give fs >= 2 x band with the
+            # fundamental clear of DC, THD+N there covers less (review DPF3-3)
+            narrow = [(p["freq"], finite_max(p.get("f_high", [NAN, NAN])[ch] for ch in p["chs"]))
+                      for p in self.points]
+            narrow = [(f, b) for f, b in narrow if b < 0.999 * self.cfg.bandwidth]
+            if narrow:
+                fl, bl = min(narrow, key=lambda q: q[1])
+                lines.append(f"THD+N band below {fmt_freq(self.cfg.bandwidth)} at "
+                             f"{len(narrow)} frequencies up to "
+                             f"{fmt_freq(max(f for f, _ in narrow))} ({fmt_freq(bl)} at "
+                             f"{fmt_freq(fl)}): the record is too short there")
+        if mode == 1:
+            nothd = [p for p in self.points if str(p.get("reason", "")).startswith("no THD")]
+            if nothd:
+                lines.append(f"⚠ no THD at {len(nothd)} frequencies (no harmonic in the band): "
+                             "ramp stopped there")
         off = [p for p in self.points if p.get("off_target")] if mode == 0 else []
         if off:
             lines.append(f"⚠ not levelled to within {100 * LEVEL_TOL:g} % of the set power: "
@@ -829,17 +877,22 @@ class FreqTab(QWidget):
                 if self.mode_of_points == 0:
                     w.writerow(["freq_hz", "channel", "vin_rms", "vout_rms", "power_w",
                                 "thd_pct", "thdn_pct", "h2_pct", "h3_pct", "h4_pct", "h5_pct",
-                                "clipped", "gen_limited", "off_target", "thd_upper_limit"])
+                                "clipped", "gen_limited", "off_target", "thd_upper_limit",
+                                "thdn_band_hz"])
                     for p in self.points:
                         for ch in p["chs"]:
                             h = p["h"][ch]
+                            # the band THD+N was measured over: below the set band at low
+                            # frequencies, where the record is too short (review DPF3-3)
+                            band = p.get("f_high", [None, None])[ch]
                             w.writerow([p["freq"], f"CH{ch + 1}", p["vin"], p["v1"][ch],
                                         p["power"][ch], p["thd"][ch], p["thdn"][ch],
                                         *(h.get(k, "") for k in (2, 3, 4, 5)),
                                         "yes" if p["clip"][ch] else "no",
                                         "yes" if p.get("gen_limited") else "no",
                                         "yes" if p.get("off_target") else "no",
-                                        "yes" if p.get("thd_limit", [0, 0])[ch] else "no"])
+                                        "yes" if p.get("thd_limit", [0, 0])[ch] else "no",
+                                        "" if band is None or band != band else f"{band:.0f}"])
                 else:
                     # level_below_w: THD above the level from the ramp's first point on; the
                     # power at the level is below this

@@ -247,8 +247,11 @@ class HumWorker(QThread):
             for i, ch in enumerate(chs):
                 res = ha.analyze([x[i] for x in caps], fs, mains=c.mains,
                                  n_harmonics=c.n_lines, f_low=c.f_low, f_high=c.f_high)
+                # the band edges actually analysed (res.f_low is at least 9 bins, ~13 Hz,
+                # for a band low of 0): the requested ones never matched a result's then,
+                # so the floor silently did nothing (review HUM-R3-3)
                 out[(ch, rng[i])] = dict(noise=res.noise_rms, a_noise=res.a_noise_rms,
-                                         hum=res.hum_rms, f_low=c.f_low, f_high=c.f_high,
+                                         hum=res.hum_rms, f_low=res.f_low, f_high=res.f_high,
                                          fs=fs, n=res.n_samples)
         self.floor.emit(out)
         self.status.emit("Instrument floor stored")
@@ -645,18 +648,30 @@ class HumTab(QWidget):
             hi = data.get((ch, 8.0)) or lo
             parts.append(f"CH{ch + 1}: {fmt_volt(lo['noise'])} (±0.2 V) … "
                          f"{fmt_volt(hi['noise'])} (±8 V)")
-        self.floor_label.setText("Stored, noise without hum in "
-                                 f"{fmt_freq(data[next(iter(data))]['f_low'])}–"
-                                 f"{fmt_freq(data[next(iter(data))]['f_high'])}:\n"
+        d0 = data[next(iter(data))]
+        # the resolution too: the floor applies only to measurements made with it
+        # (review HUM-R3-3)
+        self.floor_label.setText(f"Stored (bin {d0['fs'] / d0['n']:.3g} Hz), noise without "
+                                 f"hum in {fmt_freq(d0['f_low'])}–{fmt_freq(d0['f_high'])}:\n"
                                  + "\n".join(parts))
 
     # ------------------------------------------------------------------ results
     def _floor_for(self, ch, rng, res):
+        """(floor, note): the stored instrument floor for this channel and range if it was
+        measured with the same band and resolution, else None; note says why a stored
+        floor does not apply ('' if there is none)."""
         fl = self.floor_data.get((ch, rng))
-        if fl is None or abs(fl["f_low"] - res.f_low) > res.df * 2 + 1 \
+        if fl is None:
+            return None, ""
+        # The HS3 has no steep anti-alias filter: how much wideband noise folds into the
+        # band depends on the sample rate, so a floor taken at another resolution (or
+        # record length) is not this measurement's floor (review HUM-R3-3).
+        if abs(fl["fs"] / res.fs - 1) > 1e-6 or fl["n"] != res.n_samples:
+            return None, "HS3 floor not applied: it was measured at another resolution"
+        if abs(fl["f_low"] - res.f_low) > res.df * 2 + 1 \
                 or abs(fl["f_high"] - res.f_high) > res.df * 2 + 1:
-            return None
-        return fl
+            return None, "HS3 floor not applied: it was measured with another band"
+        return fl, ""
 
     def _on_result(self, d, rezoom=True):
         self.last = d
@@ -669,11 +684,16 @@ class HumTab(QWidget):
         self.export_btn.setEnabled(True)
         tiles = {k: [] for k in self.tiles}
         warnings = []
+        notes = []          # information, not a problem with the measurement (no ⚠)
         for x in chans:
             res, ch = x["res"], x["ch"]
             warn = "⚠ " if x["clipped"] else ""
-            fl = self._floor_for(ch, x["range"], res)
+            fl, fl_note = self._floor_for(ch, x["range"], res)
             noise_sub = f"{fmt_dbv(res.noise_rms)} · BW {fmt_freq(res.f_low)}–{fmt_freq(res.f_high)}"
+            if fl_note:
+                noise_sub += " · HS3 floor not applied"     # why: in the status line
+                if fl_note not in notes:
+                    notes.append(fl_note)
             if fl is not None:
                 if res.noise_rms < math.sqrt(2) * fl["noise"]:
                     noise_sub = f"⚠ within 3 dB of the HS3 floor ({fmt_volt(fl['noise'])})"
@@ -706,6 +726,8 @@ class HumTab(QWidget):
         self._zoomed_once = rezoom and c.continuous   # live mode: keep the user's zoom
         msg = "Measuring continuously…" if c.continuous else "Done"
         msg += f": {chans[0]['res'].n_averages} average{'s' if chans[0]['res'].n_averages > 1 else ''}"
+        if notes:
+            msg += "  (" + "; ".join(notes) + ")"
         if warnings:
             msg += "  ⚠ " + "  ⚠ ".join(warnings)
         self.status.setText(msg)
@@ -728,7 +750,9 @@ class HumTab(QWidget):
                 if l2.present:
                     cells += [fmt_volt(l2.vrms), f"{l2.dbv:.1f}"]
                 else:
-                    cells += [f"< {fmt_volt(l2.floor_vrms)}", "–"]
+                    # the real upper limit: a line up to ~2.5 x the noise in its lobe can
+                    # go undetected, so "< noise in lobe" understated it (review HUM-R3-1)
+                    cells += [f"< {fmt_volt(l2.upper_vrms)}", "–"]
                 present.append(l2.present)
             cells.append(ln.cause)
             for j, text in enumerate(cells):
@@ -760,7 +784,10 @@ class HumTab(QWidget):
             self.spec_curves[ch].setData(*log_peak_decimate(f, y))
             pres = [ln for ln in res.lines if ln.present]
             self.line_marks[ch].setData([ln.freq for ln in pres], [ln.dbv for ln in pres])
-            lo_db = min(lo_db, float(np.percentile(y[(f > 20) & (f < res.f_high)], 5)))
+            # the band actually analysed; a band high at or below ~20 Hz left nothing
+            # between 20 Hz and it, and np.percentile of nothing raised (review HUM-R3-2)
+            sel = y[(f >= res.f_low) & (f <= res.f_high)]
+            lo_db = min(lo_db, float(np.percentile(sel if sel.size else y, 5)))
         res0 = chans[0]["res"]
         # mains harmonics and band edges
         for ln in self.mains_lines:
@@ -847,10 +874,12 @@ class HumTab(QWidget):
                         w.writerow(["S/N unweighted", _db(vref / res.total_rms), "dB"])
                     w.writerow([])
                     w.writerow(["Line", "Frequency (Hz)", "V rms", "dBV", "present",
-                                "noise in lobe (V rms)", "likely cause"])
+                                "noise in lobe (V rms)", "likely cause",
+                                "upper limit if not present (V rms)"])
                     for ln in res.lines:
                         w.writerow([ln.k, ln.freq, ln.vrms, ln.dbv if ln.present else "",
-                                    "yes" if ln.present else "no", ln.floor_vrms, ln.cause])
+                                    "yes" if ln.present else "no", ln.floor_vrms, ln.cause,
+                                    "" if ln.present else ln.upper_vrms])
         except OSError as e:
             QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}")
             return

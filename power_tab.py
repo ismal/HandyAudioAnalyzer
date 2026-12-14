@@ -45,6 +45,7 @@ CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 PROBE_VRMS = 0.01                                    # first generator level: gain estimate
 MIN_GAIN = 0.1        # below this the probe found no amplifier (off, standby, volume at 0)
 MAX_STEP = 4.0        # the generator level rises at most 4× (12 dB) from one step to the next
+MIN_BINS = 40         # fundamental at least this many bins from DC (as choose_acquisition)
 
 
 def check_probe_gain(gain):
@@ -63,6 +64,31 @@ def finite_max(vals, default=float("nan")):
     """max() of the finite values: max([nan, 12.0]) is nan in Python, which silently
     skipped the THD limit of the other channel (review DPF-2)."""
     return max((v for v in vals if v == v), default=default)
+
+
+def no_thd_stop(p, chs):
+    """Reason to end a power ramp when no channel has a THD (no harmonic inside the THD+N
+    band: test frequency above half the band, or Nyquist below 2 f): THD is NaN, so the
+    Max. THD stop can never fire and the ramp went on to the power limit with the amplifier
+    in hard clipping (review DPF3-1). '' when a channel has a THD: its limit still guards
+    the ramp (both channels share the band, so one without a THD is a fault of its own)."""
+    if math.isnan(finite_max(p["thd"][ch] for ch in chs)):
+        return (f"no THD at {fmt_freq(p['freq'])}: no harmonic in the THD+N band, so the "
+                "THD limit can't protect the amplifier; ramp stopped (raise THD+N band high)")
+    return ""
+
+
+def check_band(freqs, bandwidth):
+    """Raise ValueError for a test frequency whose 2nd harmonic lies above the THD+N band:
+    no THD there, so the Max. THD stop could not protect the amplifier (review DPF3-1)."""
+    bad = [f for f in freqs if 2 * f > bandwidth]
+    if bad:
+        raise ValueError(
+            f"Test frequency {', '.join(fmt_freq(f) for f in bad[:3])}"
+            f"{' …' if len(bad) > 3 else ''}: the 2nd harmonic "
+            f"({fmt_freq(2 * max(bad))}) lies above the THD+N band ({fmt_freq(bandwidth)}), so "
+            "there would be no THD and the THD limit could not stop the sweep. Raise "
+            f"'THD+N band high' to at least {fmt_freq(2 * max(bad))} or lower the frequency.")
 
 
 def fmt_w(p):
@@ -254,10 +280,10 @@ class PowerSweepWorker(QThread):
 
     def _thd_done(self, p, chs):
         """Why the power ramp ends at this point ('' = it goes on): THD of a channel above
-        the limit."""
+        the limit, or no channel with a THD at all."""
         if finite_max(p["thd"][ch] for ch in chs) > self.cfg.max_thd:
             return f"THD limit {self.cfg.max_thd:g} % reached"
-        return ""
+        return no_thd_stop(p, chs)
 
     def _on_step(self, p):
         """A measured point of the power ramp (subclasses collect them instead). A levelling
@@ -270,11 +296,28 @@ class PowerSweepWorker(QThread):
         c = self.cfg
         bits, fs, ok = ta.choose_acquisition(f, c.n_harm, c.record_length,
                                              {b: v[0] for b, v in rates.items()})
-        n = min(c.record_length, rates[bits][1])
+        fs_max, n_max = rates[bits]
+        n = min(c.record_length, n_max)
         fs_min = 2 * 1.25 * c.n_harm * f if ok else None
+        # choose_acquisition keeps the fundamental >= MIN_BINS bins from DC by lowering the
+        # rate, which at low frequencies put Nyquist below the THD+N band, and analyze()
+        # silently measured THD+N over fs/2 only (12 kHz at 23 Hz; review DPF3-3). Raise
+        # the rate to 2 x band and lengthen the record with it so the fundamental keeps its
+        # MIN_BINS (x 2: the instrument may round the rate up to twice the one asked for).
+        # Where the longest record does not allow it, the band used is reported per point.
+        fs_band = min(2 * c.bandwidth, fs_max)
+        if fs < fs_band * 0.999:
+            n = min(n_max, max(n, 2 ** math.ceil(math.log2(2 * MIN_BINS * fs_band / f))))
+            fs_band = min(fs_band, n * f / (2 * MIN_BINS))
+            # as a lower bound too: the instrument rounds the rate down (37.7 kSa/s asked
+            # gave 24.4 kSa/s at 23 Hz)
+            fs, fs_min = max(fs, fs_band), max(fs_min or 0.0, fs_band)
         fs_act, n_act = dev.configure(bits, fs, n, fs_min=fs_min)
+        band = min(c.bandwidth, fs_act / 2)
         self.info.emit(f"{fmt_freq(f)}: {bits} bit · {fs_act / 1e3:.4g} kSa/s · {n_act} pts "
-                       f"({n_act / fs_act:.3g} s)")
+                       f"({n_act / fs_act:.3g} s)" + (
+                           "" if band >= c.bandwidth * 0.999 else
+                           f" · THD+N band only {fmt_freq(band)} (record too short)"))
         return fs_act
 
     @staticmethod
@@ -390,7 +433,7 @@ class PowerSweepWorker(QThread):
         clip = [any(np.max(np.abs(x[i])) >= CLIP_FRACTION * rng[i] for x in caps)
                 for i in range(len(chs))]
         p = dict(freq=f, vin=vin, ch=chs, v1=[], power=[], thd=[], thdn=[], h=[], clip=clip,
-                 range=list(rng), thd_limit=[], n_avail=[])
+                 range=list(rng), thd_limit=[], n_avail=[], f_high=[])
         f_low = min(20.0, 0.5 * f)
         for i in range(len(chs)):
             res = ta.analyze([x[i] for x in caps], fs, f0_hint=f, n_harmonics=c.n_harm,
@@ -405,14 +448,15 @@ class PowerSweepWorker(QThread):
             p["h"].append(hp)
             p["thd_limit"].append(bool(res.thd_upper_limit))
             p["n_avail"].append(sum(1 for h in res.harmonics if h.available))   # in the band
+            p["f_high"].append(res.f_high)          # THD+N band used (review DPF3-3)
         # results are indexed by channel number (0/1); fill the unmeasured one with NaN
         out = dict(freq=f, vin=vin, clip=[False, False], range=[0.0, 0.0],
                    v1=[float("nan")] * 2, power=[float("nan")] * 2, thd=[float("nan")] * 2,
                    thdn=[float("nan")] * 2, h=[{}, {}], chs=chs, thd_limit=[False, False],
-                   n_avail=[0, 0])
+                   n_avail=[0, 0], f_high=[float("nan")] * 2)
         for i, ch in enumerate(chs):
             for key in ("v1", "power", "thd", "thdn", "h", "clip", "range", "thd_limit",
-                        "n_avail"):
+                        "n_avail", "f_high"):
                 out[key][ch] = p[key][i]
         self.status.emit(f"{fmt_freq(f)}: {', '.join(f'CH{ch + 1} {fmt_w(out['power'][ch])} THD {out['thd'][ch]:.3g} %' for ch in chs)}")
         return out
@@ -605,6 +649,7 @@ class PowerTab(QWidget):
         try:
             freqs = parse_freqs(self.freqs.text())
             bw = parse_freq(self.bandwidth.text())
+            check_band(freqs, bw)
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
             return
@@ -715,11 +760,14 @@ class PowerTab(QWidget):
             pts = [p for p in self.points if p["freq"] == f]
             for ch in pts[0]["chs"]:
                 vals = []
+                top = finite_max(p["thd"][ch] for p in pts)
                 for lvl in THD_MARKS:
                     pw = power_at_thd(pts, ch, lvl)
-                    vals.append(fmt_w(pw) if pw else
+                    # no THD at all (no harmonic in the band): "< start" claimed the level was
+                    # passed from the first point (review DPF3-1)
+                    vals.append(fmt_w(pw) if pw else "–" if top != top else
                                 f"> {fmt_w(max(p['power'][ch] for p in pts))}"
-                                if finite_max(p["thd"][ch] for p in pts) < lvl else "< start")
+                                if top < lvl else "< start")
                 rows.append((fmt_freq(f), ch, vals))
         self.summary.setRowCount(len(rows))
         for i, (f, ch, vals) in enumerate(rows):
@@ -748,13 +796,19 @@ class PowerTab(QWidget):
                             ys.append(v)
                     k = (f, ch, key)
                     wanted.add(k)
+                    sym = SYMBOLS[fi % len(SYMBOLS)]
                     if k not in self.curves:
                         col = CH_COLORS[ch]
                         c = self.plot.plot(
                             pen=pg.mkPen(col, width=2 if key == "thd" else 1, style=style),
-                            symbol=SYMBOLS[fi % len(SYMBOLS)], symbolSize=6 if key == "thd" else 4,
+                            symbol=sym, symbolSize=6 if key == "thd" else 4,
                             symbolBrush=col, symbolPen=None)
                         self.curves[k] = c
+                    elif self.curves[k].opts["symbol"] != sym:
+                        # fi is the place among the frequencies high to low, as in the key: a
+                        # higher frequency measured later moves this one down a place, so the
+                        # symbol fixed at creation no longer matched the key (review DPF3-5)
+                        self.curves[k].setSymbol(sym)
                     self.curves[k].setData(xs, ys)
         for k in [k for k in self.curves if k not in wanted]:
             self.plot.removeItem(self.curves[k])
@@ -805,14 +859,18 @@ class PowerTab(QWidget):
                             f"THD+N band high {c.bandwidth:g} Hz"])
                 w.writerow(["freq_hz", "channel", "gen_vrms", "out_vrms", "power_w", "thd_pct",
                             "thdn_pct"] + [f"h{k}_pct" for k in range(2, 6)]
-                           + ["clipped", "thd_upper_limit"])
+                           + ["clipped", "thd_upper_limit", "thdn_band_hz"])
                 for p in self.points:
                     for ch in p["chs"]:
+                        # thdn_band_hz: the band THD+N was measured over; below the header's
+                        # setting where the record was too short for fs >= 2 x band (DPF3-3)
+                        band = p.get("f_high", [None, None])[ch]
                         w.writerow([p["freq"], ch + 1, p["vin"], p["v1"][ch], p["power"][ch],
                                     p["thd"][ch], p["thdn"][ch]]
                                    + [p["h"][ch].get(k, "") for k in range(2, 6)]
                                    + ["yes" if p["clip"][ch] else "no",
-                                      "yes" if p.get("thd_limit", [0, 0])[ch] else "no"])
+                                      "yes" if p.get("thd_limit", [0, 0])[ch] else "no",
+                                      "" if band is None or band != band else f"{band:.0f}"])
                 w.writerow([])
                 w.writerow(["freq_hz", "channel"] + [f"power_at_{lvl:g}pct_w" for lvl in THD_MARKS])
                 for f in sorted({p["freq"] for p in self.points}, reverse=True):

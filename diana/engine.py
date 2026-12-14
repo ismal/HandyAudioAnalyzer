@@ -668,10 +668,14 @@ class PairAccumulator:
         refB = abs(self.accB.sa[0]) / n
         K = self.K
         h = harmonic_stats(self.sd[p], self.spd[p], n, refB)
-        # D_1 is zero by construction; report the output's fundamental there
-        h[0].update(mean=self.accB.sa[0] / n, level_db=0.0, found=True)
-        thd, is_lim, unknown = thd_from_stats(h, n, refB)
         G = self.sG / n
+        # D_1 is zero by construction; report the output's fundamental there, with the
+        # device's phase shift: the angle of the ~1e-17 residual was random (-90.00 in the
+        # CSV next to a device phase of -0.0001; review DPF3-7), and it has no noise level
+        h[0].update(mean=self.accB.sa[0] / n, level_db=0.0, found=True,
+                    phase_deg=math.degrees(np.angle(G)), noise_db=float("nan"),
+                    limit_db=float("nan"))
+        thd, is_lim, unknown = thd_from_stats(h, n, refB)
         pol = p if p in (+1, -1) else (+1 if abs(np.angle(G)) <= math.pi / 2 else -1)
         return {
             "n": n, "K": K, "polarity": pol, "basis": basis,

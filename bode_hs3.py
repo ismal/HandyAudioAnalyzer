@@ -339,6 +339,27 @@ def autorange(dev, ch, peak, current):
     return best if best < current else None
 
 
+NYQ_CLEAR = 3.0            # record cycles f must keep from a multiple of fs/2
+
+
+def nyquist_clear(f, fs, n):
+    """Cycles over an n-sample record between f and the nearest multiple of fs/2. There
+    f aliases onto DC or onto fs/2, where the sine fit's sin column vanishes (or its cos
+    column equals the DC one): within about a cycle the fit is singular (review BODE-R1)."""
+    u = 2 * f / fs
+    return abs(u - round(u)) * n / 2
+
+
+def clear_rate(f, fs, n):
+    """A sample rate ≤ fs at which f keeps NYQ_CLEAR cycles from every multiple of fs/2
+    (fs itself when it already does). Only matters when fs is held at the instrument's
+    maximum: f near or above half of it (14 bit 1.5625 MHz, 16 bit 97.66 kHz …)."""
+    if nyquist_clear(f, fs, n) >= NYQ_CLEAR:
+        return fs
+    k = round(2 * f / fs)
+    return 2 * f / (k + 2 * (NYQ_CLEAR + 1) / n)
+
+
 def _acquire(dev, fs, n):
     stop = getattr(dev, "should_stop", None)
     if stop is not None and stop():
@@ -356,14 +377,26 @@ def measure_point(dev, f, args, rng_state):
     # Sample rate: aim for `periods` periods in `record_length` samples,
     # but never more than the instrument can do.
     n = args.record_length
-    fs = min(f * n / args.periods, dev.sample_rate_max)
+    fs_max = dev.sample_rate_max
+    fs = clear_rate(f, min(f * n / args.periods, fs_max), n)
     if stereo:
+        # above half the sample rate the generator-period trigger's jitter of up to a
+        # sample is more than half a period: the phase is lost (review BODE-R1)
+        if f > fs_max / 2:
+            raise RuntimeError(
+                f"{f / 1e3:.6g} kHz is above half the sample rate at this resolution "
+                f"({fs_max / 2e3:.6g} kHz): in stereo mode the phase cannot be measured "
+                "there. Use 12 bit for high frequencies, or a lower stop frequency.")
         dev.set_trigger_timeout(max(0.2, 3.0 / f))     # wait at most ~3 periods
 
     for attempt in range(7):                         # autorange iterations
         fs_act, x1, x2 = _acquire(dev, fs, n)
         if attempt == 6:                             # ranges changed every time: use this one
             break
+        if nyquist_clear(f, fs_act, n) < NYQ_CLEAR:  # the instrument's own rate: move it
+            nxt = clear_rate(f, fs_act, n)           # (it may round to its rate grid)
+            fs = nxt if nxt < 0.999 * fs else 0.98 * fs
+            continue
         changed = False
         for ch, x in enumerate((x1, x2)):
             new = autorange(dev, ch, np.max(np.abs(x)), rng_state[ch])
@@ -419,6 +452,7 @@ def measure_point(dev, f, args, rng_state):
             "clip_ch1": clip[0],
             "clip_ch2": clip[1],
             "trigger_timeouts": timeouts,
+            "aliased": f > fs_act / 2,
         }
 
     def ratio(p1, p2):
@@ -446,11 +480,18 @@ def measure_point(dev, f, args, rng_state):
         "captures": n_avg,
         "clip_ch1": clip[0],
         "clip_ch2": clip[1],
+        # above half the sample rate: measured through aliasing (both channels alike, so
+        # the ratio holds), but not resolved - a 12-bit sweep is the better measurement
+        "aliased": f > fs_act / 2,
     }
 
 
 def sweep(dev, args):
     freqs = np.geomspace(args.fstart, args.fstop, args.points)
+    if args.fstop > dev.sample_rate_max / 2:             # (review BODE-R1)
+        print(f"Warning: above {dev.sample_rate_max / 2:.6g} Hz (half the sample rate at "
+              f"{args.resolution} bit) the points are measured through aliasing; "
+              "use --resolution 12 for high frequencies.")
     rng_state = [dev.set_range(0, 8), dev.set_range(1, 8)]
     f_act = dev.start_generator(freqs[0], args.amplitude)
     results = []

@@ -377,9 +377,21 @@ class StepWorker(QThread):
         # the amplitude - and the generator would be set up to 7 times too high
         fs_g = min(fs_max, N_REC * f_act / GAIN_PERIODS)
         fs_g, xs, _ = self._capture(dev, fs_g, N_REC, rng)
-        gain = self._check_gain([abs(bode_hs3.sine_fit(x, fs_g, f_act)) for x in xs])
+        amps = [abs(bode_hs3.sine_fit(x, fs_g, f_act)) for x in xs]
+        gain = self._check_gain(amps)
         amp = min(c.level / gain, c.gen_limit)
         self.level.emit(amp, gain)
+        # the driven range and the power check from the gain capture (≥ 10 periods): below
+        # 76 Hz one driven record holds less than a period, whose peak can be 0.73 of the
+        # real one (20 Hz) - autoranged on it, every later record clipped, flattening the
+        # very peaks an oscillation rides on, and the power was underestimated by up to
+        # 47 %. Records that hold a whole period are still autoranged (review STEP-R3).
+        pk = [a * amp / self._probe() for a in amps]
+        self._check_power(vpk=max(pk[ch] for ch in c.channels))
+        for ch in (0, 1):
+            fit = [r for r in dev.ranges(ch) if r >= 1.25 * pk[ch]]
+            rng[ch] = dev.set_range(ch, fit[0] if fit else dev.ranges(ch)[-1])
+        whole = N_REC * f_act / fs_max >= 1.0
         # records for the driven check: at low tones one record holds few periods, and an
         # oscillation on part of the cycle is only seen where the records happen to fall
         n_rec = int(min(OSC_MAX_RECORDS, math.ceil(OSC_PERIODS * fs_max / (N_REC * f_act))))
@@ -404,9 +416,9 @@ class StepWorker(QThread):
             self._settle(0.3)
             recs, clip = {ch: [] for ch in c.channels}, [False, False]
             for k in range(n_rec):
-                fs, xs, cl = self._capture(dev, fs_max, N_REC, rng, autorange=(k == 0))
-                if k == 0:
-                    self._check_power(xs)
+                fs, xs, cl = self._capture(dev, fs_max, N_REC, rng,
+                                           autorange=(k == 0 and whole))
+                self._check_power(xs)             # every record: each covers part of a cycle
                 for ch in c.channels:
                     recs[ch].append(xs[ch].astype(np.float32))    # 12 bit: plenty
                     clip[ch] = clip[ch] or cl[ch]
@@ -433,15 +445,18 @@ class StepWorker(QThread):
             if not c.repeat:
                 break
 
-    def _check_power(self, xs):
+    def _check_power(self, xs=None, vpk=None):
         """Stop if the driven output exceeds the power limit of the Amplifier tab (a wrong
-        gain, or an amplifier that is not what it seems)."""
+        gain, or an amplifier that is not what it seems). xs: captured records, or vpk: the
+        predicted output peak (before driving)."""
         c = self.cfg
-        vpk = max(float(np.max(np.abs(xs[ch]))) for ch in c.channels)
+        verb = "would reach" if vpk is not None else "reached"
+        if vpk is None:
+            vpk = max(float(np.max(np.abs(xs[ch]))) for ch in c.channels)
         p = vpk ** 2 / 2 / c.load
         if p > c.max_power:
             raise RuntimeError(
-                f"The output reached {fmt_v(vpk)} pk ({fmt_w(p)} into {c.load:g} Ω), above the "
+                f"The output {verb} {fmt_v(vpk)} pk ({fmt_w(p)} into {c.load:g} Ω), above the "
                 f"power limit of the Amplifier tab ({fmt_w(c.max_power)}). Lower the output "
                 "level, or check the gain.")
 
@@ -998,12 +1013,20 @@ class StepTab(QWidget):
                             "resolve")
                 lines.append(f"&nbsp;&nbsp;<span style='color:gray'>({note})</span>")
             lines.append(f"&nbsp;&nbsp;overshoot {m['overshoot']:.1f} % · {m['undershoot']:.1f} %")
+            # ringing that has not died away by the next edge: the plateaus, the overshoot and
+            # ζ are then not those of one step - say so instead of a bare "no ringing" for an
+            # amplifier that rings hard (review STEP-R1)
+            left = m.get("ring_left", 0.0) > sa.RING_LEFT_WARN
             if m["ring_hz"]:
-                warn = " ⚠ little damping" if m["zeta"] < 0.2 else ""
+                warn = " ⚠ little damping" if m["zeta"] < 0.2 or left else ""
                 lines.append(f"&nbsp;&nbsp;ringing {fmt_freq(m['ring_hz'])}, ζ {m['zeta']:.2f}"
                              f"{warn}")
-            else:
+            elif not left:
                 lines.append("&nbsp;&nbsp;no ringing")
+            if left:
+                lines.append(f"&nbsp;&nbsp;<span style='color:#d62728'>⚠ still ringing at the "
+                             f"next edge ({m['ring_left']:.0f} % of the step): overshoot and ζ "
+                             f"approximate - measure at a lower frequency</span>")
             if m["tilt"] is not None:
                 lines.append(f"&nbsp;&nbsp;tilt {m['tilt']:.2f} %"
                              + (f" (≈ f<sub>L</sub> {fmt_freq(m['f_l'])})" if m["f_l"] else ""))

@@ -94,6 +94,7 @@ class Runner:
         self.clip_msg = ""
         self.drop = 0
         self._clip_run = [0, 0]
+        self.rejected_run = 0                   # captures left out since the last one used
 
     def range_list(self, ch):
         """Ranges of channel ch in V at the probe tip (the driver's list: the HS3's ranges ×
@@ -393,6 +394,7 @@ class Runner:
         for ch in chans:
             if fr.clipped(ch):
                 self.clipped += 1
+                self.rejected_run += 1
                 self._clip_run[ch] += 1
                 self.clip_msg = f"CH{ch + 1} clipped: capture left out"
                 if s.auto_range and self._clip_run[ch] >= 2:
@@ -423,6 +425,7 @@ class Runner:
                 cap = E.analyse(fr.volts[ch], K=s.K, fs=fr.fs, band=s.band, lsb=fr.lsb[ch])
         except E.MeasureError as e:
             self.skipped += 1
+            self.rejected_run += 1
             self.last_hint = str(e)
             return False
         reason = self.acc.change_reason(cap)
@@ -431,9 +434,20 @@ class Runner:
             self.restarts += 1
             self.restart_reason = f"signal changed ({reason}): average restarted"
         self.acc.add(cap, fr.fs)
+        self.rejected_run = 0
         self.last_cap = cap
         self.last_frame = fr
         return True
+
+    def waiting_text(self, after=3):
+        """Why nothing is shown yet: with every capture left out (clipping on a fixed range,
+        no signal) results() stays None, and the clip / skip hint never reached the GUI,
+        which said 'measuring' forever (review DPF3-4). '' while captures are being used."""
+        if self.acc.n or self.rejected_run < after:
+            return ""
+        why = self.clip_msg if self.clip_msg and self.clipped else self.last_hint
+        return (f"no usable capture yet ({self.rejected_run} left out: {self.clipped} clipped, "
+                f"{self.skipped} skipped)" + (f" — {why}" if why else ""))
 
     def _raise_range(self, ch, r):
         """Auto range after clipping: channel ch to range r (V at the tip). Needs the scope
