@@ -17,6 +17,7 @@ program gains or loses settings.
 """
 
 import datetime
+import math
 import os
 import xml.etree.ElementTree as ET
 
@@ -107,13 +108,21 @@ def _set(w, kind, text):
         else:
             return f"“{text}” is not one of the choices; kept “{w.currentText()}”"
     elif kind in ("int", "float"):
-        want = int(float(text)) if kind == "int" else float(text)
+        f = float(text)
+        if not math.isfinite(f):                 # "inf", "nan", 1e999, a 5000-digit number
+            raise ValueError(text)
+        wanted = int(f) if kind == "int" else f
+        lo, hi = getattr(w, "minimum", None), getattr(w, "maximum", None)
+        want = wanted
+        if callable(lo) and callable(hi):
+            # inside the widget's own range: a huge integer would otherwise raise
+            # OverflowError in setValue instead of being limited with a note (SH5-1)
+            want = min(max(want, lo()), hi())
         w.setValue(want)
-        if abs(w.value() - want) > 1e-9 * max(1.0, abs(want)):
-            lo, hi = getattr(w, "minimum", None), getattr(w, "maximum", None)
+        if abs(w.value() - wanted) > 1e-9 * max(1.0, abs(wanted)):
             rng = f" outside {lo():g} … {hi():g};" if callable(lo) and callable(hi) else \
                 " out of range;"
-            return f"{want:g} is{rng} set to {w.value():g}"
+            return f"{wanted:g} is{rng} set to {w.value():g}"
     else:
         w.setText(text)
         try:
@@ -185,7 +194,8 @@ def load(window, path):
             w, kind = widgets[name]
             try:
                 note = _set(w, kind, p.text or "")
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
+                # one bad value must not abort the rest of the load (review SH5-1)
                 problems.append(f"{el.get('name')} / {name}: “{p.text}” is not a valid value")
                 continue
             if note:
@@ -197,9 +207,12 @@ def load(window, path):
         if shown in titles:
             window.tabs.setCurrentIndex(titles.index(shown))
         try:
-            window.resize(int(win.get("width")), int(win.get("height")))
+            w, h = int(win.get("width")), int(win.get("height"))
         except (TypeError, ValueError):
-            pass
+            w = h = 0
+        # a corrupted size (huge, negative) is ignored instead of overflowing Qt (SH5-1)
+        if 0 < w <= 65535 and 0 < h <= 65535:
+            window.resize(w, h)
     return problems
 
 
