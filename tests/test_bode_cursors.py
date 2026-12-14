@@ -145,3 +145,48 @@ def test_stereo_sweep_above_nyquist_is_refused_at_start(app, tab, monkeypatch):
     assert "aliasing" in tab._nyquist_note(cfg)
     cfg.fstop = 50e3
     assert tab._nyquist_note(cfg) == ""
+
+
+def test_cursor_values_win_over_the_nearest_point_hover(app, tab):
+    """Review BOD5-1: the nearest-point hover shares the cursor line. While a cursor has
+    values they stay on the line with the mouse over the plot (placing one keeps it there),
+    and clearing the cursors gives the line back to the hover, never leaving old values -
+    also when the last mouse move was inside the plot (leaving it quickly to click a
+    button sends no move outside it)."""
+    import re
+    tab.results = [dict(freq_hz=f, gain_db=-1.0, phase_deg=-10.0)
+                   for f in (10, 100, 1000, 10000, 100000)]
+    g = tab.gain_plot
+    text = lambda: re.sub("<[^>]+>", "", tab.cursor_info.text()).replace("&nbsp;", " ")
+
+    def hover(pt):                     # what a mouse move over the plot sends
+        g.scene().sigMouseMoved.emit(g.mapToScene(pt))
+        app.processEvents()
+
+    a, b = _pt(g, 2.5, -3), _pt(g, 2.5, 6)
+    hover(a)
+    assert text().startswith("Nearest point")            # no cursor: the hover has the line
+    tab.ycur_btns[0].setChecked(True)
+    hover(a)
+    assert text().startswith("Nearest point")            # armed, nothing placed yet
+    _click(g, a)
+    hover(b)
+    assert "CH1 Y1" in text() and "click to fix" in text()   # placing: the values show
+    _click(g, b)
+    hover(b)
+    assert "CH1 Y1" in text() and "Nearest point" not in text()
+    hover(QPoint(-50, -50))                              # the mouse leaves the plot
+    assert "CH1 Y1" in text()
+
+    hover(b)                                             # last move inside the plot, then
+    tab.ycur_btns[0].setChecked(False)                   # the button is clicked off
+    app.processEvents()
+    assert "CH1" not in text() and text().startswith("Nearest point")
+
+    tab.ycur_btns[0].setChecked(True)                    # cleared by a view change
+    _place(app, g, a, b)
+    hover(b)
+    assert "CH1 Y1" in text()
+    tab.view.setCurrentIndex(1)
+    app.processEvents()
+    assert "CH1" not in text()

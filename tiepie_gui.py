@@ -486,7 +486,7 @@ class BodeTab(QWidget):
         # one line at 12 px: the two-channel readout with the X-cursor still fits beside the
         # buttons, and the readout line between the plot and the Nearest point row is small
         self.cursor_info = info_label(1, size=11)
-        self._cursor_html, self._hovering = " ", False
+        self._cursor_html, self._hover_text, self._hovering = " ", "", False
         self.cset = CursorSet([(p, p.getPlotItem().vb) for p in self._plots],
                               self._set_cursor_text)
         y_tip = ("Measure a level and a difference on CH{n}'s axis, in the gain (dB) or the\n"
@@ -1172,18 +1172,31 @@ class BodeTab(QWidget):
             w.setEnabled(not running)
         self._update_cal_label()
 
+    def _has_cursor_text(self):
+        return bool((self._cursor_html or "").replace("&nbsp;", "").strip())
+
+    def _update_info(self):
+        """The cursor values and the nearest-point hover share one line: the cursor values
+        whenever a cursor has any (also while placing one, with the mouse over the plot -
+        review BOD5-1), else the nearest point. Decided from both texts each time, so
+        clearing the cursors never leaves their old values on the line (the mouse often
+        leaves a plot without a move event outside it, so the hover state can be stale)."""
+        if self._has_cursor_text():
+            self.cursor_info.setText(self._cursor_html)
+        else:
+            self.cursor_info.setText(self._hover_text or " ")
+
     def _set_cursor_text(self, html):
-        """Cursor readout from CursorSet; shown unless the nearest-point hover has the line."""
+        """Cursor readout from CursorSet."""
         self._cursor_html = html
-        if not self._hovering:
-            self.cursor_info.setText(html or " ")
+        self._update_info()
 
     def _show_hover(self, text):
-        """The nearest-point readout shares the cursor line: it replaces the cursor values
-        while the mouse is over a plot and gives them back when it leaves."""
+        """Nearest-point readout from the mouse over a plot ("" when it leaves)."""
+        self._hover_text = text
         self._hovering = bool(text)
         self.cursor_label.setText(text or " ")      # kept for compatibility, not shown
-        self.cursor_info.setText(text if text else (self._cursor_html or " "))
+        self._update_info()
 
     def _on_mouse(self, plot, pos):
         vb = plot.getPlotItem().vb

@@ -1219,13 +1219,31 @@ class ScopeTab(QWidget):
         self.gen_freq.setToolTip(f"Hz. Accepts 10, 1k, 2.5M, 1e6 …  (generator: "
                                  f"{fmt_freq(g['freq_min'])} … {fmt_freq(g['freq_max'])})")
         amp_max = min(g["amp_max"], self.gen_amp_limit)   # instrument and Amplifier tab limit
+        before = self.gen_amp.value()
         self.gen_amp.blockSignals(True)
         self.gen_amp.setRange(0.0, amp_max)
         self.gen_amp.blockSignals(False)
+        if self.gen_amp.value() != before:
+            self._push_amp_limit(amp_max)
         self.gen_amp.setToolTip(
             f"Peak amplitude, 0 … {amp_max:g} V (arrow keys 10 mV, Page Up/Down 1 V; "
             "double-click the value for 1 V)."
             + (" Limited on the Amplifier tab." if amp_max < g["amp_max"] else ""))
+
+    def _push_amp_limit(self, amp_max):
+        """The range pulled the amplitude down (a lowered limit): the running generator must
+        follow, not only the slider (review BOD5-2). Also when another field does not parse
+        (then _push sends nothing): the last settings that did, with the amplitude capped."""
+        if not self.is_running():
+            return
+        try:
+            self.settings()
+        except ValueError:
+            if self._last_settings is not None:
+                base = self._last_settings
+                self.worker.update_settings(replace(base, gen_amp=min(base.gen_amp, amp_max)))
+            return
+        self._push()
 
     def set_gen_amp_limit(self, v):
         """Largest generator amplitude (V pk), from the Amplifier tab."""
