@@ -23,6 +23,7 @@ import cmath
 import csv
 import math
 import os
+import threading
 import time
 from collections import deque
 from types import SimpleNamespace
@@ -57,7 +58,10 @@ BIAS_FS = 97656.25        # 16 bit: 0.67 s records
 BIAS_N = 65536
 REF_COLOR = "#7f7f7f"
 NODE_MAX = 50.0           # |Z at CH2| above 50 × Rs: hardly any current, Zin reads open
-MIN_DC = 0.01             # below 10 mV across the resistor: no cathode current to speak of
+MIN_I = 1e-3              # below 1 mA: no cathode current to speak of (not a voltage: the
+                          # sense resistor may be 0.1 Ω, where 35 mA is only 3.5 mV)
+TRANSFORMER_MAX_VPK = 80.0  # largest HS3 range; the primary of an output transformer carries
+                            # n × the generator voltage (the input rating is 200 V pk)
 DEFAULTS = {               # per sweep mode: start, stop, generator V pk, CH1 / CH2 probe
     1: ("20", "100k", 0.1, 1, 1),
     2: ("20", "100k", 0.2, 1, 1),
@@ -83,24 +87,31 @@ def balance(H):
             (abs(H) - 1) * 100)
 
 
-def scope_admittance(f, c_in, open_cal=None):
+def scope_admittance(f, c_in, open_cal=None, probe=1.0, cal_probe=1.0):
     """Admittance of what loads the amplifier input besides itself: the HS3 input (1 MΩ ∥
     c_in), or the measured open calibration [(f, Y)] interpolated in log f. Outside the
     calibrated frequencies it is extended as the R ∥ C of the nearest end (its G, and its C
     = Im Y / 2πf): np.interp held Im Y constant there, but the HS3 and its cable are a
     capacitance - at 10 × the last calibrated frequency the correction was 10 × too small
-    and |Zin| read 43 % low (review BAL-R1). See open_cal_covers()."""
+    and |Zin| read 43 % low (review BAL-R1). See open_cal_covers().
+
+    probe is the CH2 probe attenuation in use: a ×10 probe puts 10 MΩ and a tenth of the
+    capacitance at its tip, so the HS3's own load is divided by it (review BAL4-5).
+    cal_probe is the probe the open calibration was measured with; its tip admittance is
+    scaled from that probe to the one in use."""
     if open_cal:
         pts = sorted(open_cal, key=lambda p: p[0])
         fs = np.log10([p[0] for p in pts])
         ys = [p[1] for p in pts]
         if not pts[0][0] <= f <= pts[-1][0]:
             f_end, y_end = pts[0] if f < pts[0][0] else pts[-1]
-            return complex(y_end.real, y_end.imag * f / f_end)
-        lf = math.log10(f)
-        return complex(float(np.interp(lf, fs, [y.real for y in ys])),
-                       float(np.interp(lf, fs, [y.imag for y in ys])))
-    return 1 / SCOPE_R + 2j * math.pi * f * c_in
+            y = complex(y_end.real, y_end.imag * f / f_end)
+        else:
+            lf = math.log10(f)
+            y = complex(float(np.interp(lf, fs, [v.real for v in ys])),
+                        float(np.interp(lf, fs, [v.imag for v in ys])))
+        return y * (cal_probe / probe)
+    return (1 / SCOPE_R + 2j * math.pi * f * c_in) / probe
 
 
 def open_cal_covers(f, open_cal):
@@ -135,7 +146,9 @@ def r_parallel_c(z, f):
 
 
 def interp_complex(points, f, key):
-    pts = sorted((p["freq"], p[key]) for p in points if p.get(key) is not None)
+    """Interpolated complex value at f from the measured (unclipped) points."""
+    pts = sorted((p["freq"], p[key]) for p in points
+                 if p.get(key) is not None and not p.get("clip"))
     if len(pts) < 2 or not pts[0][0] * 0.98 <= f <= pts[-1][0] * 1.02:
         return None
     lf = np.log10([p[0] for p in pts])
@@ -215,6 +228,10 @@ class SimBias(SimStep):
 class BiasWorker(StepWorker):
     reading = Signal(dict)
 
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.zero_pending = threading.Event()     # freeze the range for the zero capture
+
     def run(self):
         c = self.cfg
         dev = None
@@ -226,14 +243,20 @@ class BiasWorker(StepWorker):
             rng = [dev.set_range(ch, 8) for ch in (0, 1)]
             self.status.emit("Reading… (Stop to end)")
             while not self._stop:
-                fs, xs, clip = self._capture(dev, BIAS_FS, BIAS_N, rng)
+                zero = self.zero_pending.is_set()
+                if zero:
+                    self.zero_pending.clear()
+                # a zero is taken on the range the readings use: autoranging a shorted
+                # probe would drop to the smallest range, whose offset is not the one for
+                # the 0.8 / 2 V range of the real reading (review BAL4-7)
+                fs, xs, clip = self._capture(dev, BIAS_FS, BIAS_N, rng, autorange=not zero)
                 out = {}
                 for ch in c.channels:
                     x = xs[ch] * c.probes[ch]
                     r = bias_reading(x, fs, c.mains, c.r_ohm[ch])
                     r.update(clip=clip[ch], range=rng[ch] * c.probes[ch])
                     out[ch] = r
-                self.reading.emit(dict(run=c.run, t=time.time(), chans=out))
+                self.reading.emit(dict(run=c.run, t=time.time(), chans=out, zero=zero))
                 if c.simulate:
                     wait(0.3, self._stopping)
             self.status.emit("Stopped")
@@ -256,9 +279,15 @@ class SweepWorker(QThread):
         super().__init__()
         self.cfg = cfg
         self._stop = False
+        self._new_amp = None
 
     def stop(self):
         self._stop = True
+
+    def set_amplitude(self, amplitude):
+        """Generator limit lowered while the sweep runs (Amplifier tab): apply it at the
+        next point, before that point is measured (review BOD4-2, as the Bode tab)."""
+        self._new_amp = float(amplitude)
 
     def run(self):
         c = self.cfg
@@ -279,6 +308,9 @@ class SweepWorker(QThread):
             for i, f in enumerate(c.freqs):
                 if self._stop:
                     break
+                if self._new_amp is not None and self._new_amp != c.amplitude:
+                    c.amplitude = self._new_amp     # generator limit changed mid-sweep
+                    dev.set_amplitude(c.amplitude)
                 f_act = dev.set_frequency(f)
                 wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
                 H, v1, v2, clip = 0j, 0.0, 0.0, False
@@ -291,12 +323,26 @@ class SweepWorker(QThread):
                 p = dict(run=c.run, mode=c.mode, freq=f_act, H=H, clip=clip,
                          v1=v1 / c.averages * c.probe1, v2=v2 / c.averages * c.probe2,
                          calibrating=c.calibrating)
+                if c.mode == 3:
+                    # the primary carries the turns ratio × the generator voltage (plus the
+                    # resonance): check it after the first point, before driving on into an
+                    # 80 V range or the 200 V input rating (review BAL4-2)
+                    n = abs(H)
+                    v_primary = n * c.amplitude / c.probe2
+                    if v_primary > TRANSFORMER_MAX_VPK:
+                        raise RuntimeError(
+                            f"The primary would carry {n:.3g} × {c.amplitude:g} V pk = "
+                            f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe). That is "
+                            f"above the HS3's {TRANSFORMER_MAX_VPK:g} V range (200 V input "
+                            "rating): lower the generator amplitude, or use a ×10 probe on "
+                            "CH2.")
                 if c.mode == 2:
                     zn = node_impedance(H, c.rs)
                     p["y_open"] = (1 / zn) if zn else None
                     if not c.calibrating:
-                        p["z"] = input_impedance(H, c.rs, scope_admittance(f_act, c.c_in,
-                                                                           c.open_cal))
+                        y_scope = scope_admittance(f_act, c.c_in, c.open_cal, c.probe2,
+                                                   getattr(c, "open_cal_probe", 1))
+                        p["z"] = input_impedance(H, c.rs, y_scope)
                         # the open calibration extended by a model here (review BAL-R1)
                         p["outside_cal"] = not open_cal_covers(f_act, c.open_cal)
                 self.point.emit(p)
@@ -326,10 +372,11 @@ class BalanceTab(QWidget):
         self.points = {1: [], 2: [], 3: []}
         self.reference = {1: None, 2: None, 3: None}
         self.open_cal = None
+        self.open_cal_probe = 1.0         # CH2 probe the open calibration was measured with
         self.history = deque(maxlen=400)
         self.last = None
         self.avg = {0: deque(maxlen=20), 1: deque(maxlen=20)}
-        self.zero = {0: 0.0, 1: 0.0}
+        self.zero = {0: {}, 1: {}}        # channel -> {range (V tip): offset (V)}
         self._zero_next = False
         self.open_timeout = 15.0
         self.cfg = None
@@ -425,6 +472,8 @@ class BalanceTab(QWidget):
         box = QGroupBox("Measurement")
         box.setLayout(form)
         self.mode.currentIndexChanged.connect(self._mode_changed)
+        # the Amplifier tab lowers this spin box's maximum mid-sweep; forward it (BOD4-2)
+        self.amplitude.valueChanged.connect(self._on_amplitude_changed)
 
         self.start_btn = QPushButton("Start")
         theme.set_role(self.start_btn, "start")
@@ -436,9 +485,10 @@ class BalanceTab(QWidget):
         self.zero_btn = QPushButton("Zero (probe tips shorted)")
         self.zero_btn.setToolTip("While reading: short each probe tip to its ground clip (or\n"
                                  "connect it to the amplifier ground), then click. The next\n"
-                                 "reading is stored as the offset and taken off every later one\n"
-                                 "(the HS3 reads a few mV at 0 V). It is kept until you zero\n"
-                                 "again.")
+                                 "reading is stored as the offset, on the range in use (which\n"
+                                 "is held for that reading), and taken off every later reading\n"
+                                 "on that range (the HS3 reads a few mV at 0 V). It is kept\n"
+                                 "until you zero again.")
         self.zero_btn.setEnabled(False)
         self.zero_btn.clicked.connect(self._zero_clicked)
         self.cal_btn.setToolTip("Input impedance: sweep with the series resistor's far end and\n"
@@ -585,9 +635,10 @@ class BalanceTab(QWidget):
             "amplifier input and CH2. Amplifier on, load connected, volume up. First "
             "<i>Measure open</i> with the amplifier input unplugged.",
             "<b>Wiring</b>: amplifier <b>off and unplugged</b>. Generator to the secondary "
-            "(the tap for the nominal load) and CH1; CH2 on the primary (plate to plate: one "
-            "plate end to ground, or one plate to the centre tap). The primary carries "
-            "n × the generator voltage (25 × 0.5 V = 12.5 V pk)."][mode])
+            "(the tap for the nominal load) and CH1; CH2 across the <b>whole primary</b> "
+            "(plate to plate: one plate end to the ground clip, the other to the probe tip - "
+            "never half of the winding). The primary carries n × the generator voltage "
+            "(25 × 0.5 V = 12.5 V pk)."][mode])
         self._redraw()
 
     # ------------------------------------------------------------------ run
@@ -606,6 +657,7 @@ class BalanceTab(QWidget):
             return
         mode = self.mode.currentIndex()
         self._run += 1
+        self._zero_next = False               # a pending zero does not cross a run boundary
         probes = [self.probe1.currentData(), self.probe2.currentData()]
         if mode == 0:
             chs = {0: [0, 1], 1: [0], 2: [1]}[self.channel.currentIndex()]
@@ -625,7 +677,8 @@ class BalanceTab(QWidget):
                 amplitude=min(self.amplitude.value(), self.setup.gen_limit_vpk())
                 if self.setup is not None else self.amplitude.value(),
                 rs=self.rs.value(), c_in=self.c_in.value() * 1e-12,
-                open_cal=self.open_cal, calibrating=calibrate, probe1=probes[0],
+                open_cal=self.open_cal, open_cal_probe=self.open_cal_probe,
+                calibrating=calibrate, probe1=probes[0],
                 probe2=probes[1], averages=self.averages.value(),
                 resolution=int(self.resolution.currentText()), mains=self._mains(),
                 simulate=self.simulate.isChecked(), record_length=10000, periods=20)
@@ -661,6 +714,9 @@ class BalanceTab(QWidget):
         worker.start()
 
     def stop(self):
+        self._zero_next = False               # a pending zero is dropped with the run
+        if isinstance(self.worker, BiasWorker):
+            self.worker.zero_pending.clear()
         if self.is_running():
             self.worker.stop()
             self.status.setText("Stopping…")
@@ -689,11 +745,18 @@ class BalanceTab(QWidget):
                   self.resolution, self.simulate):
             w.setEnabled(not running)
 
+    def _on_amplitude_changed(self, value):
+        """The Amplifier tab lowered the generator limit mid-sweep: lower the drive too
+        (review BOD4-2)."""
+        if isinstance(self.worker, SweepWorker) and self.worker.isRunning():
+            self.worker.set_amplitude(value)
+
     def _on_failed(self, msg):
         self.status.setText(f"Error: {msg}")
         QMessageBox.critical(self, "Measurement failed", msg)
 
     def _on_finished(self):
+        self._zero_next = False               # a pending zero does not outlive the run
         self._release()
         self._set_running(False)
         c = self.cfg
@@ -708,8 +771,10 @@ class BalanceTab(QWidget):
                                     "resistor between them?")
             if len(pts) >= 2 and self.status.text() == "Open calibration stored":
                 self.open_cal = pts
+                self.open_cal_probe = c.probe2
                 y = scope_admittance(1e3, 0, pts)
-                self.cal_label.setText(f"Open calibration: {fmt_freq(pts[0][0])} … "
+                self.cal_label.setText(f"Open calibration ({c.probe2:g}× probe): "
+                                       f"{fmt_freq(pts[0][0])} … "
                                        f"{fmt_freq(pts[-1][0])}, at 1 kHz "
                                        f"{fmt_ohm(1 / y.real) if y.real > 0 else 'open'} ∥ "
                                        f"{y.imag / (2 * math.pi * 1e3) * 1e12:.0f} pF")
@@ -721,25 +786,34 @@ class BalanceTab(QWidget):
             self.status.setText("Stopped")
 
     # ------------------------------------------------------------------ bias
+    def _zero_text(self):
+        return [f"CH{ch + 1} {fmt_v(v)}" + (f" on ±{rng:g} V" if rng else "")
+                for ch in sorted(self.zero) for rng, v in sorted(self.zero[ch].items()) if v]
+
     def _zero_clicked(self):
         self._zero_next = True
-        self.status.setText("Zeroing at the next reading…")
+        if isinstance(self.worker, BiasWorker):
+            self.worker.zero_pending.set()    # the next capture keeps the range (BAL4-7)
+        self.status.setText("Zeroing at the next reading, on the range in use…")
 
     def _on_reading(self, r):
         if r["run"] != self._run:
             return
-        if self._zero_next:
+        if self._zero_next and r.get("zero", True):
             self._zero_next = False
             for ch, d in r["chans"].items():
-                self.zero[ch] = d["dc"]
-            self.status.setText("Zeroed: offset " + ", ".join(
-                f"CH{ch + 1} {fmt_v(v)}" for ch, v in self.zero.items()) + ". Reading…")
+                # per range: an offset taken on one HS3 range must not be applied on another
+                self.zero.setdefault(ch, {})[d.get("range", 0.0)] = d["dc"]
+            self.status.setText("Zeroed: offset " + ", ".join(self._zero_text()) +
+                                ". Reading…")
             for q in self.avg.values():
                 q.clear()
             self.history.clear()
+            self.last = None                  # no stale pre-zero values on screen (BAL4-10)
+            self._redraw()
             return
         for ch, d in r["chans"].items():
-            d["dc"] -= self.zero[ch]
+            d["dc"] -= self.zero.get(ch, {}).get(d.get("range"), 0.0)
             r_ohm = self.cfg.r_ohm[ch]
             d["i"] = d["dc"] / r_ohm if r_ohm else None
         self.history.append(r)
@@ -776,16 +850,16 @@ class BalanceTab(QWidget):
                 s += "<br><b style='color:#d62728'>input clipped</b>"
             cells.append(s)
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> {fmt_a(d['i'])} ({fmt_v(d['dc'])})")
-            pct = (f" ({d['ripple2'] / abs(d['dc']) * 100:.2g} %)" if abs(d["dc"]) >= MIN_DC
-                   else "")
+            has_i = d["i"] is not None and abs(d["i"]) >= MIN_I
+            pct = (f" ({d['ripple2'] / abs(d['dc']) * 100:.2g} %)" if has_i else "")
             lines.append(f"&nbsp;&nbsp;ripple {fmt_freq(2 * mains)} {fmt_v(d['ripple2'])} rms"
                          f"{pct}, {fmt_freq(mains)} {fmt_v(d['ripple1'])}")
-            if abs(d["dc"]) < MIN_DC:
+            if not has_i:
                 lines.append("&nbsp;&nbsp;<b>hardly any DC</b>: not across a cathode resistor, "
                              "or the amplifier is off")
             lines.append(f"&nbsp;&nbsp;all AC {fmt_v(d['ripple'])} rms")
-        if (len(m) == 2 and m[0]["i"] and m[1]["i"]
-                and min(abs(m[0]["dc"]), abs(m[1]["dc"])) >= MIN_DC):
+        if (len(m) == 2 and m[0]["i"] is not None and m[1]["i"] is not None
+                and min(abs(m[0]["i"]), abs(m[1]["i"])) >= MIN_I):
             i0, i1 = m[0]["i"], m[1]["i"]
             diff = (i1 - i0) / ((i0 + i1) / 2) * 100
             verdict = ("well matched" if abs(diff) <= 2 else "matched" if abs(diff) <= 5
@@ -820,8 +894,8 @@ class BalanceTab(QWidget):
         self._redraw()
 
     def _series(self, mode, pts):
-        """(x, top, bottom) arrays for a sweep."""
-        pts = [p for p in pts if not p["calibrating"]]
+        """(x, top, bottom) arrays for a sweep, clipped points left out."""
+        pts = [p for p in pts if not p["calibrating"] and not p.get("clip")]
         f = np.array([p["freq"] for p in pts])
         if mode == 1:
             b = [balance(p["H"]) for p in pts]
@@ -868,7 +942,7 @@ class BalanceTab(QWidget):
                         col = theme.map_color(CH_COLORS[ch])
                         self._add(self.trend, pg.PlotDataItem(
                             [a for a, _ in pts], [b for _, b in pts], pen=pg.mkPen(col, width=2)))
-            z = [f"CH{ch + 1} {fmt_v(v)}" for ch, v in self.zero.items() if v]
+            z = self._zero_text()
             self.key.setText("Live: one reading every ~0.7 s (16 bit, DC coupled); trend of the "
                              "last few minutes above" + (" · zero offset " + ", ".join(z)
                                                          if z else " · not zeroed"))
@@ -905,20 +979,24 @@ class BalanceTab(QWidget):
         if ref:
             key.append(f"<span style='color:{REF_COLOR}'>– – reference</span>")
         key.append({1: "0 % and 0° = perfectly balanced (CH2 = −CH1)",
-                    2: "the HS3's own input (" + ("open calibration" if self.open_cal else
-                                                 "1 MΩ ∥ CH2 capacitance") + ") taken out",
+                    2: "the HS3's own input (" + (
+                        "open calibration" if self.open_cal else
+                        f"1 MΩ × {self.probe2.currentData():g} ∥ CH2 capacitance") +
+                    ") taken out",
                     3: f"reflected impedance = n² × {self._load():g} Ω (Amplifier tab load)"}[mode])
         self.key.setText(" &nbsp;&nbsp; ".join(key))
         self.summary.setText(self._sweep_summary(mode))
 
     def _sweep_summary(self, mode):
-        pts = [p for p in self.points[mode] if not p["calibrating"]]
-        if not pts:
+        all_pts = [p for p in self.points[mode] if not p["calibrating"]]
+        if not all_pts:
             return ""
         lines = []
+        clip = any(p["clip"] for p in all_pts)
+        # a clipped point is not a measurement: it stays off the numbers (BAL4-4)
+        pts = [p for p in all_pts if not p.get("clip")]
         f = [p["freq"] for p in pts]
-        clip = any(p["clip"] for p in pts)
-        if mode == 1:
+        if pts and mode == 1:
             for fr in (20.0, 1e3, 20e3):
                 h = interp_complex(pts, fr, "H")
                 if h is not None:
@@ -934,7 +1012,7 @@ class BalanceTab(QWidget):
                          f"CH2 {fmt_v(pts[len(f) // 2]['v2'])} pk")
             lines.append("<span style='color:gray'>rule of thumb: within ±2 % and ±2° from "
                          "100 Hz to 10 kHz is well balanced</span>")
-        elif mode == 2:
+        elif pts and mode == 2:
             for fr in (20.0, 1e3, 20e3):
                 z = interp_complex(pts, fr, "z")
                 if z is not None:
@@ -948,14 +1026,15 @@ class BalanceTab(QWidget):
                              "amplifier side of the resistor and the input is connected.")
             if not self.open_cal:
                 lines.append("<span style='color:gray'>no open calibration: the HS3 input is "
-                             f"taken as 1 MΩ ∥ {self.c_in.value():g} pF</span>")
+                             f"taken as 1 MΩ ∥ {self.c_in.value():g} pF, scaled by the "
+                             f"×{self.probe2.currentData():g} CH2 probe</span>")
             out = [p["freq"] for p in pts if p.get("outside_cal")]
             if out:                                   # (review BAL-R1)
                 lines.append(f"<b>⚠ {len(out)} point(s) outside the open calibration</b> "
                              f"({fmt_freq(min(out))} … {fmt_freq(max(out))}): the HS3 input "
                              "is extended there as the R ∥ C of the nearest calibrated end - "
                              "less exact; calibrate over the whole sweep")
-        else:
+        elif pts:
             load = self._load()
             h1 = interp_complex(pts, 1e3, "H")
             if h1 is not None:

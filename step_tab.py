@@ -41,7 +41,7 @@ import bode_hs3
 import step_analysis as sa
 import theme
 from dut_info import dut_rows
-from hs3_common import HS3_FS_MAX, Aborted, driver_error, wait
+from hs3_common import HS3_FS_MAX, Aborted, driver_error, ramp_down, wait
 from power_tab import CHANNEL_CHOICES, LogAxis, fmt_w
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, HS3_RANGES
@@ -105,6 +105,7 @@ class StepHS3(bode_hs3.HS3):
     def _stop_gen(self):
         try:
             if self.gen.is_running:
+                ramp_down(self.gen)               # no click when the tone stops
                 self.gen.stop()
         except Exception:
             pass
@@ -258,6 +259,14 @@ class StepWorker(QThread):
     def _settle(self, s):
         wait(0.02 if self.cfg.simulate else s, self._stopping)
 
+    def _tone_off(self, dev):
+        """Switch the tone off after the ramp-down the Amplifier tab sets (review SEQ4-7);
+        the simulator has no generator and just goes to 0 V."""
+        gen = getattr(dev, "gen", None)
+        if gen is not None:
+            ramp_down(gen)
+        dev.set_amplitude(0.0)
+
     def _capture(self, dev, fs, n, rng, autorange=True):
         for attempt in range(7):
             fs_act, x1, x2 = dev.acquire(fs, n)
@@ -404,7 +413,7 @@ class StepWorker(QThread):
             rnd += 1
             sfx = f" (round {rnd})…" if rnd > 1 else "…"
             self.status.emit("Idle: generator at 0 V" + sfx)
-            dev.set_amplitude(0.0)
+            self._tone_off(dev)
             # the HS3 has one range per channel: put back the idle one (the driven capture
             # changed it), so idle oscillations of a few mV are not lost on a large range
             for ch in (0, 1):
@@ -427,7 +436,7 @@ class StepWorker(QThread):
                     recs[ch].append(xs[ch].astype(np.float32))    # 12 bit: plenty
                     clip[ch] = clip[ch] or cl[ch]
                 self.progress.emit(k + 2, n_rec + 1)
-            dev.set_amplitude(0.0)                # nothing driven while analysing
+            self._tone_off(dev)                   # nothing driven while analysing
             chans = {}
             n_show = min(N_REC, int(round(2.5 * fs / f_act)))
             for ch in c.channels:
@@ -485,6 +494,17 @@ class StepWorker(QThread):
         burst_in = min(vin_lim * 10 ** (c.overdrive / 20), c.gen_limit)
         od_act = 20 * math.log10(burst_in / vin_lim)
         quiet_rel = quiet_in / burst_in
+        # +12/+20 dB put the small-signal burst level 16x/100x above the power limit; when
+        # the generator can supply it, a 100 ms burst is driven into a non-clipping amplifier
+        # before the post-capture abort. Refuse it up front, as the oscillation check does
+        # (review SEQ4-2). +6 dB (4x) keeps the post-capture check, which allows the 2x a
+        # clipping amplifier can reach.
+        p_burst = (burst_in * gain) ** 2 / (2 * c.load)
+        if c.overdrive > 6 and p_burst > 2 * c.max_power:
+            raise RuntimeError(
+                f"The burst would reach {fmt_w(p_burst)}, more than twice the power limit "
+                f"({fmt_w(c.max_power)}): lower the overdrive, or raise the power limit on "
+                "the Amplifier tab to about the clipping power.")
         if quiet_rel > 0.5:
             raise RuntimeError(
                 f"The generator limit ({c.gen_limit:g} V pk, Amplifier tab) puts the burst at "
@@ -619,8 +639,9 @@ class StepTab(QWidget):
         self.overdrive.setToolTip(
             "Burst level above the generator level that gives the power limit of the Amplifier\n"
             "tab. Set that limit to about the clipping power: if the amplifier does not clip,\n"
-            "the burst delivers the limit times the overdrive (+6 dB: 4×). The measurement\n"
-            "stops when a burst exceeds twice the limit.")
+            "the burst delivers the limit times the overdrive (+6 dB: 4×). Above +6 dB a\n"
+            "burst that would exceed twice the limit is refused before it is driven; at\n"
+            "+6 dB the measurement stops if it does.")
         self.channel = QComboBox()
         for name, chs in CHANNEL_CHOICES:
             self.channel.addItem(name, chs)
@@ -973,7 +994,10 @@ class StepTab(QWidget):
             self._redraw()
         else:
             self._clear_plots()
-            self._draw_refs(self.mode.currentIndex())
+            ref_key = self._draw_refs(self.mode.currentIndex())
+            # rebuild the key too: a cleared or hidden reference would otherwise keep its
+            # old legend entry while a result of another mode is shown (review SEQ4-9)
+            self.key.setText(" &nbsp;&nbsp; ".join(ref_key) or " ")
 
     def _refs_for(self, mode, r=None):
         """(slot, result) of the shown references of this mode (not the result itself)."""

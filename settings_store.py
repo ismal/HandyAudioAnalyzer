@@ -70,6 +70,9 @@ def _widgets(tab):
         if isinstance(w, (list, tuple)):              # e.g. per-channel widgets: ch_range[0]
             for i, item in enumerate(w):
                 add(f"{name}[{i}]", item)
+        elif isinstance(w, dict):                     # e.g. the Show boxes: show_q[thd]
+            for key, item in w.items():
+                add(f"{name}[{key}]", item)
         else:
             add(name, w)
     return out

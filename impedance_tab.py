@@ -54,6 +54,8 @@ GEN_FMIN, GEN_FMAX = 1.0, 2e6
 OPEN_Y = 1e-4          # |1/Z_node − 1/R_L| below this (S): Zout above ~10 kΩ, "open"
 NODE_MAX_RS = 10.0     # |Z_node| above 10 × Rs: hardly any current flows, nothing to measure
 OPEN_LOAD = 20.0       # Zout above 20 × the load can't be told from no amplifier at all
+OPEN_R2_MAX_VPK = 0.25  # two loads: an open R2 above this generator level is refused
+CH2_SIGNAL_MIN = 2e-5  # |v2| below this fraction of |v1|: no signal at CH2 (dead/swapped)
 REPORT_FREQS = (20.0, 1e3, 20e3)
 METHODS = ["Injection (series resistor)", "Two loads"]
 INJECTION, TWO_LOADS = 0, 1
@@ -118,6 +120,13 @@ def two_load_impedance(H1, H2, r1, r2):
     if abs(den) < 1e-15:
         return None
     return (H2 - H1) / den
+
+
+def ch2_signal(v1, v2):
+    """True when CH2 carries a usable signal: |v2| at least CH2_SIGNAL_MIN × |v1|. A dead
+    or swapped channel reads noise (H ≈ 1e-5) and used to give a few mΩ of Zout with a
+    damping factor in the thousands, instead of "no signal at CH2"."""
+    return abs(v2) >= CH2_SIGNAL_MIN * max(abs(v1), 1e-12)
 
 
 def speaker_model(f):
@@ -301,10 +310,12 @@ class ZoutWorker(QThread):
             if not two:
                 self.status.emit("Sweeping…")
                 for i, (f_act, H, v1, v2, clip, caps) in enumerate(self._sweep(dev, rng)):
+                    dead = not ch2_signal(v1, v2)
                     self.point.emit(dict(
                         ch=c.channel, run=c.run, freq=f_act, H=H, v1=v1, v2=v2,
-                        znode=node_impedance(H, c.rs), zout=output_impedance(H, c.rs, c.load),
-                        clip=clip, captures=caps, range1=rng[0], range2=rng[1]))
+                        znode=node_impedance(H, c.rs),
+                        zout=None if dead else output_impedance(H, c.rs, c.load),
+                        no_ch2=dead, clip=clip, captures=caps, range1=rng[0], range2=rng[1]))
                     self.progress.emit(i + 1, n)
             else:
                 self.status.emit(f"Sweep 1 of 2, load R1 = {c.r1:g} Ω…")
@@ -333,11 +344,13 @@ class ZoutWorker(QThread):
                                      "Sweep 2 of 2, no load…")
                     for i, (f_act, H2, v1, v2, clip, caps) in enumerate(self._sweep(dev, rng)):
                         f1, H1, _a, v2a, clip1, caps1 = first[i]
+                        dead = not ch2_signal(v1, v2)
                         self.point.emit(dict(
                             ch=c.channel, run=c.run, freq=f_act, H=H2, H1=H1, v1=v1, v2=v2,
-                            v2_r1=v2a, znode=None, zout=two_load_impedance(H1, H2, c.r1, c.r2),
-                            clip=clip or clip1, captures=caps + caps1, range1=rng[0],
-                            range2=rng[1]))
+                            v2_r1=v2a, znode=None,
+                            zout=None if dead else two_load_impedance(H1, H2, c.r1, c.r2),
+                            no_ch2=dead, clip=clip or clip1, captures=caps + caps1,
+                            range1=rng[0], range2=rng[1]))
                         self.progress.emit(n + i + 1, 2 * n)
             self.status.emit("Stopped" if self._stop else "Done")
         except Aborted:
@@ -412,7 +425,8 @@ class ZoutTab(QWidget):
         self.r2.setSpecialValueText("none (open)")
         self.r2.setToolTip("Load for the second sweep, measured with a multimeter. Two loads\n"
                            "a factor 2 apart (8 and 16 Ω, 4 and 8 Ω) are safe for a tube\n"
-                           "amplifier; 'none' only at a very small level.")
+                           "amplifier; 'none' is refused above 0.25 V pk (a tube amplifier\n"
+                           "must not run open with signal).")
         self.fstart = QLineEdit("20")
         self.fstop = QLineEdit("100k")
         for w in (self.fstart, self.fstop):
@@ -653,6 +667,16 @@ class ZoutTab(QWidget):
                                 "R1 and R2 must differ (e.g. 8 and 16 Ω): Zout comes from the "
                                 "difference between the two outputs.")
             return
+        if method == TWO_LOADS and self.r2.value() == 0 \
+                and self.amplitude.value() > OPEN_R2_MAX_VPK:
+            # sweep 2 restarts the generator at the same level with no load on the output:
+            # a tube amplifier must not be driven that way (review BAL4-1)
+            QMessageBox.warning(
+                self, "Unsafe open load",
+                f"R2 = none (open) at {self.amplitude.value():g} V pk: a tube amplifier "
+                f"must not be driven with no load. Set R2, or lower the amplitude to "
+                f"{OPEN_R2_MAX_VPK:g} V pk or less.")
+            return
         cfg = SimpleNamespace(
             method=method, r1=self.r1.value(), r2=self.r2.value(),
             freqs=freqs, channel=self.channel.currentIndex(), rs=self.rs.value(),
@@ -756,7 +780,12 @@ class ZoutTab(QWidget):
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
         pts = self.data[self.cfg.channel] if self.cfg else []
-        if pts and self.cfg.method == TWO_LOADS and sum(
+        lost = [p for p in pts if p.get("no_ch2")]
+        if lost:
+            self.status.setText(self.status.text() + f"  ⚠ no signal at CH2 at {len(lost)} "
+                                "point(s): check the CH2 probe and ground, and that the "
+                                "amplifier output is connected.")
+        elif pts and self.cfg.method == TWO_LOADS and sum(
                 abs(p["H"] / p["H1"] - 1) < SAME_OUTPUT for p in pts if p.get("H1")) > 0.8 * len(pts):
             self.status.setText(self.status.text() + "  ⚠ the output hardly changed between "
                                 "the two sweeps: was the load changed to R2?")
@@ -882,6 +911,10 @@ class ZoutTab(QWidget):
                    else f" · Rs {m['rs']:g} Ω")
             lines.append(f"<b style='color:{col}'>{CHANNELS[ch]}</b>"
                          f"<span style='color:gray'>{how}</span>")
+            lost = [p for p in pts if p.get("no_ch2")]
+            if lost:
+                lines.append(f"&nbsp;&nbsp;<b>⚠ no signal at CH2</b> at {len(lost)} point(s): "
+                             "check the CH2 probe and ground, and the amplifier output")
             for f in REPORT_FREQS:
                 z = interp_abs(pts, f)
                 if z is not None:

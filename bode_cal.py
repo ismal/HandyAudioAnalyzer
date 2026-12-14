@@ -32,7 +32,8 @@ def result_mode(r):
 
 
 class Calibration:
-    def __init__(self, mode, points, amplitude, resolution, created=None, simulated=False):
+    def __init__(self, mode, points, amplitude, resolution, created=None, simulated=False,
+                 probes=None):
         self.mode = mode
         self.points = sorted((dict(p) for p in points), key=lambda p: p["freq_hz"])
         if len(self.points) < 2:
@@ -41,6 +42,9 @@ class Calibration:
         self.resolution = int(resolution)
         self.created = created or datetime.datetime.now()
         self.simulated = simulated
+        # probe / divider factors (CH1, CH2) the calibration was measured with; None in
+        # files of older versions, which did not record them (review DSP4-8)
+        self.probes = None if probes is None else (float(probes[0]), float(probes[1]))
         f = np.array([p["freq_hz"] for p in self.points], float)
         self._lf = np.log10(f)
         self._curves = {}
@@ -65,11 +69,27 @@ class Calibration:
     def covers(self, f):
         return self.fmin * (1 - 1e-6) <= f <= self.fmax * (1 + 1e-6)
 
-    def correct(self, r):
-        """Corrected copy of one result; 'calibrated' says whether it was corrected."""
+    def probes_differ(self, probes):
+        """Whether `probes` (CH1, CH2) differ from those the calibration was made with.
+        An older file without recorded probes never differs: it is used as before."""
+        if self.probes is None or probes is None:
+            return False
+        return any(abs(float(a) - float(b)) > 1e-9
+                   for a, b in zip(self.probes, probes))
+
+    def correct(self, r, probes=None):
+        """Corrected copy of one result; 'calibrated' says whether it was corrected.
+
+        With `probes`, a result measured with other probe factors than the calibration is
+        not corrected (its gain includes the factor ratio) and carries
+        'cal_probe_differs' (review DSP4-8)."""
         out = dict(r)
         if result_mode(r) != self.mode or not self.covers(r["freq_hz"]):
             out["calibrated"] = False
+            return out
+        if self.probes_differ(probes):
+            out["calibrated"] = False
+            out["cal_probe_differs"] = True
             return out
         f = r["freq_hz"]
         lf = math.log10(f)
@@ -86,18 +106,24 @@ class Calibration:
         return out
 
     def describe(self):
+        probes = ""
+        if self.probes is not None and self.probes != (1.0, 1.0):
+            probes = f", probes ×{self.probes[0]:g} / ×{self.probes[1]:g}"
         return (f"{len(self.points)} points, {fmt_freq(self.fmin)} – {fmt_freq(self.fmax)}, "
-                f"{self.amplitude:g} V pk, {self.resolution} bit"
+                f"{self.amplitude:g} V pk, {self.resolution} bit{probes}"
                 + (", simulated" if self.simulated else "")
                 + f"\n{self.created:%d %b %Y %H:%M}")
 
     # ---- file ----
     def save(self, path):
         keys = list(self.points[0])
+        probes = ("" if self.probes is None else
+                  f"; probe1={self.probes[0]:g}; probe2={self.probes[1]:g}")
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w", newline="", encoding="utf-8") as fh:
             fh.write(f"{_HEADER}; mode={self.mode}; amplitude={self.amplitude:g}; "
-                     f"resolution={self.resolution}; created={self.created.isoformat(timespec='seconds')}\n")
+                     f"resolution={self.resolution}; "
+                     f"created={self.created.isoformat(timespec='seconds')}{probes}\n")
             w = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
             w.writeheader()
             w.writerows(self.points)
@@ -120,8 +146,10 @@ class Calibration:
                 except (TypeError, ValueError):
                     p[k] = v
             points.append(p)
+        probes = ((float(meta["probe1"]), float(meta["probe2"]))
+                  if "probe1" in meta and "probe2" in meta else None)
         return cls(meta["mode"], points, float(meta["amplitude"]), int(meta["resolution"]),
-                   datetime.datetime.fromisoformat(meta["created"]))
+                   datetime.datetime.fromisoformat(meta["created"]), probes=probes)
 
 
 def file_name(mode):

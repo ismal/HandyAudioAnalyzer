@@ -545,6 +545,14 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
 
     # ---- noise ----
     rest = band & ~fund
+    if not rest.any() and (band & fund).any():
+        # every bin of the band lies in the fundamental's lobe: THD+N, SNR and the noise
+        # would all read zero / infinite from an empty set (review DSP4-3). A band that
+        # does not hold the fundamental at all (or is empty) is not an error here: no
+        # harmonic lies in it, so THD is unavailable and the power ramp stops on "no THD".
+        raise ValueError("The THD+N band holds no bin outside the fundamental: widen it "
+                         f"(the fundamental is at {f0:.4g} Hz, the band is "
+                         f"{k_lo * df:.4g}–{k_hi * df:.4g} Hz).")
     noise_bins = rest & ~harm
     p_rest = float(pbin[rest].sum())
     # Robust noise density: median of the averaged power, corrected to the mean of a
@@ -626,7 +634,9 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
                    if e_tot > 0 else 0.0)
         if p_sum <= thr_tot:
             thd_upper = True
-            p_harm += thr_tot
+            # the lobe readings are already clipped at zero; adding the whole threshold to
+            # that hybrid sum double-counts the positive part (review DSP4-5)
+            p_harm = max(p_sum, 0.0) + thr_tot
         else:
             p_harm = p_sum
 
@@ -829,18 +839,32 @@ def choose_acquisition(f0, n_harmonics, record_length, max_rates, nyq_margin=1.2
     fs >= 2 * nyq_margin * N * f0. The highest resolution that allows this wins.
     Within that, fs is chosen for a capture of about t_target seconds, but kept
     low enough that the fundamental is at least `min_bins` bins from DC.
+
+    The rate is on a half-integer multiple of f0 (fs/f0 = k + 1/2), not an integer
+    one: at fs = 25*f0 every alias of Hn lands exactly on H(25-n), so a real 4 % H23
+    at 230 kHz was reported as H2 = THD (review DSP4-1).
+
     Returns (bits, fs, ok); ok is False if even the fastest setting can't reach
     the highest harmonic (then the fastest rate is used).
     """
+    # Integer + 1/2 multiple of f0: an aliased harmonic then lands halfway between
+    # two harmonic lobes instead of on a measured one (review DSP4-1).
     need = 2 * nyq_margin * n_harmonics * f0
-    ok_res = [b for b in sorted(max_rates, reverse=True) if max_rates[b] >= need]
+    half = math.floor(need / f0) + 0.5 if f0 > 0 else need
+    if half * f0 < need:
+        half += 1
+    half_need = half * f0
+    ok_res = [b for b in sorted(max_rates, reverse=True) if max_rates[b] >= half_need]
     if not ok_res:
         bits = max(max_rates, key=lambda b: (max_rates[b], b))
         return bits, max_rates[bits], False
     bits = ok_res[0]
-    fs = max(need, record_length / t_target)
+    fs = max(half_need, record_length / t_target)
     fs = min(fs, record_length * f0 / min_bins)
-    fs = max(fs, need)
+    fs = max(fs, half_need)
+    # the length/time and bin limits can also land on an exact multiple of f0
+    if f0 > 0 and abs(fs / f0 - round(fs / f0)) < 1e-9:
+        fs = (math.floor(fs / f0) + 0.5) * f0
     return bits, min(fs, max_rates[bits]), True
 
 

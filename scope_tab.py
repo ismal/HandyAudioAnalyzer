@@ -13,7 +13,7 @@ DeviceGuard is shared with the Bode tab so only one of them opens the HS3.
 import threading
 import time
 import traceback
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 import numpy as np
 import pyqtgraph as pg
@@ -767,6 +767,7 @@ class ScopeTab(QWidget):
         self._hw_ranges = list(DEFAULT_RANGES)   # the HS3's own ranges (V at its input)
         self._probe_k = (1.0, 1.0)
         self.last_frame = None
+        self._last_settings = None      # last ScopeSettings that parsed (for Stop Generator)
         self._holding_guard = False
 
         # ---- channels ----
@@ -1107,14 +1108,22 @@ class ScopeTab(QWidget):
     def is_running(self):
         return self.worker is not None and self.worker.isRunning()
 
-    def _push(self, *_):
-        """Send the current settings to the running worker (applied on the next capture)."""
+    def _push(self, *_args, gen_off=False):
+        """Send the current settings to the running worker (applied on the next capture).
+
+        With `gen_off`, a field that does not parse must not keep the generator running:
+        the last settings that did parse are sent with gen_on=False (review BOD4-1)."""
         self._update_rate_estimate()
         try:
             s = self.settings()
         except ValueError as e:
             self._set_status(str(e), error=True)
+            if gen_off and self.is_running():
+                base = self._last_settings if self._last_settings is not None \
+                    else ScopeSettings()
+                self.worker.update_settings(replace(base, gen_on=False))
             return
+        self._last_settings = s
         if self.is_running():
             self.worker.update_settings(s)
 
@@ -1165,7 +1174,7 @@ class ScopeTab(QWidget):
         if on and not self.is_running():
             self.start_acquisition(single=False)            # open device + Run
         else:
-            self._push()
+            self._push(gen_off=not on)                      # Stop: even if a field is invalid
 
     def _on_gen_wave_changed(self, *_):
         self._update_gen_fields()
@@ -1345,6 +1354,7 @@ class ScopeTab(QWidget):
                 QMessageBox.warning(self, "Instrument busy", msg)
                 return
             self._holding_guard = True
+        self._last_settings = s
         self.last_frame = None
         self.worker = ScopeWorker(s, single=single)
         self.worker.info.connect(self._on_info)
@@ -1451,7 +1461,9 @@ class ScopeTab(QWidget):
         self.gen_actual.setText("Output: " + ", ".join(parts))
 
     def _on_frame(self, fr):
-        worker = self.worker
+        worker = self.sender()
+        if worker is None or worker is not self.worker:
+            return                       # a frame from a stopped worker: ignore, don't ack
         try:
             self.last_frame = fr
             fs, k = fr["fs"], fr["trig_idx"]

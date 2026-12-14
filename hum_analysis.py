@@ -120,7 +120,10 @@ class HumNoiseResult:
 
 def _median_correction(n_avg):
     """Mean / median of an averaged noise power bin (chi² with 2 n_avg degrees of
-    freedom, Wilson–Hilferty): turns a robust median into a mean density."""
+    freedom): turns a robust median into a mean density. At one capture the exact ratio
+    is 1 / ln 2; Wilson–Hilferty was 1.3 % low there (review DSP4-7)."""
+    if n_avg <= 1:
+        return 1.0 / math.log(2.0)
     return 1.0 / (1.0 - 1.0 / (9.0 * n_avg)) ** 3
 
 

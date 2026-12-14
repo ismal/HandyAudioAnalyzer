@@ -21,7 +21,7 @@ _state = {"load": 8.0, "unit": "W"}
 _boxes = weakref.WeakSet()
 
 _NUM = r"[-+−]?\d+(?:[.,]\d*)?(?:[eE][-+]?\d+)?|[-+−]?[.,]\d+(?:[eE][-+]?\d+)?"
-_RE = re.compile(rf"^\s*({_NUM})\s*([a-zA-Zµμ]*(?:\s*rms)?)\s*$")
+_RE = re.compile(rf"^\s*({_NUM})\s*([a-zA-Zµμ]*(?:\s*rms)?)\s*$", re.IGNORECASE)
 _SUFFIX = {"w": ("W", 1.0), "mw": ("W", 1e-3), "kw": ("W", 1e3),
            "v": ("V", 1.0), "vrms": ("V", 1.0), "mv": ("V", 1e-3), "mvrms": ("V", 1e-3),
            "dbv": ("dBV", 1.0), "dbu": ("dBu", 1.0)}
@@ -87,6 +87,19 @@ def parse_level(text, unit, load):
     return from_unit(x, kind, load)          # dBV / dBu
 
 
+def _partial_unit(text):
+    """True for a number followed by the start of a known unit ("12 d", "4 Vr"), which may
+    still become valid; a complete number with an unknown unit ("4 A") may not."""
+    m = re.match(rf"^\s*({_NUM})\s*([a-zA-Zµμ ]*)$", text)
+    if not m:
+        return False
+    suffix = re.sub(r"\s+", "", m.group(2)).lower().replace("μ", "µ")
+    if not suffix:
+        return True                              # the number itself is still being typed
+    names = list(_SUFFIX) + ["rms"]
+    return any(n.startswith(suffix) and len(n) > len(suffix) for n in names)
+
+
 def configure(load=None, unit=None):
     """Amplifier tab: load (Ω) and the unit levels are shown in; refreshes every field."""
     if load is not None and load > 0:
@@ -148,7 +161,7 @@ class PowerSpin(QDoubleSpinBox):
             # exponent sign, or a unit being typed ("12 d", "4 Vr"); a complete number
             # ("5", "-6") parses above and is taken in the unit shown
             half = (not t or re.fullmatch(r"[-+−]?[.,]?|[-+−]?\d+[.,eE]?[-+]?", t)
-                    or re.match(rf"^\s*({_NUM})\s*[a-zA-Zµμ ]*$", t))
+                    or _partial_unit(t))
             return (QValidator.Intermediate if half else QValidator.Invalid), text, pos
         ok = self.minimum() - 1e-12 <= p <= self.maximum() + 1e-12
         return (QValidator.Acceptable if ok else QValidator.Intermediate), text, pos

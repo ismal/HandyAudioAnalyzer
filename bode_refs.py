@@ -149,6 +149,8 @@ class RefSlot(QFrame):
         self.name = f"Ref {index + 1}"
         self.color = QColor(DEFAULT_COLORS[index])
         self.suppressed = False                 # hidden while the plot shows another view
+        self.mode = None                        # 'transfer' / 'stereo': as measured
+        self.view_mode = None                   # the mode the plots show now (BOD4-5)
 
         # gain_plot / phase_plot: a plot, or (plot, view box of the right axis). The second
         # holds the CH2 trace of a stereo measurement (gain2_db / phase2_deg), dotted.
@@ -201,6 +203,12 @@ class RefSlot(QFrame):
     # ---- data ----
     def set_points(self, points, name):
         self.points = [dict(p) for p in points]
+        # the mode the reference was measured in (older files: from the CH2 columns)
+        if self.points:
+            first = self.points[0]
+            self.mode = first.get("mode") or ("stereo" if "gain2_db" in first else "transfer")
+        else:
+            self.mode = None
         self.name = name
         self.show_box.setChecked(True)
         self._refresh()
@@ -250,6 +258,7 @@ class RefSlot(QFrame):
 
     def clear(self):
         self.points = []
+        self.mode = None
         self.name = f"Ref {self.index + 1}"
         self._refresh()
 
@@ -276,9 +285,18 @@ class RefSlot(QFrame):
         self._apply_visibility()
 
     def _apply_visibility(self):
-        vis = bool(self.points) and self.show_box.isChecked() and not self.suppressed
+        other = bool(self.points) and self.mode is not None and self.view_mode is not None \
+            and self.mode != self.view_mode
+        vis = bool(self.points) and self.show_box.isChecked() and not self.suppressed \
+            and not other
         for curve, _, _ in self.curves:
             curve.setVisible(vis)
+        if other:
+            self.show_box.setToolTip(
+                f"{len(self.points)} points, measured in {self.mode} mode; hidden while "
+                f"{self.view_mode} results are shown")
+        elif self.points:
+            self.show_box.setToolTip(f"{len(self.points)} points")
 
 
 class RefPanel(QWidget):
@@ -287,10 +305,19 @@ class RefPanel(QWidget):
     def __init__(self, gain_plot, phase_plot, get_current, parent=None):
         super().__init__(parent)
         self.slots = [RefSlot(i, gain_plot, phase_plot, get_current) for i in range(N_SLOTS)]
+        self.mode = None
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         for s in self.slots:
             lay.addWidget(s, 1)
+
+    def set_mode(self, mode):
+        """The measurement mode the plots show: a reference from the other mode is hidden
+        (and its tooltip says why), rather than drawn under the wrong labels."""
+        self.mode = mode
+        for s in self.slots:
+            s.view_mode = mode
+            s._apply_visibility()
 
     def set_suppressed(self, flag):
         """Hide all reference curves (e.g. in a normalised or difference view, where

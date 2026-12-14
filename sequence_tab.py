@@ -157,10 +157,32 @@ def step_ok(status):
 
 def step_halts(status):
     """True when the step ended on an error or a safety limit: the sequence stops there
-    (the tab may also show a message box) instead of driving the amplifier on."""
+    (the tab may also show a message box) instead of driving the amplifier on. A user stop
+    and a clipped input halt it too (review SEQ4-1); "above the limit" alone does not: the
+    gain test's benign "Not measured at 1 W: … above the limit" keeps the valid small-signal
+    gain and must not stop the sequence (review SEQ4-3)."""
     s = status.lower()
-    return any(k in s for k in ("error", "fail", "hardly any", "above the limit",
-                                "above the max"))
+    return any(k in s for k in ("error", "fail", "hardly any", "above the max", "stopped",
+                                "input clipped"))
+
+
+def result_warning(tab, widgets):
+    """True when a result widget the report keeps shows a warning. Some tabs keep their
+    warnings in a summary or note ('⚠ still ringing at the next edge', opposite polarity,
+    a channel difference over 1 dB, a clipped square) while the status says only 'Done';
+    the sequence must mark such a step 'check', not 'done' (review SEQ4-4)."""
+    for name in widgets:
+        w = getattr(tab, name, None)
+        if isinstance(w, QLabel):
+            texts = [w.text()]
+        elif isinstance(w, QTableWidget):
+            texts = [w.item(r, c).text() if w.item(r, c) else ""
+                     for r in range(w.rowCount()) for c in range(w.columnCount())]
+        else:
+            continue
+        if any("⚠" in t or "clipped" in t.lower() for t in texts):
+            return True
+    return False
 
 
 def thump_metrics(xs, fs, load, rng):
@@ -782,7 +804,7 @@ class SequenceTab(QWidget):
         return ""
 
     def _poll_step(self):
-        key, title, group, attr, _ = self._queue[self._i]
+        key, title, group, attr, widgets = self._queue[self._i]
         tab = self._tab(attr)
         if tab.is_running():
             return
@@ -793,6 +815,10 @@ class SequenceTab(QWidget):
             # the step ran, but not as asked (e.g. the Bode level cut by the generator
             # limit): the tab's own 'Done' must not read as a clean pass (review SEQ-3)
             st = f"{st} · ⚠ see the note" if st else "⚠ see the note"
+        if key in ("gain", "square") and result_warning(tab, widgets) and "⚠" not in st:
+            # a warning kept in the summary or note, with a bare 'Done' status: the step
+            # must not count as done (review SEQ4-4)
+            st = f"{st} · ⚠ see the summary" if st else "⚠ see the summary"
         if self._stopping:
             state = "stopped"
         else:

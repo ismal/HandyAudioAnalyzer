@@ -31,6 +31,7 @@ import theme
 
 OWNER = "Gain test"
 GEN_MAX_VPK = 12.0                 # the HS3 generator's own maximum
+SAFE_FIRST_RMS = 0.010              # gain test: the first level rises from here (review SEQ4-6)
 CH_COLORS = ("#1f77b4", "#d62728")
 F_MIN, F_MAX = 10.0, 100e3         # gain test frequency range
 RES16_F_MAX = 5e3                  # 16 bit up to here, 14 bit above (review AMP-1)
@@ -113,16 +114,37 @@ class GainWorker(QThread):
             dev.set_generator_trigger(True)
             rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
 
-            # 1. small level
-            vin = c.level_rms
+            # 1. small level: rise from 10 mV in steps of at most x4, with the power limit
+            # checked before every increase. A large "First level" (up to 5 V rms) is then
+            # never applied unchecked: 5 V rms x20 gave 578 W into 8 Ω (review SEQ4-6).
+            target_vin = c.level_rms
+            vin = min(target_vin, SAFE_FIRST_RMS)
             c.f_act = dev.start_generator(c.freq, vin * math.sqrt(2))
             self.status.emit(f"Measuring at {fmt_v(vin)} rms input…")
             wait(0.3 if not c.simulate else 0.05, stop)
             r = bode_hs3.measure_point(dev, c.f_act, self._args(vin), rng)
             res = self._result(r, vin, "small signal")
+            while True:
+                if self._too_much(res):
+                    self.step.emit(res)
+                    return
+                if vin >= target_vin:
+                    break
+                nxt = min(target_vin, vin * 4)
+                p_pred = (max(res["gain"]) * nxt) ** 2 / c.load
+                if p_pred > c.max_power * 1.05:
+                    self.step.emit(res)
+                    self.status.emit(
+                        f"Stopped: output {fmt_w(p_pred)} at {fmt_v(nxt)} rms input would be "
+                        f"above the limit of {fmt_w(c.max_power)}.")
+                    return
+                vin = nxt
+                dev.set_amplitude(vin * math.sqrt(2))
+                self.status.emit(f"Measuring at {fmt_v(vin)} rms input…")
+                wait(0.3 if not c.simulate else 0.05, stop)
+                r = bode_hs3.measure_point(dev, c.f_act, self._args(vin), rng)
+                res = self._result(r, vin, "small signal")
             self.step.emit(res)
-            if self._too_much(res):
-                return
             # 2. at 1 W (the louder channel), if the limits allow it
             if c.at_1w:
                 g = max(res["gain"])
@@ -304,7 +326,9 @@ class AmpTab(QWidget):
         self.level.setValue(0.010)
         self.level.setSuffix(" V rms")
         self.level.setToolTip("Generator level for the first, small-signal step. 10 mV is safe\n"
-                              "for any power amplifier (×100 gives 1 V = 0.125 W into 8 Ω).")
+                              "for any power amplifier (×100 gives 1 V = 0.125 W into 8 Ω).\n"
+                              "A higher level is reached in steps of at most ×4, with the\n"
+                              "output power checked before every rise.")
         self.at_1w = QCheckBox("Then measure at 1 W")
         self.at_1w.setChecked(True)
         self.at_1w.setToolTip("Raise the level (in two steps) until the louder channel gives\n"

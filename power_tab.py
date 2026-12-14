@@ -427,6 +427,12 @@ class PowerSweepWorker(QThread):
                     changed = True
             if not changed:
                 break
+        else:
+            # The sixth pass raised the range, so its capture was taken at the old one
+            # (clipped, and averaged in it read the level low). Take one at the final
+            # range; every capture from here on is at that range, so the clip test below
+            # compares each against the range it was taken at (review FFT4-2).
+            xs = dev.capture(self._stopping)
         caps = [xs]
         while len(caps) < c.n_avg:
             caps.append(dev.capture(self._stopping))

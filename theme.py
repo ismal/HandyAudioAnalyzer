@@ -65,10 +65,13 @@ DARK_MAP = {
     "#999999": "#6b7684",
     "#aab4c0": "#4f5966",   # pale "not found" bars
     "#d5dde6": "#2f3743",
-    "#ffffff": "#12161b",   # white -> plot background
     "#000000": "#d8dee6",   # black -> text
     "#202020": "#ffffff",   # oscilloscope X-cursor: dark grey -> white
 }
+# CSS only: white in a style sheet is a background and becomes the plot background.
+# Foregrounds (map_qcolor / map_pen) are not mapped: a colour the user picked as white
+# (a reference's swatch and curve) must stay white in the dark theme too.
+CSS_MAP = {**DARK_MAP, "#ffffff": DARK["plot"]}
 _NAMED = {"w": "#ffffff", "white": "#ffffff", "k": "#000000", "black": "#000000"}
 
 _active = LIGHT
@@ -143,7 +146,7 @@ def map_css(css):
     if _active is LIGHT or not css:
         return css
     css = _NAME_RE.sub(lambda m: " " + _NAMED[m.group(1).lower()], css)
-    return _HEX_RE.sub(lambda m: DARK_MAP.get(_norm(m.group(0)), m.group(0)), css)
+    return _HEX_RE.sub(lambda m: CSS_MAP.get(_norm(m.group(0)), m.group(0)), css)
 
 
 # --------------------------------------------------------------------------- #

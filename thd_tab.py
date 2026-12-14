@@ -222,7 +222,9 @@ class Hs3Backend:
                 close_instrument(self)
             if self.scp is not None:
                 break
-            if time.time() - t0 > timeout or (should_stop and should_stop()):
+            if should_stop and should_stop():
+                raise InterruptedError        # a Stop in the retry is not a failure (FFT4-3)
+            if time.time() - t0 > timeout:
                 raise RuntimeError("Could not open a TiePie instrument with scope and "
                                    f"generator ({last}). Is it plugged in and not in use "
                                    "by another program?")
@@ -590,6 +592,7 @@ class ThdTab(QWidget):
         self.last = None              # last result dict
         self.last_cfg = None
         self._holding = False
+        self._stopping = False        # Stop pressed: a late result must not change the status
         self.open_timeout = 15.0      # s to keep retrying if the instrument is busy
         self._rates = dict(NOMINAL_RATES)
         self._labels = []
@@ -954,6 +957,7 @@ class ThdTab(QWidget):
             w.valueChanged.connect(self._update_preview)
         for w in (self.record_length, self.source, self.resolution, self.window):
             w.currentIndexChanged.connect(self._update_preview)
+        self.channel.currentIndexChanged.connect(lambda _: self._cursors_for_view())
         self.fs_edit.textChanged.connect(self._update_preview)
         self.units.currentIndexChanged.connect(lambda _: self._redraw())
         self.logx.toggled.connect(self._on_logx)
@@ -1028,12 +1032,14 @@ class ThdTab(QWidget):
     def _preview_f0(self):
         try:
             if self.source.currentIndex() == 0:
-                return parse_freq(self.freq.text())
-            if self.hint.text().strip():
-                return parse_freq(self.hint.text())
+                f0 = parse_freq(self.freq.text())
+            elif self.hint.text().strip():
+                f0 = parse_freq(self.hint.text())
+            else:
+                return None
         except ValueError:
             return None
-        return None
+        return f0 if f0 > 0 else None       # 0 Hz is as good as empty (review FFT4-4)
 
     def _update_preview(self):
         if self.auto_acq.isChecked():
@@ -1058,12 +1064,15 @@ class ThdTab(QWidget):
         else:
             try:
                 fs = parse_freq(self.fs_edit.text())
+                if not fs > 0:                 # 0 would divide by zero below (FFT4-4)
+                    raise ValueError("sample rate")
                 bits = int(self.resolution.currentText())
                 fmax = self._rates[bits][0]
                 f0 = self._preview_f0()
                 txt = f"Max at {bits} bit: {fmt_rate(fmax)}"
                 if f0:
-                    hmax = int((fs / 2) / f0)
+                    # the instrument cannot sample faster than fmax, whatever is typed
+                    hmax = int((min(fs, fmax) / 2) / f0)        # review FFT4-6
                     txt += f"\nHarmonics below Nyquist: up to H{max(hmax, 1)}"
                     bins = f0 * self.record_length.currentData() / min(fs, fmax)
                     need = 2 * (ta.lobe_halfwidth(self.window.currentData()) + 1) + 2
@@ -1096,6 +1105,8 @@ class ThdTab(QWidget):
         hint = None
         if not gen and self.hint.text().strip():
             hint = parse_freq(self.hint.text())
+            if not hint > 0:                   # 0 Hz would give fs = 0 (review FFT4-4)
+                hint = None
         bw = parse_freq(self.bandwidth.text()) if self.bandwidth.text().strip() else None
         f_low = parse_freq(self.band_low.text()) if self.band_low.text().strip() else 0.0
         if bw is not None and f_low >= bw:
@@ -1104,6 +1115,8 @@ class ThdTab(QWidget):
         if f0_known:
             check_band(f0_known, f_low, bw)
         fs = parse_freq(self.fs_edit.text()) if not self.auto_acq.isChecked() else None
+        if fs is not None and not fs > 0:
+            raise ValueError("The sample rate must be greater than 0 (e.g. 100k or 1M).")
         sim_harm = []
         if self.sim_harm.text().strip():
             try:
@@ -1141,6 +1154,11 @@ class ThdTab(QWidget):
                 QMessageBox.warning(self, "Instrument busy", msg)
                 return
             self._holding = True
+        # A start drops the previous result only now: a refused start keeps it, while a
+        # failed run or a Stop before the first result leaves nothing old on screen or
+        # exportable (review FFT4-1).
+        self._stopping = False
+        self._clear_results()
         self.last_cfg = cfg
         self.worker = ThdWorker(cfg)
         self.worker.result.connect(self._on_result)
@@ -1154,6 +1172,7 @@ class ThdTab(QWidget):
     def stop(self):
         """Stop a running measurement (safe to call at any time)."""
         if self._running():
+            self._stopping = True
             self.worker.stop()
             self.status.setText("Stopping…")
 
@@ -1199,8 +1218,9 @@ class ThdTab(QWidget):
     def _on_finished(self):
         self._release()
         self._set_running(False)
-        if self.status.text() == "Stopping…":
+        if self._stopping or self.status.text() == "Stopping…":
             self.status.setText("Stopped")
+        self._stopping = False
         self.export_btn.setEnabled(self.last is not None)
 
     def _on_result(self, d):
@@ -1327,7 +1347,8 @@ class ThdTab(QWidget):
             if any(abs(d["f_gen"] - m * round(d["f_gen"] / m)) < 1.0 for m in mains):
                 msg += ("  · tip: a frequency like 997 Hz keeps mains hum off the "
                         "fundamental and harmonics")
-        self.status.setText(msg)
+        if not self._stopping:          # a late result must not overwrite "Stopping…" (FFT4-5)
+            self.status.setText(msg)
         self._redraw(first=d["first"])
 
     def changeEvent(self, e):
@@ -1342,11 +1363,29 @@ class ThdTab(QWidget):
 
     # ------------------------------------------------------------------ plotting
     def _clear_results(self):
+        """Nothing measured is shown or exportable: a new start, a failed one or a Stop
+        before the first result must not leave the previous run on screen (review FFT4-1)."""
+        self.last = None
         for k in self.tiles:
             self._set_tile(k, "–")
+        self.table.setRowCount(0)
+        for item in self._items.values():
+            item.setData([], [])
+        for b in self.bars:
+            self.bar_plot.removeItem(b)
+        self.bars = []
+        for ch in (0, 1):
+            self.time_curves[ch].setData([], [])
+        for vb, t in self._labels:
+            vb.removeItem(t)
+        self._labels = []
+        self._redraw_refs()             # stored references are not a previous result
         self.spec_plot.setLabel("left", "Level", units=self.units.currentText())
         for slot in self.ref_slots:
             slot.store_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        self._cursors_for_view()
+        self._update_preview()          # the label describes the plan, not a shown result
 
     def _color_axes(self):
         """Two channels: each level axis (numbers and label) in its channel's colour, as

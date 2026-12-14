@@ -109,6 +109,8 @@ def unwrap_deg(phases, freqs=None, ref_hz=1e3):
 # Hardware backend
 # --------------------------------------------------------------------------- #
 class HS3:
+    rate_grid = True                  # the driver sets sample_rate_max / 2^k
+
     def __init__(self, resolution=12, probe=True):
         import libtiepie
         self.lt = libtiepie
@@ -240,6 +242,8 @@ class HS3:
 # Simulated backend (RC low-pass, fc = 10 kHz) for testing without hardware
 # --------------------------------------------------------------------------- #
 class Simulated:
+    rate_grid = False                 # a simulator that sets the rate it is asked for
+
     def __init__(self, fc=10e3, noise=2e-3, hum=0.0, mains=50.0, gain=1.0, resolution=12):
         # the HS3-10's real maximum rate at this resolution (10 M / 3.125 M / 195.3 kSa/s)
         self.sample_rate_max = HS3_FS_MAX.get(resolution, HS3_FS_MAX[12])
@@ -350,14 +354,30 @@ def nyquist_clear(f, fs, n):
     return abs(u - round(u)) * n / 2
 
 
-def clear_rate(f, fs, n):
+def clear_rate(f, fs, n, fs_max=None):
     """A sample rate ≤ fs at which f keeps NYQ_CLEAR cycles from every multiple of fs/2
     (fs itself when it already does). Only matters when fs is held at the instrument's
-    maximum: f near or above half of it (14 bit 1.5625 MHz, 16 bit 97.66 kHz …)."""
-    if nyquist_clear(f, fs, n) >= NYQ_CLEAR:
-        return fs
-    k = round(2 * f / fs)
-    return 2 * f / (k + 2 * (NYQ_CLEAR + 1) / n)
+    maximum: f near or above half of it (14 bit 1.5625 MHz, 16 bit 97.66 kHz …).
+
+    fs_max: the instrument's maximum rate. The HS3 sets one of fs_max / 2^k (diana's
+    grid_rate), not the requested rate, so the answer is a rate the device will really
+    set; None when no such rate is clear (review DSP4-2). Without fs_max the exact
+    clearing rate is returned, for a device that sets what it is asked."""
+    if fs_max is None:
+        if nyquist_clear(f, fs, n) >= NYQ_CLEAR:
+            return fs
+        k = round(2 * f / fs)
+        return 2 * f / (k + 2 * (NYQ_CLEAR + 1) / n)
+    r = float(fs_max)
+    while r > fs:                       # the largest rate the device can still set
+        r /= 2
+    for _ in range(60):                 # its grid: fs_max / 2^k (60 halvings is plenty)
+        if r <= 0:
+            break
+        if nyquist_clear(f, r, n) >= NYQ_CLEAR:
+            return r
+        r /= 2
+    return None
 
 
 def _acquire(dev, fs, n):
@@ -378,7 +398,14 @@ def measure_point(dev, f, args, rng_state):
     # but never more than the instrument can do.
     n = args.record_length
     fs_max = dev.sample_rate_max
-    fs = clear_rate(f, min(f * n / args.periods, fs_max), n)
+    grid = fs_max if getattr(dev, "rate_grid", False) else None
+    fs = clear_rate(f, min(f * n / args.periods, fs_max), n, grid)
+    if fs is None:
+        raise RuntimeError(
+            f"{f / 1e3:.6g} kHz cannot be measured at {fs_max / 1e3:.6g} kSa/s: every "
+            "rate the instrument sets at this resolution is a multiple of half the "
+            "sample rate, where the sine fit is singular. Use 12 bit, or skip this "
+            "frequency.")
     if stereo:
         # above half the sample rate the generator-period trigger's jitter of up to a
         # sample is more than half a period: the phase is lost (review BODE-R1)
@@ -391,12 +418,22 @@ def measure_point(dev, f, args, rng_state):
 
     for attempt in range(7):                         # autorange iterations
         fs_act, x1, x2 = _acquire(dev, fs, n)
-        if attempt == 6:                             # ranges changed every time: use this one
-            break
         if nyquist_clear(f, fs_act, n) < NYQ_CLEAR:  # the instrument's own rate: move it
-            nxt = clear_rate(f, fs_act, n)           # (it may round to its rate grid)
+            if attempt == 6:
+                raise RuntimeError(
+                    f"The instrument set {fs_act / 1e3:.6g} kSa/s for {f / 1e3:.6g} kHz, "
+                    "where the sine fit is singular: no clear rate was found. Use 12 "
+                    "bit, or skip this frequency.")
+            nxt = clear_rate(f, fs_act, n, grid)     # (it may round to its rate grid)
+            if nxt is None:
+                raise RuntimeError(
+                    f"{f / 1e3:.6g} kHz cannot be measured at {fs_max / 1e3:.6g} kSa/s: "
+                    "every rate the instrument sets at this resolution is a multiple of "
+                    "half the sample rate. Use 12 bit, or skip this frequency.")
             fs = nxt if nxt < 0.999 * fs else 0.98 * fs
             continue
+        if attempt == 6:                             # ranges changed every time: use this one
+            break
         changed = False
         for ch, x in enumerate((x1, x2)):
             new = autorange(dev, ch, np.max(np.abs(x)), rng_state[ch])

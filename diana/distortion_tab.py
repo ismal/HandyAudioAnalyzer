@@ -457,6 +457,16 @@ class DistortionTab(QWidget):
                 self.worker.set_settings(self.read_settings())
             except ValueError as e:
                 self.status.setText(str(e))
+        elif self.latest is not None:
+            s = self.latest["settings"]
+            if (s.channel != self.channel.currentIndex()
+                    or s.reference != self.reference.isChecked()):
+                # the tiles and plots still show the previous run: clear them and say
+                # which channel it was, so they are not read as this channel's
+                # (review SEQ4-8)
+                prev = f"CH{s.channel + 1}" + (" · reference mode" if s.reference else "")
+                self._clear_display(self.reference.isChecked())
+                self.details.setText(f"previous run: {prev} (settings changed)")
 
     # ---- run control ---------------------------------------------------------- #
     def is_running(self):
@@ -724,6 +734,7 @@ class DistortionTab(QWidget):
             self._set_tile("gain", f"{r['gain_db']:+.3f} dB",
                            f"{r['gain']:.5f} · {r['phase_deg']:+.2f}° · {pol} ({basis})")
         self.details.setText(
+            f"CH{r['settings'].channel + 1}  ·  "
             f"Captures: {r['n']} used, {r['dropped']} dropped, {r['skipped_n']} skipped, "
             f"{r['clipped_n']} clipped, {r['restarts']} restarts  ·  path {r['path']}  ·  "
             f"{hw['fs']:.6g} S/s, {hw['res']} bit  ·  record {hw['N']} samples  ·  "

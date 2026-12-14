@@ -39,7 +39,7 @@ theme.install()                              # before any plot or widget is crea
 import bode_balance as bb
 import bode_cal
 import bode_hs3
-from hs3_common import HS3_FS_MAX, Aborted, driver_error, wait
+from hs3_common import HS3_FS_MAX, Aborted, driver_error, probe_factors, wait
 from bode_refs import RefPanel
 from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
 from plot_cursors import CursorSet, FreqXCursor, YCursor, fmt_db, fmt_deg, info_label
@@ -125,7 +125,7 @@ class FreqAxis(pg.AxisItem):
 # Sweep worker (runs in its own thread so the GUI stays responsive)
 # --------------------------------------------------------------------------- #
 class SweepWorker(QThread):
-    point = Signal(dict)
+    point = Signal(object)          # dict: Signal(object) keeps the key order (CSV, BOD4-6)
     progress = Signal(int, int)
     status = Signal(str)
     failed = Signal(str)
@@ -134,9 +134,15 @@ class SweepWorker(QThread):
         super().__init__()
         self.cfg = cfg
         self._stop = False
+        self._new_amp = None
 
     def stop(self):
         self._stop = True
+
+    def set_amplitude(self, amplitude):
+        """Generator limit lowered while the sweep runs (Amplifier tab): apply it at the
+        next point, before that point is measured (review BOD4-2)."""
+        self._new_amp = float(amplitude)
 
     def run(self):
         c = self.cfg
@@ -156,6 +162,9 @@ class SweepWorker(QThread):
                 if self._stop:
                     self.status.emit("Stopped")
                     break
+                if self._new_amp is not None and self._new_amp != c.amplitude:
+                    c.amplitude = self._new_amp   # generator limit changed mid-sweep
+                    dev.set_amplitude(c.amplitude)
                 f_act = dev.set_frequency(f)
                 if c.simulate:
                     wait(0.03, stop)               # just so the live update is visible
@@ -521,6 +530,7 @@ class BodeTab(QWidget):
         self.mode.currentIndexChanged.connect(self._calibration_context_changed)
         self.simulate.toggled.connect(self._calibration_context_changed)
         self.amplitude.valueChanged.connect(lambda *_: self._update_cal_label())
+        self.amplitude.valueChanged.connect(self._on_amplitude_changed)   # BOD4-2
         self.apply_cal.toggled.connect(self._calibration_context_changed)
         self._update_cal_label()
 
@@ -613,6 +623,8 @@ class BodeTab(QWidget):
         self.save_btn.setEnabled(False)
         for m in self.clip_marks.values():
             m.setData([], [])
+        for m in self.uncal_marks.values():     # hollow circles of the previous sweep
+            m.setData([], [])                   # (review BOD4-7)
 
         self.worker = SweepWorker(cfg)
         self.worker.point.connect(self._on_point)
@@ -646,6 +658,9 @@ class BodeTab(QWidget):
 
     # ---- worker callbacks ----
     def _on_point(self, raw):
+        # the mode the point was measured in, so a later Mode change cannot relabel it
+        raw = dict(raw, mode=self._cfg.mode if self._cfg is not None
+                   else bode_cal.result_mode(raw))
         self.raw_results.append(raw)
         self._derive()
         self._draw_results()
@@ -713,7 +728,7 @@ class BodeTab(QWidget):
             if any(uncal) and not all(uncal) and (view == VIEW_ABS or side == 0):
                 lf = [math.log10(x) for x, u in zip(f, uncal) if u]
                 pen = pg.mkPen(theme.map_color(self._side_color(side)), width=1.5)
-                brush = pg.mkBrush(theme.map_color("#ffffff"))      # the plot background
+                brush = pg.mkBrush(theme.current()["plot"])         # the plot background
                 for plot, ys in ((self.gain_plot, g), (self.phase_plot, p)):
                     self.uncal_marks[plot, side].setData(
                         lf, [v for v, u in zip(ys, uncal) if u], pen=pen, brush=brush)
@@ -815,8 +830,13 @@ class BodeTab(QWidget):
         self.summary.setText(self._summary_html())
 
     def _summary_html(self):
-        stereo = self._stereo_data()
+        stereo = self._result_mode() == "stereo"
         lines = []
+        res_mode, ui_mode = self._result_mode(), (
+            "stereo" if self.mode.currentText() == MODE_STEREO else "transfer")
+        if res_mode is not None and res_mode != ui_mode:
+            lines.append(f"⚠ the shown result was measured in <b>{res_mode}</b> mode; "
+                         f"Mode is {ui_mode} – run a sweep to measure in {ui_mode}.")
         for side, s in enumerate(self._summ):
             if s is None:
                 continue
@@ -859,10 +879,26 @@ class BodeTab(QWidget):
             self.vb2[p].enableAutoRange(y=True)
 
     # ---- mode: axes, labels and colours ----
+    def _result_mode(self):
+        """The mode the shown results were measured in (None when there are none)."""
+        if not self.results:
+            return None
+        stored = next((r.get("mode") for r in self.results if r.get("mode")), None)
+        return stored or ("stereo" if self._stereo_data() else "transfer")
+
+    def _on_amplitude_changed(self, value):
+        """The Amplifier tab lowered the generator limit mid-sweep: lower the drive too
+        (review BOD4-2; the Balance tab needs the same path)."""
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.set_amplitude(value)
+
     def _apply_mode(self, *_):
-        stereo = self.mode.currentText() == MODE_STEREO
+        ui_stereo = self.mode.currentText() == MODE_STEREO
+        # labels follow the result, not the combo: a transfer result keeps transfer labels
+        # when Mode is switched to Stereo (review BOD4-4)
+        stereo = ui_stereo if not self.results else self._result_mode() == "stereo"
         diff_item = self.view.model().item(VIEW_DIFF)
-        diff_item.setEnabled(stereo or self._stereo_data())
+        diff_item.setEnabled(stereo)
         if not diff_item.isEnabled() and self.view.currentIndex() == VIEW_DIFF:
             self.view.setCurrentIndex(VIEW_ABS)          # calls back here
             return
@@ -900,6 +936,7 @@ class BodeTab(QWidget):
             curve.setPen(pg.mkPen(color, width=2))
             curve.setSymbolBrush(color)
         self.band.setVisible(view == VIEW_DIFF)
+        self.refs.set_mode("stereo" if stereo else "transfer")   # BOD4-5
         self.refs.set_suppressed(view != VIEW_ABS)
         self._cursors_for_view(view, two_axes, (stereo or self._stereo_data())
                                and view != VIEW_DIFF)
@@ -1016,7 +1053,8 @@ class BodeTab(QWidget):
                 "amplitude, and calibrate again.")
             return
         cal = bode_cal.Calibration(cfg.mode, self.raw_results, cfg.amplitude, cfg.resolution,
-                                   simulated=cfg.simulate)
+                                   simulated=cfg.simulate,
+                                   probes=(1.0, 1.0) if cfg.simulate else probe_factors())
         self.cal[self._cal_key(cfg.mode, cfg.simulate)] = cal
         note = ""
         if not cfg.simulate:
@@ -1076,12 +1114,24 @@ class BodeTab(QWidget):
             text += (f"\n⚠ made at {cal.resolution} bit; at "
                      f"{self.resolution.currentText()} bit the sample rates and so the "
                      "correction differ. Calibrate again at this resolution.")
+        probes = probe_factors()
+        if not self.simulate.isChecked() and cal.probes is not None \
+                and cal.probes_differ(probes):
+            text += (f"\n⚠ made with probes ×{cal.probes[0]:g} / ×{cal.probes[1]:g}; the "
+                     f"current probes are ×{probes[0]:g} / ×{probes[1]:g}. The correction "
+                     "includes the probe factors, so it is not applied: calibrate again "
+                     "with these probes.")
         if self.apply_cal.isChecked() and self.results and not self._calibrating:
-            outside = sum(self._uncalibrated(0))
+            uncal = self._uncalibrated(0)
+            mismatch = sum(1 for r in self.results if r.get("cal_probe_differs"))
+            outside = max(0, sum(uncal) - mismatch)
             ranges = sum(1 for r in self.results if r.get("cal_range_differs"))
             if outside:
                 text += (f"\n⚠ {outside} point(s) outside the calibrated frequencies: shown "
                          "uncorrected" + (" (hollow)." if outside < len(self.results) else "."))
+            if mismatch:
+                text += (f"\n⚠ {mismatch} point(s) measured with other probes: shown "
+                         "uncorrected.")
             if ranges:
                 text += (f"\n⚠ {ranges} point(s) on other input ranges than the calibration: "
                          "the correction may be off by up to ±0.1 dB there.")
@@ -1099,7 +1149,8 @@ class BodeTab(QWidget):
             sim = self._cfg.simulate if self._cfg is not None else None
             cal = None if self._calibrating else self._active_calibration(
                 bode_cal.result_mode(raw), sim)
-            out.append(cal.correct(raw) if cal else dict(raw, calibrated=False))
+            out.append(cal.correct(raw, probes=None if sim else probe_factors())
+                       if cal else dict(raw, calibrated=False))
         for key in ("phase_deg", "phase2_deg"):
             idx = [i for i, x in enumerate(out) if key in x]
             if idx:

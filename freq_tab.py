@@ -173,6 +173,7 @@ class FreqSweepWorker(PowerSweepWorker):
                 return "stopped"
             fs = self._acquisition(dev, rates, f)
             settle = 0.3 + 5.0 / f
+            prelevel = None                    # first levelling step, from measured power
             if gain is None:                           # first frequency: small level, gain
                 vin = min(PROBE_VRMS, c.gen_limit / math.sqrt(2))
                 f_act = dev.start_gen("Sine", f, vin * math.sqrt(2))
@@ -193,11 +194,27 @@ class FreqSweepWorker(PowerSweepWorker):
                 g = max(p["v1"][ch] for ch in chs) / vin
                 if g > 0:
                     gain = g
+                # The measured power of this half-level capture sets the first levelling
+                # step. The gain read from it can be wrong after a gain step (a clipped
+                # capture compresses it, or no fundamental is found and the old gain is
+                # used), and the capture itself may already be over the target or a limit:
+                # from an over-driven one never step up (review FHI4-2).
+                pw0 = finite_max(p["power"][ch] for ch in chs)
+                if pw0 > 0 and math.isfinite(pw0):
+                    over = (any(p["clip"]) or pw0 > c.max_power * 1.05
+                            or any(t == t and t > c.max_thd for t in p["thd"])
+                            or pw0 > c.power * (1 + LEVEL_TOL))
+                    step = math.sqrt(c.power / pw0)
+                    prelevel = max(PROBE_VRMS,
+                                   vin * min(step, MAX_STEP if not over else 1.0))
             limited = False
             tries = 0
             for _step in range(LEVEL_STEPS_MAX):
                 want = math.sqrt(c.power * c.load) / gain
-                vin = min(want, vin * MAX_STEP)
+                if _step == 0 and prelevel is not None:
+                    vin = prelevel
+                else:
+                    vin = min(want, vin * MAX_STEP)
                 held = vin < want * 0.999          # held back by MAX_STEP: a step on the way
                 limited = vin * math.sqrt(2) > c.gen_limit
                 if limited:
@@ -331,6 +348,7 @@ class FreqTab(QWidget):
         self.points = []
         self.mode_of_points = 0
         self.reference = None             # (mode, points) kept for comparison
+        self.ref_settings = None          # settings the reference was measured with
         self.open_timeout = 15.0
         self.cfg = None
 
@@ -678,12 +696,39 @@ class FreqTab(QWidget):
     def _toggle_reference(self):
         if self.reference is not None:
             self.reference = None
+            self.ref_settings = None
             self.ref_btn.setText("Keep as reference")
         elif self.points:
             self.reference = (self.mode_of_points, list(self.points))
+            self.ref_settings = self._settings_snapshot()
             self.ref_btn.setText("Clear reference")
         self.ref_btn.setEnabled(bool(self.points) or self.reference is not None)
         self._redraw()
+
+    def _settings_snapshot(self):
+        """The settings a kept reference was measured with (review FHI4-7)."""
+        c = self.cfg
+        if c is None:
+            return None
+        return dict(mode=c.mode, power=c.power, level=c.level, n_harm=c.n_harm,
+                    n_avg=c.n_avg, bandwidth=c.bandwidth)
+
+    def _reference_text(self):
+        s = self.ref_settings
+        if not s:
+            return "reference"
+        head = f"{s['power']:g} W" if s["mode"] == 0 else f"THD {s['level']:g} %"
+        return (f"reference ({head}, H2–H{s['n_harm']}, {s['n_avg']} avg, "
+                f"band {fmt_freq(s['bandwidth'])})")
+
+    def _reference_mismatch(self):
+        """True when the current run's settings differ from the reference's."""
+        s, c = self.ref_settings, self.cfg
+        if not s or c is None or self.reference is None:
+            return False
+        keys = ("n_harm", "n_avg", "bandwidth") + (("power",) if s["mode"] == 0
+                                                   else ("level",))
+        return any(getattr(c, k) != s[k] for k in keys)
 
     def _series(self, mode, points):
         """[(ch, key, xs, ys, lims)] for the plot; lims: THD point is an upper limit."""
@@ -748,7 +793,10 @@ class FreqTab(QWidget):
         if self.mode_of_points == 0:
             parts.append("—— THD &nbsp;– – THD+N &nbsp;···· H2 &nbsp;–·– H3")
         if self.reference is not None and self.reference[0] == self.mode_of_points:
-            parts.append(f"<span style='color:{REF_COLOR}'>– – reference</span>")
+            text = self._reference_text()
+            if self._reference_mismatch():
+                text = "reference from other settings: " + text[len("reference ("):-1]
+            parts.append(f"<span style='color:{REF_COLOR}'>– – {text}</span>")
         self.key.setText("&nbsp;&nbsp;&nbsp;".join(parts))
 
     def _interp(self, xs, ys, f):
@@ -756,6 +804,19 @@ class FreqTab(QWidget):
             return None
         f = min(max(f, xs[0]), xs[-1])
         return 10 ** float(np.interp(math.log10(f), np.log10(xs), np.log10(ys)))
+
+    @staticmethod
+    def _interp_limit(pts, f):
+        """True when the value at f is an upper limit: an exact point keeps its own flag, an
+        interpolated one is a limit if either bracketing point is (review FHI4-8)."""
+        for p in pts:
+            if abs(p[0] - f) <= 1e-9 * f:
+                return bool(p[2])
+        fs = [p[0] for p in pts]
+        i = int(np.searchsorted(fs, f))
+        lo = max(i - 1, 0)
+        hi = min(i, len(pts) - 1)
+        return bool(pts[lo][2] or pts[hi][2])
 
     def _update_summary(self):
         lines = []
@@ -771,7 +832,7 @@ class FreqTab(QWidget):
                 for f in REPORT_FREQS:
                     v = self._interp(xs, ys, f)
                     if v is not None:
-                        lim = min(pts, key=lambda q: abs(math.log(q[0] / f)))[2]
+                        lim = self._interp_limit(pts, f)
                         lines.append(f"&nbsp;&nbsp;THD at {fmt_freq(f)}: "
                                      f"{'< ' if lim else ''}{v:.3g} %")
                 if any(not np.isfinite(p["thd"][ch]) for p in self.points):
@@ -800,7 +861,8 @@ class FreqTab(QWidget):
                                  + ", ".join(f"{fmt_freq(p['freq'])} &lt; {fmt_w(_below(p, ch))}"
                                              for p in low[:4]) + (" …" if len(low) > 4 else "")
                                  + "): lower the ramp start power")
-                miss = [p for p in self.points if p["pmax"][ch] is None and not _below(p, ch)]
+                miss = [p for p in self.points if p["pmax"][ch] is None
+                        and not _below(p, ch) and p.get("reason") != "stopped"]
                 if miss:
                     top = max(p["reached"][ch] or 0 for p in miss)
                     lines.append(f"&nbsp;&nbsp;{c_level:g} % not reached at {len(miss)} "

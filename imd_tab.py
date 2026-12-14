@@ -34,7 +34,7 @@ import theme
 from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
-from power_tab import LogAxis, fmt_pct_axis, fmt_w
+from power_tab import MAX_STEP, LogAxis, fmt_pct_axis, fmt_w
 from scope_tab import CH_COLORS
 from thd_tab import HS3_RANGES
 from si_units import fmt_freq
@@ -189,6 +189,30 @@ class ImdWorker(QThread):
                 for ch, x in enumerate((x1, x2))]
         return fs, (np.asarray(x1, float), np.asarray(x2, float)), clip
 
+    def _level_to(self, dev, amp, gain, target_vpk, a_ref, f_ref, rng, stop):
+        """Ramp the generator to the peak the target power needs, at most MAX_STEP (4x) per
+        step, correcting the gain from the measured f_ref tone (review FHI4-3). The one-step
+        jump from a 50 mV probe could apply the whole generator limit when the gain was
+        estimated low. Returns (amp, gain)."""
+        c = self.cfg
+        for _ in range(16):
+            want = target_vpk / gain
+            nxt = min(want, max(amp, PROBE_VPK) * MAX_STEP, c.gen_limit)
+            if nxt <= amp * 1.0005:            # there (or level down): the caller measures
+                return nxt, gain
+            amp = nxt
+            dev.set_amplitude(amp)
+            wait(0.05 if c.simulate else SETTLE, stop)
+            fs, xs, _ = self._capture(dev, N_PROBE, rng)
+            v = [abs(ia.phasors(x, fs, [f_ref])[0]) for x in xs]
+            if c.reference:
+                g = v[1] / max(v[0], 1e-12)
+            else:
+                g = max(v) / (amp * a_ref)
+            if g > 0:
+                gain = g
+        return amp, gain
+
     def run(self):
         c = self.cfg
         dev = None
@@ -235,11 +259,12 @@ class ImdWorker(QThread):
             levels = c.levels if c.sweep else [c.power]
             total = len(levels) * c.averages
             w = ia.bh4(N_REC)
+            amp = probe                             # generator peak the gain probe used
             for li, power in enumerate(levels):
                 if self._stop:
                     break
                 vpk_eq = math.sqrt(2 * power * c.load)
-                amp = min(vpk_eq / gain, c.gen_limit)
+                amp, gain = self._level_to(dev, amp, gain, vpk_eq, a_ref, f_ref, rng, stop)
                 at_limit = vpk_eq / gain > c.gen_limit * 1.0001
                 p_act = (amp * gain) ** 2 / 2 / c.load
                 dev.set_amplitude(amp)
@@ -367,9 +392,10 @@ class ImdTab(QWidget):
             "DIN: 250 Hz + 8 kHz at 4:1. Both show output-transformer and power-supply\n"
             "modulation. CCIF / DFD: 19 + 20 kHz at equal level: high-frequency non-linearity,\n"
             "the products fall at 1 kHz and around the tones.\n"
-            "Multitone: 27 equal tones over 20 Hz – 20 kHz, like music: every product\n"
-            "between them counts (total distortion, split into even and odd order). Stereo\n"
-            "mode only.")
+            "Multitone: 27 equal tones from about 36 Hz to 17 kHz, like music, on a set\n"
+            "where no tone sits on a difference product or a 3rd harmonic of the others:\n"
+            "every product between them counts (total distortion, split into even and odd\n"
+            "order). Stereo mode only.")
         self.mode = QComboBox()
         self.mode.addItems(MODES)
         self.mode.setToolTip(
@@ -390,8 +416,9 @@ class ImdTab(QWidget):
         self.averages.setValue(4)
         self.averages.setToolTip("Captures of 1.34 s averaged as complex numbers (lined up on the\n"
                                  "tones): noise and hum fall with √averages, the products stay.\n"
-                                 "With 1 there is no scatter to test against: every product then\n"
-                                 "counts as measured. Use 2 or more to see the upper limits.")
+                                 "With 1 there is no scatter to test against: every product is then\n"
+                                 "an upper limit, not a measured value. Use 2 or more to see\n"
+                                 "which products are really there.")
         self.sweep = QCheckBox("Sweep the power (IMD vs power)")
         self.sweep.setToolTip("Measure at a series of levels, from the output power above up\n"
                               "to the end power, and plot the IMD against the power. Ends\n"
@@ -582,6 +609,30 @@ class ImdTab(QWidget):
                 "<b>Wiring</b>: generator → both amplifier inputs (T-piece); left output → "
                 "CH1, right output → CH2, each on its load.")
         self._update_key()
+        if self.last is not None and (self.last.get("method") != self._method_key()
+                                      or self.last.get("reference") != self._reference()):
+            self._clear_result()                # the old result belongs to other settings
+
+    def _clear_result(self):
+        """A Method/Mode change makes the previous table and plots meaningless (SMPTE rows
+        under CCIF, a two-tone spectrum under Multitone): clear them (review FHI4-6)."""
+        self.last = None
+        self.points = []
+        self.level = None
+        self.save_btn.setEnabled(False)
+        self.table.clear()
+        self.table.setRowCount(0)
+        for ch in (0, 1):
+            self.curves[ch].setData([], [])
+            self.fcurves[ch].setData([], [])
+            self.marks[ch].setData([])
+            self.fmarks[ch].setData([])
+            self.scurves[ch].setData([], [])
+            self.slimits[ch].setData([])
+        multi = self._method_key() == "multitone"
+        self.full.setLabel("left", "dB re one tone" if multi else "dB re f2")
+        self.zoom.setLabel("left", "dB re f2")
+        self.status.setText("Settings changed: measure again")
 
     def _update_key(self):
         names = (("Input (CH1)", "Output (CH2)") if self._reference()
@@ -912,10 +963,13 @@ class ImdTab(QWidget):
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
                 w.writerows(dut_rows(getattr(self, "setup", None)))
-                lvl = (r.get("level") if not r.get("sweep") else None) or (float("nan"),) * 3
+                # a sweep leaves its last level in `level`: name it instead of nan
+                # (review FHI4-5)
+                lvl = r.get("level") or (float("nan"),) * 3
+                last = "last level: " if r.get("sweep") else ""
                 w.writerow(["# IMD", ia.METHODS[r["method"]][0], time.strftime("%Y-%m-%d %H:%M:%S"),
                             "reference" if r["reference"] else "stereo",
-                            f"power {lvl[2]:.4g} W", f"generator {lvl[0]:.4g} V pk",
+                            f"{last}power {lvl[2]:.4g} W", f"{last}generator {lvl[0]:.4g} V pk",
                             f"averages {r['averages']}"])
                 if ia.kind(r["method"]) == "multitone":
                     w.writerow(["# tones", len(r["counts"]),

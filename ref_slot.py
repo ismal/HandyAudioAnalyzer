@@ -67,9 +67,12 @@ class ElidedCheckBox(QCheckBox):
         return QSize(self._extra() + self.fontMetrics().horizontalAdvance(self._full), h)
 
     def minimumSizeHint(self):
-        h = super().minimumSizeHint().height()
+        hint = self.sizeHint()
+        h = min(super().minimumSizeHint().height(), hint.height())
         w = self.fontMetrics().horizontalAdvance(min(self._full, self._min_text, key=len))
-        return QSize(self._extra() + w + 6, h)      # + slack: digits differ in width
+        # + slack (digits differ in width), but never more than the size hint: a short or
+        # empty label must not ask for a wider minimum than the widget's own width
+        return QSize(min(hint.width(), self._extra() + w + 6), h)
 
 
 class ChannelRefSlot(QFrame):

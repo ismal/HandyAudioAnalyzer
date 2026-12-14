@@ -10,13 +10,16 @@ CCIF / DFD   two high tones of equal level, f2 − f1 = 1 kHz. Difference-freque
                  d2 = V(f2 − f1),  d3 = V(2f1 − f2) + V(2f2 − f1),  d5 = V(3f1 − 2f2) + V(3f2 − 2f1)
              IEC 60268 DFD relative to the sum of both tones (= twice one tone); CCIF/ITU relative
              to one tone, 6.02 dB higher.
-Multitone    about 25 tones of equal level, log-spaced over 20 Hz – 20 kHz, all on odd multiples
-             of the buffer's frequency step. Every product of a periodic signal also sits on
-             that grid: the even-order products (sum or difference of two odd multiples) on
-             even multiples, the odd-order ones on odd multiples between the tones. The
-             power on the empty grid points, less the noise measured just beside them, is the
-             total distortion (TD), split into even and odd order; the noise in the band is
-             reported on its own. All relative to the total power of the tones.
+Multitone    27 tones of equal level over 20 Hz – 20 kHz, all on odd multiples of the
+             buffer's frequency step. The counts come from a 3-sum-free set (no count is
+             a+b−c or 3a of the counts), so difference-frequency third-order products and
+             3a harmonics never land on a tone bin. Every product of a periodic signal also
+             sits on that grid: the even-order products (sum or difference of two odd
+             multiples) on even multiples, the odd-order ones on odd multiples between the
+             tones. The power on the empty grid points, less the noise measured just beside
+             them, is the total distortion (TD), split into even and odd order; the noise
+             in the band is reported on its own. All relative to the total power of the
+             tones.
 
 The generator plays a buffer holding whole numbers of cycles of both tones, from the same clock
 as the scope, so every component sits exactly on a known frequency. Each capture starts at an
@@ -164,11 +167,19 @@ def significance(n):
 def magnitudes(mean, se, n=None):
     """|value| per component, and whether it is clearly above its noise. A component in the
     noise gets k × standard error, an upper limit: k = significance(n) for n captures, or
-    SIGNIFICANCE when n is not given."""
+    SIGNIFICANCE when n is not given.
+
+    With one capture there is no scatter to test against (se = 0), so no product can be
+    called measured: it used to read every product, noise included, as measured because
+    |m| < 3·0 was never true (review DSP4-4)."""
     k = significance(n) if n and n > 1 else SIGNIFICANCE
+    single = n is not None and n < 2
     mags, ok = [], []
     for m, s in zip(mean, se):
-        if s > 0 and abs(m) < k * s:
+        if single:
+            mags.append(abs(m))                 # shown as an upper limit (no scatter)
+            ok.append(False)
+        elif s > 0 and abs(m) < k * s:
             mags.append(k * s)
             ok.append(False)
         else:
@@ -241,25 +252,37 @@ def spectrum(captures, fs):
 ENBW_BH4 = 2.0044           # equivalent noise bandwidth of the 4-term Blackman-Harris, in bins
 MAINLOBE = 4                # its main lobe: +/- 4 bins
 
+# Bose-Chowla Sidon set of order 27 (exponents in Z_728): all 27 cycle counts derived from
+# it are odd, no count is a+b-c of the counts and no count is 3a. A difference-frequency
+# third-order product or a 3a harmonic therefore never lands on a tone bin, where it would
+# be taken for part of the linear tone and lost from the distortion (review FHI4-1:
+# log-spaced counts had 9 = 3*3, 11 = 2*3+5, 21 = 3*7; a pure cubic read TD 0.188 % where
+# 0.358 % was present).
+BOSE27 = (2, 32, 78, 102, 103, 122, 180, 207, 229, 260, 268, 294, 303, 332, 335,
+          392, 474, 511, 553, 566, 647, 661, 697, 709, 713, 715, 720)
+
 
 def multitone_plan(fa, n_buf, f_lo=20.0, f_hi=20000.0, per_octave=3):
-    """Buffer cycle counts of the tones: log-spaced, per_octave per octave, each an odd
-    number (so even-order products never land on a tone) and each tone alone on its count.
-    The buffer step fa / n_buf (11.92 Hz on the HS3) leaves the lowest octave sparse."""
+    """Buffer cycle counts of the tones: odd counts spanning f_lo … f_hi at the buffer's
+    step fa / n_buf, from a 3-sum-free set (no count = a+b-c or 3a of the counts), so the
+    difference-frequency third-order products and the 3a harmonics never land on a tone
+    bin (review FHI4-1)."""
     step = fa / n_buf
     lo = max(1, math.ceil(f_lo / step))
-    n = int(round(math.log2(f_hi / f_lo) * per_octave)) + 1
-    counts = []
-    for i in range(n):
-        f = f_lo * (f_hi / f_lo) ** (i / (n - 1))
-        c = max(lo, int(round(f / step)))
-        if c % 2 == 0:
-            c += 1 if f / step >= c else -1
-        if c < lo:
-            c += 2
-        if c * step <= f_hi * 1.0001 and c not in counts:
-            counts.append(c)
-    return sorted(counts)
+    hi = int(f_hi / step)
+    # even scale factor and odd offset keep every count odd; the affine map preserves the
+    # Sidon property. The offset is chosen so the lowest tone just clears f_lo.
+    base = lo - 2 * min(BOSE27)
+    first = base if base % 2 else base + 1
+    for c in range(first, first + 40, 2):
+        counts = sorted(x for x in (2 * a + c for a in BOSE27) if lo <= x <= hi)
+        if len(counts) < 2:
+            continue
+        tones = set(counts)
+        if any(3 * x in tones for x in counts):
+            continue
+        return counts
+    return []
 
 
 def multitone_buffer(counts, n_buf, tries=64, seed=1):
@@ -285,6 +308,15 @@ def multitone_buffer(counts, n_buf, tries=64, seed=1):
 def _gamma_quantile(shape, z):
     """Upper quantile / mean of a Gamma with this shape (Wilson-Hilferty)."""
     return max(0.0, 1 - 1 / (9 * shape) + z * math.sqrt(1 / (9 * shape))) ** 3
+
+
+def median_to_mean(n_avg):
+    """Mean / median of a Gamma(n_avg) noise-power bin (the noise density is a median).
+    At one record the exact value is ln 2; the Wilson-Hilferty form used before was 0.9 %
+    low (review DSP4-7)."""
+    if n_avg <= 1:
+        return math.log(2.0)
+    return 1 - 1 / (3 * n_avg) + 0.02 / n_avg ** 2
 
 
 def multitone_results(power, fs, fa, n_buf, counts, n_avg, mains=50.0, f_lo=20.0,
@@ -313,7 +345,7 @@ def multitone_results(power, fs, fa, n_buf, counts, n_avg, mains=50.0, f_lo=20.0
     gaps = gaps[(gaps > 0) & (gaps < len(power))]
     gap_p = power[gaps]
     # median of a gamma(n_avg) sample, relative to its mean
-    med_corr = 1 - 1 / (3 * n_avg) + 0.02 / n_avg ** 2
+    med_corr = median_to_mean(n_avg)
 
     def noise_at(b):
         w = 8 * M
@@ -371,8 +403,10 @@ def multitone_results(power, fs, fa, n_buf, counts, n_avg, mains=50.0, f_lo=20.0
                           (np.arange(len(power)) * dbin <= f_hi))
     n_pow = float(np.interp(band, floor_b, floor_p).sum()) / 2 / ENBW_BH4 if floor_b else 0.0
     out["noise"] = (math.sqrt(n_pow / t_pow), True)
-    td = out["td"][0] if out["td"][1] else 0.0
-    out["tdn"] = (math.sqrt(td * td + n_pow / t_pow), True)
+    # an upper limit on TD stays an upper limit when the noise is added (before, TD was
+    # set to 0, so TD+N looked measured and the '<' marker was lost; review DSP4-6)
+    td, td_ok = out["td"]
+    out["tdn"] = (math.sqrt(td * td + n_pow / t_pow), td_ok)
     ref = float(np.mean(tone_amp)) if tone_amp else 1.0
     return dict(res=out, tone_f=np.array(tone_f), tone_amp=np.array(tone_amp),
                 prod_f=np.array(prod_f), prod_amp=np.sqrt(np.maximum(prod_p, 0)),

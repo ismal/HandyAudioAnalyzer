@@ -90,8 +90,17 @@ class XYWorker(StepWorker):
             self.status.emit("Opening instrument…")
             dev = SimXY(c) if c.simulate else StepHS3()
             dev.should_stop = self._stopping
+            self._p_actual = None
             self._measure(dev)
-            self.status.emit("Stopped" if self._stop else "Done")
+            if self._stop:
+                self.status.emit("Stopped")
+            elif self._p_actual is not None and self._p_actual < 0.999 * c.power:
+                # the generator limit cut the level: say what was really delivered, and
+                # the '⚠' marks the sequence step 'check' (review SEQ4-5)
+                self.status.emit(f"Done · ⚠ generator limit: {fmt_w(self._p_actual)} instead "
+                                 f"of {fmt_w(c.power)}")
+            else:
+                self.status.emit("Done")
         except Aborted:
             self.status.emit("Stopped")
         except Exception as e:
@@ -116,6 +125,7 @@ class XYWorker(StepWorker):
         gain = self._check_gain(amps)
         target = math.sqrt(2 * c.power * c.load)
         amp = min(target / gain, c.gen_limit)
+        self._p_actual = (gain * amp) ** 2 / (2 * c.load)
         dev.set_amplitude(amp)
         self.level.emit(amp, gain)
         self._settle(0.3 + 5 / f)
@@ -143,7 +153,8 @@ class XYWorker(StepWorker):
                 chans[ch] = dict(t=tr, m=xa.metrics(tr), clip=clipped[ch] or
                                  (c.mode == 0 and clipped[0]), range=rng[ch])
             self.result.emit(dict(run=c.run, f=f, fs=fs, chans=chans, amp=amp, gain=gain,
-                                  round=rnd, mode=c.mode, power=c.power, load=c.load))
+                                  round=rnd, mode=c.mode, power=c.power,
+                                  power_achieved=self._p_actual, load=c.load))
             if not c.repeat:
                 break
 
@@ -428,8 +439,10 @@ class XYTab(QWidget):
         if r is None:
             return
         self.bot.setLabel("left", "Deviation", units="%" if self.percent.isChecked() else "V")
-        if self.reference is not None and self.reference is not r:
-            for d in self.reference["chans"].values():
+        ref = self.reference
+        ref_shown = ref is not None and ref is not r and ref["mode"] == r["mode"]
+        if ref_shown:
+            for d in ref["chans"].values():
                 pen = pg.mkPen(REF_COLOR, width=1.5, style=Qt.DashLine)
                 self._add(self.top, pg.PlotDataItem(self._closed(d["t"]["u"]),
                                                     self._closed(d["t"]["y"]), pen=pen))
@@ -457,18 +470,35 @@ class XYTab(QWidget):
         names = {0: "CH1", 1: "CH2"}
         key = [f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>■ {names[ch]}</span>"
                for ch in sorted(r["chans"])]
-        key.append(f"{fmt_freq(r['f'])}, {fmt_w(r['power'])} into {r['load']:g} Ω · "
+        key.append(f"{fmt_freq(r['f'])}, {self._power_text(r)} into {r['load']:g} Ω · "
                    + ("output against gain × input" if r["mode"] == 0 else
                       "each output against its own fundamental")
                    + " · lower plot: deviation from a straight line fitted over 20–60 % of "
                      "the peak")
-        if self.reference is not None and self.reference is not r:
-            key.append(f"<span style='color:{REF_COLOR}'>– – reference</span>")
+        if ref is not None and ref is not r:
+            key.append(f"<span style='color:{REF_COLOR}'>– – reference: "
+                       f"{MODES[ref['mode']]}, {fmt_freq(ref['f'])}, "
+                       f"{self._power_text(ref)}</span>"
+                       + (" (other wiring: not shown)" if ref["mode"] != r["mode"] else ""))
         self.key.setText(" &nbsp;&nbsp; ".join(key))
         self._summary(r)
 
+    @staticmethod
+    def _power_text(r):
+        """The power run: the requested one, or both when the generator limit cut it."""
+        got = r.get("power_achieved")
+        if got is None or abs(got - r["power"]) <= 0.005 * r["power"]:
+            return fmt_w(r["power"])
+        return f"{fmt_w(got)} of {fmt_w(r['power'])}"
+
     def _summary(self, r):
         lines = []
+        got = r.get("power_achieved")
+        if got is not None and got < 0.999 * r["power"]:
+            # the generator limit cut the level: the run is not the one asked for
+            # (review SEQ4-5)
+            lines.append(f"<span style='color:#d62728'>⚠ generator limit: {fmt_w(got)} "
+                         f"instead of {fmt_w(r['power'])}</span>")
 
         def g(v):
             return "–" if v is None else f"{v * 100:.0f} %"
