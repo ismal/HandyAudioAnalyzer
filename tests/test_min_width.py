@@ -4,6 +4,11 @@ import os
 import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# The offscreen platform has no fonts of its own on Windows: without the Windows font
+# folder Segoe UI metrics are missing and the window measures 1914 px instead of 1390 px
+# (review TEST5-1). Set before any QApplication exists.
+if sys.platform == "win32" and os.path.isdir(r"C:\Windows\Fonts"):
+    os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest                                                        # noqa: E402

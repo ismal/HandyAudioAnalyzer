@@ -6,9 +6,15 @@ import re
 _SI = {"": 1, "k": 1e3, "K": 1e3, "m": 1e-3, "M": 1e6, "meg": 1e6}
 
 
+def _decimal(text):
+    """A decimal comma is accepted as in the level fields and the CSV files ("1,5k")."""
+    return text.replace(",", ".")
+
+
 def parse_freq(text):
-    """'10', '1k', '1.5 kHz', '2M', '2e6', '250 Hz' -> float Hz."""
-    m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*(meg|[kKmM]?)\s*(?:[hH][zZ])?\s*", text)
+    """'10', '1k', '1.5 kHz', '1,5k', '2M', '2e6', '250 Hz' -> float Hz."""
+    m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*(meg|[kKmM]?)\s*(?:[hH][zZ])?\s*",
+                     _decimal(text))
     if not m:
         raise ValueError(f"Can't read frequency '{text}'. Use e.g. 10, 1k, 2.5M or 1e6.")
     return float(m.group(1)) * _SI[m.group(2)]
@@ -25,9 +31,10 @@ _T_PREFIX = {"": 1, "m": 1e-3, "u": 1e-6, "µ": 1e-6, "μ": 1e-6, "n": 1e-9}
 
 
 def parse_time(text):
-    """'1m', '200u', '10 ms', '2.5 µs', '1e-3', '0.5 s' -> float seconds.
+    """'1m', '200u', '10 ms', '2.5 µs', '0,5 s', '1e-3', '0.5 s' -> float seconds.
     A bare number is seconds."""
-    m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*([muµμn]?)\s*(?:s|sec)?\s*", text)
+    m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*([muµμn]?)\s*(?:s|sec)?\s*",
+                     _decimal(text))
     if not m:
         raise ValueError(f"Can't read time '{text}'. Use e.g. 1m, 200u, 10 ms or 0.5 s.")
     return float(m.group(1)) * _T_PREFIX[m.group(2)]
