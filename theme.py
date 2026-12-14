@@ -67,6 +67,7 @@ DARK_MAP = {
     "#d5dde6": "#2f3743",
     "#ffffff": "#12161b",   # white -> plot background
     "#000000": "#d8dee6",   # black -> text
+    "#202020": "#ffffff",   # oscilloscope Y-cursor lines: dark grey -> white
 }
 _NAMED = {"w": "#ffffff", "white": "#ffffff", "k": "#000000", "black": "#000000"}
 
@@ -342,6 +343,8 @@ def _app_css(t):
     QPushButton[role="alt"] {{ background:#3d7fd9; color:white; border:1px solid #2a5fa8; }}
     QPushButton[role="alt"]:hover {{ background:#5592e2; }}
     QPushButton[role="alt"]:pressed {{ background:#2a64b4; }}
+    QPushButton[role="toggle"]:checked {{ background:{t['accent']}; color:{t['highlight_text']};
+        border:1px solid {t['accent']}; font-weight:bold; }}
     QPushButton[role="alt"]:disabled {{ background:rgba(61,127,217,0.40);
         color:rgba(255,255,255,0.60); border:1px solid rgba(42,95,168,0.50); }}
     """
@@ -381,8 +384,9 @@ def _pb_paint(bar, ev):
 def set_role(button, role):
     """Colour a push button by what it does: 'start' (green: starts a measurement, a
     sweep, the generator), 'stop' (red), 'alt' (blue: another way to start, e.g. Single,
-    Continuous, a calibration) or None (the theme's normal button). Faded, in the
-    same colour, while it cannot be clicked."""
+    Continuous, a calibration), 'toggle' (a checkable button: the accent colour while
+    it is on, e.g. the oscilloscope's Y-cursors) or None (the theme's normal button).
+    Faded, in the same colour, while it cannot be clicked."""
     if button.property("role") == role:
         return
     button.setProperty("role", role)

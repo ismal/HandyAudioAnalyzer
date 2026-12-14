@@ -17,7 +17,7 @@ from dataclasses import dataclass, fields
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QPointF, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
@@ -714,13 +714,91 @@ OffsetSlider = ValueSlider        # name used before the amplitude slider existe
 
 class _TimeOnlyAreaViewBox(pg.ViewBox):
     """Mouse inside the plot moves/zooms only the time axis; the left axis passes
-    axis=1 and so still zooms/moves CH1's voltage axis."""
+    axis=1 and so still zooms/moves CH1's voltage axis. While a Y-cursor is armed,
+    drag_hook takes a left-button drag in the plot (press: first line, release: second)."""
+
+    drag_hook = None
 
     def wheelEvent(self, ev, axis=None):
         super().wheelEvent(ev, 0 if axis is None else axis)
 
     def mouseDragEvent(self, ev, axis=None):
+        if (axis is None and self.drag_hook is not None and ev.button() == Qt.LeftButton
+                and self.drag_hook(ev)):
+            ev.accept()
+            return
         super().mouseDragEvent(ev, 0 if axis is None else axis)
+
+
+CURSOR_COLOR = "#202020"        # the dark theme shows it white (theme.DARK_MAP)
+
+
+def fmt_volt(v, signed=True):
+    """1.234 V, or -12.3 mV below 1 V."""
+    sign = "+" if signed else ""
+    if abs(v) < 1:
+        return f"{v * 1e3:{sign}.1f} mV"
+    return f"{v:{sign}.3f} V"
+
+
+class YCursor:
+    """Two horizontal lines on one channel's voltage axis and the difference between them.
+    Placed with click, move, click (or press, drag, release); afterwards both lines can
+    be dragged. Its values are in that channel's axis units (V at the probe tip)."""
+
+    def __init__(self, ch, vb, on_change):
+        self.ch, self.vb, self.on_change = ch, vb, on_change
+        self.state = 0                    # 0 no lines, 1 second line follows the mouse, 2 fixed
+        self.lines = []
+        for k in range(2):
+            ln = pg.InfiniteLine(angle=0, movable=True, pen=pg.mkPen(CURSOR_COLOR, width=1.2),
+                                 hoverPen=pg.mkPen(CURSOR_COLOR, width=3))
+            ln.setZValue(20)
+            ln.label = pg.InfLineLabel(ln, "", position=0.04 if ch == 0 else 0.96,
+                                       anchors=[(0, 1), (0, 1)] if ch == 0 else [(1, 1), (1, 1)],
+                                       color=CH_COLORS[ch])
+            ln.setToolTip(f"CH{ch + 1} Y-cursor (drag to move)")
+            ln.sigPositionChanged.connect(self._changed)
+            self.lines.append(ln)
+
+    def values(self):
+        """(Y1, Y2) in volts, None without lines; Y2 is None until it is placed."""
+        if self.state == 0:
+            return None
+        return self.lines[0].value(), self.lines[1].value()
+
+    def begin(self, y):
+        """First line at y; the second follows the mouse until fix()."""
+        for ln in self.lines:
+            if ln.scene() is None:
+                self.vb.addItem(ln, ignoreBounds=True)
+            ln.setValue(y)
+        self.state = 1
+        self._changed()
+
+    def follow(self, y):
+        if self.state == 1:
+            self.lines[1].setValue(y)
+
+    def fix(self):
+        if self.state == 1:
+            self.state = 2
+            self._changed()
+
+    def clear(self):
+        for ln in self.lines:
+            if ln.scene() is not None:
+                self.vb.removeItem(ln)
+        self.state = 0
+        self._changed()
+
+    def _changed(self, *_):
+        if self.state:
+            y1, y2 = self.values()
+            name = f"CH{self.ch + 1}"
+            self.lines[0].label.setFormat(f"{name} Y1 {fmt_volt(y1)}")
+            self.lines[1].label.setFormat(f"{name} Y2 {fmt_volt(y2)}   ΔV {fmt_volt(y2 - y1)}")
+        self.on_change()
 
 
 class AxisOnlyViewBox(pg.ViewBox):
@@ -988,6 +1066,30 @@ class ScopeTab(QWidget):
         self.plot.addItem(self.trig_state, ignoreBounds=True)
         self.plot.getViewBox().sigRangeChanged.connect(self._place_trig_state)
 
+        # Y-cursors: one pair of horizontal lines per channel, on that channel's axis
+        self.ycursors = [YCursor(i, vb, self._show_cursors)
+                         for i, vb in enumerate((self.vb1, self.vb2))]
+        self._armed = None                          # channel whose cursor a click places
+        self.ycur_btns = []
+        for i in range(2):
+            b = QPushButton(f"CH{i + 1} Y-cursor")
+            b.setCheckable(True)
+            theme.set_role(b, "toggle")                # accent colour while on
+            b.setToolTip(f"Measure a level and a voltage difference on CH{i + 1}'s axis:\n"
+                         "click in the plot for the first line, move the mouse up or down,\n"
+                         "click again to fix the second (or press, drag and release).\n"
+                         "Afterwards both lines can be dragged; a new click starts again.\n"
+                         "Click the button again to remove the lines.")
+            b.toggled.connect(lambda on, i=i: self._ycursor_toggled(i, on))
+            self.ycur_btns.append(b)
+        self.vb1.drag_hook = self._cursor_drag
+        self.plot.scene().sigMouseClicked.connect(self._cursor_click)
+        self.plot.scene().sigMouseMoved.connect(self._cursor_move)
+        self.cursor_info = QLabel("")
+        self.cursor_info.setTextFormat(Qt.RichText)
+        self.cursor_info.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
+        self._show_cursors()
+
         self.reset_y_btn = QPushButton("Reset Y axes")
         self.reset_y_btn.setToolTip("Both channel axes back to their input range.\n"
                                     "Scroll or drag on the left / right axis to zoom or move "
@@ -1001,8 +1103,11 @@ class ScopeTab(QWidget):
         refs = QHBoxLayout()
         for slot in self.ref_slots:
             refs.addWidget(slot, 1)
+        for b in self.ycur_btns:
+            refs.addWidget(b, 0)
         right.addLayout(refs)
         right.addWidget(self.plot, 1)
+        right.addWidget(self.cursor_info)
         below = QHBoxLayout()
         below.addWidget(self.meas, 1)
         below.addWidget(self.reset_y_btn, 0, Qt.AlignTop)
@@ -1243,6 +1348,78 @@ class ScopeTab(QWidget):
                 curve.setData(slot.data["t"], slot.data["y"])
             else:
                 curve.setData([], [])
+
+    # ------------------------------------------------------------------ Y-cursors
+    def _ycursor_toggled(self, ch, on):
+        if on:
+            self._armed = ch
+            self.ycursors[ch].clear()
+        else:
+            self.ycursors[ch].clear()
+            if self._armed == ch:
+                other = 1 - ch
+                self._armed = other if self.ycur_btns[other].isChecked() else None
+        self.plot.viewport().setCursor(Qt.CrossCursor if self._armed is not None
+                                       else Qt.ArrowCursor)
+
+    def _cursor_y(self, ch, scene_pos):
+        return self.ycursors[ch].vb.mapSceneToView(scene_pos).y()
+
+    def _on_a_line(self, scene_pos, px=4):
+        """A click within px pixels of a shown trigger or cursor line: it is for that line."""
+        lines = [ln for ln in self.trig_lines if ln.isVisible() and ln.scene() is not None]
+        lines += [ln for c in self.ycursors if c.state for ln in c.lines]
+        for ln in lines:
+            vb = ln.getViewBox()
+            if vb is not None:
+                y = vb.mapViewToScene(QPointF(0, ln.value())).y()
+                if abs(y - scene_pos.y()) <= px:
+                    return True
+        return False
+
+    def _cursor_click(self, ev):
+        ch = self._armed
+        if ch is None or ev.button() != Qt.LeftButton:      # a quick 2nd click is a "double"
+            return
+        if not self.vb1.sceneBoundingRect().contains(ev.scenePos()):
+            return                                   # on an axis or outside the plot
+        cur = self.ycursors[ch]
+        if cur.state == 1:
+            cur.follow(self._cursor_y(ch, ev.scenePos()))
+            cur.fix()
+        elif not self._on_a_line(ev.scenePos()):    # a click on a line is for dragging it
+            cur.begin(self._cursor_y(ch, ev.scenePos()))
+
+    def _cursor_move(self, pos):
+        ch = self._armed
+        if ch is not None and self.ycursors[ch].state == 1:
+            self.ycursors[ch].follow(self._cursor_y(ch, pos))
+
+    def _cursor_drag(self, ev):
+        """Press, drag, release in the plot: the same two lines. False: not ours."""
+        ch = self._armed
+        if ch is None:
+            return False
+        cur = self.ycursors[ch]
+        if ev.isStart():
+            cur.begin(self._cursor_y(ch, ev.buttonDownScenePos()))
+        cur.follow(self._cursor_y(ch, ev.scenePos()))
+        if ev.isFinish():
+            cur.fix()
+        return True
+
+    def _show_cursors(self):
+        parts = []
+        for c in self.ycursors:
+            v = c.values()
+            if v is None:
+                continue
+            y1, y2 = v
+            col = _themed(CH_COLORS[c.ch])
+            parts.append(f"<b style='color:{col}'>CH{c.ch + 1}</b> Y1 {fmt_volt(y1)} · "
+                         f"Y2 {fmt_volt(y2)} · <b>ΔV {fmt_volt(y2 - y1)}</b>"
+                         + ("" if c.state == 2 else " <span style='color:gray'>(click to fix)</span>"))
+        self.cursor_info.setText("&nbsp;&nbsp;&nbsp;&nbsp;".join(parts) or "&nbsp;")
 
     def _sync_vb2(self):
         self.vb2.setGeometry(self.vb1.sceneBoundingRect())
