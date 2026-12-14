@@ -23,12 +23,11 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea,
     QSpinBox, QVBoxLayout, QWidget,
 )
 
-import step_analysis as sa
 import theme
 from levels import PowerSpin
 from dut_info import dut_rows
@@ -36,7 +35,7 @@ import xy_analysis as xa
 from hs3_common import Aborted, driver_error
 from power_tab import fmt_w
 from si_units import fmt_freq, parse_freq
-from step_tab import PROBE_VPK, SimStep, StepHS3, StepWorker
+from step_tab import SimStep, StepHS3, StepWorker
 from thd_tab import CH_COLORS
 
 OWNER = "XY transfer"

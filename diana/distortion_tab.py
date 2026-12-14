@@ -12,7 +12,6 @@ import os
 import re
 import threading
 import time
-from dataclasses import replace
 
 import numpy as np
 import pyqtgraph as pg

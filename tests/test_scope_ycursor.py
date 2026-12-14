@@ -11,6 +11,7 @@ from PySide6.QtCore import QPoint, QPointF, Qt                       # noqa: E40
 from PySide6.QtTest import QTest                                     # noqa: E402
 from PySide6.QtWidgets import QApplication                           # noqa: E402
 
+import plot_cursors                                                   # noqa: E402
 import scope_tab                                                     # noqa: E402
 
 
@@ -116,9 +117,9 @@ def test_no_cursor_without_button(app, tab):
 
 
 def test_fmt_volt():
-    assert scope_tab.fmt_volt(0.5) == "+500.0 mV"
-    assert scope_tab.fmt_volt(-2.25) == "-2.250 V"
-    assert scope_tab.fmt_volt(1.5, signed=False) == "1.500 V"
+    assert plot_cursors.fmt_volt(0.5) == "+500.0 mV"
+    assert plot_cursors.fmt_volt(-2.25) == "-2.250 V"
+    assert plot_cursors.fmt_volt(1.5, signed=False) == "1.500 V"
 
 
 def test_arrow_joins_the_lines_with_the_delta(app, tab):
@@ -205,5 +206,5 @@ def test_last_switched_on_cursor_is_armed(app, tab):
 
 
 def test_fmt_dt():
-    assert scope_tab.fmt_dt(0) == "0 s"
-    assert scope_tab.fmt_dt(2.5e-3) == "2.5 ms"
+    assert plot_cursors.fmt_dt(0) == "0 s"
+    assert plot_cursors.fmt_dt(2.5e-3) == "2.5 ms"

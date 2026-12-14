@@ -160,7 +160,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `crosstalk_tab.py` | Crosstalk tab |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab and analysis |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
-| `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 23 tests) |
+| `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 65 tests) |
 | `tests/` | Tests of the hum & noise analysis, the THD-vs-power and THD-vs-frequency helpers, the Bode summary, the output impedance, the crosstalk, the IMD, the square-wave / stability analysis, the XY transfer and the bias / balance maths |
 | `theme.py` | Light/dark themes |
 | `docs/` | User manual, amplifier testing guide (Markdown + PDF; `docs/guide/` has its images and the scripts that rebuild them), screenshots |

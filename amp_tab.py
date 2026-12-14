@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
 import bode_hs3
 import hs3_common
 import levels
-from dut_info import dut_rows  # noqa: F401  (re-exported)
 from hs3_common import Aborted, driver_error, wait
 from si_units import fmt_freq, parse_freq
 import theme

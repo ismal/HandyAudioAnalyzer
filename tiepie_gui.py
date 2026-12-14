@@ -13,7 +13,6 @@ Light/dark theme: theme.py, View → Theme.
 """
 
 import math
-import re
 import sys
 import time
 import traceback
@@ -1500,7 +1499,7 @@ class MainWindow(QMainWindow):
         as_new = box.addButton("Save as new…", QMessageBox.AcceptRole)
         save = box.addButton("Save", QMessageBox.AcceptRole) if where else None
         discard = box.addButton("Don't save", QMessageBox.DestructiveRole)
-        cancel = box.addButton(QMessageBox.Cancel)
+        box.addButton(QMessageBox.Cancel)
         box.setDefaultButton(as_new)
         box.exec()
         clicked = box.clickedButton()

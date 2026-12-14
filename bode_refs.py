@@ -16,7 +16,7 @@ from PySide6.QtCore import Qt
 from ref_slot import ElidedCheckBox, compact
 from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
-    QCheckBox, QColorDialog, QFileDialog, QFrame, QHBoxLayout, QMenu,
+    QColorDialog, QFileDialog, QFrame, QHBoxLayout, QMenu,
     QMessageBox, QPushButton, QToolButton, QWidget,
 )
 

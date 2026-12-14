@@ -583,7 +583,6 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
             continue
         lo, hi = lobes[h.order]
         bins = hi - lo                             # fewer for a lobe cut at Nyquist
-        rel_sigma = lobe_rel_sigma(window, n, bins, n_avg)
         var1, k3_1 = lobe_cumulants(window, n, bins)
         pn = float(pbin[lo:hi].sum())
         a, b = max(0, lo - halfwin), min(nb, hi + halfwin)
@@ -594,7 +593,6 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
         else:
             dens, rel_var_d = noise_density, 0.0
         e = dens * bins
-        sig = rel_sigma * e
         # noise power summed over a lobe is skewed: its 3-sigma point (0.135 %) lies
         # further out than a Gaussian's (which flagged ~2 % of pure-noise lobes as
         # harmonics). The test uses its variance and skewness for this window and n_avg,
