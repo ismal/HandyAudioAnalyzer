@@ -483,9 +483,9 @@ class BodeTab(QWidget):
         self.ycursors = [[YCursor(ch, p.getPlotItem().vb, lambda: None, fmt=f, delta="Δ")
                           for p, f in zip(self._plots, (fmt_db, fmt_deg))] for ch in range(2)]
         self.xcursors = [FreqXCursor(p.getPlotItem().vb, lambda: None) for p in self._plots]
-        # one line at 12 px: the two-channel readout with the X-cursor still fits beside the
-        # buttons, and the readout line between the plot and the Nearest point row is small
-        self.cursor_info = info_label(1, size=11)
+        # two lines, fixed: CH1 + CH2 Y-cursors and the X-cursor wrap onto a second line
+        # at the default window width, and a fixed height keeps the plots still (UI5-1)
+        self.cursor_info = info_label(2, size=11)
         self._cursor_html, self._hover_text, self._hovering = " ", "", False
         self.cset = CursorSet([(p, p.getPlotItem().vb) for p in self._plots],
                               self._set_cursor_text)

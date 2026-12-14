@@ -769,7 +769,9 @@ class StepTab(QWidget):
                          for ch in (0, 1)]
         self.xcursors = [(FreqXCursor if k == 2 else XCursor)(vb, lambda: None)
                          for k, vb in enumerate(vbs)]
-        self.cursor_info = info_label(1)   # fixed height: the plot stays put
+        # two lines, fixed: all three cursor kinds wrap onto a second line while the X pair
+        # is placed or in a narrower window; the fixed height keeps the plots still (UI5-1)
+        self.cursor_info = info_label()   # fixed height: the plot stays put
         self.cursor_info.setVisible(False)   # no empty row until a cursor is switched on
         self.cset = CursorSet(list(zip(plots, vbs)), self._set_cursor_text)
         y_tip = ("Measure levels and their difference for CH{n} in either plot, in that plot's\n"
