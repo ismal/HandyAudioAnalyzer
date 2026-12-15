@@ -20,11 +20,11 @@ DBU_REF = math.sqrt(0.6)              # 0 dBu = 0.7746 V rms (1 mW into 600 Ω)
 _state = {"load": 8.0, "unit": "W"}
 _boxes = weakref.WeakSet()
 
-_NUM = r"[-+−]?\d+(?:[.,]\d*)?(?:[eE][-+]?\d+)?|[-+−]?[.,]\d+(?:[eE][-+]?\d+)?"
+_NUM = r"[-+−]?\d+(?:[.,]\d*)?(?:[eE][-+−]?\d+)?|[-+−]?[.,]\d+(?:[eE][-+−]?\d+)?"
 _RE = re.compile(rf"^\s*({_NUM})\s*([a-zA-Zµμ]*(?:\s*rms)?)\s*$", re.IGNORECASE)
 # a number still being typed: a lone sign / separator, a decimal mantissa, or a trailing
 # "e"/"E" and exponent sign ("4.5e", "4,5e-"), which validate() accepts while typing
-_HALF_RE = re.compile(r"[-+−]?(?:[.,]?|(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+]?)?)")
+_HALF_RE = re.compile(r"[-+−]?(?:[.,]?|(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+−]?)?)")
 _SUFFIX = {"w": ("W", 1.0), "mw": ("W", 1e-3), "kw": ("W", 1e3),
            "v": ("V", 1.0), "vrms": ("V", 1.0), "mv": ("V", 1e-3), "mvrms": ("V", 1e-3),
            "dbv": ("dBV", 1.0), "dbu": ("dBu", 1.0)}
@@ -170,8 +170,17 @@ class PowerSpin(QDoubleSpinBox):
             # ("5", "-6") parses above and is taken in the unit shown
             half = not t or _HALF_RE.fullmatch(t) is not None or _partial_unit(t)
             return (QValidator.Intermediate if half else QValidator.Invalid), text, pos
-        ok = (math.isfinite(p)
-              and self.minimum() - 1e-12 <= p <= self.maximum() + 1e-12)
+        lo, hi = self.minimum(), self.maximum()
+        # the field shows values rounded to its display precision (.4g for W / V rms,
+        # 0.01 dB for dBV / dBu), so a typed endpoint can parse slightly past the bound:
+        # accept the shown endpoint text itself and a small relative tolerance around the
+        # bounds (half a display step), while clearly out-of-range values stay Intermediate
+        if t in (self.textFromValue(lo), self.textFromValue(hi)):
+            ok = True
+        else:
+            tol = 1e-3
+            ok = (math.isfinite(p)
+                  and lo - abs(lo) * tol <= p <= hi + abs(hi) * tol)
         return (QValidator.Acceptable if ok else QValidator.Intermediate), text, pos
 
     def fixup(self, text):

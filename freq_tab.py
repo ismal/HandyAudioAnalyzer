@@ -40,7 +40,7 @@ from power_tab import (CHANNEL_CHOICES, MAX_STEP, PROBE_VRMS, check_probe_gain, 
                        SimAmp, check_band, check_band_low, finite_max, fmt_pct_axis, fmt_w,
                        no_thd_stop, power_at_thd)
 from si_units import fmt_freq, parse_freq
-from thd_tab import CH_COLORS, Hs3Backend
+from thd_tab import CH_COLORS, NOMINAL_RATES, Hs3Backend
 
 OWNER = "THD vs frequency"
 MODES = ["THD at fixed power", "Power bandwidth"]
@@ -183,20 +183,39 @@ class FreqSweepWorker(PowerSweepWorker):
         wait(seconds, should_stop)
 
     # ---- THD at fixed power
+    def _limit_reason(self, p, f):
+        """Stop reason when a measured point lies above the Amplifier tab's current limits
+        (a limit lowered meanwhile), '' when it is within them."""
+        c = self.cfg
+        chs = list(c.channels)
+        pw = max(p["power"][ch] for ch in chs)
+        if pw > c.max_power * 1.05:
+            return (f"{fmt_freq(f)}: output {fmt_w(pw)} above the max. output power "
+                    f"{fmt_w(c.max_power)} (Amplifier tab)")
+        if finite_max(p["thd"][ch] for ch in chs) > c.max_thd:
+            return (f"{fmt_freq(f)}: THD above the {c.max_thd:g} % limit (Amplifier tab): "
+                    "lower the power")
+        return ""
+
     def _fixed_power(self, dev, rates):
         c = self.cfg
         chs = list(c.channels)
-        gain = None
+        gain = self._gain = None
         off = 0                                         # points still off the set power
         gen_limited_any = False
         vin = PROBE_VRMS
         rng = [dev.set_range(0.8, ch) for ch in chs]   # kept from frequency to frequency
+        last_p = None
         for i, f in enumerate(c.freqs):
             if self._stop:
                 return "stopped"
             self._adopt_gen_limit(dev)
             if self._load_error:
                 return self._load_error
+            if last_p is not None:
+                why = self._limit_reason(last_p, last_p["freq"])
+                if why:
+                    return why
             fs = self._acquisition(dev, rates, f)
             settle = 0.3 + 5.0 / f
             prelevel = None                    # first levelling step, from measured power
@@ -218,6 +237,8 @@ class FreqSweepWorker(PowerSweepWorker):
                 vin = p["vin"]
                 gain = max(p["v1"][ch] for ch in chs) / vin
                 check_probe_gain(gain)
+                self._gain = gain
+                last_p = p
             else:
                 # the gain at the new frequency may be higher (a peak, a resonance): level
                 # down to half first (at most ¼ of the power at the same gain), then measure
@@ -240,17 +261,20 @@ class FreqSweepWorker(PowerSweepWorker):
                 g = max(p["v1"][ch] for ch in chs) / vin
                 if g > 0:
                     gain = g
+                    self._gain = gain
+                last_p = p
                 # The measured power of this half-level capture sets the first levelling
                 # step. The gain read from it can be wrong after a gain step (a clipped
                 # capture compresses it, or no fundamental is found and the old gain is
                 # used), and the capture itself may already be over the target or a limit:
                 # from an over-driven one never step up (review FHI4-2).
+                target_p = min(c.power, c.max_power)
                 pw0 = finite_max(p["power"][ch] for ch in chs)
-                if pw0 > 0 and math.isfinite(pw0):
+                if pw0 > 0 and math.isfinite(pw0) and target_p > 0:
                     over = (any(p["clip"]) or pw0 > c.max_power * 1.05
                             or any(t == t and t > c.max_thd for t in p["thd"])
-                            or pw0 > c.power * (1 + LEVEL_TOL))
-                    step = math.sqrt(c.power / pw0)
+                            or pw0 > target_p * (1 + LEVEL_TOL))
+                    step = math.sqrt(target_p / pw0)
                     prelevel = max(PROBE_VRMS,
                                    vin * min(step, MAX_STEP if not over else 1.0))
             limited = False
@@ -261,8 +285,19 @@ class FreqSweepWorker(PowerSweepWorker):
                 if self._load_error:
                     return self._load_error
                 if self._applied_pk < was_pk:
-                    vin = lim / math.sqrt(2)   # lowered at once to the new limit
-                want = math.sqrt(c.power * c.load) / gain
+                    # lowered at once to a new limit (generator or Max. output power)
+                    vin = self._applied_pk / math.sqrt(2)
+                # a limit lowered meanwhile: don't drive deeper past one the last point
+                # already exceeded (review FFT7-1, as PowerSweepWorker._sweep)
+                if last_p is not None:
+                    why = self._limit_reason(last_p, last_p["freq"])
+                    if why:
+                        return why
+                g0 = self._gen_clamps
+                target_p = min(c.power, c.max_power)
+                if target_p <= 0:
+                    return f"power limit {fmt_w(c.max_power)} reached"
+                want = math.sqrt(target_p * c.load) / gain
                 if _step == 0 and prelevel is not None:
                     vin = prelevel
                 else:
@@ -276,17 +311,26 @@ class FreqSweepWorker(PowerSweepWorker):
                 if self._load_error:
                     return self._load_error
                 if vin < needed_vin * (1 - 1e-9):
-                    limited = True              # the limit was lowered just before applying
+                    # the limit was lowered just before applying
+                    if (needed_vin * math.sqrt(2) > getattr(c, "gen_limit", math.inf)
+                            * (1 + 1e-9) or self._gen_clamps > g0):
+                        limited = True
                 self._settle(dev, settle)
                 if self._load_error:
                     return self._load_error
                 lim = self._adopt_gen_limit(dev)
-                if vin * math.sqrt(2) > lim * (1 + 1e-9):
-                    # lowered while settling: the generator is at the new limit now
-                    vin = lim / math.sqrt(2)
-                    self._applied_pk = lim
-                    limited = True
-                self._label = (i, f"levelling to {fmt_w(c.power)}, step {_step + 1}")
+                applied_vin = (self._applied_pk / math.sqrt(2)
+                               if self._applied_pk > 0 else vin)
+                if applied_vin < vin * (1 - 1e-9):
+                    # lowered while settling (to the generator limit or to Max. output
+                    # power): the generator is at the new drive now (review FFT7-2)
+                    vin = applied_vin
+                    if self._gen_clamps > g0:
+                        limited = True
+                target_p = min(c.power, c.max_power)
+                if target_p <= 0:
+                    return f"power limit {fmt_w(c.max_power)} reached"
+                self._label = (i, f"levelling to {fmt_w(target_p)}, step {_step + 1}")
                 p = self._measure(dev, f_act, fs, rng, vin)
                 lim = self._adopt_gen_limit(dev)
                 if self._load_error:
@@ -295,14 +339,19 @@ class FreqSweepWorker(PowerSweepWorker):
                     # lowered after the captures finished: keep the drive the point was
                     # measured at (p["vin"]) and end as generator-limited (review LIM6-4)
                     limited = True
-                elif p["vin"] < vin * (1 - 1e-9):
-                    limited = True              # lowered during the capture
+                elif self._gen_clamps > g0:
+                    limited = True              # lowered during the capture (restarted)
                 vin = p["vin"]
                 pw = max(p["power"][ch] for ch in chs)
+                target_p = min(c.power, c.max_power)
+                if target_p <= 0:
+                    return f"power limit {fmt_w(c.max_power)} reached"
                 g = max(p["v1"][ch] for ch in chs) / vin
                 if g > 0:
                     gain = g
-                if limited or abs(pw / c.power - 1) <= LEVEL_TOL or any(p["clip"]):
+                    self._gain = gain
+                last_p = p
+                if limited or abs(pw / target_p - 1) <= LEVEL_TOL or any(p["clip"]):
                     break
                 if pw > c.max_power * 1.05:
                     break
@@ -319,13 +368,16 @@ class FreqSweepWorker(PowerSweepWorker):
                     tries += 1
                     if tries >= LEVEL_TRIES:
                         break
-            p["target"] = c.power
+            target_p = min(c.power, c.max_power)
+            p["target"] = target_p
             p["gen_limited"] = limited
-            p["power_ratio"] = pw / c.power
-            p["off_target"] = not limited and abs(pw / c.power - 1) > LEVEL_TOL
+            p["power_ratio"] = pw / target_p if target_p > 0 else float("inf")
+            p["off_target"] = (not limited and target_p > 0
+                               and abs(pw / target_p - 1) > LEVEL_TOL)
             off += p["off_target"]
             gen_limited_any = gen_limited_any or limited
             self.point.emit(p)
+            last_p = p
             if limited and self._limit_lowered:
                 return (f"⚠ {fmt_freq(f_act)}: generator limit {c.gen_limit:g} V pk "
                         "reached")
@@ -337,7 +389,7 @@ class FreqSweepWorker(PowerSweepWorker):
             if finite_max(p["thd"][ch] for ch in chs) > c.max_thd:
                 return (f"{fmt_freq(f_act)}: THD above the {c.max_thd:g} % limit (Amplifier "
                         "tab): lower the power")
-        msg = f"{len(c.freqs)} frequencies at {fmt_w(c.power)}"
+        msg = f"{len(c.freqs)} frequencies at {fmt_w(min(c.power, c.max_power))}"
         notes = []
         if off:
             notes.append(f"{off} of them more than {100 * LEVEL_TOL:g} % off it")
@@ -398,6 +450,7 @@ class FreqSweepWorker(PowerSweepWorker):
         c = self.cfg
         chs = list(c.channels)
         reasons = []
+        warns = []
         for i, f in enumerate(c.freqs):
             if self._stop:
                 return "stopped"
@@ -421,6 +474,12 @@ class FreqSweepWorker(PowerSweepWorker):
                 return f"⚠ {reason}"
             if self._limit_lowered and reason.startswith("generator limit"):
                 return f"⚠ {fmt_freq(f)}: {reason}"
+            # a ramp stopped by a limit warns in the final status too, also when the limit
+            # was already in force at Start (review FFT7-3)
+            if reason.startswith(("generator limit", "power limit", "THD limit")):
+                warns.append(f"{fmt_freq(f)}: {reason}")
+        if warns:
+            return f"⚠ {len(c.freqs)} frequencies, " + "; ".join(warns)
         return f"{len(c.freqs)} frequencies"
 
 
@@ -721,7 +780,8 @@ class FreqTab(QWidget):
                 QMessageBox.warning(self, "Invalid settings", str(e))
                 return
         try:
-            check_band_low(freqs, bw)
+            check_band_low(freqs, bw, n_harm=self.n_harm.value(), record_length=65536,
+                           rates=NOMINAL_RATES)
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
             return
@@ -744,6 +804,11 @@ class FreqTab(QWidget):
         self.cfg = cfg
         self.points = []
         self.mode_of_points = mode
+        # no acquisition line or Export / reference of the previous sweep during this run
+        # (review FFT7-5)
+        self.acq_label.setText("")
+        self.export_btn.setEnabled(False)
+        self.ref_btn.setEnabled(False)
         self.progress.setRange(0, len(cfg.freqs))
         self.progress.setValue(0)
         self.progress.setFormat("%v of %m frequencies")

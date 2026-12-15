@@ -82,9 +82,12 @@ class Calibration:
 
         With `probes`, a result measured with other probe factors than the calibration is
         not corrected (its gain includes the factor ratio) and carries
-        'cal_probe_differs' (review DSP4-8)."""
+        'cal_probe_differs' (review DSP4-8). A calibration without curves for a channel
+        present in the result does not claim to have corrected it; the result carries
+        'cal_incomplete' instead (DSP7-8)."""
         out = dict(r)
-        if result_mode(r) != self.mode or not self.covers(r["freq_hz"]):
+        if (result_mode(r) != self.mode or not self.covers(r["freq_hz"])
+                or r.get("dead_ch1") or r.get("trigger_failed")):
             out["calibrated"] = False
             return out
         if self.probes_differ(probes):
@@ -93,16 +96,24 @@ class Calibration:
             return out
         f = r["freq_hz"]
         lf = math.log10(f)
+        corrected, missing = [], []
         for g, ph in CHANNEL_KEYS:
-            if g in r and g in self._curves:
+            if g not in r:
+                continue
+            if g in self._curves and ph in r:
                 a, b = self._line[ph]
                 out[g] = r[g] - float(np.interp(lf, self._lf, self._curves[g]))
                 out[ph] = r[ph] - (float(np.interp(lf, self._lf, self._curves[ph])) + a + b * f)
+                corrected.append(g)
+            else:
+                missing.append(g)
         near = self.points[int(np.argmin(np.abs(self._lf - lf)))]
         out["cal_range_differs"] = any(
             k in r and k in near and abs(float(r[k]) - float(near[k])) > 1e-9
             for k in ("range_ch1", "range_ch2"))
-        out["calibrated"] = True
+        out["calibrated"] = bool(corrected) and not missing
+        if missing:
+            out["cal_incomplete"] = True
         return out
 
     def describe(self):

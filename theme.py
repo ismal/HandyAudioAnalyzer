@@ -152,6 +152,71 @@ def map_brush(v):
     return b
 
 
+# dark-theme colour -> the light-theme colour it was made from (the first, where two map to
+# the same); white is left out: a white foreground colour is user-chosen and stays white
+_LIGHT_OF = {}
+for _light, _dark in DARK_MAP.items():
+    _LIGHT_OF.setdefault(_dark.lower(), _light)
+_LIGHT_OF.pop("#ffffff", None)
+_HEX_STR_RE = re.compile(r"#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3}")
+
+
+def _light_original(value):
+    """A colour given to a hooked setter, normalised to its light-theme original when the
+    dark theme is active: tabs that call map_color() before passing a colour (e.g.
+    StepTab._draw_refs) handed over the already-dark colour, which was remembered as the
+    original and so stayed dark after switching back to light (SH7-3). Only applied while
+    dark, so a colour chosen in the light theme is never remapped; white is kept as is."""
+    if _active is LIGHT or value is None:
+        return value
+    if isinstance(value, list):
+        return [_light_original(v) for v in value]
+    if isinstance(value, tuple) and len(value) in (3, 4) and \
+            all(isinstance(v, int) for v in value):
+        c = QColor(*value)
+        light = _LIGHT_OF.get(c.name().lower())
+        if light is None:
+            return value
+        lc = QColor(light)
+        lc.setAlpha(c.alpha())
+        return ((lc.red(), lc.green(), lc.blue(), lc.alpha()) if len(value) == 4
+                else (lc.red(), lc.green(), lc.blue()))
+    if isinstance(value, QPen):
+        c = value.color()
+        light = _LIGHT_OF.get(c.name().lower())
+        if light is None:
+            return value
+        p = QPen(value)
+        col = QColor(light)
+        col.setAlpha(c.alpha())
+        p.setColor(col)
+        return p
+    if isinstance(value, QBrush):
+        c = value.color()
+        light = _LIGHT_OF.get(c.name().lower())
+        if light is None:
+            return value
+        b = QBrush(value)
+        col = QColor(light)
+        col.setAlpha(c.alpha())
+        b.setColor(col)
+        return b
+    if isinstance(value, QColor):
+        light = _LIGHT_OF.get(value.name().lower())
+        if light is None:
+            return value
+        out = QColor(light)
+        out.setAlpha(value.alpha())
+        return out
+    if isinstance(value, str):
+        s = value.strip()
+        if _HEX_STR_RE.fullmatch(s):
+            light = _LIGHT_OF.get(_norm(s))
+            if light is not None:
+                return light
+    return value
+
+
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])|#[0-9a-fA-F]{3}(?![0-9a-fA-F])")
 _NAME_RE = re.compile(r"(?P<colon>:)\s*(?P<name>white|black)\b", re.I)
 
@@ -214,6 +279,9 @@ def _remember(item, key, value):
 
 
 def _mapped(key, value):
+    # None means "no pen / brush" (e.g. a hidden line): keep it None
+    if value is None:
+        return None
     # one pen / brush per point (e.g. hollow symbols for upper limits): map each. A tuple
     # stays one colour, (r, g, b)
     if isinstance(value, list) and key in _PEN_KEYS + _BRUSH_KEYS:
@@ -262,42 +330,47 @@ def install():
 
     def setData(self, *args, **kw):
         for k in _PEN_KEYS + _BRUSH_KEYS:
-            if k in kw and kw[k] is not None:
-                _remember(self, k, kw[k])
-                kw[k] = _mapped(k, kw[k])
+            if k in kw:
+                # None is a removal too (a hidden line or cleared brush): remember it so
+                # a theme switch does not bring the old pen back (SH7-7)
+                v = _light_original(kw[k])
+                # PlotDataItem.setData treats 'brush' as an alias of 'fillBrush'
+                _remember(self, "fillBrush" if k == "brush" else k, v)
+                kw[k] = _mapped(k, v)
         return _orig["setData"](self, *args, **kw)
 
     def single(name, key):
         def f(self, *args, **kw):
             v = args[0] if len(args) == 1 and not kw else (pg.mkPen(*args, **kw) if key in _PEN_KEYS
                                                            else pg.mkBrush(*args, **kw))
-            if v is not None:
-                _remember(self, key, v)
-                v = _mapped(key, v)
-            return _orig[name](self, v)
+            v = _light_original(v)
+            _remember(self, key, v)
+            return _orig[name](self, None if v is None else _mapped(key, v))
         return f
 
     def il_setPen(self, *args, **kw):
-        v = pg.mkPen(*args, **kw)
+        v = _light_original(pg.mkPen(*args, **kw))
         _remember(self, "il_pen", v)
         return _orig["il_setPen"](self, map_pen(v))
 
     def il_setHoverPen(self, *args, **kw):
         # the pen while the mouse is on the line or drags it: without this, a line set up
         # in light-theme colours turned dark while it was dragged in the dark theme
-        v = pg.mkPen(*args, **kw)
+        v = _light_original(pg.mkPen(*args, **kw))
         _remember(self, "il_hover", v)
         return _orig["il_setHoverPen"](self, map_pen(v))
 
     def ti_setColor(self, color):
+        color = _light_original(color)
         _remember(self, "color", color)
         return _orig["ti_setColor"](self, map_qcolor(pg.mkColor(color)))
 
     def bgi_setOpts(self, **opts):
         for k in ("pen", "pens", "brush", "brushes"):
-            if opts.get(k) is not None:
-                _remember(self, k, opts[k])
-                opts[k] = _mapped(k, opts[k])
+            if k in opts:
+                v = _light_original(opts[k])
+                _remember(self, k, v)
+                opts[k] = _mapped(k, v)
         return _orig["bgi_setOpts"](self, **opts)
 
     def _sc_is_list(v):
@@ -306,10 +379,16 @@ def install():
         return isinstance(v, (list, np.ndarray))
 
     def _sc_map_spots(spots):
-        orig = [dict(sp) for sp in spots]
+        orig = []
         mapped = []
-        for sp in orig:
-            ms = dict(sp)
+        for sp in spots:
+            os_ = dict(sp)
+            if os_.get("pen") is not None:
+                os_["pen"] = _light_original(os_["pen"])
+            if os_.get("brush") is not None:
+                os_["brush"] = _light_original(os_["brush"])
+            orig.append(os_)
+            ms = dict(os_)
             if ms.get("pen") is not None:
                 ms["pen"] = map_pen(pg.mkPen(ms["pen"]))
             if ms.get("brush") is not None:
@@ -333,34 +412,35 @@ def install():
             kw["spots"] = mapped
         for k, mapper, key in (("hoverPen", map_pen, "sc_hoverPen"),
                                ("hoverBrush", map_brush, "sc_hoverBrush")):
-            if kw.get(k) is not None:
-                _remember(self, key, kw[k])
-                kw[k] = mapper(kw[k])
+            if k in kw:
+                v = _light_original(kw[k])
+                _remember(self, key, v)
+                kw[k] = mapper(v)
         return _orig["sc_setData"](self, *args, **kw)
 
     def sc_setPen(self, *args, **kw):
         ctrl = {k: kw.pop(k) for k in ("update", "dataSet", "mask") if k in kw}
         if len(args) == 1 and _sc_is_list(args[0]):
-            orig = list(args[0])
+            orig = [_light_original(v) for v in args[0]]
             _remember(self, "sc_pens", orig)
             return _orig["sc_setPen"](self, [map_pen(v) for v in orig], **kw, **ctrl)
         if len(args) == 1 and args[0] is None and not kw:
             _remember(self, "sc_pen", None)
             return _orig["sc_setPen"](self, None, **ctrl)
-        v = pg.mkPen(*args, **kw)
+        v = _light_original(pg.mkPen(*args, **kw))
         _remember(self, "sc_pen", v)
         return _orig["sc_setPen"](self, map_pen(v), **ctrl)
 
     def sc_setBrush(self, *args, **kw):
         ctrl = {k: kw.pop(k) for k in ("update", "dataSet", "mask") if k in kw}
         if len(args) == 1 and _sc_is_list(args[0]):
-            orig = list(args[0])
+            orig = [_light_original(v) for v in args[0]]
             _remember(self, "sc_brushes", orig)
             return _orig["sc_setBrush"](self, [map_brush(v) for v in orig], **kw, **ctrl)
         if len(args) == 1 and args[0] is None and not kw:
             _remember(self, "sc_brush", None)
             return _orig["sc_setBrush"](self, None, **ctrl)
-        v = pg.mkBrush(*args, **kw)
+        v = _light_original(pg.mkBrush(*args, **kw))
         _remember(self, "sc_brush", v)
         return _orig["sc_setBrush"](self, map_brush(v), **ctrl)
 
@@ -458,11 +538,17 @@ def _restyle_item(item):
                     item.data["pen"][i] = map_pen(pg.mkPen(sp["pen"]))
                 if sp.get("brush") is not None:
                     item.data["brush"][i] = map_brush(pg.mkBrush(sp["brush"]))
+            # the rendered spot pixmaps are cached in the atlas: without clearing
+            # sourceRect (and the non-pxMode picture) the old colours keep drawing (SH7-2)
+            item.data["sourceRect"] = 0
             item.updateSpots()
+            item.invalidate()
         if "sc_hoverPen" in o:
-            item.opts["hoverPen"] = map_pen(pg.mkPen(o["sc_hoverPen"]))
+            op = o["sc_hoverPen"]
+            item.opts["hoverPen"] = None if op is None else map_pen(pg.mkPen(op))
         if "sc_hoverBrush" in o:
-            item.opts["hoverBrush"] = map_brush(pg.mkBrush(o["sc_hoverBrush"]))
+            ob = o["sc_hoverBrush"]
+            item.opts["hoverBrush"] = None if ob is None else map_brush(pg.mkBrush(ob))
 
 
 # --------------------------------------------------------------------------- #

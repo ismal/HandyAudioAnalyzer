@@ -89,6 +89,8 @@ class XYWorker(StepWorker):
             self.status.emit("Opening instrument…")
             dev = SimXY(c) if c.simulate else StepHS3()
             dev.should_stop = self._stopping
+            if self._stop:
+                raise Aborted
             self._p_actual = None
             self._dead = []
             self._measure(dev)
@@ -146,6 +148,8 @@ class XYWorker(StepWorker):
 
     def _measure(self, dev):
         c = self.cfg
+        if self._stop:
+            raise Aborted
         fs_max = dev.set_resolution(14)
         fs = min(fs_max, N_REC * c.freq / CYCLES)
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
@@ -153,6 +157,8 @@ class XYWorker(StepWorker):
         self.status.emit("Measuring the gain…")
         self._adopt_limit()
         probe = self._probe()
+        if self._stop:
+            raise Aborted
         f = dev.standard("Sine", c.freq, probe)
         self._driven = probe
         self._settle(0.3 + 5 / f, dev)
@@ -187,22 +193,44 @@ class XYWorker(StepWorker):
         rnd = 0
         while not self._stop:
             rnd += 1
-            amp = self._sync_xy_amp(dev, gain, amp, force=True)
             self.status.emit(f"14 bit · {fs / 1e6:.4g} MSa/s · measuring"
                              + (f" (round {rnd})…" if rnd > 1 else "…"))
-            sums = [np.zeros(m), np.zeros(m)]
-            clipped = [False, False]
-            for k in range(c.averages):
-                amp = self._sync_xy_amp(dev, gain, amp)
-                fs, xs, clip = self._capture(dev, fs, N_REC, rng, autorange=False)
-                amp = self._sync_after_capture(dev, amp, gain)
-                folded = [xa.fold(x, fs, f, m) for x in xs]
-                for ch in (0, 1):
-                    ref = folded[0] if c.mode == 0 else folded[ch]
-                    sums[ch] += xa.align_to(folded[ch], xa.fundamental(ref))
-                    clipped[ch] = clipped[ch] or clip[ch]
-                self.progress.emit(k + 1, c.averages)
-            amp = self._sync_after_capture(dev, amp, gain)
+            # All captures of one average must be at one amplitude and one setup: if the
+            # limit, power or load changes during or between captures, the partial average
+            # is discarded and the round restarts at the new target (HIS7-1, HIS7-2).
+            while not self._stop:
+                amp = self._sync_xy_amp(dev, gain, amp, force=True)
+                setup0 = (c.power, c.load, c.max_power, c.gen_limit)
+                sums = [np.zeros(m), np.zeros(m)]
+                clipped = [False, False]
+                amp_avg = None
+                restart = False
+                for k in range(c.averages):
+                    amp = self._sync_xy_amp(dev, gain, amp)
+                    a0 = amp
+                    if (amp_avg is not None and a0 != amp_avg) \
+                            or (c.power, c.load, c.max_power, c.gen_limit) != setup0:
+                        restart = True
+                        break
+                    fs, xs, clip = self._capture(dev, fs, N_REC, rng, autorange=False)
+                    amp = self._sync_after_capture(dev, amp, gain)
+                    self._adopt_limit()
+                    if amp != a0 or (c.power, c.load, c.max_power, c.gen_limit) != setup0:
+                        restart = True                 # changed during the capture
+                        break
+                    folded = [xa.fold(x, fs, f, m) for x in xs]
+                    for ch in (0, 1):
+                        ref = folded[0] if c.mode == 0 else folded[ch]
+                        sums[ch] += xa.align_to(folded[ch], xa.fundamental(ref))
+                        clipped[ch] = clipped[ch] or clip[ch]
+                    amp_avg = a0
+                    self.progress.emit(k + 1, c.averages)
+                if not restart:
+                    break
+            if self._stop:
+                break
+            amp = amp_avg if amp_avg is not None else amp
+            self._p_actual = (gain * amp) ** 2 / (2 * c.load)
             folded = [s / c.averages for s in sums]
             chans = {}
             for ch in outs:

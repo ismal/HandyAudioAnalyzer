@@ -626,7 +626,11 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
             if pc > thr:
                 h.vrms = math.sqrt(pc)
             else:                                  # not clearly above the noise
-                h.vrms = math.sqrt(max(pc, 0.0) + thr)
+                # the detection threshold is the upper limit: sqrt(max(pc, 0) + thr)
+                # added thr to a positive measured excess, double-counting it and jumping
+                # by sqrt(2) at the detection boundary (DSP7-7). Here pc <= thr, so the
+                # upper limit is continuous with sqrt(pc) at pc = thr.
+                h.vrms = math.sqrt(thr)
                 h.upper_limit = h.near_noise = True
         h.dbc = _db(h.vrms / v1)
         h.pct = 100 * h.vrms / v1

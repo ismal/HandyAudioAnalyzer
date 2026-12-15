@@ -63,14 +63,28 @@ MIN_I = 1e-3              # below 1 mA: no cathode current to speak of (not a vo
 TRANSFORMER_MAX_VPK = 80.0  # largest HS3 range; the primary of an output transformer carries
                             # n × the generator voltage (the input rating is 200 V pk)
 HS3_INPUT_MAX_VPK = 200.0  # HS3 input rating, V pk (DC + AC peak) at the BNC
-TRANSFORMER_PROBE_VPK = 0.05  # first (turns-ratio) capture of the transformer sweep, V pk
+TRANSFORMER_PROBE_VPK = 0.05  # low-level (turns-ratio) scan of the transformer sweep, V pk
 INPUT_IMP_MAX_VPK = 0.5   # Input impedance is a small-signal check with the amplifier on
                           # and driven at its input: Start refuses a higher level (BIC6-5)
+BALANCE_MAX_VPK = 0.5     # Push-pull balance also drives a live amplifier's input (BIC7-5)
 DEFAULTS = {               # per sweep mode: start, stop, generator V pk, CH1 / CH2 probe
     1: ("20", "100k", 0.1, 10, 10),   # push-pull balance: 1:10 probes rated for B+
     2: ("20", "100k", 0.2, 1, 1),
     3: ("20", "200k", 0.5, 1, 10),    # output transformer: ×10 probe on the primary (CH2)
 }
+# probe defaults applied exactly while the user has not chosen probes (BIC7-2)
+DEFAULT_PROBES = {0: (1, 1)}
+DEFAULT_PROBES.update({m: (v[3], v[4]) for m, v in DEFAULTS.items()})
+
+
+def mode_max_vpk(mode):
+    """Small-signal generator cap of a sweep mode (inf = none): modes 1 and 2 drive a
+    live amplifier's input (review BIC6-5, BIC7-5)."""
+    if mode == 1:
+        return BALANCE_MAX_VPK
+    if mode == 2:
+        return INPUT_IMP_MAX_VPK
+    return math.inf
 
 
 def fmt_a(i):
@@ -290,105 +304,250 @@ class SweepWorker(QThread):
         self.cfg = cfg
         self._stop = False
         self._new_amp = None
+        self._restart_point = False
+        self._mode3_ceiling = None      # largest full level from the low-level scan
+        self._low_restart = False
 
     def stop(self):
         self._stop = True
 
     def _cap(self, amplitude):
-        """Largest level for the sweep's mode: input impedance is a small-signal check
-        (review BIC6-5)."""
+        """Largest level for the sweep's mode: modes 1 and 2 are small-signal checks
+        (review BIC6-5, BIC7-5); mode 3 also stays under the ceiling set from the
+        low-level transformer scan (review BIC7-1)."""
         amplitude = float(amplitude)
-        return min(amplitude, INPUT_IMP_MAX_VPK) if self.cfg.mode == 2 else amplitude
+        amplitude = min(amplitude, mode_max_vpk(self.cfg.mode))
+        if self.cfg.mode == 3 and self._mode3_ceiling is not None:
+            amplitude = min(amplitude, self._mode3_ceiling)
+        return amplitude
 
     def set_amplitude(self, amplitude):
-        """Generator limit lowered while the sweep runs (Amplifier tab): apply it at the
-        next point, before that point is measured (review BOD4-2, as the Bode tab)."""
+        """Generator limit changed while the sweep runs (Amplifier tab): adopted at once
+        in waits and captures, and the point in hand is re-measured at the new level
+        (review BOD4-2, BIC7-3)."""
         self._new_amp = self._cap(amplitude)
+
+    def _take_pending(self):
+        """Move a pending amplitude into cfg (capped); True when cfg.amplitude changed."""
+        a = self._new_amp
+        if a is None:
+            return False
+        a = self._cap(a)
+        if a != self.cfg.amplitude:
+            self.cfg.amplitude = a
+            return True
+        return False
+
+    def _adopt_amp(self, dev=None):
+        """Apply a pending amplitude to cfg and the running generator now."""
+        if not self._take_pending():
+            return False
+        if dev is not None:
+            dev.set_amplitude(self.cfg.amplitude)
+        return True
+
+    def _abort_check(self, dev):
+        """should_stop for wait() and measure_point: stop on request, or abort the point
+        when the amplitude changed (the loop redoes it at the new level, as the Bode
+        tab's _abort_check)."""
+        if self._stop:
+            return True
+        if self._adopt_amp(dev):
+            self._restart_point = True
+            return True
+        return False
+
+    def _low_level_sweep(self, dev, c, rng, start_amp, probe_amp):
+        """Sweep every frequency once at the low probe level and return the largest turns
+        ratio |H| × probe2 / probe1. The primary at the full level carries n × amplitude
+        at every frequency, so a resonance anywhere in the sweep is included in the cap
+        (review BIC7-1). A clipped capture at the low level is fatal."""
+        low_amp = start_amp
+        self._low_restart = False
+        prng = list(rng)
+        n_max = 0.0
+
+        def check():
+            nonlocal low_amp
+            if self._stop:
+                return True
+            if self._take_pending():
+                desired = min(c.amplitude, probe_amp)
+                if desired != low_amp:
+                    low_amp = desired
+                    dev.set_amplitude(low_amp)
+                    self._low_restart = True
+                    return True
+            return False
+
+        dev.should_stop = check
+        try:
+            for f in c.freqs:
+                while True:
+                    if self._stop:
+                        raise Aborted
+                    self._low_restart = False
+                    self._take_pending()
+                    desired = min(c.amplitude, probe_amp)
+                    if desired != low_amp:
+                        low_amp = desired
+                        dev.set_amplitude(low_amp)
+                    f_act = dev.set_frequency(f)
+                    try:
+                        wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, check)
+                        r = bode_hs3.measure_point(dev, f_act, c, prng)
+                    except Aborted:
+                        if self._stop or not self._low_restart:
+                            raise
+                        continue
+                    if self._take_pending():
+                        desired = min(c.amplitude, probe_amp)
+                        if desired != low_amp:
+                            low_amp = desired
+                            dev.set_amplitude(low_amp)
+                            continue
+                    if r["clip_ch1"] or r["clip_ch2"]:
+                        raise RuntimeError(
+                            f"The primary clipped while measuring the turns ratio at the "
+                            f"low level ({low_amp:g} V pk, {f_act:.4g} Hz): use a ×10 "
+                            "probe on CH2, or lower the generator amplitude.")
+                    n_max = max(n_max, abs(h_from_point(r)) * c.probe2 / c.probe1)
+                    break
+        finally:
+            for ch in (0, 1):
+                dev.set_range(ch, rng[ch])
+        return n_max
 
     def run(self):
         c = self.cfg
         dev = None
-        stop = lambda: self._stop                     # noqa: E731
         try:
             self.status.emit("Opening instrument…")
             dev = SimBalance(c) if c.simulate else BalanceHS3(c.resolution, probe=False)
-            dev.should_stop = stop
+            if self._stop:                          # stopped while opening (BIC7-8)
+                self.status.emit("Stopped")
+                return
+            dev.should_stop = lambda: self._abort_check(dev)
             dev.set_coupling(c.mode == 1)
             rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
             dev.set_generator_trigger(False)
-            # output transformer: measure n at a safe low level first, before the full
-            # amplitude can reach the primary (review BIC6-2). Without a x10 probe on
-            # CH2 the probe level is scaled down further.
+            # a limit lowered while opening applies to the very first start (BIC7-3)
+            self._adopt_amp(None)
+            self._take_pending()
             c.amplitude = self._cap(c.amplitude)
-            start_amp = c.amplitude
+            if self._stop:
+                self.status.emit("Stopped")
+                return
+            probe_amp = None
             if c.mode == 3:
-                start_amp = min(c.amplitude,
-                                TRANSFORMER_PROBE_VPK * min(1.0, c.probe2 / 10.0))
+                # without a ×10 probe on CH2 the low level is scaled down further
+                probe_amp = TRANSFORMER_PROBE_VPK * min(1.0, c.probe2 / 10.0)
+                start_amp = min(c.amplitude, probe_amp)
+            else:
+                start_amp = c.amplitude
             dev.start_generator(c.freqs[0], start_amp)
             if c.mode == 1:
-                wait(0.05 if c.simulate else 1.0, stop)   # AC coupling settles
+                try:
+                    wait(0.05 if c.simulate else 1.0,
+                         lambda: self._abort_check(dev))     # AC coupling settles
+                except Aborted:
+                    if self._stop or not self._restart_point:
+                        raise
+                    self._restart_point = False
             if c.mode == 3:
-                f0 = dev.set_frequency(c.freqs[0])
-                wait(0.03 if c.simulate else 0.05 + 5.0 / f0, stop)
-                # the probe capture autoranges for the low level; keep the sweep's own
-                # range state and restore the device ranges afterwards
-                prng = list(rng)
-                r = bode_hs3.measure_point(dev, f0, c, prng)
-                for ch in (0, 1):
-                    dev.set_range(ch, rng[ch])
-                if r["clip_ch1"] or r["clip_ch2"]:
+                # the low scan autoranges; keep the sweep's own range state and restore
+                # the device ranges afterwards
+                n_max = self._low_level_sweep(dev, c, rng, start_amp, probe_amp)
+                dev.should_stop = lambda: self._abort_check(dev)
+                hs3_max = min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK)
+                safe = hs3_max * c.probe2 / n_max if n_max > 0 else math.inf
+                self._adopt_amp(dev)                # adopt a pending limit
+                self._take_pending()
+                c.amplitude = self._cap(c.amplitude)
+                v_primary = n_max * c.amplitude
+                v_hs3 = v_primary / c.probe2
+                if c.amplitude > safe + 1e-12 or v_hs3 > hs3_max + 1e-9:
                     raise RuntimeError(
-                        "The primary clipped while measuring the turns ratio at the low "
-                        f"level ({start_amp:g} V pk): use a ×10 probe on CH2, or lower the "
-                        "generator amplitude.")
-                n = abs(h_from_point(r)) * c.probe2 / c.probe1
-                if self._new_amp is not None:
-                    c.amplitude = self._new_amp
-                v_primary = n * c.amplitude           # volts pk at the CH2 probe tip
-                v_hs3 = v_primary / c.probe2          # volts pk at the HS3 input
-                if v_hs3 > min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK):
-                    raise RuntimeError(
-                        f"The primary would carry {n:.3g} × {c.amplitude:g} V pk = "
+                        f"The primary would carry {n_max:.3g} × {c.amplitude:g} V pk = "
                         f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe: "
                         f"{v_hs3:.3g} V at the HS3 input). That is above the HS3's "
                         f"{TRANSFORMER_MAX_VPK:g} V range ({HS3_INPUT_MAX_VPK:g} V input "
-                        "rating): lower the generator amplitude, or use a ×10 probe on CH2.")
+                        "rating): lower the generator amplitude, or use a ×10 probe on "
+                        "CH2.")
+                if self._stop:
+                    raise Aborted
+                self._mode3_ceiling = safe
                 dev.set_amplitude(c.amplitude)
             self.status.emit("Calibrating (open)…" if c.calibrating else "Sweeping…")
             k = c.probe2 / c.probe1
+            stopped = False
             for i, f in enumerate(c.freqs):
                 if self._stop:
+                    stopped = True
                     break
-                if self._new_amp is not None and self._new_amp != c.amplitude:
-                    c.amplitude = self._new_amp     # generator limit changed mid-sweep
-                    dev.set_amplitude(c.amplitude)
-                f_act = dev.set_frequency(f)
-                wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
-                H, v1, v2, clip = 0j, 0.0, 0.0, False
-                for _ in range(c.averages):
-                    r = bode_hs3.measure_point(dev, f_act, c, rng)
-                    H += h_from_point(r)
-                    v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
-                    clip = clip or r["clip_ch1"] or r["clip_ch2"]
-                H = H / c.averages * k
+                while True:
+                    if self._stop:
+                        stopped = True
+                        break
+                    self._restart_point = False
+                    self._adopt_amp(dev)
+                    f_act = dev.set_frequency(f)
+                    try:
+                        wait(0.03 if c.simulate else 0.05 + 5.0 / f_act,
+                             lambda: self._abort_check(dev))
+                        H, v1, v2, clip = 0j, 0.0, 0.0, False
+                        for _ in range(c.averages):
+                            if self._adopt_amp(dev):
+                                self._restart_point = True
+                                raise Aborted
+                            r = bode_hs3.measure_point(dev, f_act, c, rng)
+                            if self._adopt_amp(dev):
+                                self._restart_point = True
+                                raise Aborted
+                            H += h_from_point(r)
+                            v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
+                            clip = clip or r["clip_ch1"] or r["clip_ch2"]
+                            if c.mode == 3 and clip:
+                                raise RuntimeError(
+                                    f"The primary clipped at {f_act:.4g} Hz "
+                                    f"({c.amplitude:g} V pk from the generator, "
+                                    f"{c.probe2:g}× probe): lower the generator "
+                                    "amplitude, or use a ×10 probe on CH2.")
+                    except Aborted:
+                        if self._stop:
+                            stopped = True
+                            break
+                        if not self._restart_point:
+                            raise
+                        continue
+                    if self._adopt_amp(dev):
+                        continue
+                    H = H / c.averages * k
+                    break
+                if stopped:
+                    break
                 p = dict(run=c.run, mode=c.mode, freq=f_act, H=H, clip=clip,
                          v1=v1 / c.averages * c.probe1, v2=v2 / c.averages * c.probe2,
                          calibrating=c.calibrating)
                 if c.mode == 3:
-                    # the primary carries the turns ratio × the generator voltage (plus the
-                    # resonance): check it on each point, before driving on into an 80 V
-                    # range or the 200 V input rating (review BAL4-2, BIC6-2)
+                    # a clipped capture on the primary is fatal: the level derived from
+                    # the low-level scan is not valid here (review BIC7-1)
+                    if clip:
+                        raise RuntimeError(
+                            f"The primary clipped at {f_act:.4g} Hz ({c.amplitude:g} V "
+                            f"pk from the generator, {c.probe2:g}× probe): lower the "
+                            "generator amplitude, or use a ×10 probe on CH2.")
                     n = abs(H)
                     v_primary = n * c.amplitude
                     v_hs3 = v_primary / c.probe2
-                    if v_hs3 > min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK):
+                    if v_hs3 > min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK) + 1e-9:
                         raise RuntimeError(
                             f"The primary would carry {n:.3g} × {c.amplitude:g} V pk = "
                             f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe: "
                             f"{v_hs3:.3g} V at the HS3 input). That is above the HS3's "
-                            f"{TRANSFORMER_MAX_VPK:g} V range ({HS3_INPUT_MAX_VPK:g} V input "
-                            "rating): lower the generator amplitude, or use a ×10 probe on "
-                            "CH2.")
+                            f"{TRANSFORMER_MAX_VPK:g} V range ({HS3_INPUT_MAX_VPK:g} V "
+                            "input rating): lower the generator amplitude, or use a ×10 "
+                            "probe on CH2.")
                 if c.mode == 2:
                     zn = node_impedance(H, c.rs)
                     p["y_open"] = (1 / zn) if zn else None
@@ -400,7 +559,7 @@ class SweepWorker(QThread):
                         p["outside_cal"] = not open_cal_covers(f_act, c.open_cal)
                 self.point.emit(p)
                 self.progress.emit(i + 1, len(c.freqs))
-            self.status.emit("Stopped" if self._stop else
+            self.status.emit("Stopped" if (self._stop or stopped) else
                              ("Open calibration stored" if c.calibrating else "Done"))
         except Aborted:
             self.status.emit("Stopped")
@@ -434,7 +593,6 @@ class BalanceTab(QWidget):
         self.open_timeout = 15.0
         self.cfg = None
         self._probe_untouched = True      # the user has not chosen probes yet
-        self._probe_modes = set()         # sweep modes whose probe defaults were applied
         self._setting_probes = False
 
         self.mode = QComboBox()
@@ -686,20 +844,18 @@ class BalanceTab(QWidget):
         self.cal_label.setVisible(mode == 2)
         self.ref_btn.setVisible(not bias)
         self.start_btn.setText("Start" if bias else "Start sweep")
-        if not bias and not self.is_running():
-            f0, f1, amp, p1, p2 = DEFAULTS[mode]
-            self.fstart.setText(f0)
-            self.fstop.setText(f1)
-            self.amplitude.setValue(amp)
-            # default probes apply on a mode's first entry while the user has not chosen
-            # any; they are never lowered on a mode switch (review BIC6-3, BIC6-2)
-            if mode not in self._probe_modes:
-                if self._probe_untouched:
-                    self._set_probes(
-                        max(self.probe1.currentData(), p1),
-                        max(self.probe2.currentData(), p2))
-                self._probe_modes.add(mode)
-            self.resolution.setCurrentText("12" if mode == 3 else "16")
+        if not self.is_running():
+            if not bias:
+                f0, f1, amp = DEFAULTS[mode][:3]
+                self.fstart.setText(f0)
+                self.fstop.setText(f1)
+                self.amplitude.setValue(amp)
+                self.resolution.setCurrentText("12" if mode == 3 else "16")
+            # the mode's own probe defaults apply exactly while the user has not chosen
+            # any probe; a user's choice is kept across modes (review BIC6-3, BIC7-2)
+            if self._probe_untouched:
+                p1, p2 = DEFAULT_PROBES[mode]
+                self._set_probes(p1, p2)
         self.pages.setCurrentIndex(0 if bias else 1)
         self.wiring.setText([
             "<b>Wiring</b>: amplifier on, idle (input shorted, load connected). CH1 and CH2 "
@@ -707,9 +863,10 @@ class BalanceTab(QWidget):
             "amplifier ground. A cathode resistor carries the tube's whole current.",
             "<b>Wiring</b>: generator to the amplifier input (load connected); CH1 and CH2 on "
             "the two phase-splitter outputs (or the output-tube grids), <b>through 1:10 probes "
-            "rated for B+</b>; probe grounds to the amplifier ground. AC coupled. <br>Output "
-            "transformer halves: amplifier <b>off</b>, generator on the secondary, centre tap "
-            "to ground, CH1 / CH2 on the two plate ends.",
+            "rated for B+</b>; probe grounds to the amplifier ground. AC coupled. Small "
+            f"signal: generator at most {BALANCE_MAX_VPK:g} V pk (0.1 V pk default). <br>"
+            "Output transformer halves: amplifier <b>off</b>, generator on the secondary, "
+            "centre tap to ground, CH1 / CH2 on the two plate ends.",
             "<b>Wiring</b>: generator to CH1 and to a series resistor; its other end to the "
             "amplifier input and CH2. Amplifier on, load connected, volume up. Small "
             "signal: generator at most "
@@ -751,6 +908,13 @@ class BalanceTab(QWidget):
                 "Output transformer: the primary carries n × the generator voltage; use a "
                 "×10 probe on CH2 (10×) so it stays below the HS3's 80 V range (200 V "
                 "input rating).")
+            return
+        if mode == 1 and self.amplitude.value() > BALANCE_MAX_VPK:
+            QMessageBox.warning(
+                self, "Level too high",
+                f"Push-pull balance is a small-signal measurement with the amplifier on, the "
+                f"load connected and the generator driving its input: the generator level is "
+                f"limited to {BALANCE_MAX_VPK:g} V pk. Set a lower level, e.g. 0.1 V pk.")
             return
         if mode == 2 and self.amplitude.value() > INPUT_IMP_MAX_VPK:
             QMessageBox.warning(
@@ -906,7 +1070,9 @@ class BalanceTab(QWidget):
     def _on_reading(self, r):
         if r["run"] != self._run:
             return
-        if self._zero_next and r.get("zero", True):
+        if r.get("zero", False):
+            if not self._zero_next:
+                return                        # an unmatched zero after Stop: drop it (BIC7-9)
             self._zero_next = False
             for ch, d in r["chans"].items():
                 # per range: an offset taken on one HS3 range must not be applied on another

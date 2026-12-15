@@ -184,7 +184,16 @@ def test_xs6_1_gain_steps_do_not_restore_full_level_on_stop_or_error(how):
     sc = _RecScope.make(device=dict(G=2.0), seed=1)
     run = R.Runner(sc)
     if how == "stop":
-        run.stop_flag = lambda: True
+        # Stop pressed during the setup (not before it: begin() aborts before its first
+        # configure, review AMP7-5), so the first configure still runs at full amplitude
+        stop = {"on": False}
+        run.stop_flag = lambda: stop["on"]
+        orig_cfg = sc.configure
+
+        def configure(s):
+            stop["on"] = True
+            return orig_cfg(s)
+        sc.configure = configure
 
         def fetch(stop_flag=lambda: False):
             return None
@@ -209,7 +218,15 @@ def test_xs6_1_autorange_does_not_restore_level_on_stop_or_error(how):
     sc = _RecScope.make(device=dict(G=2.0), seed=1)
     run = R.Runner(sc)
     if how == "stop":
-        run.stop_flag = lambda: True
+        # Stop pressed during the setup (review AMP7-5); the first configure still runs
+        stop = {"on": False}
+        run.stop_flag = lambda: stop["on"]
+        orig_cfg = sc.configure
+
+        def configure(s):
+            stop["on"] = True
+            return orig_cfg(s)
+        sc.configure = configure
 
         def fetch(stop_flag=lambda: False):
             return None

@@ -92,13 +92,43 @@ def check_band(freqs, bandwidth):
             f"'THD+N band high' to at least {fmt_freq(2 * max(bad))} or lower the frequency.")
 
 
-def check_band_low(freqs, bandwidth):
-    """The THD+N band must have room above the low edge the worker uses (min(20 Hz, f/2)):
-    otherwise the analysis band is empty or only the fundamental lobe, and analyze() raises
-    (review DSP6-2). Refused at Start with a clear message."""
+def nominal_acquisition(f, n_harm, record_length, bandwidth, rates=None):
+    """Plan the acquisition at test frequency f as PowerSweepWorker._acquisition does with
+    a device, using the HS3's nominal rate steps (fmax / 2^k, rounded down and stepped up
+    to fs_min as the instrument does). Returns (bits, fs_act, n_act)."""
+    rates = NOMINAL_RATES if rates is None else rates
+    bits, fs, ok = ta.choose_acquisition(f, n_harm, record_length,
+                                         {b: v[0] for b, v in rates.items()})
+    fs_max, n_max = rates[bits]
+    n = min(record_length, n_max)
+    fs_min = 2 * 1.25 * n_harm * f if ok else None
+    fs_band = min(2 * bandwidth, fs_max)
+    if fs < fs_band * 0.999:
+        n = min(n_max, max(n, 2 ** math.ceil(math.log2(2 * MIN_BINS * fs_band / f))))
+        fs_band = min(fs_band, n * f / (2 * MIN_BINS))
+        fs, fs_min = max(fs, fs_band), max(fs_min or 0.0, fs_band)
+
+    def snap(t):
+        k = max(0, math.ceil(math.log2(fs_max / min(t, fs_max)) - 1e-9))
+        return fs_max / 2 ** k
+
+    act = snap(fs)
+    if fs_min and act < fs_min * 0.999:
+        act = min(fs_max, fs_max / 2 ** max(
+            0, math.floor(math.log2(fs_max / fs_min) + 1e-9)))
+    return bits, act, n
+
+
+def check_band_low(freqs, bandwidth, n_harm=10, record_length=65536, rates=None,
+                   window="bh7", lobe_extra=1):
+    """The THD+N band must have room above the low edge the worker uses (min(20 Hz, f/2))
+    and above the lowest analysis bin of the acquisition: otherwise analyze() raises "The
+    analysis band is empty" mid-sweep (review DSP6-2, FFT7-4). Refused at Start with a
+    clear message naming the setting."""
     if not (math.isfinite(bandwidth) and bandwidth > 0):
         raise ValueError(f"The THD+N band high ({fmt_freq(bandwidth)}) must be a finite "
                          "frequency above 0 Hz.")
+    L = ta.lobe_halfwidth(window) + int(lobe_extra)
     for f in freqs:
         low = min(20.0, 0.5 * f)
         if bandwidth <= low:
@@ -106,6 +136,18 @@ def check_band_low(freqs, bandwidth):
                 f"The THD+N band high ({fmt_freq(bandwidth)}) must be above the low edge "
                 f"({fmt_freq(low)}) at the test frequency {fmt_freq(f)}. Raise "
                 "'THD+N band high' or lower the test frequency.")
+        bits, fs_act, n_act = nominal_acquisition(f, n_harm, record_length, bandwidth,
+                                                  rates)
+        df = fs_act / n_act
+        k_lo = max(L + 1, int(math.ceil(low / df - 1e-9)))
+        k_hi = min(n_act // 2, int(math.floor(min(bandwidth, fs_act / 2) / df + 1e-9)))
+        if k_hi < k_lo:
+            raise ValueError(
+                f"The THD+N band high ({fmt_freq(bandwidth)}) is below the lowest analysis "
+                f"bin ({fmt_freq(k_lo * df)}) at the test frequency {fmt_freq(f)} (low edge "
+                f"{fmt_freq(low)}, bin width {fmt_freq(df)}, {bits} bit at "
+                f"{fmt_freq(fs_act)}). Raise 'THD+N band high' or lower the test "
+                "frequency.")
 
 
 def fmt_w(p):
@@ -274,6 +316,11 @@ class PowerSweepWorker(QThread):
         self._load_error = ""
         self._applied_pk = 0.0
         self._limit_lowered = False
+        self._gain = None                  # last measured output/input gain
+        self._gen_clamps = 0               # times a lowered generator limit cut the drive
+        self._power_clamps = 0             # times a lowered max power cut the drive
+        self._power_lowered = False         # Max. output power was lowered this run
+        self._seen_max_power = getattr(cfg, "max_power", None)
 
     def stop(self):
         self._stop = True
@@ -301,7 +348,8 @@ class PowerSweepWorker(QThread):
                 self._pending_load = float(load)
 
     def _adopt_pending(self):
-        """Move the pending limits into cfg; returns the pending generator limit (or None)."""
+        """Move the pending limits into cfg; returns (pending generator limit or None,
+        True when Max. output power was lowered)."""
         with self._lock:
             gen = self._gen_limit
             max_power = self._pending_max_power
@@ -311,7 +359,13 @@ class PowerSweepWorker(QThread):
             self._pending_max_thd = None
             self._pending_load = None
         c = self.cfg
+        power_lowered = False
         if max_power is not None:
+            old = getattr(c, "max_power", None)
+            if old is not None and max_power < old - 1e-12 * max(
+                    1.0, abs(old), abs(max_power)):
+                power_lowered = True
+                self._power_lowered = True
             c.max_power = max_power
         if max_thd is not None:
             c.max_thd = max_thd
@@ -320,58 +374,100 @@ class PowerSweepWorker(QThread):
             if old is not None and abs(load - old) > 1e-9 * max(1.0, abs(old), abs(load)):
                 self._load_error = (f"load changed from {old:g} Ω to {load:g} Ω "
                                     "(Amplifier tab): sweep stopped, start again")
-        return gen
+        return gen, power_lowered
 
     def _stopping(self):
         return self._stop
 
     def _adopt_gen_limit(self, dev):
         """Adopt pending limits (generator, Max. output power, Max. THD, Load) into cfg.
-        When the generator is currently driven above the new limit, lower it to the limit
-        at once. Returns the current limit (V pk)."""
-        lim = self._adopt_pending()
-        if lim is None:
-            return getattr(self.cfg, "gen_limit", math.inf)
-        old = getattr(self.cfg, "gen_limit", None)
-        if old is None:
-            self.cfg.gen_limit = lim
-        elif lim != old:
-            if lim < old:
-                self._limit_lowered = True
-            self.cfg.gen_limit = lim
-        if lim < self._applied_pk:
-            self._set_amp(dev, lim)
-            self._applied_pk = lim
-        return lim
+        When the generator is currently driven above the new generator limit, or above
+        the new Max. output power (from the last measured gain), lower it at once
+        (review FFT7-2). Returns the current generator limit (V pk)."""
+        lim, power_lowered = self._adopt_pending()
+        c = self.cfg
+        cur_mp = getattr(c, "max_power", None)
+        if cur_mp is not None:
+            if self._seen_max_power is not None and cur_mp < self._seen_max_power - (
+                    1e-12 * max(1.0, abs(self._seen_max_power), abs(cur_mp))):
+                power_lowered = True
+            self._seen_max_power = cur_mp
+        if power_lowered:
+            self._power_lowered = True
+        if lim is not None:
+            old = getattr(c, "gen_limit", None)
+            if old is None:
+                c.gen_limit = lim
+            elif lim != old:
+                if lim < old:
+                    self._limit_lowered = True
+                c.gen_limit = lim
+        cur_lim = getattr(c, "gen_limit", math.inf)
+        applied = self._applied_pk
+        new_pk = applied
+        cut_by_gen = applied > 0 and cur_lim < applied * (1 - 1e-9)
+        if cut_by_gen:
+            new_pk = max(0.0, cur_lim)
+        cut_by_power = False
+        if power_lowered and applied > 0 and self._gain and self._gain > 0:
+            vmax = math.sqrt(max(getattr(c, "max_power", 0.0), 0.0) * c.load) / self._gain
+            vmax_pk = vmax * math.sqrt(2)
+            if vmax_pk < new_pk * (1 - 1e-9):
+                new_pk = max(0.0, vmax_pk)
+                cut_by_power = True
+        if new_pk < applied * (1 - 1e-9):
+            self._set_amp(dev, new_pk)
+            self._applied_pk = new_pk
+            if cut_by_gen:
+                self._gen_clamps += 1
+            if cut_by_power:
+                self._power_clamps += 1
+        return cur_lim
+
+    def _drive_cap(self, vin, lim):
+        """V rms actually applied for a requested vin: at most the generator limit and
+        at most the amplitude the clamp (FFT7-2) left on the generator (0 = unknown)."""
+        v = min(vin, lim / math.sqrt(2))
+        if self._applied_pk > 0:
+            v = min(v, self._applied_pk / math.sqrt(2))
+        return v
 
     def _drive_vin(self, dev, vin):
         """V rms now applied after adopting a changed limit (lowered at once if the drive
         was above it)."""
         lim = self._adopt_gen_limit(dev)
-        return min(vin, lim / math.sqrt(2))
+        return self._drive_cap(vin, lim)
 
     def _set_drive(self, dev, vin):
-        """Set the generator to vin V rms, clamped to the current limit (adopted right
-        here, so a change cannot slip in before the amplitude is applied). Returns the
-        V rms actually applied."""
+        """Set the generator to vin V rms, clamped to the current limits and to the new
+        Max. output power from the last gain (adopted right here, so a change cannot slip
+        in before the amplitude is applied). Returns the V rms actually applied."""
         lim = self._adopt_gen_limit(dev)
         vin = min(vin, lim / math.sqrt(2))
+        c = self.cfg
+        if (self._power_lowered and self._gain and self._gain > 0
+                and getattr(c, "max_power", None) is not None):
+            vmax = math.sqrt(max(c.max_power, 0.0) * c.load) / self._gain
+            if vmax < vin * (1 - 1e-9):
+                vin = max(0.0, vmax)
         self._set_amp(dev, vin * math.sqrt(2))
         self._applied_pk = vin * math.sqrt(2)
         return vin
 
     def _start_drive(self, dev, f, vin):
-        """Start the generator at f and vin V rms, clamped to the current limit."""
+        """Start the generator at f and vin V rms, clamped to the current limits and to
+        Max. output power when the gain is known."""
         lim = self._adopt_gen_limit(dev)
         vin = min(vin, lim / math.sqrt(2))
+        c = self.cfg
+        if (self._power_lowered and self._gain and self._gain > 0
+                and getattr(c, "max_power", None) is not None):
+            vmax = math.sqrt(max(c.max_power, 0.0) * c.load) / self._gain
+            if vmax < vin * (1 - 1e-9):
+                vin = max(0.0, vmax)
         f_act = dev.start_gen("Sine", f, vin * math.sqrt(2))
         self._applied_pk = vin * math.sqrt(2)
         return f_act, vin
-
-    def _capture_vin(self, dev, vin):
-        """Before a capture: adopt a limit changed meanwhile and report the drive in use."""
-        lim = self._adopt_gen_limit(dev)
-        return min(vin, lim / math.sqrt(2))
 
     def _settle(self, dev, seconds):
         """Wait for the amplifier to settle, adopting a lowered generator limit during
@@ -509,6 +605,7 @@ class PowerSweepWorker(QThread):
         vin = p["vin"]
         gain = max(p["v1"][ch] for ch in chs) / vin
         check_probe_gain(gain)
+        self._gain = gain
 
         # 2. power steps from the start power up
         k = 0
@@ -520,7 +617,7 @@ class PowerSweepWorker(QThread):
                 return self._load_error
             if self._applied_pk < was_pk:
                 # lowered at once to a new limit: last_vin tracks the drive actually on
-                last_vin = lim / math.sqrt(2)
+                last_vin = self._applied_pk / math.sqrt(2)
             # lower limits adopted on the way: stop before driving past a limit the point
             # in hand already exceeded (review LIM6-5)
             if last_p is not None:
@@ -550,14 +647,18 @@ class PowerSweepWorker(QThread):
                 final = final or limit_step
                 continue
             wanted_vin = vin
+            g0 = self._gen_clamps
+            p0 = self._power_clamps
             vin = self._set_drive(dev, vin)
             if self._load_error:
                 return self._load_error
             if vin < wanted_vin * (1 - 1e-9):
                 # the limit was lowered just before applying: the drive is at the limit
-                at_gen_limit = True
-                if vin <= last_vin * 1.001:
-                    return f"generator limit {c.gen_limit:g} V pk reached"
+                if (wanted_vin * math.sqrt(2) > getattr(c, "gen_limit", math.inf)
+                        * (1 + 1e-9) or self._gen_clamps > g0):
+                    at_gen_limit = True
+                    if vin <= last_vin * 1.001:
+                        return f"generator limit {c.gen_limit:g} V pk reached"
             last_vin = vin
             self._settle(dev, settle)
             if self._load_error:
@@ -578,22 +679,26 @@ class PowerSweepWorker(QThread):
                 # was measured at (p["vin"]), do not relabel it with the new limit;
                 # the step cannot go on (review LIM6-4)
                 at_gen_limit = True
-            elif p["vin"] < vin * (1 - 1e-9):
-                at_gen_limit = True         # lowered during the capture
+            elif self._gen_clamps > g0:
+                at_gen_limit = True         # lowered during the capture (restarted)
+            power_clamped = self._power_clamps > p0
             vin = p["vin"]
             last_vin = vin
-            p["target"] = target
+            p["target"] = min(target, c.max_power)
             p["levelling"] = levelling and not at_gen_limit
             last_power = max(p["power"][ch] for ch in chs)
             last_p = p
             g = max(p["v1"][ch] for ch in chs) / vin
             if g > 0:
                 gain = g
+                self._gain = gain
             if any(p["clip"]):
                 end = "an input clipped (output above the HS3 range)"
             else:
                 end = self._thd_done(p, chs)
             if not end and last_power > c.max_power * 1.05:
+                end = f"power limit {fmt_w(c.max_power)} reached"
+            if not end and power_clamped:
                 end = f"power limit {fmt_w(c.max_power)} reached"
             if not end and at_gen_limit:
                 end = f"generator limit {lim:g} V pk reached"
@@ -617,29 +722,29 @@ class PowerSweepWorker(QThread):
         return should_stop
 
     def _capture_checked(self, dev, vin):
-        """Capture one record at vin V rms, clamped to the current generator limit. A limit
+        """Capture one record at vin V rms, clamped to the current limits. A limit
         lowered before, during or just after the capture changes the drive: the capture is
         then marked as taken at another drive and must be discarded (review LIM6-4).
         Returns (xs, vin_used, changed)."""
         lim = self._adopt_gen_limit(dev)
-        v = min(vin, lim / math.sqrt(2))
+        v = self._drive_cap(vin, lim)
         before = self._applied_pk
         xs = dev.capture(self._poll(dev))
         lim2 = self._adopt_gen_limit(dev)
-        v2 = min(v, lim2 / math.sqrt(2))
+        v2 = self._drive_cap(v, lim2)
         changed = (not math.isclose(self._applied_pk, before, rel_tol=0, abs_tol=1e-12)
                    or not math.isclose(v2, v, rel_tol=1e-12, abs_tol=1e-15))
         return xs, v2, changed
 
     def _measure(self, dev, f, fs, rng, vin):
-        """Range for the signal, capture n_avg, analyse each channel. A generator limit
-        lowered during the captures restarts them at the new drive, so one average never
-        mixes amplitudes and vin always matches the captures (review LIM6-4)."""
+        """Range for the signal, capture n_avg, analyse each channel. A limit lowered
+        during the captures restarts them at the new drive, so one average never mixes
+        amplitudes and vin always matches the captures (review LIM6-4)."""
         c = self.cfg
         chs = list(c.channels)
         while True:
             lim = self._adopt_gen_limit(dev)
-            set_vin = min(vin, lim / math.sqrt(2))
+            set_vin = self._drive_cap(vin, lim)
             restart = False
             xs = None
             range_changed_on_last = False
@@ -923,7 +1028,8 @@ class PowerTab(QWidget):
             freqs = parse_freqs(self.freqs.text())
             bw = parse_freq(self.bandwidth.text())
             check_band(freqs, bw)
-            check_band_low(freqs, bw)
+            check_band_low(freqs, bw, n_harm=self.n_harm.value(),
+                           record_length=65536, rates=NOMINAL_RATES)
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
             return

@@ -73,8 +73,11 @@ def channel_summary(freqs, gain_db, phase_deg, ref_hz=1e3, levels=(1.0, 3.0),
         return None
     ref = min(max(ref_hz, f[0]), f[-1])
     lf = np.log10(f)
+    # unwrap before interpolating: a phase curve crossing ±180° (e.g. 170° → −170°)
+    # otherwise interpolates through 0° at the reference (DSP7-4)
+    pu = np.degrees(np.unwrap(np.radians(p)))
     g_ref = float(np.interp(math.log10(ref), lf, g))
-    p_ref = wrap_deg(float(np.interp(math.log10(ref), lf, p)))
+    p_ref = wrap_deg(float(np.interp(math.log10(ref), lf, pu)))
     n = g - g_ref                                     # normalised to the reference
     s = ChannelSummary(ref, g_ref, p_ref, abs(p_ref) > 90.0, f_min=float(f[0]),
                        f_max=float(f[-1]))
@@ -130,7 +133,9 @@ def balance_summary(freqs, g1, p1, g2, p2, ref_hz=1e3, band=BALANCE_BAND):
     s2 = channel_summary(freqs, g2, p2, ref_hz)
     if s1 is None or s2 is None:
         return None
-    opposite = s1.inverted != s2.inverted
+    # decide polarity from the relative phase at the reference, not from separate ±90°
+    # classifications of both channels: −91.6° and −88.4° are only 3.2° apart (DSP7-1)
+    opposite = abs(wrap_deg(s1.phase_deg - s2.phase_deg)) > 90.0
     f, dg, dp = difference(freqs, g1, p1, g2, p2, opposite)
     if len(f) < 2:
         return None

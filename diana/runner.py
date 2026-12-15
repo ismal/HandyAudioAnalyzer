@@ -69,10 +69,23 @@ class Aborted(Exception):
     """Stop was pressed while the runner was waiting for a capture."""
 
 
+class _Restart(Exception):
+    """Settings changed while the runner was setting up or capturing (review AMP7-4):
+    begin() starts again with the new settings at once."""
+
+    def __init__(self, settings):
+        super().__init__("settings changed")
+        self.settings = settings
+
+
 class Runner:
     def __init__(self, scope):
         self.scope = scope
         self.stop_flag = lambda: False          # set by the worker: True = abort
+        # set by the worker: returns settings changed by the GUI (and clears them), or
+        # None; polled before every configure and capture so a lowered generator limit
+        # reaches the instrument during auto range / the gain steps too (review AMP7-4)
+        self.get_pending = None
         self.s = None
         self.hw = None
         self.cur = None
@@ -131,30 +144,69 @@ class Runner:
         return HwSettings(resolution=res, fs=fs, N=s.N, ranges=tuple(ranges), gen_on=s.gen_on,
                           gen_freq=f, gen_amp=s.gen_amp, coherent=s.coherent and s.gen_on)
 
+    def _take_pending(self, current=None):
+        """Settings changed by the GUI while setting up (review AMP7-4). Returns the new
+        settings when they differ from `current`, else None."""
+        cb = self.get_pending
+        if cb is None:
+            return None
+        new = cb()
+        if new is None:
+            return None
+        old = self.s if current is None else current
+        if old is not None and new == old:
+            return None
+        self.s = new
+        return new
+
+    def _poll(self):
+        """Adopt pending settings; when they changed, restart the setup (review AMP7-4)."""
+        new = self._take_pending(self.s)
+        if new is not None:
+            raise _Restart(new)
+
     def begin(self, s: AnaSettings):
         """Configure the scope (incl. auto range), measure the device gain at the harmonics
-        in reference mode, and start a fresh average."""
-        self.s = s
-        self.hw = self.hw_settings(s)
-        self.cur = self.scope.configure(self.hw)
-        if s.auto_range:
-            self.autorange()
-        self.gains = self.gain_info = None
-        self.need_gains = False
-        self.pending_range = None
-        if s.wants_gains():
-            self.measure_gains()
-        self.new_average()
-        self.drop = config.DROP_AFTER_CHANGE
-        self.reset_counters()
-        self.drop = config.DROP_AFTER_CHANGE
-        return self.cur
+        in reference mode, and start a fresh average. Settings changed by the GUI during
+        the setup (or Stop) are adopted at once; the setup starts again with them."""
+        while True:
+            if self.stop_flag():
+                raise Aborted
+            new = self._take_pending(s)
+            if new is not None:
+                s = new
+                continue
+            self.s = s
+            self.hw = self.hw_settings(s)
+            try:
+                new = self._take_pending(s)
+                if new is not None:
+                    s = new
+                    continue
+                self.cur = self.scope.configure(self.hw)
+                if s.auto_range:
+                    self.autorange()
+                self.gains = self.gain_info = None
+                self.need_gains = False
+                self.pending_range = None
+                if s.wants_gains():
+                    self.measure_gains()
+            except _Restart as r:
+                s = r.settings
+                continue
+            self.new_average()
+            self.drop = config.DROP_AFTER_CHANGE
+            self.reset_counters()
+            self.drop = config.DROP_AFTER_CHANGE
+            return self.cur
 
     def _grab(self):
+        self._poll()
         self.scope.start()
         fr = self.scope.fetch(self.stop_flag)
         if fr is None:
             raise Aborted
+        self._poll()
         return fr
 
     def _aborting(self):
@@ -187,20 +239,26 @@ class Runner:
         gf = self.cur.get("gf") or main_hw.gen_freq
         self.hw = replace(main_hw, ranges=tuple(ranges), N=self._autorange_N(), gen_freq=gf,
                           coherent=False)
+        self._poll()
         self.cur = self.scope.configure(self.hw)
         try:
             return self._autorange_loop(rs, ranges)
         finally:                        # back to the main record (also on Stop)
-            self.hw = replace(main_hw, ranges=self.hw.ranges)
-            if self._aborting():
-                # Stop / error: turn the generator off (ramp down) instead of restarting
-                # it at the measurement level on the way out (review XS6-1)
-                try:
-                    self.cur = self.scope.configure(replace(self.hw, gen_on=False))
-                except Exception:
-                    pass
+            restart = sys.exc_info()[0] is _Restart and not self.stop_flag()
+            if restart:
+                pass                    # begin() configures the new settings at once
             else:
-                self.cur = self.scope.configure(self.hw)
+                self.hw = replace(main_hw, ranges=self.hw.ranges)
+                if self._aborting():
+                    # Stop / error: turn the generator off (ramp down) instead of
+                    # restarting it at the measurement level on the way out (review XS6-1)
+                    try:
+                        self.cur = self.scope.configure(replace(self.hw, gen_on=False))
+                    except Exception:
+                        pass
+                else:
+                    self._poll()
+                    self.cur = self.scope.configure(self.hw)
 
     def _autorange_loop(self, rs, ranges):
         for _ in range(4):
@@ -218,6 +276,7 @@ class Runner:
                 break
             ranges = new
             self.hw = replace(self.hw, ranges=tuple(ranges))
+            self._poll()
             self.cur = self.scope.configure(self.hw)
         return ranges
 
@@ -258,6 +317,7 @@ class Runner:
                 for _, _, N in steps]
         try:
             for i, (k, fk, N) in enumerate(steps):
+                self._poll()
                 left = sum(secs[i:])
                 self.progress(f"measuring the device gain at the harmonics: H{k} "
                               f"({fk:.6g} Hz), {k}/{K}"
@@ -265,10 +325,12 @@ class Runner:
                 amp = s.gen_amp * config.GAIN_STEP_LEVEL
                 for _try in range(3):
                     hw = replace(main_hw, N=N, gen_freq=fk, gen_amp=amp, coherent=False)
+                    self._poll()
                     cur = self.scope.configure(hw)
                     N2 = self._step_N(cur["gf"], fs, main["N"])
                     if N2 > N:          # the generator's grid put the tone nearer Nyquist
                         N = N2
+                        self._poll()
                         cur = self.scope.configure(replace(hw, N=N))
                     G, ok = self._gain_step(cur, a, b)
                     if ok != "clipped":
@@ -289,16 +351,22 @@ class Runner:
         finally:
             self.hw = main_hw
             self.drop = config.DROP_AFTER_CHANGE
+            restart = sys.exc_info()[0] is _Restart and not self.stop_flag()
             aborted = self._aborting()
             try:
-                if aborted:
+                if restart:
+                    pass                # begin() reconfigures for the new settings at once
+                elif aborted:
                     # Stop / error: do not raise the generator from the step level (¼)
                     # back to full amplitude on the way out; turning it off ramps down
                     # what is playing, and scope.close() then has nothing to ramp up
                     # (review XS6-1)
                     self.cur = self.scope.configure(replace(main_hw, gen_on=False))
                 else:
+                    self._poll()
                     self.cur = self.scope.configure(main_hw)
+            except _Restart:
+                raise
             except Exception:
                 if completed and not aborted:
                     raise
@@ -495,16 +563,21 @@ class Runner:
         """Work that needs the scope idle (called by the worker with nothing in flight).
         Returns a status message or ''."""
         msg = ""
-        if self.pending_range is not None:
-            ch, r = self.pending_range
-            self.pending_range = None
-            self._raise_range(ch, r)
-            msg = self.restart_reason + ", average restarted"
-        if self.need_gains:
-            self.need_gains = False
-            self.measure_gains()
-            self.new_average()
-            return "device gain measured again (range changed), average restarted"
+        try:
+            self._poll()
+            if self.pending_range is not None:
+                ch, r = self.pending_range
+                self.pending_range = None
+                self._raise_range(ch, r)
+                msg = self.restart_reason + ", average restarted"
+            if self.need_gains:
+                self.need_gains = False
+                self.measure_gains()
+                self.new_average()
+                return "device gain measured again (range changed), average restarted"
+        except _Restart as r:
+            self.begin(r.settings)
+            return "settings changed: average restarted"
         return msg
 
     def done(self):

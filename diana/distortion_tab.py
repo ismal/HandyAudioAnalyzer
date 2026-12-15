@@ -62,7 +62,10 @@ def parse_freq(text):
     m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*([kKM]?)\s*(?:[hH][zZ])?\s*", text)
     if not m:
         raise ValueError(f"Can't read frequency '{text}'. Use e.g. 1000, 1k, 20k.")
-    return float(m.group(1)) * _SI[m.group(2)]
+    v = float(m.group(1)) * _SI[m.group(2)]
+    if not math.isfinite(v):                 # e.g. 1e999 -> not a frequency (review AMP7-8)
+        raise ValueError(f"Can't read frequency '{text}': not a finite number.")
+    return v
 
 
 def fmt_hz(f):
@@ -102,18 +105,34 @@ class DianaWorker(QThread):
     def stop(self):
         self._stop = True
 
+    def _take_pending(self):
+        """Settings changed by the GUI while the run is in its setup (review AMP7-4)."""
+        with self._lock:
+            p, self._pending = self._pending, None
+            return p
+
     def run(self):
         scope = None
         try:
             scope = FakeScope(device=self.sim_device) if self.simulate else HS3Scope()
             self.status.emit("Opening instrument…")
             name = scope.open()
+            if self._stop:                             # Stop all while opening (review AMP7-5)
+                self.status.emit("Stopped")
+                return
             run = Runner(scope)
             run.overlap = True                          # the next capture runs during process()
             run.stop_flag = lambda: self._stop         # Stop also interrupts auto range
+            run.get_pending = self._take_pending       # limit / settings changes in setup
             run.progress = lambda text: self.status.emit(f"{name}: {text}")
             self.status.emit(f"{name}: setting up (auto range)…")
+            if self._stop:
+                self.status.emit("Stopped")
+                return
             run.begin(self.settings)                    # reference mode: device gain too
+            if self._stop:
+                self.status.emit("Stopped")
+                return
             self.status.emit(f"{name}: measuring")
             scope.start()
             last = 0.0
@@ -404,7 +423,15 @@ class DistortionTab(QWidget):
         if not 1.0 <= f <= config.GEN_FREQ_MAX:
             raise ValueError("Frequency must be between 1 Hz and 2 MHz.")
         bt = self.band.text().strip()
-        band = parse_freq(bt) if bt else None
+        if bt:
+            try:
+                band = parse_freq(bt)
+            except ValueError as e:
+                raise ValueError(f"THD+N band: {e}") from None
+            if not math.isfinite(band) or band <= 0:
+                raise ValueError("THD+N band must be a finite frequency above 0 Hz.")
+        else:
+            band = None
         rng = self.range.currentData()          # None = Auto, else the HS3 range
         return AnaSettings(
             channel=self.channel.currentIndex(), reference=self.reference.isChecked(),
@@ -469,6 +496,26 @@ class DistortionTab(QWidget):
         self._dirty = True
         self._redraw()
 
+    def _mark_stale(self):
+        """Clear the result on screen when its settings differ from the widgets, naming
+        the previous run (review SEQ4-8, XS6-4, AMP7-6). Returns True when cleared."""
+        if self.latest is None:
+            return False
+        s = self.latest["settings"]
+        try:
+            changed = self._display_key(self.read_settings()) != self._display_key(s)
+        except ValueError:
+            changed = True                      # invalid text: don't show the old result as this
+        if not changed:
+            return False
+        # the tiles and plots still show the previous run: clear them and say which
+        # channel it was, so they are not read as these settings'
+        prev = f"CH{s.channel + 1}" + (" · reference mode" if s.reference else "")
+        self._stale = True
+        self._clear_display(self.reference.isChecked())
+        self.details.setText(f"previous run: {prev} (settings changed)")
+        return True
+
     def _settings_changed(self, *_):
         if self.is_running():
             try:
@@ -476,19 +523,7 @@ class DistortionTab(QWidget):
             except ValueError as e:
                 self.status.setText(str(e))
         elif self.latest is not None:
-            s = self.latest["settings"]
-            try:
-                changed = self._display_key(self.read_settings()) != self._display_key(s)
-            except ValueError:
-                changed = True                  # invalid text: don't show the old result as this
-            if changed:
-                # the tiles and plots still show the previous run: clear them and say
-                # which channel it was, so they are not read as these settings'
-                # (review SEQ4-8, XS6-4)
-                prev = f"CH{s.channel + 1}" + (" · reference mode" if s.reference else "")
-                self._stale = True
-                self._clear_display(self.reference.isChecked())
-                self.details.setText(f"previous run: {prev} (settings changed)")
+            self._mark_stale()
 
     # ---- run control ---------------------------------------------------------- #
     def is_running(self):
@@ -548,6 +583,10 @@ class DistortionTab(QWidget):
         self._release()
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
+        # settings changed while running, then Stop before a result with them came in:
+        # the result on screen is from the old settings (review AMP7-6)
+        if self.latest is not None and not self._stale:
+            self._mark_stale()
 
     def _on_failed(self, msg):
         self.status.setText("Error")

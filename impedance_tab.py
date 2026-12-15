@@ -61,6 +61,8 @@ GEN_MAX_VPK = 12.0     # largest generator level (V pk)
 RS_MIN = 10.0          # smallest series resistor Rs (Ω): less injects too much current
 MAX_INJECT_A_PK = 0.1  # injection: largest current Amplitude / (Rs + Znode) allowed, A pk
 TWO_LOADS_MAX_VPK = 1.0  # two loads drives the amplifier input: largest safe level, V pk
+TWO_LOADS_R1_MIN = 2.0    # two loads: smallest sane R1, Ω (less is a near short)
+TWO_LOADS_MAX_GAIN = 20.0  # assumed voltage gain when deriving the cap from Max. power
 MIN_LOAD_RATIO = 0.25  # two loads: R2 below this × R1 is a near short, refused
 REPORT_FREQS = (20.0, 1e3, 20e3)
 METHODS = ["Injection (series resistor)", "Two loads"]
@@ -99,10 +101,23 @@ def injection_max_amplitude(rs):
     return min(GEN_MAX_VPK, MAX_INJECT_A_PK * rs)
 
 
-def method_max_amplitude(method, rs):
+def two_load_max_amplitude(r1, max_power=None):
+    """Largest generator amplitude for two loads (V pk): at most TWO_LOADS_MAX_VPK and,
+    when the Amplifier tab's Max. output power and R1 are known, the input that would
+    give that power into R1 at a conservative ×20 assumed gain (review BIC7-7)."""
+    cap = TWO_LOADS_MAX_VPK
+    if max_power is not None and r1 > 0:
+        cap = min(cap, math.sqrt(2.0 * float(max_power) * float(r1))
+                  / TWO_LOADS_MAX_GAIN)
+    return cap
+
+
+def method_max_amplitude(method, rs, r1=None, max_power=None):
     """Largest generator amplitude for a method (V pk), from its safety limits."""
     if method == TWO_LOADS:
-        return TWO_LOADS_MAX_VPK
+        if r1 is None:
+            return TWO_LOADS_MAX_VPK
+        return two_load_max_amplitude(r1, max_power)
     return injection_max_amplitude(rs)
 
 
@@ -289,6 +304,7 @@ class ZoutWorker(QThread):
         self._stop = False
         self._go = threading.Event()
         self._new_amp = None
+        self._restart_point = False
 
     def stop(self):
         self._stop = True
@@ -308,63 +324,112 @@ class ZoutWorker(QThread):
         cur = self._new_amp if self._new_amp is not None else self.cfg.amplitude
         self._new_amp = self._limit(cur)
 
+    def set_max_power(self, max_power):
+        """Max. output power changed: update the two-load cap and lower the drive when
+        the new cap is below the current amplitude (review BIC7-7)."""
+        self.cfg.max_power = float(max_power)
+        cur = self._new_amp if self._new_amp is not None else self.cfg.amplitude
+        self._new_amp = self._limit(cur)
+
     def _limit(self, a):
         """Safe generator amplitude: the method's own cap, the HS3 limit and gen_limit."""
         c = self.cfg
-        a = min(float(a), GEN_MAX_VPK, method_max_amplitude(c.method, c.rs))
+        a = min(float(a), GEN_MAX_VPK,
+                method_max_amplitude(c.method, c.rs, getattr(c, "r1", None),
+                                     getattr(c, "max_power", None)))
         lim = getattr(c, "gen_limit", None)
         if lim is not None:
             a = min(a, float(lim))
         return a
 
     def _take_new_amp(self, dev=None):
+        """Adopt a pending amplitude now; True when the applied amplitude changed."""
         a = self._new_amp
-        if a is not None:
-            a = self._limit(a)
-            if a != self.cfg.amplitude:
-                self.cfg.amplitude = a
-                if dev is not None:
-                    dev.set_amplitude(a)
+        if a is None:
+            return False
+        a = self._limit(a)
+        if a != self.cfg.amplitude:
+            self.cfg.amplitude = a
+            if dev is not None:
+                dev.set_amplitude(a)
+            return True
+        return False
+
+    def _abort_check(self, dev):
+        """should_stop for wait() and measure_point: stop on request, or abort the point
+        when the amplitude changed (the loop redoes it at the new level, BIC7-6)."""
+        if self._stop:
+            return True
+        if self._take_new_amp(dev):
+            self._restart_point = True
+            return True
+        return False
 
     def _sweep(self, dev, rng):
         """One sweep: (f, H, v1, v2, clip, captures) per frequency; ends early on Stop."""
         c = self.cfg
-        stop = lambda: self._stop                     # noqa: E731
         for f in c.freqs:
-            if self._stop:
-                return
-            self._take_new_amp(dev)
-            f_act = dev.set_frequency(f)
-            wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, stop)
-            H, v1, v2, clip, caps = 0j, 0.0, 0.0, False, 0
-            for _ in range(c.averages):
+            while True:
+                if self._stop:
+                    return
+                self._restart_point = False
                 self._take_new_amp(dev)
-                r = bode_hs3.measure_point(dev, f_act, c, rng)
-                H += h_from_point(r)
-                v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
-                clip = clip or r["clip_ch1"] or r["clip_ch2"]
-                caps += r["captures"]
-            yield f_act, H / c.averages, v1 / c.averages, v2 / c.averages, clip, caps
+                f_act = dev.set_frequency(f)
+                try:
+                    wait(0.03 if c.simulate else 0.05 + 5.0 / f_act,
+                         lambda: self._abort_check(dev))
+                    H, v1, v2, clip, caps = 0j, 0.0, 0.0, False, 0
+                    for _ in range(c.averages):
+                        if self._take_new_amp(dev):
+                            self._restart_point = True
+                            raise Aborted
+                        r = bode_hs3.measure_point(dev, f_act, c, rng)
+                        if self._take_new_amp(dev):
+                            self._restart_point = True
+                            raise Aborted
+                        H += h_from_point(r)
+                        v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
+                        clip = clip or r["clip_ch1"] or r["clip_ch2"]
+                        caps += r["captures"]
+                except Aborted:
+                    if self._stop:
+                        return
+                    if not self._restart_point:
+                        raise
+                    continue
+                if self._take_new_amp(dev):
+                    continue
+                yield f_act, H / c.averages, v1 / c.averages, v2 / c.averages, clip, caps
+                break
 
     def run(self):
         c = self.cfg
         dev = None
-        stop = lambda: self._stop                     # noqa: E731
         try:
             self.status.emit("Opening instrument…")
             two = c.method == TWO_LOADS
+            if two and c.r1 < TWO_LOADS_R1_MIN - 1e-9:
+                raise RuntimeError(
+                    f"R1 = {c.r1:g} Ω is too low a load for two loads (a near short; "
+                    f"minimum {TWO_LOADS_R1_MIN:g} Ω).")
             if c.simulate:
                 dev = (SimTwoLoad(c.r1, c.channel, c.resolution) if two else
                        SimInjection(c.rs, c.load, c.channel, c.resolution))
             else:
                 dev = bode_hs3.HS3(c.resolution)
-            dev.should_stop = stop
+            if self._stop:                          # stopped while opening (BIC7-8)
+                self.status.emit("Stopped")
+                return
+            dev.should_stop = lambda: self._abort_check(dev)   # Stop / new amplitude
             # injection: CH2 sees a few mV; two loads: CH1 the small input, CH2 the output
             rng = ([dev.set_range(0, 0.8), dev.set_range(1, 8)] if two else
                    [dev.set_range(0, 8), dev.set_range(1, 0.8)])
             dev.set_generator_trigger(False)
             self._take_new_amp()
             c.amplitude = self._limit(c.amplitude)
+            if self._stop:                          # stopped during the setup above
+                self.status.emit("Stopped")
+                return
             dev.start_generator(c.freqs[0], c.amplitude)
             n = len(c.freqs)
             if not two:
@@ -398,10 +463,20 @@ class ZoutWorker(QThread):
                             raise Aborted
                     if c.simulate:
                         dev.load = c.r2
+                    if self._stop:                     # stopped before sweep 2 (BIC7-8)
+                        raise Aborted
                     self._take_new_amp()               # a limit change while waiting
                     c.amplitude = self._limit(c.amplitude)
+                    if self._stop:
+                        raise Aborted
                     dev.start_generator(c.freqs[0], c.amplitude)
-                    wait(0.03 if c.simulate else 0.5, stop)     # the amplifier settles
+                    try:
+                        wait(0.03 if c.simulate else 0.5,
+                             lambda: self._abort_check(dev))     # the amplifier settles
+                    except Aborted:
+                        if self._stop or not self._restart_point:
+                            raise
+                        self._restart_point = False
                     self.status.emit(f"Sweep 2 of 2, load R2 = {c.r2:g} Ω…" if c.r2 else
                                      "Sweep 2 of 2, no load…")
                     for i, (f_act, H2, v1, v2, clip, caps) in enumerate(self._sweep(dev, rng)):
@@ -475,11 +550,12 @@ class ZoutTab(QWidget):
                              "measured with a multimeter (0 = none). It is taken out of the\n"
                              "result, so Zout is the amplifier alone.")
         self.r1 = QDoubleSpinBox()
-        self.r1.setRange(0.5, 1000)
+        self.r1.setRange(TWO_LOADS_R1_MIN, 1000)
         self.r1.setDecimals(2)
         self.r1.setValue(8.0)
         self.r1.setSuffix(" Ω")
-        self.r1.setToolTip("Load for the first sweep, measured with a multimeter.")
+        self.r1.setToolTip(f"Load for the first sweep, measured with a multimeter (at\n"
+                           f"least {TWO_LOADS_R1_MIN:g} Ω: a lower load is a near short).")
         self.r2 = QDoubleSpinBox()
         self.r2.setRange(0, 1000)
         self.r2.setDecimals(2)
@@ -507,6 +583,7 @@ class ZoutTab(QWidget):
         # a lowered generator limit clamps the amplitude box: the running worker follows
         self.amplitude.valueChanged.connect(self._on_amplitude_changed)
         self.rs.valueChanged.connect(self._apply_amplitude_limits)
+        self.r1.valueChanged.connect(self._apply_amplitude_limits)
         self.averages = QSpinBox()
         self.averages.setRange(1, 16)
         self.averages.setValue(2)
@@ -686,8 +763,9 @@ class ZoutTab(QWidget):
             self.amplitude.setToolTip(
                 "Generator level at the amplifier input: small, so the output stays well\n"
                 "below clipping on both loads (0.1 V pk is about 1 W from a ×20 amplifier\n"
-                f"into 8 Ω). Capped at {TWO_LOADS_MAX_VPK:g} V pk for two loads: the amplifier\n"
-                "is driven at its input directly. Limited on the Amplifier tab.")
+                f"into 8 Ω). Capped at {TWO_LOADS_MAX_VPK:g} V pk and, from Max. output\n"
+                f"power and R1 (a ×{TWO_LOADS_MAX_GAIN:g} gain assumed), lower still: the\n"
+                "amplifier is driven at its input directly. Limited on the Amplifier tab.")
         else:
             self.wiring.setText(
                 "<b>Wiring</b> (one channel at a time): amplifier on, its <b>input shorted</b>, "
@@ -716,8 +794,9 @@ class ZoutTab(QWidget):
         current / two-load level), rounded DOWN to the box's decimals, and push any
         lowering to a running sweep (review LIM6-1, BIC6-1, BIC6-4)."""
         lim = self._gen_limit()
-        cap = min(GEN_MAX_VPK, float(lim), method_max_amplitude(self.method.currentIndex(),
-                                                               self.rs.value()))
+        maxp = self.setup.max_power_w() if self.setup is not None else None
+        cap = min(GEN_MAX_VPK, float(lim), method_max_amplitude(
+            self.method.currentIndex(), self.rs.value(), self.r1.value(), maxp))
         top = max(self.amplitude.minimum(),
                   floor_to_decimals(cap, self.amplitude.decimals()))
         before = self.amplitude.value()
@@ -728,9 +807,11 @@ class ZoutTab(QWidget):
         if self.worker is not None and self.worker.isRunning():
             if hasattr(self.worker, "set_gen_limit"):
                 self.worker.set_gen_limit(lim)
+            if maxp is not None and hasattr(self.worker, "set_max_power"):
+                self.worker.set_max_power(maxp)
             cur = getattr(getattr(self.worker, "cfg", None), "amplitude", 0.0)
             if changed or cur > float(lim) or cur > method_max_amplitude(
-                    self.method.currentIndex(), self.rs.value()):
+                    self.method.currentIndex(), self.rs.value(), self.r1.value(), maxp):
                 if hasattr(self.worker, "set_amplitude"):
                     self.worker.set_amplitude(self.amplitude.value())
 
@@ -778,15 +859,24 @@ class ZoutTab(QWidget):
                     f"{injection_max_amplitude(rs):g} V pk or less, or raise Rs.")
                 return
         if method == TWO_LOADS:
-            if amp > TWO_LOADS_MAX_VPK + 1e-9:
+            r1, r2 = self.r1.value(), self.r2.value()
+            if r1 < TWO_LOADS_R1_MIN - 1e-9:
+                QMessageBox.warning(
+                    self, "Invalid load",
+                    f"R1 = {r1:g} Ω is too low a load for two loads: it is a near short. "
+                    f"Use at least {TWO_LOADS_R1_MIN:g} Ω (e.g. 4 and 8 Ω, or 8 and 16 Ω).")
+                return
+            maxp = self.setup.max_power_w() if self.setup is not None else None
+            cap = two_load_max_amplitude(r1, maxp)
+            if amp > cap + 1e-9:
                 QMessageBox.warning(
                     self, "Amplitude too high",
                     f"Two loads drives the amplifier's input directly: {amp:g} V pk is too "
-                    f"high (a ×20 amplifier would be driven at {amp * 20:g} V pk). Keep the "
-                    f"amplitude at {TWO_LOADS_MAX_VPK:g} V pk or less (0.1 V pk is about 1 W "
-                    "from a ×20 amplifier into 8 Ω).")
+                    f"high (a ×{TWO_LOADS_MAX_GAIN:g} amplifier into R1 = {r1:g} Ω would be "
+                    f"driven at {amp * TWO_LOADS_MAX_GAIN:g} V pk). Keep the amplitude at "
+                    f"{cap:g} V pk or less (derived from Max. output power and R1; 0.1 V pk "
+                    "is about 1 W from a ×20 amplifier into 8 Ω).")
                 return
-            r1, r2 = self.r1.value(), self.r2.value()
             if r2 > 0 and r2 < MIN_LOAD_RATIO * r1:
                 QMessageBox.warning(
                     self, "Invalid load",
@@ -812,6 +902,7 @@ class ZoutTab(QWidget):
             method=method, r1=self.r1.value(), r2=self.r2.value(),
             freqs=freqs, channel=self.channel.currentIndex(), rs=self.rs.value(),
             load=self.load.value(), amplitude=amp,
+            max_power=self.setup.max_power_w() if self.setup is not None else None,
             gen_limit=self._gen_limit(),
             averages=self.averages.value(), resolution=int(self.resolution.currentText()),
             simulate=self.simulate.isChecked(), mode="transfer",

@@ -136,6 +136,7 @@ class SweepWorker(QThread):
         self._new_amp = None
         self._restart_point = False
         self._amp_changed = False
+        self._first_amp = None        # generator amplitude of the first measured point
 
     def stop(self):
         self._stop = True
@@ -152,7 +153,6 @@ class SweepWorker(QThread):
         if a is not None and a != self.cfg.amplitude:
             self.cfg.amplitude = a
             dev.set_amplitude(a)
-            self._amp_changed = True
             return True
         return False
 
@@ -171,8 +171,13 @@ class SweepWorker(QThread):
         dev = None
         try:
             self.status.emit("Opening instrument…")
-            dev = (bode_hs3.Simulated(resolution=c.resolution) if c.simulate
-                   else bode_hs3.HS3(c.resolution))
+            probes = getattr(c, "probes", None)          # sweep snapshot (BOD7-3)
+            if c.simulate:
+                dev = bode_hs3.Simulated(resolution=c.resolution)
+            elif probes is not None:
+                dev = bode_hs3.HS3(c.resolution, probes=probes)
+            else:
+                dev = bode_hs3.HS3(c.resolution)
             dev.should_stop = lambda: self._abort_check(dev)   # Stop / new amplitude
             if self._stop:                          # stopped while opening (BOD6-1)
                 self.status.emit("Stopped")
@@ -216,6 +221,12 @@ class SweepWorker(QThread):
                     break
                 if stopped:
                     break
+                # a calibration is only invalid when the amplitude differed between
+                # measured points; a limit lowered while opening is fine (BOD7-6)
+                if self._first_amp is None:
+                    self._first_amp = c.amplitude
+                elif abs(c.amplitude - self._first_amp) > 1e-9:
+                    self._amp_changed = True
                 self.point.emit(r)
                 self.progress.emit(i + 1, len(freqs))
             self.status.emit("Stopped" if stopped else "Done")
@@ -229,23 +240,19 @@ class SweepWorker(QThread):
 
 
 def _clipped(r, side):
-    """Did the measured channel(s) behind trace `side` clip? Transfer mode: the one
-    trace depends on both channels; stereo: trace 0 = CH1, trace 1 = CH2."""
+    """Is the point behind trace `side` invalid (clipped, dead CH1 or trigger failed)?
+    Transfer mode: the one trace depends on both channels; stereo: trace 0 = CH1,
+    trace 1 = CH2. Invalid points are marked and left out of the summary."""
+    if r.get("trigger_failed") or (side == 0 and r.get("dead_ch1")):
+        return True
     if "gain2_db" in r:
         return bool(r.get("clip_ch1" if side == 0 else "clip_ch2"))
     return side == 0 and bool(r.get("clip_ch1") or r.get("clip_ch2"))
 
 
-# CSV column order (review BOD6-4): the manual's documented order first, then the stereo
-# keys, mode, the calibration columns and the remaining extras. Unknown keys follow.
-RESULT_KEY_ORDER = (
-    "freq_hz", "gain_db", "phase_deg", "vin_pk", "vout_pk",
-    "fs", "range_ch1", "range_ch2", "captures", "clip_ch1", "clip_ch2",
-    "gain2_db", "phase2_deg", "vout2_pk",
-    "mode",
-    "calibrated", "cal_range_differs", "cal_probe_differs",
-    "aliased", "trigger_timeouts",
-)
+# CSV column order (review BOD6-4/SH7-9): shared with bode_hs3.save_csv so the header is
+# globally ordered, not in per-point first-seen order.
+RESULT_KEY_ORDER = bode_hs3.RESULT_KEY_ORDER
 
 
 def _ordered_result(r):
@@ -281,6 +288,7 @@ class BodeTab(QWidget):
         self.cal_folder = settings_store.default_folder()
         self._calibrating = False
         self._cfg = None
+        self._sweep_probes = None               # probe factors snapshot of the sweep
         self._running = False
 
         # ---- settings panel ----
@@ -609,6 +617,7 @@ class BodeTab(QWidget):
         self._load_calibrations()
         self.mode.currentIndexChanged.connect(self._calibration_context_changed)
         self.simulate.toggled.connect(self._calibration_context_changed)
+        self.resolution.currentIndexChanged.connect(self._calibration_context_changed)
         self.amplitude.valueChanged.connect(lambda *_: self._update_cal_label())
         self.amplitude.valueChanged.connect(self._on_amplitude_changed)   # BOD4-2
         self.apply_cal.toggled.connect(self._calibration_context_changed)
@@ -636,13 +645,15 @@ class BodeTab(QWidget):
 
     def _read_settings(self):
         fstart, fstop, freqs = self._freqs()
+        simulate = self.simulate.isChecked()
         return SimpleNamespace(
             fstart=fstart, fstop=fstop, freqs=freqs,
             amplitude=self.amplitude.value(), resolution=int(self.resolution.currentText()),
-            simulate=self.simulate.isChecked(),
+            simulate=simulate,
             mode="stereo" if self.mode.currentText() == MODE_STEREO else "transfer",
             mains=self.setup.mains_hz() if self.setup else 50.0,
             record_length=10000, periods=20, settle=0.02, settle_periods=5,
+            probes=(1.0, 1.0) if simulate else probe_factors(),
         )
 
     @staticmethod
@@ -705,6 +716,7 @@ class BodeTab(QWidget):
         self.results.clear()
         self.raw_results.clear()
         self._calibrating, self._cfg = calibrate, cfg
+        self._sweep_probes = cfg.probes
         self._sweep_amp0 = cfg.amplitude
         self._prev_phase = {}
         for c in (self.gain_curve, self.phase_curve, self.gain2_curve, self.phase2_curve,
@@ -769,12 +781,23 @@ class BodeTab(QWidget):
         self.save_btn.setEnabled(True)
         r = self.results[-1]
         cal = "cal     applied" if r.get("calibrated") else "cal     not applied"
-        if r.get("trigger_timeouts"):
+        if r.get("dead_ch1"):
+            self.status.setText(
+                f"⚠ no signal at CH1 at {fmt_freq(r['freq_hz'])}: point not valid "
+                "(dead or disconnected input). Check the wiring to CH1.")
+            cal += "\n⚠ no signal at CH1"
+        if r.get("trigger_failed"):
+            self.status.setText(
+                f"⚠ the generator-period trigger timed out at {fmt_freq(r['freq_hz'])}: "
+                "too few valid captures, point not valid. Check that the generator is on "
+                "and the sweep's amplitude is not 0.")
+            cal += "\n⚠ trigger timed out: point not valid"
+        elif r.get("trigger_timeouts"):
             self.status.setText(
                 f"⚠ the generator-period trigger timed out at {fmt_freq(r['freq_hz'])} "
-                f"({r['trigger_timeouts']} of {r['captures']} captures): the phase there is "
-                "not valid. Check that the generator is on and the sweep's amplitude is not 0.")
-            cal += "\n⚠ trigger timed out"
+                f"({r['trigger_timeouts']} capture(s) skipped): the valid captures were "
+                "averaged. Check that the generator is on and the amplitude is not 0.")
+            cal += "\n⚠ trigger timeouts skipped"
         clipped = [f"CH{i + 1}" for i in (0, 1) if r.get(f"clip_ch{i + 1}")]
         if clipped:
             self.status.setText(
@@ -1095,12 +1118,25 @@ class BodeTab(QWidget):
         if n_clip:
             self.status.setText(f"{self.status.text()}  ⚠ {n_clip} point(s) clipped "
                                 "(orange ×): not valid. Lower the amplitude or use a probe.")
-        timed_out = [r["freq_hz"] for r in self.raw_results if r.get("trigger_timeouts")]
+        dead = [r["freq_hz"] for r in self.raw_results if r.get("dead_ch1")]
+        if dead:
+            self.status.setText(
+                f"{self.status.text()}  ⚠ no signal at CH1 at {len(dead)} point(s) "
+                f"({', '.join(fmt_freq(f) for f in dead[:3])}{' …' if len(dead) > 3 else ''}): "
+                "not valid.")
+        failed = [r["freq_hz"] for r in self.raw_results if r.get("trigger_failed")]
+        if failed:
+            self.status.setText(
+                f"{self.status.text()}  ⚠ the generator-period trigger timed out at "
+                f"{len(failed)} point(s) ({', '.join(fmt_freq(f) for f in failed[:3])}"
+                f"{' …' if len(failed) > 3 else ''}): too few valid captures, not valid.")
+        timed_out = [r["freq_hz"] for r in self.raw_results
+                     if r.get("trigger_timeouts") and not r.get("trigger_failed")]
         if timed_out:
             self.status.setText(
                 f"{self.status.text()}  ⚠ the generator-period trigger timed out at "
                 f"{len(timed_out)} point(s) ({', '.join(fmt_freq(f) for f in timed_out[:3])}"
-                f"{' …' if len(timed_out) > 3 else ''}): their phase is not valid.")
+                f"{' …' if len(timed_out) > 3 else ''}): timed-out captures were skipped.")
         n_alias = sum(1 for r in self.raw_results if r.get("aliased"))
         if n_alias and self._cfg is not None:
             note = self._nyquist_note(self._cfg)
@@ -1151,7 +1187,9 @@ class BodeTab(QWidget):
         if cfg is None or len(self.raw_results) < len(cfg.freqs):
             self.status.setText("Calibration not stored: the sweep did not finish.")
             return
-        amp0 = getattr(self, "_sweep_amp0", cfg.amplitude)
+        first_amp = getattr(self.worker, "_first_amp", None)
+        amp0 = first_amp if first_amp is not None else getattr(self, "_sweep_amp0",
+                                                                cfg.amplitude)
         if (abs(cfg.amplitude - amp0) > 1e-9
                 or getattr(self.worker, "_amp_changed", False)):
             self.status.setText(
@@ -1160,16 +1198,18 @@ class BodeTab(QWidget):
                 "different amplitudes. Calibrate again at the new amplitude.")
             return
         bad = [r["freq_hz"] for r in self.raw_results
-               if r.get("trigger_timeouts") or r.get("clip_ch1") or r.get("clip_ch2")]
+               if r.get("trigger_timeouts") or r.get("trigger_failed")
+               or r.get("dead_ch1") or r.get("clip_ch1") or r.get("clip_ch2")]
         if bad:
             self.status.setText(
-                f"Calibration not stored: {len(bad)} point(s) clipped or the trigger timed out "
-                f"(first at {fmt_freq(bad[0])}). Check the loop-back connection and the "
-                "amplitude, and calibrate again.")
+                f"Calibration not stored: {len(bad)} point(s) clipped, the trigger timed out "
+                f"or CH1 had no signal (first at {fmt_freq(bad[0])}). Check the loop-back "
+                "connection and the amplitude, and calibrate again.")
             return
+        probes = ((1.0, 1.0) if cfg.simulate else
+                  self._sweep_probes if self._sweep_probes is not None else probe_factors())
         cal = bode_cal.Calibration(cfg.mode, self.raw_results, cfg.amplitude, cfg.resolution,
-                                   simulated=cfg.simulate,
-                                   probes=(1.0, 1.0) if cfg.simulate else probe_factors())
+                                   simulated=cfg.simulate, probes=probes)
         self.cal[self._cal_key(cfg.mode, cfg.simulate)] = cal
         note = ""
         if not cfg.simulate:
@@ -1229,7 +1269,9 @@ class BodeTab(QWidget):
             text += (f"\n⚠ made at {cal.resolution} bit; at "
                      f"{self.resolution.currentText()} bit the sample rates and so the "
                      "correction differ. Calibrate again at this resolution.")
-        probes = probe_factors()
+        probes = (self._sweep_probes
+                  if self._busy_sweep() and self._sweep_probes is not None
+                  else probe_factors())
         if not self.simulate.isChecked() and cal.probes is not None \
                 and cal.probes_differ(probes):
             text += (f"\n⚠ made with probes ×{cal.probes[0]:g} / ×{cal.probes[1]:g}; the "
@@ -1239,7 +1281,8 @@ class BodeTab(QWidget):
         if self.apply_cal.isChecked() and self.results and not self._calibrating:
             uncal = self._uncalibrated(0)
             mismatch = sum(1 for r in self.results if r.get("cal_probe_differs"))
-            outside = max(0, sum(uncal) - mismatch)
+            incomplete = sum(1 for r in self.results if r.get("cal_incomplete"))
+            outside = max(0, sum(uncal) - mismatch - incomplete)
             ranges = sum(1 for r in self.results if r.get("cal_range_differs"))
             if outside:
                 text += (f"\n⚠ {outside} point(s) outside the calibrated frequencies: shown "
@@ -1247,6 +1290,9 @@ class BodeTab(QWidget):
             if mismatch:
                 text += (f"\n⚠ {mismatch} point(s) measured with other probes: shown "
                          "uncorrected.")
+            if incomplete:
+                text += (f"\n⚠ {incomplete} point(s) could not be corrected: the calibration "
+                         "has no curve for that channel.")
             if ranges:
                 text += (f"\n⚠ {ranges} point(s) on other input ranges than the calibration: "
                          "the correction may be off by up to ±0.1 dB there.")
@@ -1258,13 +1304,15 @@ class BodeTab(QWidget):
     def _derive(self):
         """self.results = raw results, calibrated (if wanted) and phase-unwrapped."""
         out = []
+        sim = self._cfg.simulate if self._cfg is not None else None
+        probes = None if sim else (self._sweep_probes if self._sweep_probes is not None
+                                   else probe_factors())
         for raw in self.raw_results:
             # the calibration of the data's own kind (simulated or not), whatever the
             # Simulate box says now
-            sim = self._cfg.simulate if self._cfg is not None else None
             cal = None if self._calibrating else self._active_calibration(
                 bode_cal.result_mode(raw), sim)
-            out.append(_ordered_result(cal.correct(raw, probes=None if sim else probe_factors())
+            out.append(_ordered_result(cal.correct(raw, probes=probes)
                                        if cal else dict(raw, calibrated=False)))
         for key in ("phase_deg", "phase2_deg"):
             idx = [i for i, x in enumerate(out) if key in x]
@@ -1505,6 +1553,7 @@ class MainWindow(QMainWindow):
         self.scope.set_gen_amp_limit(lim)
         self.scope.set_probe_factors(self.amp.probe_factors())
         self.dist.set_probe_factors(self.amp.probe_factors())
+        self.bode._calibration_context_changed()       # probes/limit changed (BOD7-5)
         getattr(self.dist, "update_from_setup", lambda: None)()    # load/limits -> tiles
         self.hum.update_from_setup()
         self.power.update_from_setup()

@@ -145,7 +145,8 @@ def test_zout_two_load_sweep2_uses_the_lowered_amplitude(monkeypatch):
     monkeypatch.setattr(it.bode_hs3, "measure_point", measure_point)
     w.swap.connect(lambda r1, r2: w.proceed())
     w.run()
-    assert len(measured) == 4                         # 2 points per sweep
+    # 2 points per sweep, plus the point in hand when the limit was lowered (BIC7-6)
+    assert len(measured) == 5
     assert len(starts) == 2
     assert starts[0] == pytest.approx(0.1)
     assert starts[1] == pytest.approx(0.05)           # sweep 2 restarts at the new limit

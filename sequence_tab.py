@@ -482,7 +482,12 @@ class SequenceTab(QWidget):
         s = self.setup
         if s is None:
             return
-        self.power.setMaximum(max(0.01, s.max_power_w()))
+        maxp = s.max_power_w()
+        self.power.setMaximum(max(0.01, maxp))
+        if hasattr(self, "_test_power"):
+            # a Max. output power lowered during a sequence caps its test power (the
+            # fixed-level steps, the Bode step and the report; review AMP7-9)
+            self._test_power = min(self._test_power, maxp)
         name = s.dut_name() or "<i>no name</i>"
         self.dut_label.setText(f"<b>Device</b>: {name}<br><span style='color:gray'>Load "
                                f"{s.load_ohm():g} Ω, rated {s.rated_w():g} W, max. "
@@ -733,10 +738,17 @@ class SequenceTab(QWidget):
             self._t_step = time.monotonic()
             self._note = note
             pre_status = tab.status.text() if hasattr(tab, "status") else ""
-            if tab is self.main.bode:
-                tab.start_sweep()
-            else:
-                tab.start()
+            try:
+                if tab is self.main.bode:
+                    tab.start_sweep()
+                else:
+                    tab.start()
+            except Exception as e:                      # a step's start failed (review AMP7-7)
+                self._record(self._queue[self._i], "failed",
+                             str(e) or type(e).__name__, 0.0)
+                self._restore_settings()
+                self._stopping = True
+                break
             if not tab.is_running():
                 st = tab.status.text() if hasattr(tab, "status") else ""
                 if st == pre_status:              # the tab didn't update it (e.g. a dialog)
@@ -847,11 +859,20 @@ class SequenceTab(QWidget):
                    note=getattr(self, "_note", "") if tab is not None else "", html="",
                    image=None, csv=None)
         self._note = ""
-        if tab is not None and (getattr(tab, "last", 0) is None or
-                                getattr(tab, "result", 0) is None or
-                                # the Amplifier tab keeps its result list in `results`
-                                (isinstance(getattr(tab, "results", None), (list, tuple))
-                                 and not tab.results)):
+        no_result = tab is not None and (
+            getattr(tab, "last", 0) is None or getattr(tab, "result", 0) is None)
+        if tab is not None and not no_result:
+            # result containers of the tabs: Amplifier and Bode keep `results`, THD vs
+            # power and THD vs frequency `points`, Crosstalk and Output impedance `data`
+            # (dict of lists); the others `last` / `result` above (review AMP7-10)
+            for name in ("results", "points"):
+                v = getattr(tab, name, None)
+                if isinstance(v, (list, tuple)) and not v:
+                    no_result = True
+            data = getattr(tab, "data", None)
+            if isinstance(data, dict) and not any(data.values()):
+                no_result = True
+        if no_result:
             tab = None                    # the run gave no result: the tab still shows an old one
         if tab is not None:
             parts = []

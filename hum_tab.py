@@ -694,7 +694,7 @@ class HumTab(QWidget):
             return None, "HS3 floor not applied: it was measured with another band"
         return fl, ""
 
-    def _on_result(self, d, rezoom=True):
+    def _on_result(self, d, rezoom=True, update_status=True):
         self.last = d
         c = d["cfg"]
         chans = d["chans"]
@@ -754,7 +754,9 @@ class HumTab(QWidget):
             msg += "  (" + "; ".join(notes) + ")"
         if warnings:
             msg += "  ⚠ " + "  ⚠ ".join(warnings)
-        if not self._stopping:                   # Stop owns the status until "Stopped"
+        # Stop owns the status until "Stopped"; a palette-change redraw must not replace
+        # a final "Stopped" / "Error" / floor status with the cached result text (HIS7-5)
+        if update_status and not self._stopping:
             self.status.setText(msg)
 
     def _fill_table(self, chans):
@@ -862,7 +864,7 @@ class HumTab(QWidget):
 
     def changeEvent(self, e):
         if e.type() == QEvent.PaletteChange and self.last is not None:
-            self._on_result(self.last, rezoom=False)     # recolour tiles and table
+            self._on_result(self.last, rezoom=False, update_status=False)  # recolour only
         super().changeEvent(e)
 
     # ------------------------------------------------------------------ export

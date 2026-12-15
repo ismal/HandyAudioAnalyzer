@@ -1095,6 +1095,8 @@ class ThdTab(QWidget):
     def _set_tile(self, key, value, sub=" "):
         """value / sub: a string, or a list of (channel, text) for one line per channel."""
         val, s = self.tiles[key]
+        val.setToolTip("")                        # no tooltip of the previous result (FFT7-8)
+        s.setToolTip("")
         val.setTextFormat(Qt.RichText)            # values may hold '&lt;' and colour spans
         s.setTextFormat(Qt.RichText)
         if isinstance(value, list):
@@ -1133,12 +1135,19 @@ class ThdTab(QWidget):
     def _running(self):
         return self.worker is not None and self.worker.isRunning()
 
+    def _hint_max(self):
+        """Highest plausible external fundamental hint: the Nyquist frequency of the
+        fastest rate in the acquisition table (review FFT7-7)."""
+        return max((v[0] for v in self._rates.values()), default=0.0) / 2
+
     def _preview_f0(self):
         try:
             if self.source.currentIndex() == 0:
                 f0 = parse_freq(self.freq.text())
             elif self.hint.text().strip():
                 f0 = parse_freq(self.hint.text())
+                if not f0 <= self._hint_max():
+                    return None
             else:
                 return None
         except (ValueError, OverflowError):
@@ -1151,7 +1160,7 @@ class ThdTab(QWidget):
         if self.auto_acq.isChecked():
             f0 = self._preview_f0()
             if f0 is None:
-                if self.source.currentIndex() == 1:
+                if self.source.currentIndex() == 1 and not self.hint.text().strip():
                     self.acq_label.setText("Chosen after locating the fundamental.")
                 else:
                     self.acq_label.setText("–")
@@ -1219,6 +1228,12 @@ class ThdTab(QWidget):
                 raise ValueError("The fundamental hint must be a finite frequency.")
             if not hint > 0:                   # 0 Hz would give fs = 0 (review FFT4-4)
                 hint = None
+            elif hint > self._hint_max():
+                # a huge finite value overflowed choose_acquisition in the worker (FFT7-7)
+                raise ValueError(
+                    f"The fundamental hint ({fmt_freq(hint)}) is above the instrument's "
+                    f"highest Nyquist frequency ({fmt_freq(self._hint_max())}). Enter a "
+                    "lower frequency or leave the hint empty.")
         bw = parse_freq(self.bandwidth.text()) if self.bandwidth.text().strip() else None
         if bw is not None and not (math.isfinite(bw) and bw > 0):
             raise ValueError("The THD+N bandwidth must be a finite frequency above 0.")
@@ -1425,7 +1440,9 @@ class ThdTab(QWidget):
                 cells = [str(h.order) if h.order > 1 else "1 (fund.)", fmt_freq(h.freq),
                          lt + fmt_volt(h.vrms), f"{lt}{h.dbc:.2f}", lt + fmt_pct(h.pct)]
             else:
-                cells = [str(h.order), fmt_freq(h.freq), h.note, "–", "–"]
+                # the note ("above bandwidth" / "above Nyquist") stays in the tooltip, not
+                # in the V rms column (review FFT7-6)
+                cells = [str(h.order), fmt_freq(h.freq), "–", "–", "–"]
             for j, text in enumerate([f"CH{ch + 1}"] + cells):
                 it = QTableWidgetItem(text)
                 it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter if j > 1 else Qt.AlignCenter)

@@ -122,12 +122,16 @@ def _set(w, kind, text):
             lo_v, hi_v = ((slider.minimum() * step, slider.maximum() * step)
                           if slider is not None and step else (None, None))
         want = wanted
+        clamped = False
         if lo_v is not None:
             # inside the widget's own range: a huge integer would otherwise raise
             # OverflowError in setValue instead of being limited with a note (SH5-1)
             want = min(max(want, lo_v), hi_v)
+            clamped = want != wanted
         w.setValue(want)
-        if abs(w.value() - wanted) > 1e-9 * max(1.0, abs(wanted)):
+        # a value inside the range that the widget quantises to its step (ValueSlider
+        # 0.01 V, a spin box's decimals) is applied as the nearest step, not out of range
+        if clamped and abs(w.value() - wanted) > 1e-9 * max(1.0, abs(wanted)):
             rng = (f" outside {lo_v:g} … {hi_v:g};" if lo_v is not None
                    else " out of range;")
             return f"{wanted:g} is{rng} set to {w.value():g}"

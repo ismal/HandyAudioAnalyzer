@@ -80,7 +80,9 @@ def test_running_sweep_amplitude_can_be_lowered(app, monkeypatch):
     monkeypatch.setattr(bt.SimBalance, "set_frequency", set_frequency)
     w.run()
     assert cfg.amplitude == pytest.approx(0.1)
-    assert [p["v1"] for p in pts] == pytest.approx([0.5, 0.5, 0.1], rel=0.01)
+    # BIC7-3: the point in hand is re-measured at the lowered level (as the Bode tab),
+    # not kept at the old 0.5 V pk
+    assert [p["v1"] for p in pts] == pytest.approx([0.5, 0.1, 0.1], rel=0.01)
 
 
 # ---- BAL4-3: a pending zero does not survive start --------------------------------------- #

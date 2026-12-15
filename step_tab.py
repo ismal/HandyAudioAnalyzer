@@ -428,6 +428,8 @@ class StepWorker(QThread):
             self.status.emit("Opening instrument…")
             dev = SimStep(c) if c.simulate else StepHS3()
             dev.should_stop = self._stopping
+            if self._stop:
+                raise Aborted
             (self._square, self._oscillation, self._recovery)[c.mode](dev)
             self.status.emit("Stopped" if self._stop else "Done")
         except Aborted:
@@ -459,6 +461,8 @@ class StepWorker(QThread):
         self.status.emit("Measuring the gain…")
         self._adopt_limit()
         probe = self._probe()
+        if self._stop:
+            raise Aborted
         f_act = dev.standard("Square", c.freq, probe)
         self._driven = probe
         self._settle(settle, dev)
@@ -477,25 +481,46 @@ class StepWorker(QThread):
             rnd += 1
             self.status.emit(f"{bits} bit · {fs / 1e6:.4g} MSa/s · measuring"
                              + (f" (round {rnd})…" if rnd > 1 else "…"))
-            amp = self._target_amp(gain, amp, dev, force=True)
-            sums = {ch: None for ch in c.channels}
-            periods, clipped, m = [], [False, False], None
-            for k in range(c.averages):
-                amp = self._target_amp(gain, amp, dev)
-                fs, xs, clip = self._capture(dev, fs, N_REC, rng, autorange=False)
-                amp = self._sync_after_capture(dev, amp, gain)
-                for ch in c.channels:
-                    e = sa.edges(xs[ch])
-                    t0, p = sa.period_fit(e)
-                    if p is None:
-                        raise RuntimeError(f"No square wave found on CH{ch + 1}.")
-                    if m is None:
-                        m = sa.fold_bins(p)
-                    y = sa.fold(xs[ch], t0, p, m)
-                    sums[ch] = y if sums[ch] is None else sums[ch] + y
-                    periods.append(p)
-                    clipped[ch] = clipped[ch] or clip[ch]
-                self.progress.emit(k + 1, c.averages)
+            # All captures of one average must be at one amplitude and one setup: if the
+            # limit or setup changes during a capture or between captures, the partial
+            # average is discarded and the round starts again at the new target (HIS7-1).
+            while not self._stop:
+                amp = self._target_amp(gain, amp, dev, force=True)
+                setup0 = (c.level, c.gen_limit, c.load, c.max_power)
+                sums = {ch: None for ch in c.channels}
+                periods, clipped, m = [], [False, False], None
+                amp_avg = None
+                restart = False
+                for k in range(c.averages):
+                    amp = self._target_amp(gain, amp, dev)
+                    a0 = amp
+                    if (amp_avg is not None and a0 != amp_avg) \
+                            or (c.level, c.gen_limit, c.load, c.max_power) != setup0:
+                        restart = True
+                        break
+                    fs, xs, clip = self._capture(dev, fs, N_REC, rng, autorange=False)
+                    amp = self._sync_after_capture(dev, amp, gain)
+                    self._adopt_limit()
+                    if amp != a0 or (c.level, c.gen_limit, c.load, c.max_power) != setup0:
+                        restart = True                 # changed during the capture
+                        break
+                    for ch in c.channels:
+                        e = sa.edges(xs[ch])
+                        t0, p = sa.period_fit(e)
+                        if p is None:
+                            raise RuntimeError(f"No square wave found on CH{ch + 1}.")
+                        if m is None:
+                            m = sa.fold_bins(p)
+                        y = sa.fold(xs[ch], t0, p, m)
+                        sums[ch] = y if sums[ch] is None else sums[ch] + y
+                        periods.append(p)
+                        clipped[ch] = clipped[ch] or clip[ch]
+                    amp_avg = a0
+                    self.progress.emit(k + 1, c.averages)
+                if not restart:
+                    break
+            if self._stop:
+                break
             period_s = float(np.mean(periods)) / fs
             chans = {}
             for ch in c.channels:
@@ -503,7 +528,7 @@ class StepWorker(QThread):
                 chans[ch] = dict(y=y, metrics=sa.square_metrics(y, period_s), clip=clipped[ch],
                                  range=rng[ch])
             self.result.emit(dict(run=c.run, mode=0, f=f_act, fs=fs, bits=bits,
-                                  period=period_s, chans=chans, amp=amp, gain=gain, round=rnd,
+                                  period=period_s, chans=chans, amp=amp_avg, gain=gain, round=rnd,
                                   load=c.load_note))
             if not c.repeat:
                 break
@@ -516,6 +541,8 @@ class StepWorker(QThread):
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
         self._adopt_limit()
         probe = self._probe()
+        if self._stop:
+            raise Aborted
         f_act = dev.standard("Sine", c.osc_freq, probe)
         self._driven = probe
         self.status.emit("Measuring the gain…")
@@ -563,25 +590,57 @@ class StepWorker(QThread):
             for ch in (0, 1):
                 rng[ch] = dev.set_range(ch, rng[ch])
             amp = self._target_amp(gain, amp, dev)
+            if self._stop:
+                raise Aborted
             self._set_amp(dev, amp)
             self._settle(0.3, dev)
-            recs, clip = {ch: [] for ch in c.channels}, [False, False]
-            for k in range(n_rec):
+            # Records of one check must all be at one amplitude and setup: if the limit or
+            # setup changes during or between records, the partial set is discarded and
+            # collected again at the new target (HIS7-1).
+            while not self._stop:
                 amp = self._target_amp(gain, amp, dev)
-                fs, xs, cl = self._capture(dev, fs_max, N_REC, rng,
-                                           autorange=(k == 0 and whole))
-                amp = self._sync_after_capture(dev, amp, gain)
-                self._check_power(xs)             # every record: each covers part of a cycle
-                for ch in c.channels:
-                    recs[ch].append(xs[ch].astype(np.float32))    # 12 bit: plenty
-                    clip[ch] = clip[ch] or cl[ch]
-                self.progress.emit(k + 2, n_rec + 1)
-            amp = self._target_amp(gain, amp, dev)
+                a0 = amp
+                if self._driven is None or self._driven != a0:
+                    self._set_amp(dev, a0)
+                setup0 = (c.level, c.gen_limit, c.load, c.max_power)
+                recs, clip = {ch: [] for ch in c.channels}, [False, False]
+                amp_avg = None
+                restart = False
+                k = 0
+                while k < n_rec:
+                    amp = self._target_amp(gain, amp, dev)
+                    a0 = amp
+                    if (amp_avg is not None and a0 != amp_avg) \
+                            or (c.level, c.gen_limit, c.load, c.max_power) != setup0:
+                        restart = True
+                        break
+                    fs, xs, cl = self._capture(dev, fs_max, N_REC, rng,
+                                               autorange=(k == 0 and whole))
+                    amp = self._sync_after_capture(dev, amp, gain)
+                    self._adopt_limit()
+                    self._check_power(xs)         # every record: each covers part of a cycle
+                    if amp != a0 or (c.level, c.gen_limit, c.load, c.max_power) != setup0:
+                        restart = True            # changed during the capture
+                        break
+                    for ch in c.channels:
+                        recs[ch].append(xs[ch].astype(np.float32))    # 12 bit: plenty
+                        clip[ch] = clip[ch] or cl[ch]
+                    amp_avg = a0
+                    self.progress.emit(k + 2, n_rec + 1)
+                    k += 1
+                if not restart:
+                    break
+            if self._stop:
+                break
+            amp = amp_avg if amp_avg is not None else amp
             self._tone_off(dev)                   # nothing driven while analysing
             chans = {}
             n_show = min(N_REC, int(round(2.5 * fs / f_act)))
             for ch in c.channels:
-                d = sa.oscillation(recs[ch], fs, f_act, clipped=clip[ch])
+                # a driven output that itself clips (flat-topped) also has no verdict, even
+                # when the scope range had headroom (review HIS7-8)
+                cl_ch = bool(clip[ch] or sa.waveform_clipped(recs[ch]))
+                d = sa.oscillation(recs[ch], fs, f_act, clipped=cl_ch)
                 fi, si = sa.log_decimate(idle[ch]["freqs"], idle[ch]["spectrum"], 5e3, 5e6)
                 fd, sd = sa.log_decimate(d["freqs"], d["spectrum"], 5e3, 5e6)
                 for r in (idle[ch], d):
@@ -591,7 +650,7 @@ class StepWorker(QThread):
                 chans[ch] = dict(idle=idle[ch], driven=d, idle_plot=(fi, si), plot=(fd, sd),
                                  signal=x0[N_REC // 2:N_REC // 2 + n_show],
                                  residual=d["residual"][N_REC // 2:N_REC // 2 + n_show],
-                                 clip=clip[ch], range=rng[ch], range_idle=rng_idle[ch])
+                                 clip=cl_ch, range=rng[ch], range_idle=rng_idle[ch])
                 d.pop("residual")
                 idle[ch].pop("residual", None)
             self.result.emit(dict(run=c.run, mode=1, f=f_act, fs=fs, chans=chans, amp=amp,
@@ -650,6 +709,8 @@ class StepWorker(QThread):
         buf, f_t = sa.flat_buffer(REC_NBUF, REC_FA, c.rec_freq, 1.0)
         self._adopt_limit()
         probe = self._probe()
+        if self._stop:
+            raise Aborted
         fa = dev.arbitrary(buf, REC_FA, probe)
         self._driven = probe
         self._settle(0.7, dev)
@@ -674,6 +735,8 @@ class StepWorker(QThread):
             self._recovery_levels(c, gain)
         self._check_recovery(c, quiet_rel, p_burst)
         buf, _ = sa.flat_buffer(REC_NBUF, REC_FA, c.rec_freq, 1.0)
+        if self._stop:
+            raise Aborted
         dev.arbitrary(buf, fa, quiet_in)
         self._driven = quiet_in
         ref_level = quiet_in                       # tone level the reference is measured at
@@ -693,6 +756,8 @@ class StepWorker(QThread):
         p_burst = (burst_in * gain) ** 2 / (2 * c.load)
         self._check_recovery(c, quiet_rel, p_burst)
         buf, f_t, _ = sa.burst_buffer(REC_NBUF, REC_FA, c.rec_freq, burst_s, quiet_rel)
+        if self._stop:
+            raise Aborted
         dev.arbitrary(buf, fa, burst_in)
         self._driven = burst_in
         span = REC_NBUF / fa - burst_s - 0.025
@@ -703,27 +768,36 @@ class StepWorker(QThread):
         k = 0
         while k < c.averages:
             if self._stop:
-                return
+                raise Aborted
             self._adopt_limit()
             vin_lim, quiet_in, target_burst, _qr, _od, _pb = \
                 self._recovery_levels(c, gain)
-            od_act = 20 * math.log10(target_burst / vin_lim)
             lowered = self._driven is not None and self._driven < burst_in
-            if target_burst < burst_in or lowered:
+            if target_burst != burst_in or lowered:
+                if k > 0:
+                    # the burst level changed mid-average: discard the captures taken at
+                    # the old level and average again at the new one (HIS7-6)
+                    for ch in c.channels:
+                        curves[ch].clear()
+                        burst_pk[ch] = 0.0
+                    clipped = [False, False]
+                    k = 0
                 burst_in = target_burst
                 # the quiet tail of the buffer must stay at the reference level
                 quiet_rel = ref_level / burst_in
                 p_pred = (burst_in * gain) ** 2 / (2 * c.load)
                 self._check_recovery(c, quiet_rel, p_pred)
-                od_act = 20 * math.log10(burst_in / vin_lim)
                 buf, f_t_new, _ = sa.burst_buffer(REC_NBUF, REC_FA, c.rec_freq, burst_s,
                                                   quiet_rel)
                 f_t = f_t_new
+                if self._stop:
+                    raise Aborted
                 dev.arbitrary(buf, fa, burst_in)
                 self._driven = burst_in
                 self.level.emit(burst_in, gain)
             else:
                 quiet_rel = ref_level / burst_in
+            od_act = 20 * math.log10(burst_in / vin_lim)
             self.status.emit(f"Bursts: capture {k + 1} of {c.averages}…")
             fs, xs, clip = self._capture(dev, REC_FS, N_REC, rng, autorange=(k == 0))
             if self._driven is not None and self._driven < burst_in:
@@ -750,6 +824,12 @@ class StepWorker(QThread):
             self.progress.emit(k + 1, c.averages)
             k += 1
         self._adopt_limit()
+        # report what was actually delivered against the (possibly changed) setup: the
+        # burst's overdrive and the quiet tone's level relative to the current power limit
+        vin_lim, quiet_in, target_burst, _qr, _od, _pb = self._recovery_levels(c, gain)
+        od_act = 20 * math.log10(burst_in / vin_lim)
+        quiet_db = 20 * math.log10(max(ref_level, 1e-12) / vin_lim)
+        quiet_rel = ref_level / burst_in
         chans = {}
         for ch in c.channels:
             if not curves[ch]:
@@ -771,7 +851,7 @@ class StepWorker(QThread):
                              range=rng[ch], n=len(curves[ch]))
         self.result.emit(dict(run=c.run, mode=2, f=f_t, fs=fs, chans=chans, amp=burst_in,
                               gain=gain, overdrive=od_act, burst_s=burst_s, round=1,
-                              load=c.load_note, quiet_db=QUIET_DB))
+                              load=c.load_note, quiet_db=quiet_db))
 
 
 # --------------------------------------------------------------------------- #
@@ -1408,8 +1488,8 @@ class StepTab(QWidget):
 
         def verdict(o):
             if o["verdict"] == "clipped":
-                return ("no verdict: the output clipped (harmonics of the clipped tone are "
-                        "not masked)")
+                return ("no verdict: the output clipped (a clipped tone's harmonics cannot "
+                        "be told from an oscillation)")
             if o["verdict"] == "masked":
                 return "no verdict: the whole band is the tone's harmonics"
             txt = f"{fmt_v(o['level'])} at {fmt_freq(o['line_f'])}"
@@ -1465,6 +1545,9 @@ class StepTab(QWidget):
         key += ref_key
         self.key.setText(" &nbsp;&nbsp; ".join(key))
         lines = []
+        if r.get("overdrive") is not None:
+            lines.append(f"<span style='color:gray'>burst {r['overdrive']:+.1f} dB, quiet tone "
+                         f"{r.get('quiet_db', QUIET_DB):g} dB re the power limit</span>")
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
             m = d["metrics"]
@@ -1509,9 +1592,14 @@ class StepTab(QWidget):
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
                 w.writerows(dut_rows(getattr(self, "setup", None)))
-                w.writerow(["# " + MODES[r["mode"]], time.strftime("%Y-%m-%d %H:%M:%S"),
-                            f"{r['f']:.6g} Hz", f"load {r['load']}",
-                            f"generator {r['amp']:.4g} V pk", f"gain {r['gain']:.4g}"])
+                head = ["# " + MODES[r["mode"]], time.strftime("%Y-%m-%d %H:%M:%S"),
+                        f"{r['f']:.6g} Hz", f"load {r['load']}",
+                        f"generator {r['amp']:.4g} V pk", f"gain {r['gain']:.4g}"]
+                if r["mode"] == 2:
+                    head += [f"burst overdrive {r['overdrive']:+.2f} dB re the power limit",
+                             f"quiet tone {r.get('quiet_db', QUIET_DB):.2f} dB re the power "
+                             "limit"]
+                w.writerow(head)
                 if r["mode"] == 0:
                     keys = ("pp", "rise", "fall", "overshoot", "undershoot", "ring_hz", "zeta",
                             "tilt", "f_l", "f_h")

@@ -104,14 +104,25 @@ def load_bode_csv(path):
         return fallback if fallback < n_cols else None
 
     fi, gi, pi = pick(_FREQ_COLS, 0), pick(_GAIN_COLS, 1), pick(_PHASE_COLS, 2)
-    if header and (fi is None or gi is None):     # unknown names (e.g. "Frequenz;Verstärkung")
-        fi, gi = 0, 1
-        pi = 2 if n_cols > 2 else None
+    if header and (fi is None or gi is None):
+        # unknown names (e.g. "Frequenz;Verstärkung"): keep every recognised column and
+        # fill only the missing ones from the lowest unused columns, so
+        # "Frequency;Phase;Verstärkung" keeps Phase in the phase column (SH7-4)
+        used = {i for i in (fi, gi, pi) if i is not None}
+        free = [i for i in range(n_cols) if i not in used]
+        missing = [name for name, idx in (("f", fi), ("g", gi), ("p", pi)) if idx is None]
+        filled = {}
+        for name in missing:
+            filled[name] = free.pop(0) if free else None
+        fi = fi if fi is not None else filled["f"]
+        gi = gi if gi is not None else filled["g"]
+        pi = pi if pi is not None else filled["p"]
     if fi is None or gi is None:
         raise ValueError("No frequency and gain columns found.")
-    # a stereo measurement of this program also has CH2 columns
+    # a stereo measurement of this program also has CH2 columns and a mode column
     g2 = header.index("gain2_db") if header and "gain2_db" in header else None
     p2 = header.index("phase2_deg") if header and "phase2_deg" in header else None
+    mi = header.index("mode") if header and "mode" in header else None
     out = []
     for r in data:
         try:
@@ -122,6 +133,13 @@ def load_bode_csv(path):
                     d["phase_deg"] = _number(r[pi], comma_decimal)
                 except (ValueError, IndexError):
                     pass
+            if mi is not None:
+                try:
+                    mode = r[mi].strip().lower()
+                except IndexError:
+                    mode = ""
+                if mode in ("stereo", "transfer"):     # ignore other tools' mode labels
+                    d["mode"] = mode
             if g2 is not None and p2 is not None:
                 try:                              # a bad CH2 cell keeps the CH1 point
                     d["gain2_db"] = _number(r[g2], comma_decimal)
@@ -214,10 +232,20 @@ class RefSlot(QFrame):
     # ---- data ----
     def set_points(self, points, name):
         self.points = [dict(p) for p in points]
-        # the mode the reference was measured in (older files: from the CH2 columns)
+        # the mode the reference was measured in: a mode column when present, otherwise
+        # stereo as soon as any point has CH2 data (the first point may have blank CH2
+        # cells while later points are measured - SH7-5)
         if self.points:
-            first = self.points[0]
-            self.mode = first.get("mode") or ("stereo" if "gain2_db" in first else "transfer")
+            modes = [str(p.get("mode")).strip().lower() for p in self.points if p.get("mode")
+                     and str(p.get("mode")).strip().lower() in ("stereo", "transfer")]
+            has_ch2 = any(p.get("gain2_db") is not None or p.get("phase2_deg") is not None
+                          for p in self.points)
+            if "stereo" in modes:
+                self.mode = "stereo"
+            elif modes:
+                self.mode = modes[0]
+            else:
+                self.mode = "stereo" if has_ch2 else "transfer"
         else:
             self.mode = None
         self.name = name

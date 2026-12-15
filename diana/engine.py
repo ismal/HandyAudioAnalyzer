@@ -263,13 +263,15 @@ def analyse(x, w=None, K=config.DEFAULT_HARMONICS, fs=None, band=None, lsb=None,
         g2 = g * g
         cap.thdn = float(math.sqrt(np.dot(g2, e1 * e1) / S2) / a1rms)
         cap.noise = float(math.sqrt(np.dot(g2, eK * eK) / S2) / a1rms)
-        if band and fs:
+        if band and fs and math.isfinite(band):
             f2 = 2 * w * fs / TWO_PI
             if band < f2:
                 cap.band_ignored = True
                 hints.append("THD+N band lies below the 2nd harmonic: ignored")
             else:
-                kb = min(int(math.floor(band * N / fs)), N // 2)
+                # clamp above Nyquist first: a huge band must not overflow the product
+                kb = N // 2 if band >= 0.5 * fs else \
+                    min(int(math.floor(band * N / fs)), N // 2)
 
                 def band_rms(e):
                     E = np.abs(np.fft.rfft(e * g)) ** 2
@@ -313,12 +315,13 @@ def analyse_coherent(x, M, K=config.DEFAULT_HARMONICS, fs=None, band=None, lsb=N
     eK = e1 - _fit(c, z, set(range(2, K + 1)))
     cap.thdn = float(np.sqrt(np.mean(e1 * e1)) / a1rms)        # whole periods: plain rms is exact
     cap.noise = float(np.sqrt(np.mean(eK * eK)) / a1rms)
-    if band and fs:
+    if band and fs and math.isfinite(band):
         if band < 2 * w * fs / TWO_PI:
             cap.band_ignored = True
             cap.hints.append("THD+N band lies below the 2nd harmonic: ignored")
         else:
-            kb = min(int(math.floor(band * N / fs)), N // 2)
+            kb = N // 2 if band >= 0.5 * fs else \
+                min(int(math.floor(band * N / fs)), N // 2)
 
             def band_rms(e):
                 E = np.abs(np.fft.rfft(e)) ** 2

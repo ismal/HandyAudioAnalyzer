@@ -214,10 +214,14 @@ def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="
             ia, ib = max(a, k_lo), min(b, k_hi)
             if ib >= ia:
                 excess = float(pbin[ia:ib + 1].sum()) - expect * (ib - ia + 1) / nbins
-                hum_p += max(excess, 0.0)
-                removed += excess
-                a_removed += float(np.dot(pbin[ia:ib + 1], wa[ia:ib + 1])) \
+                # a present line whose lobe is mostly outside the band can have a negative
+                # excess inside the band: never subtract it from the noise (DSP7-6)
+                exc = max(excess, 0.0)
+                a_exc = float(np.dot(pbin[ia:ib + 1], wa[ia:ib + 1])) \
                     - expect / nbins * float(wa[ia:ib + 1].sum())
+                hum_p += exc
+                removed += exc
+                a_removed += max(a_exc, 0.0)
         if k <= n_harmonics:
             vrms = math.sqrt(max(p - expect, 0.0))
             # not present: the measured excess plus the excess the test needs, as

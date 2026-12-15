@@ -767,6 +767,7 @@ class ScopeTab(QWidget):
         self._probe_k = (1.0, 1.0)
         self.last_frame = None
         self._last_settings = None      # last ScopeSettings that parsed (for Stop Generator)
+        self._push_error = False        # status shows an error from a push (BOD7-4)
         self._holding_guard = False
 
         # ---- channels ----
@@ -885,11 +886,11 @@ class ScopeTab(QWidget):
         self.gen_amp = ValueSlider(0.0, GEN_DEFAULT_LIMITS["amp_max"], fmt="{:.2f} V pk",
                                    reset=1.0, tick=2.0)
         self.gen_offset = ValueSlider(-12.0, 12.0)
-        self._apply_gen_limits()
         self.gen_amp.setValue(1.0)
         self.gen_offset.setValue(0.0)
-        self.gen_amp.valueChanged.connect(self._push)
+        self.gen_amp.valueChanged.connect(self._on_gen_amp_changed)
         self.gen_offset.valueChanged.connect(self._push)
+        self._apply_gen_limits()
         self.gen_actual = QLabel("")
         self.gen_actual.setStyleSheet("color: #555;")
         self.gen_actual.setWordWrap(True)
@@ -1096,6 +1097,11 @@ class ScopeTab(QWidget):
                         if self._last_settings is not None else 1e3)
         else:
             gen_freq = self._gen_freq_value()
+        lim = self._gen_limit()
+        amp = min(self.gen_amp.value(), lim)
+        off_lim = lim if wave == "DC" else max(0.0, lim - amp)
+        off_lim = min(off_lim, max(0.0, self.gen_limits.get("offset_max", off_lim)))
+        offset = max(-off_lim, min(off_lim, self.gen_offset.value()))
         return ScopeSettings(
             simulate=self.simulate.isChecked(),
             enabled=tuple(c.isChecked() for c in self.ch_en),
@@ -1110,8 +1116,8 @@ class ScopeTab(QWidget):
             gen_on=self.gen_btn.isChecked(),
             gen_wave=wave,
             gen_freq=gen_freq,
-            gen_amp=self.gen_amp.value(),
-            gen_offset=self.gen_offset.value(),
+            gen_amp=amp,
+            gen_offset=offset,
         )
 
     def is_running(self):
@@ -1127,13 +1133,20 @@ class ScopeTab(QWidget):
         try:
             s = self.settings()
         except ValueError as e:
+            self._push_error = True
             self._set_status(str(e), error=True)
             if gen_off and self.is_running():
                 base = self._last_settings if self._last_settings is not None \
-                    else ScopeSettings()
-                self.worker.update_settings(replace(base, gen_on=False))
+                    else ScopeSettings(gen_on=False)
+                s = replace(base, gen_on=False)
+                self._last_settings = s          # so a later limit push stays off (BOD7-1)
+                self.worker.update_settings(s)
                 return True
             return False
+        if self._push_error:
+            self._push_error = False
+            if self._status_is_error():
+                self._set_status("Running" if self.is_running() else "Stopped")
         self._last_settings = s
         if self.is_running():
             self.worker.update_settings(s)
@@ -1171,6 +1184,7 @@ class ScopeTab(QWidget):
             if not 1e-6 <= span <= 10:
                 raise ValueError("Time span must be between 1 µs and 10 s.")
         except ValueError as e:
+            self._push_error = True
             self._set_status(str(e), error=True)
             return
         self.span.setCurrentText(fmt_time(span))
@@ -1190,8 +1204,13 @@ class ScopeTab(QWidget):
             if on and not ok:
                 self._set_gen_button(False)                 # start failed: generator stays off
 
+    def _on_gen_amp_changed(self, *_):
+        self._sync_offset_range()
+        self._push()
+
     def _on_gen_wave_changed(self, *_):
         self._update_gen_fields()
+        self._sync_offset_range()
         self._push()
 
     def _on_gen_freq_edited(self):
@@ -1200,15 +1219,20 @@ class ScopeTab(QWidget):
         try:
             f = parse_freq(self.gen_freq.text())
         except ValueError as e:
+            self._push_error = True
             self._set_status(str(e), error=True)
             return
         lo, hi = self.gen_limits["freq_min"], self.gen_limits["freq_max"]
+        notice = None
         if not lo <= f <= hi:
             f = min(max(f, lo), hi)
-            self._set_status(f"Generator frequency limited to {fmt_freq(f)} "
-                             f"(range {fmt_freq(lo)} … {fmt_freq(hi)}).", error=True)
+            notice = (f"Generator frequency limited to {fmt_freq(f)} "
+                      f"(range {fmt_freq(lo)} … {fmt_freq(hi)}).")
         self.gen_freq.setText(fmt_freq(f))
-        self._push()
+        ok = self._push()
+        if notice and ok:
+            self._set_status(notice, error=True)
+            self._push_error = True             # kept until the next successful push
 
     def _set_gen_button(self, on):
         self.gen_btn.blockSignals(True)
@@ -1225,37 +1249,72 @@ class ScopeTab(QWidget):
         self.gen_freq.setEnabled(w not in ("DC", "Noise"))
         self.gen_amp.setEnabled(w != "DC")
 
+    def _gen_limit(self):
+        """Generator limit in V peak (instrument maximum and Amplifier tab limit)."""
+        return max(0.0, min(self.gen_limits["amp_max"], self.gen_amp_limit))
+
+    def _offset_limit(self):
+        """Largest |offset| allowed now: within the generator limit, and for a waveform
+        with amplitude + |offset| also within it (BOD7-2)."""
+        g = self.gen_limits
+        lim = min(self._gen_limit(), max(0.0, g.get("offset_max", self._gen_limit())))
+        if self.gen_wave.currentText() != "DC":
+            lim = max(0.0, lim - min(self.gen_amp.value(), self._gen_limit()))
+        return lim
+
+    def _sync_offset_range(self):
+        lim = self._offset_limit()
+        self.gen_offset.blockSignals(True)
+        self.gen_offset.setRange(-lim, lim)
+        self.gen_offset.blockSignals(False)
+
     def _apply_gen_limits(self):
         g = self.gen_limits
         self.gen_freq.setToolTip(f"Hz. Accepts 10, 1k, 2.5M, 1e6 …  (generator: "
                                  f"{fmt_freq(g['freq_min'])} … {fmt_freq(g['freq_max'])})")
-        amp_max = min(g["amp_max"], self.gen_amp_limit)   # instrument and Amplifier tab limit
+        amp_max = self._gen_limit()                       # instrument and Amplifier limit
         before = self.gen_amp.value()
         self.gen_amp.blockSignals(True)
         self.gen_amp.setRange(0.0, amp_max)
         self.gen_amp.blockSignals(False)
+        before_off = self.gen_offset.value()
+        self._sync_offset_range()
+        off_max = self._offset_limit()
         last_amp = self._last_settings.gen_amp if self._last_settings is not None else None
-        if self.gen_amp.value() != before or (
-                self.is_running() and last_amp is not None and last_amp > amp_max):
-            self._push_amp_limit(amp_max)
+        last_off = self._last_settings.gen_offset if self._last_settings is not None else None
+        if (self.gen_amp.value() != before or self.gen_offset.value() != before_off
+                or (self.is_running() and (
+                    (last_amp is not None and last_amp > amp_max + 1e-9)
+                    or (last_off is not None and abs(last_off) > off_max + 1e-9)))):
+            self._push_amp_limit(amp_max, off_max)
         self.gen_amp.setToolTip(
             f"Peak amplitude, 0 … {amp_max:g} V (arrow keys 10 mV, Page Up/Down 1 V; "
             "double-click the value for 1 V)."
             + (" Limited on the Amplifier tab." if amp_max < g["amp_max"] else ""))
+        self.gen_offset.setToolTip(
+            f"DC offset, -{off_max:g} … +{off_max:g} V (arrow keys 10 mV, Page Up/Down 1 V; "
+            "double-click the value for 0 V).\nThe DC output level and, with a waveform, "
+            f"amplitude + offset stay within the generator limit ({amp_max:g} V"
+            + (", Amplifier tab)." if amp_max < g["amp_max"] else ")."))
 
-    def _push_amp_limit(self, amp_max):
-        """The range pulled the amplitude down (a lowered limit): the running generator must
-        follow, not only the slider (review BOD5-2, LIM6-7). Also when another field does not
-        parse (then _push sends nothing): the last settings that did, with the amplitude
-        capped, and those capped settings become the fallback for the next push."""
+    def _push_amp_limit(self, amp_max, off_max=None):
+        """The range pulled the amplitude/offset down (a lowered limit): the running
+        generator must follow, not only the sliders (review BOD5-2, LIM6-7, BOD7-2). Also
+        when another field does not parse (then _push sends nothing): the last settings that
+        did, with the amplitude and offset capped, and those settings become the fallback
+        for the next push."""
         if not self.is_running():
             return
+        if off_max is None:
+            off_max = self._offset_limit()
         try:
             self.settings()
         except ValueError:
             base = self._last_settings if self._last_settings is not None else \
                 ScopeSettings(gen_on=self.gen_btn.isChecked())
-            s = replace(base, gen_amp=min(base.gen_amp, amp_max))
+            s = replace(base, gen_on=self.gen_btn.isChecked(),
+                        gen_amp=min(base.gen_amp, amp_max),
+                        gen_offset=max(-off_max, min(off_max, base.gen_offset)))
             self._last_settings = s
             self.worker.update_settings(s)
             return
@@ -1265,11 +1324,6 @@ class ScopeTab(QWidget):
         """Largest generator amplitude (V pk), from the Amplifier tab."""
         self.gen_amp_limit = v
         self._apply_gen_limits()
-        # the offset slider always spans -12 … +12 V; the instrument limits what it outputs
-        self.gen_offset.setToolTip(
-            "DC offset, -12 … +12 V (arrow keys 10 mV, Page Up/Down 1 V; double-click the "
-            "value for 0 V).\nWith a waveform the HS3 accepts up to ±11.5 V, and amplitude + "
-            "offset should stay within 12 V or the output clips.")
 
     def _update_trig_level_range(self):
         """Trigger level limited to ± the source channel's input range (the line on

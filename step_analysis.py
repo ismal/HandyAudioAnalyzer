@@ -21,9 +21,14 @@ Oscillation check
              lobe), at the generator's frequency. An oscillation on part of the cycle is spread
              into sidebands spaced by the tone: their sum (±3 tone spacings, widened for short
              gated bursts) is the level that is judged. A driven capture whose output clipped
-             gets verdict "clipped" (its unmasked harmonics cannot be told from oscillation).
-             Below 763 Hz (10 periods per record) the records are analysed in overlapping
-             quarter-length segments, and several records cover more of the cycle.
+             gets verdict "clipped" (a clipped tone's harmonics cannot be told from an
+             oscillation; they are masked up to Nyquist where they resolve, but the verdict is
+             no verdict). Below 763 Hz (10 periods per record) the records are analysed in
+             overlapping quarter-length segments, and several records cover more of the cycle.
+  waveform_clipped()
+             whether a driven waveform itself is clipped (flat-topped or square-like), from
+             its crest factor, kurtosis and the fraction of samples at the peaks - so an
+             amplifier that clips is caught even when the scope range has headroom.
 
 Overload recovery
   envelope() amplitude and mean of the test tone in short windows (4 cycles, every 0.5 ms);
@@ -406,11 +411,16 @@ def _sideband_window(spec, sel_nh, i, df, f0, floor, base):
     step = max(1, int(round(f0 / df)))
     p_noise = floor * floor / math.log(2.0)       # mean power per noise bin (median -> mean)
     cum, quiet = power(lo, hi), 0
+    # probe shells outward without adding a quiet one to the window: a shell with no
+    # significant power is only kept if a later shell turns out to hold signal (so that
+    # the window stays contiguous). The old code included the first quiet shell, which
+    # over-read clean noise by one shell (review DSP7-5).
+    plo, phi = lo, hi
     for _ in range(1000):
-        nlo, nhi = max(0, lo - step), min(n - 1, hi + step)
-        if (nlo == lo and nhi == hi) or i - lo >= n // 4 or hi - i >= n // 4:
+        nlo, nhi = max(0, plo - step), min(n - 1, phi + step)
+        if (nlo == plo and nhi == phi) or i - plo >= n // 4 or phi - i >= n // 4:
             break
-        idx = np.r_[np.arange(nlo, lo), np.arange(hi + 1, nhi + 1)]
+        idx = np.r_[np.arange(nlo, plo), np.arange(phi + 1, nhi + 1)]
         idx = idx[sel_nh[idx]]
         sig = float(np.sum(spec[idx] ** 2)) if len(idx) else 0.0
         if sig <= max(8.0 * p_noise * len(idx), 1e-5 * cum):
@@ -419,9 +429,41 @@ def _sideband_window(spec, sel_nh, i, df, f0, floor, base):
                 break
         else:
             quiet = 0
-        lo, hi = nlo, nhi
-        cum += sig
+            lo, hi = nlo, nhi
+            cum += sig
+        plo, phi = nlo, nhi
     return lo, hi
+
+
+def waveform_clipped(x):
+    """True when a driven waveform looks clipped: flat-topped or square-like. x is one
+    record or several (records × samples). A clean sine has a crest factor of about 1.41,
+    a kurtosis of 1.5 and few samples (about 9 %) within 1 % of either peak; hard clipping
+    flattens the peaks (crest and kurtosis fall, the flat-top fraction rises). A parasitic
+    oscillation on the peaks changes none of these much, while a clipped output does even
+    when the scope range has headroom (review HIS7-8)."""
+    xs = [x] if np.ndim(x) == 1 else x
+    if len(xs) == 0:
+        return False
+    total = sum(len(v) for v in xs)
+    stride = max(1, total // 2_000_000)
+    z = np.concatenate([np.asarray(v, float)[::stride] for v in xs])
+    z = z - z.mean()
+    rms = float(np.sqrt(np.mean(z * z)))
+    if rms <= 0:
+        return False
+    crest = float(np.max(np.abs(z))) / rms
+    kurt = float(np.mean(z ** 4)) / rms ** 4
+    if crest < 1.30 or kurt < 1.30:
+        return True
+
+    def flat(v):
+        if len(v) < 16:
+            return 0.0
+        p = float(np.percentile(v, 99.5))
+        return float(np.mean(v >= 0.99 * p)) if p > 0 else 0.0
+
+    return max(flat(z[z > 0]), flat(-z[z < 0])) > 0.25
 
 
 def oscillation(x, fs, f0=None, band=OSC_BAND, clipped=False):

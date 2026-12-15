@@ -44,11 +44,8 @@ from hs3_common import (HS3_FS_MAX, Aborted, close_instrument, halt, hw_range, p
 # --------------------------------------------------------------------------- #
 # Signal analysis
 # --------------------------------------------------------------------------- #
-def sine_fit(x, fs, f, hum=()):
-    """Least-squares fit of a sine at known frequency f. Returns complex phasor
-    (amplitude * exp(j*phase)), using the cosine as 0° reference.
-    `hum`: other frequencies (mains harmonics) fitted as well, so they don't leak into
-    the result; only pass ones that are resolvable (see hum_terms)."""
+def _fit_sine(x, fs, f, hum=()):
+    """Least-squares sine fit: (phasor, residual rms)."""
     n = len(x)
     t = np.arange(n) / fs
     w = 2 * np.pi * f * t
@@ -59,8 +56,29 @@ def sine_fit(x, fs, f, hum=()):
     A = np.column_stack(cols)
     coef, *_ = np.linalg.lstsq(A, x, rcond=None)
     a, b = coef[0], coef[1]
-    # a*cos + b*sin = R*cos(w - phi)  ->  phasor = R*exp(-j*phi) = a - j*b
-    return complex(a, -b)
+    resid = x - A @ coef
+    sigma = float(np.sqrt(np.mean(resid * resid))) if n else 0.0
+    return complex(a, -b), sigma
+
+
+def sine_fit(x, fs, f, hum=()):
+    """Least-squares fit of a sine at known frequency f. Returns complex phasor
+    (amplitude * exp(j*phase)), using the cosine as 0° reference.
+    `hum`: other frequencies (mains harmonics) fitted as well, so they don't leak into
+    the result; only pass ones that are resolvable (see hum_terms)."""
+    return _fit_sine(x, fs, f, hum)[0]
+
+
+# Documented Bode CSV column order (the manual's order first, then the stereo keys, mode,
+# calibration columns and the remaining extras); unknown keys follow (review BOD6-4/SH7-9).
+RESULT_KEY_ORDER = (
+    "freq_hz", "gain_db", "phase_deg", "vin_pk", "vout_pk",
+    "fs", "range_ch1", "range_ch2", "captures", "clip_ch1", "clip_ch2",
+    "gain2_db", "phase2_deg", "vout2_pk",
+    "mode",
+    "calibrated", "cal_range_differs", "cal_probe_differs",
+    "aliased", "trigger_timeouts", "trigger_failed", "cal_incomplete",
+)
 
 
 HUM_HARMONICS = 5          # mains harmonics considered: 50…250 Hz (60…300 Hz)
@@ -111,13 +129,18 @@ def unwrap_deg(phases, freqs=None, ref_hz=1e3):
 class HS3:
     rate_grid = True                  # the driver sets sample_rate_max / 2^k
 
-    def __init__(self, resolution=12, probe=True):
+    def __init__(self, resolution=12, probe=True, probes=None):
         import libtiepie
         self.lt = libtiepie
         self.should_stop = None            # set by the caller: callable, True = abort
         # probe / attenuator factors (Amplifier tab): ranges and data in volts at the tip.
-        # probe=False for a tab with its own probe setting (Bias & balance).
-        self.k = probe_factors() if probe else (1.0, 1.0)
+        # probe=False for a tab with its own probe setting (Bias & balance). A sweep can
+        # pass its own snapshot (`probes`) so a probe change mid-sweep cannot mix factors
+        # (review BOD7-3).
+        if probes is not None:
+            self.k = (float(probes[0]), float(probes[1]))
+        else:
+            self.k = probe_factors() if probe else (1.0, 1.0)
 
         libtiepie.device_list.update()
         self.scp = self.gen = None
@@ -246,6 +269,7 @@ class Simulated:
 
     def __init__(self, fc=10e3, noise=2e-3, hum=0.0, mains=50.0, gain=1.0, resolution=12):
         # the HS3-10's real maximum rate at this resolution (10 M / 3.125 M / 195.3 kSa/s)
+        self.resolution = int(resolution)
         self.sample_rate_max = HS3_FS_MAX.get(resolution, HS3_FS_MAX[12])
         self.fc, self.noise = fc, noise
         self.hum, self.mains, self.gain = hum, mains, gain   # hum: V peak at mains, half at 2x
@@ -316,7 +340,7 @@ class Simulated:
             if self.hum:
                 x = x + self.hum * (np.cos(2 * np.pi * self.mains * tm + th[0])
                                     + 0.5 * np.cos(4 * np.pi * self.mains * tm + th[1]))
-            q = r / 2048                                     # 12-bit quantisation
+            q = 2 * r / 2 ** self.resolution                 # resolution-bit quantisation
             out.append(np.clip(np.round(x / q) * q, -r, r))
         return fs, out[0], out[1]
 
@@ -329,6 +353,9 @@ class Simulated:
 # --------------------------------------------------------------------------- #
 CLIP_FRACTION = 0.99       # a peak this close to full scale counts as clipped
 HUM_AVERAGES = 8           # captures averaged when f can't be separated from mains hum
+DEAD_INPUT_SIGMAS = 8.0    # |CH1 phasor| below this many fit standard errors: dead input
+TIMEOUT_RETRIES = 4        # stereo: timed-out captures skipped, with this many retries
+MIN_VALID_FRACTION = 0.5   # stereo: fewer valid captures than this of n_avg -> invalid
 
 
 def autorange(dev, ch, peak, current):
@@ -452,7 +479,7 @@ def measure_point(dev, f, args, rng_state):
 
     hum, near = hum_terms(f, fs_act, n, mains)
     check_clip(x1, x2)
-    p1 = sine_fit(x1, fs_act, f, hum)
+    p1, sigma1 = _fit_sine(x1, fs_act, f, hum)
     p2 = sine_fit(x2, fs_act, f, hum)
     if stereo:
         # the generator-period trigger jitters by up to a sample: average more captures
@@ -463,37 +490,67 @@ def measure_point(dev, f, args, rng_state):
                     1 if f < 20e3 else 4 if f < 100e3 else 16 if f < 500e3
                     else 32 if f < 1.5e6 else 64)
         n_avg = min(n_avg, 64)
-        timeouts = int(getattr(dev, "last_timeout", False))
-        for _ in range(n_avg - 1):
+        # skip timed-out captures (they start at a random point of the period, so their
+        # phase and their contribution to the phasor mean are meaningless; DSP7-3)
+        valid = []
+        timeouts = 1 if getattr(dev, "last_timeout", False) else 0
+        if not timeouts:
+            valid.append((p1, p2))
+        attempts = 1
+        max_attempts = n_avg + TIMEOUT_RETRIES
+        while len(valid) < n_avg and attempts < max_attempts:
             fs_act, x1, x2 = _acquire(dev, fs, n)
-            timeouts += int(getattr(dev, "last_timeout", False))
+            attempts += 1
             check_clip(x1, x2)
-            p1 += sine_fit(x1, fs_act, f, hum)
-            p2 += sine_fit(x2, fs_act, f, hum)
-        p1, p2 = p1 / n_avg, p2 / n_avg
-        g = args.amplitude * np.exp(-0.5j * np.pi)      # ideal sine (cosine = 0° reference)
-        H1, H2 = p1 / g, p2 / g
-        return {
+            if getattr(dev, "last_timeout", False):
+                timeouts += 1
+                continue
+            valid.append((_fit_sine(x1, fs_act, f, hum)[0],
+                          sine_fit(x2, fs_act, f, hum)))
+        need = max(1, int(math.ceil(n_avg * MIN_VALID_FRACTION)))
+        failed = len(valid) < need
+        # average magnitudes and circular phases separately: averaging phasors of
+        # jittered captures would shrink the amplitude by sinc(π f/fs) (DSP7-2)
+        if valid:
+            nv = len(valid)
+            mag1 = sum(abs(a) for a, _ in valid) / nv
+            mag2 = sum(abs(b) for _, b in valid) / nv
+            u1 = sum((a / abs(a) for a, _ in valid if abs(a) > 0), complex(0.0))
+            u2 = sum((b / abs(b) for _, b in valid if abs(b) > 0), complex(0.0))
+            p1 = mag1 * np.exp(1j * np.angle(u1)) if abs(u1) > 0 else complex(0.0)
+            p2 = mag2 * np.exp(1j * np.angle(u2)) if abs(u2) > 0 else complex(0.0)
+            g = args.amplitude * np.exp(-0.5j * np.pi)  # ideal sine (cosine = 0° reference)
+            H1, H2 = p1 / g, p2 / g
+            gain1, phase1 = gain_db(H1), math.degrees(np.angle(H1))
+            gain2, phase2 = gain_db(H2), math.degrees(np.angle(H2))
+            vout, vout2 = abs(p1), abs(p2)
+        else:
+            p1 = p2 = complex(0.0)
+            gain1 = phase1 = gain2 = phase2 = vout = vout2 = float("nan")
+        r = {
             "freq_hz": f,
-            "gain_db": gain_db(H1),
-            "phase_deg": math.degrees(np.angle(H1)),
-            "gain2_db": gain_db(H2),
-            "phase2_deg": math.degrees(np.angle(H2)),
+            "gain_db": gain1,
+            "phase_deg": phase1,
+            "gain2_db": gain2,
+            "phase2_deg": phase2,
             "vin_pk": args.amplitude,
-            "vout_pk": abs(p1),
-            "vout2_pk": abs(p2),
+            "vout_pk": vout,
+            "vout2_pk": vout2,
             "fs": fs_act,
             "range_ch1": rng_state[0],
             "range_ch2": rng_state[1],
-            "captures": n_avg,
+            "captures": len(valid),
             "clip_ch1": clip[0],
             "clip_ch2": clip[1],
             "trigger_timeouts": timeouts,
             "aliased": f > fs_act / 2,
         }
+        if failed:
+            r["trigger_failed"] = True
+        return r
 
     def ratio(p1, p2):
-        return p2 / p1 if abs(p1) > 0 else complex(1e-12)
+        return p2 / p1 if abs(p1) > 0 else complex(0.0)
 
     # transfer mode: captures start at a random generator phase, so average the ratio
     H, n_avg = ratio(p1, p2), (HUM_AVERAGES if near else 1)
@@ -501,10 +558,32 @@ def measure_point(dev, f, args, rng_state):
     for _ in range(n_avg - 1):
         fs_act, x1, x2 = _acquire(dev, fs, n)
         check_clip(x1, x2)
-        q1, q2 = sine_fit(x1, fs_act, f, hum), sine_fit(x2, fs_act, f, hum)
+        q1 = _fit_sine(x1, fs_act, f, hum)[0]
+        q2 = sine_fit(x2, fs_act, f, hum)
         H += ratio(q1, q2)
         vin, vout = vin + abs(q1), vout + abs(q2)
     H, vin, vout = H / n_avg, vin / n_avg, vout / n_avg
+    # a dead / disconnected CH1 gives only the fit's noise: do not turn it into a huge
+    # random ratio (or the old fixed -240 dB phasor) (DSP7-10)
+    se1 = sigma1 * math.sqrt(2.0 / max(len(x1), 1))
+    dead = vin <= max(DEAD_INPUT_SIGMAS * se1,
+                      1e-9 * max(float(rng_state[0]), 1e-12))
+    if dead:
+        return {
+            "freq_hz": f,
+            "gain_db": float("nan"),
+            "phase_deg": float("nan"),
+            "vin_pk": vin,
+            "vout_pk": vout,
+            "fs": fs_act,
+            "range_ch1": rng_state[0],
+            "range_ch2": rng_state[1],
+            "captures": n_avg,
+            "clip_ch1": clip[0],
+            "clip_ch2": clip[1],
+            "aliased": f > fs_act / 2,
+            "dead_ch1": True,
+        }
     return {
         "freq_hz": f,
         "gain_db": gain_db(H),
@@ -556,15 +635,19 @@ def sweep(dev, args):
 
 def save_csv(results, path, comments=()):
     """Results as CSV; `comments`: rows written first ('# Device', …). The columns are every
-    key that occurs in any result (calibrated or stereo points carry extra ones)."""
-    keys = []
-    for r in results:
+    key that occurs in any surviving result, globally in RESULT_KEY_ORDER (then unknown
+    keys in first-seen order). Dead-input points are left out (DSP7-10)."""
+    rows = [r for r in results if not r.get("dead_ch1")]
+    key_rows = rows if rows else results
+    present = {k for r in key_rows for k in r}
+    keys = [k for k in RESULT_KEY_ORDER if k in present]
+    for r in key_rows:
         keys += [k for k in r if k not in keys]
     with open(path, "w", newline="", encoding="utf-8") as fh:
         csv.writer(fh).writerows(comments)
         w = csv.DictWriter(fh, fieldnames=keys, restval="")
         w.writeheader()
-        w.writerows(results)
+        w.writerows(rows)
     print(f"Saved {path}")
 
 

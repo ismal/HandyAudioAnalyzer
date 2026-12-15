@@ -15,6 +15,7 @@ import array
 import csv
 import math
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -157,6 +158,10 @@ class SimImd:
 # --------------------------------------------------------------------------- #
 # Worker
 # --------------------------------------------------------------------------- #
+class _LoadChanged(Exception):
+    """The Amplifier-tab Load changed during a run: stop with a clear status."""
+
+
 class ImdWorker(QThread):
     level = Signal(float, float, float)     # generator V pk, gain, equivalent-sine power
     result = Signal(object)
@@ -168,8 +173,17 @@ class ImdWorker(QThread):
         super().__init__()
         self.cfg = cfg
         self._stop = False
+        self._lock = threading.Lock()
         self._new_limit = None
+        self._pending_max_power = None
+        self._pending_power = None
+        self._pending_load = None
+        self._load_error = ""
         self._amp = None                 # generator V pk currently applied
+        self._gain = None                # latest gain estimate (for retargeting)
+        self._base_power = None          # None: follow cfg.power; sweep: level power
+        self._level_index = 0
+        self._need_relevel = False       # target changed: gain must be re-measured
 
     def stop(self):
         self._stop = True
@@ -177,21 +191,91 @@ class ImdWorker(QThread):
     def set_gen_limit(self, lim):
         """Generator limit lowered while the run continues (Amplifier tab): adopted before
         the next step/capture and the generator lowered at once (review BOD5-2/FFT5-1)."""
-        self._new_limit = float(lim)
+        self.set_limits(gen_limit=lim)
+
+    def set_limits(self, gen_limit=None, max_power=None, load=None, power=None):
+        """Current Amplifier-tab settings pushed from the GUI thread while a run is active
+        (HIS7-3). Adopted thread-safely before the next step/wait/capture: Max. output
+        power and the target power retarget the generator, and a changed Load stops the
+        run (as PowerSweepWorker does) because powers would mix two loads."""
+        with self._lock:
+            if gen_limit is not None:
+                self._new_limit = float(gen_limit)
+            if max_power is not None:
+                self._pending_max_power = float(max_power)
+            if power is not None:
+                self._pending_power = float(power)
+            if load is not None:
+                self._pending_load = float(load)
+
+    def set_max_power(self, max_w, power=None):
+        self.set_limits(max_power=max_w, power=power)
 
     def _set_amp(self, dev, amp):
         dev.set_amplitude(amp)
         self._amp = amp
         return amp
 
+    def _max_power(self):
+        return getattr(self.cfg, "max_power", math.inf)
+
+    def _target_power(self, base_power):
+        c = self.cfg
+        p = c.power if base_power is None else base_power
+        return min(float(p), self._max_power())
+
+    def _adopt_pending(self):
+        """Move the pending limits into cfg and detect a Load change. Raises _LoadChanged
+        so the run stops at the next adoption point, without emitting a stale-load point."""
+        with self._lock:
+            lim = self._new_limit
+            max_power = self._pending_max_power
+            power = self._pending_power
+            load = self._pending_load
+            self._pending_max_power = None
+            self._pending_power = None
+            self._pending_load = None
+        c = self.cfg
+        old_target = self._target_power(self._base_power) if self._gain else None
+        if lim is not None:
+            c.gen_limit = lim
+        if max_power is not None:
+            c.max_power = max_power
+            if hasattr(c, "power"):
+                c.power = min(c.power, max_power)
+            # clamp the remaining sweep levels to the new Max. output power
+            levels = getattr(c, "levels", None) if getattr(c, "sweep", False) else None
+            if levels:
+                for i in range(min(self._level_index, len(levels)), len(levels)):
+                    levels[i] = min(levels[i], max_power)
+        if power is not None and hasattr(c, "power"):
+            c.power = min(float(power), self._max_power())
+        if old_target is not None:
+            new_target = self._target_power(self._base_power)
+            if abs(new_target - old_target) > 1e-9 * max(1.0, abs(old_target),
+                                                         abs(new_target)):
+                # the drive was only clamped with the old gain: re-level with a fresh
+                # gain measurement before averaging a new point at this target
+                self._need_relevel = True
+        if load is not None and not self._load_error:
+            old = getattr(c, "load", None)
+            if old is not None and abs(load - old) > 1e-9 * max(1.0, abs(old), abs(load)):
+                self._load_error = (f"load changed from {old:g} Ω to {load:g} Ω "
+                                   "(Amplifier tab): measurement stopped, start again")
+        if self._load_error:
+            raise _LoadChanged(self._load_error)
+
     def _adopt_limit(self, dev):
-        lim = self._new_limit
-        if lim is None:
-            return
-        if lim != self.cfg.gen_limit:
-            self.cfg.gen_limit = lim
-        if dev is not None and self._amp is not None and self._amp > lim:
-            self._set_amp(dev, lim)
+        self._adopt_pending()
+        c = self.cfg
+        if dev is not None and self._amp is not None and self._amp > c.gen_limit:
+            self._set_amp(dev, c.gen_limit)
+        # a lowered Max. output power / target lowers the applied drive at once
+        if dev is not None and self._amp is not None and self._gain:
+            want = min(math.sqrt(2 * self._target_power(self._base_power) * c.load)
+                       / self._gain, c.gen_limit)
+            if self._amp > want * 1.0005:
+                self._set_amp(dev, want)
 
     def _wait(self, dev, seconds, stop):
         """As hs3_common.wait, but adopts a lowered generator limit during the wait."""
@@ -223,21 +307,32 @@ class ImdWorker(QThread):
                 for ch, x in enumerate((x1, x2))]
         return fs, (np.asarray(x1, float), np.asarray(x2, float)), clip
 
-    def _level_to(self, dev, amp, gain, target_vpk, a_ref, f_ref, rng, stop):
+    def _level_to(self, dev, amp, gain, base_power, a_ref, f_ref, rng, stop, force=False):
         """Ramp the generator to the peak the target power needs, at most MAX_STEP (4x) per
-        step, correcting the gain from the measured f_ref tone (review FHI4-3). The one-step
-        jump from a 50 mV probe could apply the whole generator limit when the gain was
-        estimated low. Returns (amp, gain)."""
+        step, correcting the gain from the measured f_ref tone (review FHI4-3). The target
+        is recomputed from the adopted Max. output power / target at every step; after a
+        target change the gain is re-measured at the new level before returning (HIS7-3).
+        Returns (amp, gain)."""
         c = self.cfg
+        force_left = 8 if (force or self._need_relevel) else 0
+        self._need_relevel = False
         for _ in range(16):
             self._adopt_limit(dev)
+            if self._need_relevel:
+                self._need_relevel = False
+                force_left = max(force_left, 4)
+            target_vpk = math.sqrt(2 * self._target_power(base_power) * c.load)
             amp = self._amp
             want = target_vpk / gain
             nxt = min(want, max(amp, PROBE_VPK) * MAX_STEP, c.gen_limit)
-            if nxt <= amp * 1.0005:            # there (or level down): the caller measures
+            need = abs(nxt - amp) > amp * 0.0005
+            if not need and force_left <= 0:   # there: the caller measures
                 return nxt, gain
+            if force_left > 0:
+                force_left -= 1
             amp = self._set_amp(dev, nxt)
             self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
+            self._adopt_limit(dev)
             fs, xs, _ = self._capture(dev, N_PROBE, rng)
             self._adopt_limit(dev)
             amp = self._amp
@@ -248,6 +343,12 @@ class ImdWorker(QThread):
                 g = max(v) / (amp * a_ref)
             if g > 0:
                 gain = g
+                self._gain = gain
+                if force_left > 0:
+                    new_nxt = min(math.sqrt(2 * self._target_power(base_power) * c.load)
+                                  / gain, max(amp, PROBE_VPK) * MAX_STEP, c.gen_limit)
+                    if abs(new_nxt - amp) <= amp * 0.0005:
+                        return amp, gain
         return amp, gain
 
     def run(self):
@@ -302,34 +403,69 @@ class ImdWorker(QThread):
                     f"{fmt_freq(f_ref)} for {probe * 1e3:.0f} mV pk from the generator). "
                     "Check the wiring, and that the amplifier is on.")
 
+            self._gain = gain
             levels = c.levels if c.sweep else [c.power]
             total = len(levels) * c.averages
             w = ia.bh4(N_REC)
             amp = probe                             # generator peak the gain probe used
             vpk_eq, at_limit, p_act = 0.0, False, 0.0
+            target_power = 0.0
+            base_power = None
+            prev_target = None
+            self._base_power = None
 
             def recut(dev):
-                """Adopt a lowered limit; if it cut the generator, report the real level."""
-                nonlocal amp, at_limit, p_act
+                """Adopt a lowered limit / Max. output power / target; if it changed the
+                generator or the target, report the real level."""
+                nonlocal amp, at_limit, p_act, vpk_eq, target_power
                 old_amp, old_lim = amp, c.gen_limit
+                old_target = target_power
                 self._adopt_limit(dev)
+                target_power = self._target_power(base_power)
+                vpk_eq = math.sqrt(2 * target_power * c.load)
+                want = min(vpk_eq / gain, c.gen_limit)
+                if self._amp is not None and self._amp > want * 1.0005:
+                    self._set_amp(dev, want)        # lowered Max. output power / target
                 if self._amp is not None:
                     amp = min(self._amp, c.gen_limit)
-                if amp != old_amp or c.gen_limit != old_lim:
+                if amp != old_amp or c.gen_limit != old_lim or target_power != old_target:
                     at_limit = vpk_eq / gain > c.gen_limit * 1.0001
                     p_act = (amp * gain) ** 2 / 2 / c.load
                     self.level.emit(amp, gain, p_act)
 
-            for li, power in enumerate(levels):
+            for li in range(len(levels)):
                 if self._stop:
                     break
-                self._adopt_limit(dev)
+                self._level_index = li
+                if c.sweep:
+                    base_power = levels[li]
+                    self._base_power = base_power
+                    self._adopt_limit(dev)
+                    # the remaining levels were clamped to a lowered Max. output power:
+                    # stop once the limit has been measured (no duplicate points)
+                    mx = self._max_power()
+                    tp = self._target_power(base_power)
+                    if (prev_target is not None and mx < math.inf
+                            and abs(prev_target - mx) <= 1e-6 * max(abs(mx), 1e-12)
+                            and abs(tp - mx) <= 1e-6 * max(abs(mx), 1e-12)):
+                        self.status.emit(f"Done: power limit {fmt_w(mx)} reached.")
+                        return
+                else:
+                    base_power = None
+                    self._base_power = None
+                    self._adopt_limit(dev)
                 if self._amp is not None:
                     amp = min(self._amp, c.gen_limit)
-                vpk_eq = math.sqrt(2 * power * c.load)
-                amp, gain = self._level_to(dev, amp, gain, vpk_eq, a_ref, f_ref, rng, stop)
+                target_power = self._target_power(base_power)
+                vpk_eq = math.sqrt(2 * target_power * c.load)
+                amp, gain = self._level_to(dev, amp, gain, base_power, a_ref, f_ref,
+                                           rng, stop)
+                self._gain = gain
                 self._adopt_limit(dev)
-                amp = min(amp, c.gen_limit)
+                target_power = self._target_power(base_power)
+                vpk_eq = math.sqrt(2 * target_power * c.load)
+                want = min(vpk_eq / gain, c.gen_limit)
+                amp = min(amp, want, c.gen_limit)
                 amp = self._set_amp(dev, amp)
                 at_limit = vpk_eq / gain > c.gen_limit * 1.0001
                 p_act = (amp * gain) ** 2 / 2 / c.load
@@ -343,6 +479,22 @@ class ImdWorker(QThread):
 
                 rnd = 0
                 while not self._stop:
+                    if self._need_relevel:
+                        # Max. output power / target changed: re-level with a fresh gain
+                        # measurement before capturing the next result
+                        self._need_relevel = False
+                        amp, gain = self._level_to(dev, amp, gain, base_power, a_ref,
+                                                   f_ref, rng, stop, force=True)
+                        self._gain = gain
+                        self._adopt_limit(dev)
+                        target_power = self._target_power(base_power)
+                        vpk_eq = math.sqrt(2 * target_power * c.load)
+                        want = min(vpk_eq / gain, c.gen_limit)
+                        amp = min(amp, want, c.gen_limit)
+                        amp = self._set_amp(dev, amp)
+                        at_limit = vpk_eq / gain > c.gen_limit * 1.0001
+                        p_act = (amp * gain) ** 2 / 2 / c.load
+                        self.level.emit(amp, gain, p_act)
                     rnd += 1
                     if not c.sweep:
                         self.status.emit("Measuring…" if rnd == 1 else
@@ -376,6 +528,23 @@ class ImdWorker(QThread):
                             self.progress.emit(li * c.averages + k + 1, total)
                         if not restart:
                             break
+                    if self._need_relevel:
+                        # the target changed during the captures: re-level and redo the
+                        # average at the corrected amplitude
+                        self._need_relevel = False
+                        amp, gain = self._level_to(dev, amp, gain, base_power, a_ref,
+                                                   f_ref, rng, stop, force=True)
+                        self._gain = gain
+                        self._adopt_limit(dev)
+                        target_power = self._target_power(base_power)
+                        vpk_eq = math.sqrt(2 * target_power * c.load)
+                        want = min(vpk_eq / gain, c.gen_limit)
+                        amp = min(amp, want, c.gen_limit)
+                        amp = self._set_amp(dev, amp)
+                        at_limit = vpk_eq / gain > c.gen_limit * 1.0001
+                        p_act = (amp * gain) ** 2 / 2 / c.load
+                        self.level.emit(amp, gain, p_act)
+                        continue
                     chans = {}
                     scale = 2 / w.sum()
                     for ch in (0, 1):
@@ -410,15 +579,21 @@ class ImdWorker(QThread):
                                       res=ia.results(c.method, comps, mags, ok),
                                       p_eq=(v2 / a2) ** 2 / 2 / c.load)
                     recut(dev)
+                    if self._need_relevel or (amp_avg is not None and amp != amp_avg):
+                        # the limit / target changed after the last capture: redo the
+                        # average at the new level instead of labelling old captures
+                        continue
                     key = ia.MAIN[c.method]
                     if amp_avg is None:
                         amp_avg = amp
+                    target_power = self._target_power(base_power)
+                    vpk_eq = math.sqrt(2 * target_power * c.load)
                     # labels describe the captures actually averaged (review LIM6-9); the
                     # same 0.05 % tolerance as _level_to's "there" test
                     at_limit = vpk_eq / gain > amp_avg * 1.0005
                     p_act = (amp_avg * gain) ** 2 / 2 / c.load
                     self.level.emit(amp_avg, gain, p_act)
-                    point = dict(power=power, vpk=amp_avg, at_limit=at_limit,
+                    point = dict(power=target_power, vpk=amp_avg, at_limit=at_limit,
                                  p=[chans[ch]["p_eq"] for ch in (0, 1)],
                                  main=[chans[ch]["res"][key] for ch in (0, 1)],
                                  clip=[chans[ch]["clip"] for ch in (0, 1)])
@@ -442,9 +617,12 @@ class ImdWorker(QThread):
                     if at_limit:
                         self.status.emit(f"Done: generator limit reached at {fmt_w(p_act)}.")
                         return
+                prev_target = target_power
             self.status.emit("Stopped" if self._stop else "Done")
         except Aborted:
             self.status.emit("Stopped")
+        except _LoadChanged as e:
+            self.status.emit(f"Stopped: {e}")
         except Exception as e:
             self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
         finally:
@@ -661,13 +839,24 @@ class ImdTab(QWidget):
 
     def update_from_setup(self):
         if self.setup is not None:
-            self.power.setMaximum(max(0.01, self.setup.max_power_w()))
-            self.sweep_to.setMaximum(max(0.01, self.setup.max_power_w()))
+            max_w = max(0.01, self.setup.max_power_w())
+            self.power.setMaximum(max_w)            # clamps the box to the new maximum
+            self.sweep_to.setMaximum(max_w)
             if self.is_running():
                 lim_fn = getattr(self.setup, "gen_limit_vpk", None)
                 setter = getattr(self.worker, "set_gen_limit", None)
                 if callable(lim_fn) and callable(setter):
                     setter(lim_fn())
+                # a lowered Max. output power / changed Load reaches the running worker
+                # (HIS7-3); the target power follows the clamped spin box
+                limits = getattr(self.worker, "set_limits", None)
+                if callable(limits):
+                    kw = dict(max_power=max_w,
+                              power=min(self.power.value(), max_w))
+                    load_fn = getattr(self.setup, "load_ohm", None)
+                    if callable(load_fn):
+                        kw["load"] = load_fn()
+                    limits(**kw)
 
     def _method_key(self):
         return self.method.currentData()
@@ -752,9 +941,11 @@ class ImdTab(QWidget):
             return
         s = self.setup
         self._run += 1
+        max_power = s.max_power_w() if s is not None else 100.0
+        power = min(self.power.value(), max_power)
         cfg = SimpleNamespace(
             run=self._run, method=self._method_key(), reference=self._reference(),
-            power=self.power.value(), load=self._load(),
+            power=power, max_power=max_power, load=self._load(),
             gen_limit=s.gen_limit_vpk() if s is not None else 12.0,
             averages=self.averages.value(),
             repeat=self.repeat.isChecked() and not self.sweep.isChecked(),
@@ -862,9 +1053,9 @@ class ImdTab(QWidget):
         if run != self._run:
             return
         self.level = (vpk, gain, p)
-        if not self.cfg.sweep and p < self.power.value() * 0.98:
+        if not self.cfg.sweep and p < self.cfg.power * 0.98:
             self.status.setText(f"Generator limit: {p:.3g} W instead of "
-                                f"{self.power.value():g} W. Measuring…")
+                                f"{self.cfg.power:g} W. Measuring…")
 
     # ------------------------------------------------------------------ results
     def _on_result(self, r):
