@@ -549,7 +549,7 @@ class XYTab(QWidget):
         lim = 0.0
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             pen = pg.mkPen(col, width=2)
             u, y = d["t"]["u"], d["t"]["y"]
             lim = max(lim, float(np.max(np.abs(u))), float(np.max(np.abs(y))))
@@ -566,7 +566,7 @@ class XYTab(QWidget):
         self.bot.setXRange(-lim, lim, padding=0.03)
         self.bot.enableAutoRange(axis="y")
         names = {0: "CH1", 1: "CH2"}
-        key = [f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>■ {names[ch]}</span>"
+        key = [f"<span style='color:{CH_COLORS[ch]}'>■ {names[ch]}</span>"
                for ch in sorted(r["chans"])]
         key.append(f"{fmt_freq(r['f'])}, {self._power_text(r)} into {r['load']:g} Ω · "
                    + ("output against gain × input" if r["mode"] == 0 else
@@ -608,7 +608,7 @@ class XYTab(QWidget):
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
             m = d["m"]
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             head = f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;{m['peak_pos']:.3g} / {m['peak_neg']:.3g} V pk"
             if d["clip"]:
                 head += " <b style='color:#d62728'>input clipped</b>"

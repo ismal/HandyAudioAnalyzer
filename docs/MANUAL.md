@@ -921,9 +921,10 @@ turns ratio times the generator voltage: 25 × 0.5 V = 12.5 V pk, more at the re
 default, 20 Hz … 200 kHz. CH2 defaults to a ×10 probe and Start requires at least ×10. The sweep
 first scans every sweep frequency at a low level (0.05 V pk on the secondary) and takes the
 largest turns ratio over the whole range (including a resonance). It then checks the primary
-voltage the full level would give against the 80 V range and the HS3's 200 V input rating
-before driving the full amplitude; a ratio that is too high refuses the full sweep with the
-primary voltage and the voltage at the HS3 input in the message. A clipped capture in this
+voltage the full level would give against a safe ceiling of 72 V at the HS3 input (the HS3's
+80 V range, 200 V input rating, with 10 % headroom) before driving the full amplitude; a
+ratio that is too high refuses the full sweep with the primary voltage and the voltage at
+the HS3 input in the message. A clipped capture in this
 mode is fatal. CH2 must be across the **whole** primary, never half of it.
 
 The upper plot is |CH2 / CH1|, the turns ratio, the lower one its phase. The Result box gives the
@@ -1876,7 +1877,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-868 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+883 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths

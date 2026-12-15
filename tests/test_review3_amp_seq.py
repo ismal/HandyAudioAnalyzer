@@ -111,7 +111,8 @@ def test_gain_test_simulates_at_the_resolution_of_the_hs3_path(app, monkeypatch,
     tab.at_1w.setChecked(False)
     tab.freq.setText(text)
     tab.start()
-    assert pump(app, 30, lambda: not tab.is_running())
+    # also wait for the result: is_running() can be False before the new thread has started
+    assert pump(app, 30, lambda: not tab.is_running() and tab.results), tab.status.text()
     assert len(made) == 1 and made[0].sample_rate_max == bode_hs3.HS3_FS_MAX[res]
     f = tab.results[-1]["freq"]
     h = made[0].transfer_h(f)

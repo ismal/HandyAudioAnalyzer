@@ -28,6 +28,7 @@ except ImportError:
     from scope import HwSettings, choose_rate  # type: ignore
 
 AUTO_RANGE_FILL = 0.6        # aim for a peak at most 60 % of full scale (see HARDWARE.md)
+MAX_SETUP_RESTARTS = 8       # bound on restarts when settings keep changing during begin()
 
 
 @dataclass
@@ -98,6 +99,7 @@ class Runner:
         # waits for pending_setup() (review DPF-7). False: process() applies it at once
         self.overlap = False
         self.pending_range = None               # (channel, range) for pending_setup()
+        self._poll_enabled = True               # False after MAX_SETUP_RESTARTS in begin()
         self.reset_counters()
 
     # ---- setup ------------------------------------------------------------ #
@@ -161,6 +163,8 @@ class Runner:
 
     def _poll(self):
         """Adopt pending settings; when they changed, restart the setup (review AMP7-4)."""
+        if not self._poll_enabled:
+            return
         new = self._take_pending(self.s)
         if new is not None:
             raise _Restart(new)
@@ -168,37 +172,60 @@ class Runner:
     def begin(self, s: AnaSettings):
         """Configure the scope (incl. auto range), measure the device gain at the harmonics
         in reference mode, and start a fresh average. Settings changed by the GUI during
-        the setup (or Stop) are adopted at once; the setup starts again with them."""
-        while True:
-            if self.stop_flag():
-                raise Aborted
-            new = self._take_pending(s)
-            if new is not None:
-                s = new
-                continue
-            self.s = s
-            self.hw = self.hw_settings(s)
-            try:
-                new = self._take_pending(s)
-                if new is not None:
-                    s = new
+        the setup (or Stop) are adopted at once; the setup starts again with them.
+        Pending settings are also polled after the last configure, so a change that
+        arrives during it restarts the setup before the capture loop fetches a record."""
+        restarts = 0
+        try:
+            while True:
+                if self.stop_flag():
+                    raise Aborted
+                if self._poll_enabled:
+                    new = self._take_pending(s)
+                    if new is not None:
+                        restarts += 1
+                        s = new
+                        if restarts >= MAX_SETUP_RESTARTS:
+                            self._poll_enabled = False
+                        continue
+                self.s = s
+                self.hw = self.hw_settings(s)
+                try:
+                    if self._poll_enabled:
+                        new = self._take_pending(s)
+                        if new is not None:
+                            restarts += 1
+                            s = new
+                            if restarts >= MAX_SETUP_RESTARTS:
+                                self._poll_enabled = False
+                            continue
+                    self.cur = self.scope.configure(self.hw)
+                    if s.auto_range:
+                        self.autorange()
+                    self.gains = self.gain_info = None
+                    self.need_gains = False
+                    self.pending_range = None
+                    if s.wants_gains():
+                        self.measure_gains()
+                    # a change arriving during the last configure (e.g. auto range off
+                    # and no gain steps) must be applied before the first capture (AMP7-4)
+                    self._poll()
+                except _Restart as r:
+                    restarts += 1
+                    s = r.settings
+                    if restarts >= MAX_SETUP_RESTARTS:
+                        # a GUI that keeps changing settings cannot hold begin() forever:
+                        # finish with these settings; later changes are taken by the
+                        # capture loop (which still calls begin() on update_settings)
+                        self._poll_enabled = False
                     continue
-                self.cur = self.scope.configure(self.hw)
-                if s.auto_range:
-                    self.autorange()
-                self.gains = self.gain_info = None
-                self.need_gains = False
-                self.pending_range = None
-                if s.wants_gains():
-                    self.measure_gains()
-            except _Restart as r:
-                s = r.settings
-                continue
-            self.new_average()
-            self.drop = config.DROP_AFTER_CHANGE
-            self.reset_counters()
-            self.drop = config.DROP_AFTER_CHANGE
-            return self.cur
+                self.new_average()
+                self.drop = config.DROP_AFTER_CHANGE
+                self.reset_counters()
+                self.drop = config.DROP_AFTER_CHANGE
+                return self.cur
+        finally:
+            self._poll_enabled = True
 
     def _grab(self):
         self._poll()

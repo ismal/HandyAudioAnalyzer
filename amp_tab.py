@@ -151,23 +151,65 @@ class GainWorker(QThread):
 
     def _measure(self, dev, f_act, vin, rng, label):
         """Measure one point at `vin` rms. If a limit lowered while the point was measured
-        changed the drive, or the gain measured at this drive shows the output above the
-        power limit (the gain can be higher at a lower level than at the previous one,
-        review AMP7-3), lower the generator with the fresh gain and measure again at the
-        level now applied (bounded). -> (res, vin used)."""
+        changed the drive, or the measured output is above the power limit (the gain can
+        be higher at a lower level than at the previous one, review AMP7-3), lower the
+        generator and measure again at the level now applied. The next drive comes from
+        the measured power and its trend with the drive, so a gain that rises steeply as
+        the drive falls converges (review AMP7-3 follow-up); if the point cannot be
+        brought within the limit it is not returned as valid (None, with the limit
+        message). -> (res or None, vin used)."""
+        c = self.cfg
         res, vin_used = None, vin
-        for _ in range(8):
+        hist = []                                         # (pk, power) measured here
+        for _ in range(10):
             n0 = self._clamps
+            pk = vin * math.sqrt(2)
             r = bode_hs3.measure_point(dev, f_act, self._args(vin), rng)
             res = self._result(r, vin, label)
             vin_used = vin
-            self._gain = max(res["gain"])
-            changed = self._clamp(dev, self._gain)
+            g = max(res["gain"])
+            self._gain = g
+            p = max(res["power"])
+            hist.append((pk, p))
+            changed = self._clamp(dev, g)                 # adopts changed limits
+            lim = max(c.max_power, 0.0)
+            if p > lim * (1 + 1e-6):
+                if not (math.isfinite(g) and g > 0) or lim <= 0:
+                    break                                 # no safe lower drive exists
+                new_pk = min(self._power_pk(hist, lim * 0.98),
+                             self._applied_pk, c.gen_limit)
+                if not math.isfinite(new_pk) or new_pk >= pk * (1 - 1e-9):
+                    break                                 # lowering cannot help
+                dev.set_amplitude(new_pk)
+                self._applied_pk = new_pk
+                self._clamps += 1
+                vin = new_pk / math.sqrt(2)
+                continue
             if changed or self._clamps != n0:
                 vin = self._applied_pk / math.sqrt(2)
                 continue
             return res, vin_used
+        # bounded: never hand back a point above the power limit as a valid result
+        if res is not None and max(res["power"]) > self.cfg.max_power * (1 + 1e-6):
+            self.status.emit(f"Stopped: output {fmt_w(max(res['power']))} is above the "
+                             f"limit of {fmt_w(max(self.cfg.max_power, 0.0))}.")
+            return None, vin_used
         return res, vin_used
+
+    @staticmethod
+    def _power_pk(hist, target):
+        """Drive (V pk) predicted to give `target` W at the last measured point, from the
+        fresh gain and the slope of power against drive over the last two measurements.
+        The drive is lowered by at most a factor 16 per step (review AMP7-3 follow-up)."""
+        pk, p = hist[-1]
+        new_pk = pk * math.sqrt(target / p)               # constant gain
+        if len(hist) >= 2:
+            pk0, p0 = hist[-2]
+            if pk0 > 0 and p0 > 0 and abs(math.log(pk / pk0)) > 1e-6:
+                k = math.log(p / p0) / math.log(pk / pk0)
+                if k > 0.05:
+                    new_pk = min(new_pk, pk * (target / p) ** (1.0 / k))
+        return max(new_pk, pk / 16.0)
 
     def run(self):
         c = self.cfg
@@ -201,11 +243,14 @@ class GainWorker(QThread):
             self._clamp(dev)
             vin = self._applied_pk / math.sqrt(2)
             res, vin = self._measure(dev, c.f_act, vin, rng, "small signal")
+            if res is None:
+                return
             self._gain = max(res["gain"])
             while True:
                 self._adopt()
                 if self._too_much(res):
-                    self.step.emit(res)
+                    if max(res["power"]) <= c.max_power * 1.05:
+                        self.step.emit(res)
                     return
                 if vin >= target_vin:
                     break
@@ -239,6 +284,8 @@ class GainWorker(QThread):
                 self._clamp(dev)
                 vin = self._applied_pk / math.sqrt(2)
                 res, vin = self._measure(dev, c.f_act, vin, rng, "small signal")
+                if res is None:
+                    return
                 self._gain = max(res["gain"])
             self.step.emit(res)
             # 2. at 1 W (the louder channel), if the limits allow it. Limits lowered in
@@ -283,7 +330,15 @@ class GainWorker(QThread):
                         if stage == 0:          # already above the quarter level
                             stage = 1
                             continue
-                        break
+                        if vin <= v * (1 + 1e-6):
+                            # the point just measured is at the target, but the last
+                            # retarget was still for the old Max. output power: keep it
+                            # as the target point instead of dropping it (AMP7-2)
+                            res["label"] = fmt_w(target)
+                            self.step.emit(res)
+                            break
+                        # Max. output power was lowered below the drive just measured:
+                        # lower the generator to the new target and measure there
                     requested_pk = v * math.sqrt(2)
                     dev.set_amplitude(requested_pk)
                     self._applied_pk = requested_pk
@@ -292,6 +347,8 @@ class GainWorker(QThread):
                     v = self._applied_pk / math.sqrt(2)
                     res, v = self._measure(dev, c.f_act, v, rng,
                                            "¼ level" if stage == 0 else fmt_w(target))
+                    if res is None:
+                        return
                     # the limits may have changed during the wait or the measurement:
                     # retarget from the adopted max. power and the fresh gain
                     self._adopt()

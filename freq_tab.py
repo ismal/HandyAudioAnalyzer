@@ -205,6 +205,9 @@ class FreqSweepWorker(PowerSweepWorker):
         gen_limited_any = False
         vin = PROBE_VRMS
         rng = [dev.set_range(0.8, ch) for ch in chs]   # kept from frequency to frequency
+        # last point whose power/THD limits are checked (review FFT7-1): the internal
+        # gain probe and half-level capture are left out, so a very low Max. output power
+        # lets levelling continue downwards from the probe instead of aborting with no point
         last_p = None
         for i, f in enumerate(c.freqs):
             if self._stop:
@@ -238,7 +241,6 @@ class FreqSweepWorker(PowerSweepWorker):
                 gain = max(p["v1"][ch] for ch in chs) / vin
                 check_probe_gain(gain)
                 self._gain = gain
-                last_p = p
             else:
                 # the gain at the new frequency may be higher (a peak, a resonance): level
                 # down to half first (at most ¼ of the power at the same gain), then measure
@@ -262,7 +264,6 @@ class FreqSweepWorker(PowerSweepWorker):
                 if g > 0:
                     gain = g
                     self._gain = gain
-                last_p = p
                 # The measured power of this half-level capture sets the first levelling
                 # step. The gain read from it can be wrong after a gain step (a clipped
                 # capture compresses it, or no fundamental is found and the old gain is
@@ -275,8 +276,9 @@ class FreqSweepWorker(PowerSweepWorker):
                             or any(t == t and t > c.max_thd for t in p["thd"])
                             or pw0 > target_p * (1 + LEVEL_TOL))
                     step = math.sqrt(target_p / pw0)
-                    prelevel = max(PROBE_VRMS,
-                                   vin * min(step, MAX_STEP if not over else 1.0))
+                    # may be below the 10 mV probe level: a very low Max. output power
+                    # needs levelling downwards from the probe (review FFT7-1 follow-up)
+                    prelevel = vin * min(step, MAX_STEP if not over else 1.0)
             limited = False
             tries = 0
             for _step in range(LEVEL_STEPS_MAX):
@@ -951,7 +953,7 @@ class FreqTab(QWidget):
                                                         style=Qt.DashLine))
                 self.curves.append(c)
         for ch, key, xs, ys, lims in self._series(mode, self.points):
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             width = 2.5 if key in ("thd", "pmax") else 1.5
             # hollow: THD below the noise, an upper limit
             c = self.plot.plot(xs, ys, pen=pg.mkPen(col, width=width, style=styles[key]),
@@ -967,7 +969,7 @@ class FreqTab(QWidget):
         parts = []
         chs = sorted({ch for p in self.points for ch in p["chs"]}) or [0, 1]
         for ch in chs:
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             parts.append(f"<span style='color:{col}'>■ CH{ch + 1}</span>")
         if self.mode_of_points == 0:
             parts.append("—— THD &nbsp;– – THD+N &nbsp;···· H2 &nbsp;–·– H3")
@@ -1009,7 +1011,7 @@ class FreqTab(QWidget):
         mode = self.mode_of_points
         chs = sorted({ch for p in self.points for ch in p["chs"]})
         for ch in chs:
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b>")
             if mode == 0:
                 pts = [(p["freq"], p["thd"][ch], bool(p.get("thd_limit", [0, 0])[ch]))

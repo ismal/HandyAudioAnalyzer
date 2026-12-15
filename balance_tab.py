@@ -63,6 +63,9 @@ MIN_I = 1e-3              # below 1 mA: no cathode current to speak of (not a vo
 TRANSFORMER_MAX_VPK = 80.0  # largest HS3 range; the primary of an output transformer carries
                             # n × the generator voltage (the input rating is 200 V pk)
 HS3_INPUT_MAX_VPK = 200.0  # HS3 input rating, V pk (DC + AC peak) at the BNC
+TRANSFORMER_HEADROOM = 0.9  # keep the primary 10 % below the range edge: an amplitude at
+                            # exactly the edge can clip at the resonant frequency (BIC7-1)
+TRANSFORMER_CEILING_VPK = min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK) * TRANSFORMER_HEADROOM
 TRANSFORMER_PROBE_VPK = 0.05  # low-level (turns-ratio) scan of the transformer sweep, V pk
 INPUT_IMP_MAX_VPK = 0.5   # Input impedance is a small-signal check with the amplifier on
                           # and driven at its input: Start refuses a higher level (BIC6-5)
@@ -459,21 +462,22 @@ class SweepWorker(QThread):
                 # the device ranges afterwards
                 n_max = self._low_level_sweep(dev, c, rng, start_amp, probe_amp)
                 dev.should_stop = lambda: self._abort_check(dev)
-                hs3_max = min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK)
-                safe = hs3_max * c.probe2 / n_max if n_max > 0 else math.inf
+                safe = (TRANSFORMER_CEILING_VPK * c.probe2 / n_max
+                        if n_max > 0 else math.inf)
                 self._adopt_amp(dev)                # adopt a pending limit
                 self._take_pending()
                 c.amplitude = self._cap(c.amplitude)
                 v_primary = n_max * c.amplitude
                 v_hs3 = v_primary / c.probe2
-                if c.amplitude > safe + 1e-12 or v_hs3 > hs3_max + 1e-9:
+                if c.amplitude > safe + 1e-12 or v_hs3 > TRANSFORMER_CEILING_VPK + 1e-9:
                     raise RuntimeError(
                         f"The primary would carry {n_max:.3g} × {c.amplitude:g} V pk = "
                         f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe: "
-                        f"{v_hs3:.3g} V at the HS3 input). That is above the HS3's "
-                        f"{TRANSFORMER_MAX_VPK:g} V range ({HS3_INPUT_MAX_VPK:g} V input "
-                        "rating): lower the generator amplitude, or use a ×10 probe on "
-                        "CH2.")
+                        f"{v_hs3:.3g} V at the HS3 input). That is above the safe ceiling "
+                        f"{TRANSFORMER_CEILING_VPK:g} V at the HS3 input (keeping headroom "
+                        f"below the HS3's {TRANSFORMER_MAX_VPK:g} V range, "
+                        f"{HS3_INPUT_MAX_VPK:g} V input rating): lower the generator "
+                        "amplitude, or use a ×10 probe on CH2.")
                 if self._stop:
                     raise Aborted
                 self._mode3_ceiling = safe
@@ -540,14 +544,15 @@ class SweepWorker(QThread):
                     n = abs(H)
                     v_primary = n * c.amplitude
                     v_hs3 = v_primary / c.probe2
-                    if v_hs3 > min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK) + 1e-9:
+                    if v_hs3 > TRANSFORMER_CEILING_VPK + 1e-9:
                         raise RuntimeError(
                             f"The primary would carry {n:.3g} × {c.amplitude:g} V pk = "
                             f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe: "
-                            f"{v_hs3:.3g} V at the HS3 input). That is above the HS3's "
-                            f"{TRANSFORMER_MAX_VPK:g} V range ({HS3_INPUT_MAX_VPK:g} V "
-                            "input rating): lower the generator amplitude, or use a ×10 "
-                            "probe on CH2.")
+                            f"{v_hs3:.3g} V at the HS3 input). That is above the safe "
+                            f"ceiling {TRANSFORMER_CEILING_VPK:g} V at the HS3 input "
+                            f"(keeping headroom below the HS3's {TRANSFORMER_MAX_VPK:g} V "
+                            f"range, {HS3_INPUT_MAX_VPK:g} V input rating): lower the "
+                            "generator amplitude, or use a ×10 probe on CH2.")
                 if c.mode == 2:
                     zn = node_impedance(H, c.rs)
                     p["y_open"] = (1 / zn) if zn else None
@@ -1111,7 +1116,7 @@ class BalanceTab(QWidget):
         cells, lines = [], []
         for ch in sorted(m):
             d = m[ch]
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             s = (f"<span style='color:{col}; font-size:22pt; font-weight:bold'>"
                  f"{fmt_a(d['i'])}</span><br><span style='color:{col}'>CH{ch + 1}: "
                  f"{fmt_v(d['dc'])}</span>")
@@ -1212,7 +1217,7 @@ class BalanceTab(QWidget):
                     pts = [(r["t"] - t0, r["chans"][ch]["i"]) for r in self.history
                            if ch in r["chans"] and r["chans"][ch]["i"] is not None]
                     if pts:
-                        col = theme.map_color(CH_COLORS[ch])
+                        col = CH_COLORS[ch]
                         self._add(self.trend, pg.PlotDataItem(
                             [a for a, _ in pts], [b for _, b in pts], pen=pg.mkPen(col, width=2)))
             z = self._zero_text()
@@ -1228,7 +1233,7 @@ class BalanceTab(QWidget):
         for p in (self.top, self.bot):
             p.getAxis("left").enableAutoSIPrefix(labels[0][1] is not None and p is self.top)
         self.top.setLogMode(x=True, y=(mode == 2))
-        col = theme.map_color(CH_COLORS[1])
+        col = CH_COLORS[1]
         ref = self.reference[mode]
         for pts, pen in ((ref, pg.mkPen(REF_COLOR, width=1.5, style=Qt.DashLine)),
                          (self.points[mode], pg.mkPen(col, width=2))):

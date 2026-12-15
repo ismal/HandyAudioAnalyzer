@@ -224,8 +224,11 @@ def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="
                 a_removed += max(a_exc, 0.0)
         if k <= n_harmonics:
             vrms = math.sqrt(max(p - expect, 0.0))
-            # not present: the measured excess plus the excess the test needs, as
-            # thd_analysis does for a harmonic not clearly above the noise (HUM-R3-1)
+            # not present: the measured excess (clamped at 0) plus the excess the test
+            # needs. A hum line may still be just under LINE_FACTOR x the noise, so its
+            # positive measured excess is included to keep this an upper limit (HUM-R3-1);
+            # thd_analysis instead reports sqrt(threshold) alone for a harmonic below its
+            # threshold (DSP7-7).
             upper = vrms if present else math.sqrt(max(p - expect, 0.0)
                                                     + (LINE_FACTOR - 1) * expect)
             lines.append(HumLine(k=k, freq=k * f_mains, vrms=vrms if present else 0.0,

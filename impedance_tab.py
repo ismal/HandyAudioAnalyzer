@@ -1126,7 +1126,7 @@ class ZoutTab(QWidget):
             pts = self.data[ch]
             if not pts:
                 continue
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             m = self.meta.get(ch) or {}
             how = ("" if not m else
                    f" · two loads {m['r1']:g} / {m['r2']:g} Ω" if m["method"] == TWO_LOADS and m["r2"]

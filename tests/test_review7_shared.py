@@ -136,14 +136,15 @@ def test_scatter_spots_restyle_repaints_new_colour(app):
 
 # --------------------------------------------------------------------------- SH7-3
 def test_dark_mapped_colour_remembers_its_light_original(app):
+    """SH7-3: tabs hand their light-theme palette colours to the hooked setters; created
+    while the dark theme is active, they show the dark counterpart and switch back to the
+    light original. (The reverse map was dropped in review 8: callers must not pre-map.)"""
     import pyqtgraph as pg
     theme.apply("dark")
     pw = pg.PlotWidget()
     pw.show()
     try:
-        # as StepTab._draw_refs does while dark: map_color() before the hooked setter
-        item = pg.PlotDataItem([1, 2], [3, 4],
-                               pen=pg.mkPen(theme.map_color("#1f77b4"), width=3))
+        item = pg.PlotDataItem([1, 2], [3, 4], pen=pg.mkPen("#1f77b4", width=3))
         pw.addItem(item)
         assert item.opts["pen"].color().name() == "#f2c94c"
         theme.apply("light")
@@ -152,7 +153,7 @@ def test_dark_mapped_colour_remembers_its_light_original(app):
         theme.apply("dark")
         assert item.opts["pen"].color().name() == "#f2c94c"
 
-        txt = pg.TextItem("x", color=theme.map_color("#d62728"))
+        txt = pg.TextItem("x", color="#d62728")
         pw.addItem(txt)
         theme.apply("light")
         assert txt.color.name() == "#d62728"
@@ -161,8 +162,8 @@ def test_dark_mapped_colour_remembers_its_light_original(app):
         pw.addItem(sc)
         sc.setData([1, 2], [3, 4])
         theme.apply("dark")
-        sc.setPen(theme.map_color("#2ca02c"))
-        sc.setBrush(theme.map_color("#ff7f0e"))
+        sc.setPen("#2ca02c")
+        sc.setBrush("#ff7f0e")
         theme.apply("light")
         assert sc.opts["pen"].color().name() == "#2ca02c"
         assert sc.opts["brush"].color().name() == "#ff7f0e"

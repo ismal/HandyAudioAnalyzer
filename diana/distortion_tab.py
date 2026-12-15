@@ -37,11 +37,8 @@ except ImportError:                     # diana used on its own
 from .scope import FakeScope, HS3Scope
 
 try:                                    # light / dark theme of the main program
-    from theme import map_color as _map_color, saved_status as _saved_status, set_role as _set_role
+    from theme import saved_status as _saved_status, set_role as _set_role
 except ImportError:                     # diana used on its own
-    def _map_color(c):
-        return c
-
     def _set_role(button, role):
         pass
 
@@ -640,7 +637,7 @@ class DistortionTab(QWidget):
     NOISE_COLOR = "#d62728"             # light-theme colour; the dark theme maps it (review C6)
 
     def _theme_items(self):
-        self.noise_marks.setPen(pg.mkPen(_map_color(self.NOISE_COLOR), width=2))
+        self.noise_marks.setPen(pg.mkPen(self.NOISE_COLOR, width=2))
         if hasattr(self, "hplot"):
             leg = self.hplot.plotItem.legend
             if leg is not None:

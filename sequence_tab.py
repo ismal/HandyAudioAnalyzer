@@ -89,18 +89,25 @@ def slug(text):
     return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")[:40] or "amplifier"
 
 
-# dark-theme colour -> the light-theme colour it stands for (the first one, where two map to
-# the same): the report is a white page whatever the theme (review SEQ-4)
-_LIGHT_OF = {}
-for _light, _dark in theme.DARK_MAP.items():
-    _LIGHT_OF.setdefault(_dark.lower(), _light)
+# dark-theme colour -> the light-theme colour written back for the white report page
+# (review SEQ-4). Tabs now hand their light colours to QLabel.setText, so only text built
+# with theme.map_color() (older callers, tests) needs this. Four light colours share a dark
+# counterpart; the representative chosen below keeps the map injective and readable on
+# white. White is a user-chosen foreground and stays white, not #202020.
+_LIGHT_OF = {_dark.lower(): _light for _light, _dark in theme.DARK_MAP.items()}
+_LIGHT_OF.pop("#ffffff", None)
+_LIGHT_OF.update({
+    "#d8dee6": "#333333",   # #000000 also maps here: body text grey rather than black
+    "#6b7684": "#888888",   # #999999 also maps here
+    "#4f5966": "#aaaaaa",   # #aab4c0 also maps here
+    "#ff9f43": "#b35900",   # #b8860b also maps here: warning brown, readable on white
+})
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])")
 
 
 def light_html(text):
-    """`text` with the dark theme's colours put back to the light theme's. Some tabs build
-    their summaries with theme.map_color(), so even the label's own text holds the dark
-    colours (yellow CH1 on the white report page; review SEQ-4)."""
+    """`text` with any dark-theme colours put back to light-theme ones (the label's own
+    `_themeText` is already light; older text went through theme.map_color())."""
     return _HEX_RE.sub(lambda m: _LIGHT_OF.get(m.group(0).lower(), m.group(0)), text)
 
 

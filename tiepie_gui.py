@@ -854,7 +854,7 @@ class BodeTab(QWidget):
             uncal = self._uncalibrated(side)
             if any(uncal) and not all(uncal):
                 lf = [math.log10(x) for x, u in zip(f, uncal) if u]
-                pen = pg.mkPen(theme.map_color(self._side_color(side)), width=1.5)
+                pen = pg.mkPen(self._side_color(side), width=1.5)
                 brush = pg.mkBrush(theme.current()["plot"])         # the plot background
                 for plot, ys in ((self.gain_plot, g), (self.phase_plot, p)):
                     target = (self.uncal_marks_norm[plot] if norm_side1
@@ -876,7 +876,7 @@ class BodeTab(QWidget):
                 for pk in (s.lf_peak, s.hf_peak):
                     if pk is not None:
                         xs.append(math.log10(pk[0])); ys.append(ref + pk[1]); sym.append("t1")
-                color = theme.map_color(self._side_color(side))
+                color = self._side_color(side)
                 key = side if side == 0 else (1 if view == VIEW_ABS else 2)
                 self.marks[key].setData(xs, ys, symbol=sym, pen=pg.mkPen(color, width=2),
                                         brush=None)
@@ -978,7 +978,7 @@ class BodeTab(QWidget):
             if s is None:
                 continue
             name = f"CH{side + 1}" if stereo else "CH2 / CH1"
-            col = theme.map_color(self._side_color(side))
+            col = self._side_color(side)
             pol = ("<b>inverted</b>" if s.inverted else "normal") + f" ({s.phase_deg:+.0f}°)"
             lines.append(f"<b style='color:{col}'>{name}</b> {s.gain_db:+.2f} dB at "
                          f"{fmt_freq(s.ref_hz)}<br>&nbsp;&nbsp;polarity {pol}")

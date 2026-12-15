@@ -436,34 +436,51 @@ def _sideband_window(spec, sel_nh, i, df, f0, floor, base):
 
 
 def waveform_clipped(x):
-    """True when a driven waveform looks clipped: flat-topped or square-like. x is one
-    record or several (records × samples). A clean sine has a crest factor of about 1.41,
-    a kurtosis of 1.5 and few samples (about 9 %) within 1 % of either peak; hard clipping
-    flattens the peaks (crest and kurtosis fall, the flat-top fraction rises). A parasitic
-    oscillation on the peaks changes none of these much, while a clipped output does even
-    when the scope range has headroom (review HIS7-8)."""
+    """True when a driven waveform itself looks clipped: flat-topped or square-like.
+    x is one record or several (records × samples). Each record is lightly smoothed
+    (16 samples) so scope noise and 12-bit quantisation do not turn a plateau into a
+    slope: the driven check runs at 10 MSa/s, where 10 kHz still has 1000 samples per
+    period. A clean sine has a crest factor of about 1.41, a kurtosis of 1.5 and, in the
+    top 1 % band of a peak, only about a third of its samples within 0.1 % of the peak.
+    Smooth compression (tanh drives 1.2–3) is still rounded and keeps that share near a
+    third; hard clipping flattens the top, so most samples in the top band sit within
+    0.1 % of the peak (ratio >= 0.74 at a 1 % clip and >= 0.92 at a 5 % clip), and a
+    square wave is near-constant (very low crest and kurtosis). A parasitic oscillation
+    on the peaks changes none of these much, while a clipped output does even when the
+    scope range has headroom (review HIS7-8)."""
     xs = [x] if np.ndim(x) == 1 else x
     if len(xs) == 0:
         return False
     total = sum(len(v) for v in xs)
     stride = max(1, total // 2_000_000)
-    z = np.concatenate([np.asarray(v, float)[::stride] for v in xs])
+    parts = []
+    for v in xs:
+        z = np.asarray(v, float)[::stride]
+        if len(z) >= 32:
+            k = np.ones(16) / 16
+            z = np.convolve(np.pad(z, (8, 7), mode="edge"), k, mode="valid")
+        parts.append(z)
+    z = np.concatenate(parts)
     z = z - z.mean()
     rms = float(np.sqrt(np.mean(z * z)))
     if rms <= 0:
         return False
     crest = float(np.max(np.abs(z))) / rms
     kurt = float(np.mean(z ** 4)) / rms ** 4
-    if crest < 1.30 or kurt < 1.30:
+    if crest < 1.15 and kurt < 1.15:        # square-like (tanh drive 3 is 1.21 / 1.18)
         return True
 
     def flat(v):
         if len(v) < 16:
-            return 0.0
+            return False
         p = float(np.percentile(v, 99.5))
-        return float(np.mean(v >= 0.99 * p)) if p > 0 else 0.0
+        if p <= 0:
+            return False
+        broad = float(np.mean(v >= 0.99 * p))
+        tight = float(np.mean(v >= 0.999 * p))
+        return tight >= 0.04 and tight >= 0.55 * broad
 
-    return max(flat(z[z > 0]), flat(-z[z < 0])) > 0.25
+    return flat(z[z > 0]) or flat(-z[z < 0])
 
 
 def oscillation(x, fs, f0=None, band=OSC_BAND, clipped=False):

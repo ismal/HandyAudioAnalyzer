@@ -799,7 +799,7 @@ class CrosstalkTab(QWidget):
     def _update_key(self):
         colors = (CH_COLORS[0], CH_COLORS[1], FLOOR_COLOR)
         self._set_key("&nbsp;&nbsp;&nbsp;".join(
-            f"<span style='color:{theme.map_color(colors[d])}'>{'– – ' if d == 2 else '——'}"
+            f"<span style='color:{colors[d]}'>{'– – ' if d == 2 else '——'}"
             f" {DIRECTIONS[d]}</span>" for d in (0, 1, 2)) + "&nbsp;&nbsp;&nbsp;▽ in the noise "
             "(upper limit)")
 
@@ -818,7 +818,7 @@ class CrosstalkTab(QWidget):
             pts = self.data[d]
             if not pts:
                 continue
-            col = theme.map_color(colors[d])
+            col = colors[d]
             head = f"<b style='color:{col}'>{DIRECTIONS[d]}</b>"
             if d in self.levels:
                 vpk, gain, pw = self.levels[d]

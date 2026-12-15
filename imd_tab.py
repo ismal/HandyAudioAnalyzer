@@ -208,9 +208,6 @@ class ImdWorker(QThread):
             if load is not None:
                 self._pending_load = float(load)
 
-    def set_max_power(self, max_w, power=None):
-        self.set_limits(max_power=max_w, power=power)
-
     def _set_amp(self, dev, amp):
         dev.set_amplitude(amp)
         self._amp = amp
@@ -927,7 +924,7 @@ class ImdTab(QWidget):
         names = (("Input (CH1)", "Output (CH2)") if self._reference()
                  else ("Left (CH1)", "Right (CH2)"))
         self.key.setText("&nbsp;&nbsp;&nbsp;".join(
-            f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>—— {names[ch]}</span>"
+            f"<span style='color:{CH_COLORS[ch]}'>—— {names[ch]}</span>"
             for ch in (0, 1)) + ("&nbsp;&nbsp;&nbsp;○ products clearly above the noise"
                                  if self._method_key() == "multitone" else
                                  "&nbsp;&nbsp;&nbsp;○ products (△ in the noise: upper limit)"))
@@ -1096,11 +1093,11 @@ class ImdTab(QWidget):
             xs = [x for x, y, ok in pts]
             ys = [y for x, y, ok in pts]
             self.scurves[ch].setData(xs, ys,
-                                     pen=pg.mkPen(theme.map_color(CH_COLORS[ch]), width=2),
-                                     symbolPen=pg.mkPen(theme.map_color(CH_COLORS[ch])),
-                                     symbolBrush=theme.map_color(CH_COLORS[ch]))
+                                     pen=pg.mkPen(CH_COLORS[ch], width=2),
+                                     symbolPen=pg.mkPen(CH_COLORS[ch]),
+                                     symbolBrush=CH_COLORS[ch])
             lim = [dict(pos=(math.log10(x), math.log10(y))) for x, y, ok in pts if not ok]
-            self.slimits[ch].setData(lim, pen=pg.mkPen(theme.map_color(CH_COLORS[ch]),
+            self.slimits[ch].setData(lim, pen=pg.mkPen(CH_COLORS[ch],
                                                        width=1.5), brush=None)
 
     def _draw(self):
@@ -1135,9 +1132,9 @@ class ImdTab(QWidget):
                     pts.append(dict(pos=(fr, y), symbol=sym))
                 elif fr > 0:
                     fpts.append(dict(pos=(math.log10(fr), y), symbol=sym))
-            self.marks[ch].setData(pts, pen=pg.mkPen(theme.map_color(CH_COLORS[ch]), width=1.5),
+            self.marks[ch].setData(pts, pen=pg.mkPen(CH_COLORS[ch], width=1.5),
                                    brush=None)
-            self.fmarks[ch].setData(fpts, pen=pg.mkPen(theme.map_color(CH_COLORS[ch]),
+            self.fmarks[ch].setData(fpts, pen=pg.mkPen(CH_COLORS[ch],
                                                        width=1.2), brush=None)
         self.zoom.setXRange(lo, hi, padding=0.02)
         self.full.setXRange(math.log10(20), math.log10(r["fs"] / 2), padding=0.01)
@@ -1161,7 +1158,7 @@ class ImdTab(QWidget):
             sig = mt["prod_sig"]
             pts = [dict(pos=(math.log10(fr), ia.db(a / ref)), symbol="o")
                    for fr, a in zip(mt["prod_f"][sig], mt["prod_amp"][sig])]
-            self.fmarks[ch].setData(pts, pen=pg.mkPen(theme.map_color(CH_COLORS[ch]),
+            self.fmarks[ch].setData(pts, pen=pg.mkPen(CH_COLORS[ch],
                                                       width=1.2), brush=None)
         self.full.setXRange(math.log10(15), math.log10(min(r["fs"] / 2, 25000)), padding=0.01)
         self.full.setYRange(-140, 10, padding=0)

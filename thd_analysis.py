@@ -749,10 +749,14 @@ def _mains_lines(pbin, df, L, f0, f_high, fund, spur, quiet, rel_sigma, halfwin,
         dens, rel_est = density(c)
         e = dens * lobe_bins
         q = quantile(math.hypot(rel_sigma, rel_est))
+        thr = (q - 1) * e
         pc = pn - e
-        if pn > q * e:
+        if pc > thr:
             return math.sqrt(pc), False
-        return math.sqrt(max(pc, 0.0) + (q - 1) * e), True
+        # not detected: the detection threshold is the upper limit, sqrt(thr), as for a
+        # harmonic below the noise (DSP7-7). Adding max(pc, 0) to thr double-counted a
+        # positive excess below the threshold and jumped by sqrt(2) at the boundary.
+        return math.sqrt(max(thr, 0.0)), True
 
     def usable(c):
         return c - L > L and c + L < nb

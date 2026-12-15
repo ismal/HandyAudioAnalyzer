@@ -1317,7 +1317,7 @@ class StepTab(QWidget):
         top, bot = self.plots[mode]
         key = []
         for slot, ref in self._refs_for(mode, r):
-            col = theme.map_color(slot.color)
+            col = slot.color
             for ch in sorted(ref["chans"]):
                 d = ref["chans"][ch]
                 if mode == 0:
@@ -1396,7 +1396,7 @@ class StepTab(QWidget):
         lo, hi = self._zoom_window(r)
         ref_key = self._draw_refs(0, r, (lo, hi))
         for ch in sorted(r["chans"]):
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             t, y, step, m = self._square_traces(r, ch)
             self._curve(top, t, y, col)
             if step is not None:
@@ -1407,7 +1407,7 @@ class StepTab(QWidget):
         top.enableAutoRange()
         bot.setXRange(lo, hi, padding=0.02)
         bot.enableAutoRange(axis="y")
-        key = [f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>■ CH{ch + 1}</span>"
+        key = [f"<span style='color:{CH_COLORS[ch]}'>■ CH{ch + 1}</span>"
                for ch in sorted(r["chans"])]
         key.append(f"{fmt_freq(r['f'])} square, {r['bits']} bit · {r['fs'] / 1e6:.4g} MSa/s, "
                    f"load {r['load']}")
@@ -1418,7 +1418,7 @@ class StepTab(QWidget):
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
             m = d["metrics"]
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;{fmt_v(m['pp'] / 2) if m else '–'} pk"
                          + (" <b style='color:#d62728'>clipped</b>" if d["clip"] else ""))
             if m is None:
@@ -1463,7 +1463,7 @@ class StepTab(QWidget):
         db = lambda v: 20 * np.log10(np.maximum(v, 1e-9))   # noqa: E731
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             fi, si = d["idle_plot"]
             fd, sd = d["plot"]
             self._curve(top, fi, db(si), col, 1.0, Qt.DotLine)
@@ -1478,7 +1478,7 @@ class StepTab(QWidget):
         top.setXRange(math.log10(5e3), math.log10(5e6), padding=0.01)
         top.setYRange(-110, 10)
         bot.enableAutoRange()
-        key = [f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>■ CH{ch + 1}</span>"
+        key = [f"<span style='color:{CH_COLORS[ch]}'>■ CH{ch + 1}</span>"
                for ch in sorted(r["chans"])]
         key.append(f"····· idle &nbsp; —— driven ({fmt_freq(r['f'])}); lines below 20 kHz "
                    "(grey) are not checked. Bottom: what is left above 20 kHz with the tone and "
@@ -1506,7 +1506,7 @@ class StepTab(QWidget):
         lines = []
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b>"
                          + (" <b style='color:#d62728'>clipped</b>" if d["clip"] else ""))
             lines.append(f"&nbsp;&nbsp;idle: {verdict(d['idle'])}")
@@ -1523,7 +1523,7 @@ class StepTab(QWidget):
         ref_key = self._draw_refs(2, r)
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             self._curve(top, d["grid"], d["gain_plot"], col)
             self._curve(bot, d["grid"], d["lf_plot"], col)
         for p in (top, bot):
@@ -1536,7 +1536,7 @@ class StepTab(QWidget):
         top.setYRange(min(-3.0, lo - 1), 2.0)
         top.enableAutoRange(axis="x")
         bot.enableAutoRange()
-        key = [f"<span style='color:{theme.map_color(CH_COLORS[ch])}'>■ CH{ch + 1}</span>"
+        key = [f"<span style='color:{CH_COLORS[ch]}'>■ CH{ch + 1}</span>"
                for ch in sorted(r["chans"])]
         key.append(f"{fmt_freq(r['f'])}: burst {fmt_t(r['burst_s'])} at {r['overdrive']:+.1f} dB, "
                    f"then the tone at {r['quiet_db']:g} dB. Gain change re the small-signal gain; "
@@ -1551,7 +1551,7 @@ class StepTab(QWidget):
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
             m = d["metrics"]
-            col = theme.map_color(CH_COLORS[ch])
+            col = CH_COLORS[ch]
             comp = (f", gain {m['burst_db']:+.1f} dB" if m["burst_db"] is not None else "")
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;burst {fmt_w(d['burst_w'])}"
                          f"{comp}" + (" <b style='color:#d62728'>input clipped</b>"
