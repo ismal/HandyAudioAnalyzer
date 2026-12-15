@@ -571,3 +571,53 @@ def test_sh7_9_csv_header_is_globally_ordered(tmp_path):
     assert header == [
         "freq_hz", "gain_db", "phase_deg", "cal_range_differs", "cal_probe_differs",
         "aliased", "trigger_timeouts", "custom"]
+
+
+# ---- verification follow-up: NaN points (DSP7-3 / DSP7-10) must not break a sweep ----
+def test_dsp7_3_partial_timeouts_below_need_are_left_out(monkeypatch):
+    monkeypatch.setattr(bode_hs3, "TIMEOUT_RETRIES", 0)
+    monkeypatch.setattr(bode_hs3, "MIN_VALID_FRACTION", 0.75)   # 3 of 4 needed
+    dev = _TimeoutSim(timeout_every=2, resolution=12)          # 2 valid, 2 timed out
+    dev.set_generator_trigger(True)
+    dev.set_frequency(30e3)
+    args = SimpleNamespace(amplitude=1.0, mode="stereo", mains=0, record_length=10000,
+                           periods=20)
+    r = bode_hs3.measure_point(dev, 30e3, args,
+                               [dev.set_range(0, 8), dev.set_range(1, 8)])
+    assert r.get("trigger_failed") is True and 0 < r["captures"] < 4
+    assert math.isnan(r["gain_db"]) and math.isnan(r["phase_deg"])
+    assert math.isnan(r["gain2_db"]) and math.isnan(r["phase2_deg"])
+
+
+def test_unwrap_deg_leaves_nan_points_out():
+    import numpy as np
+    ph = bode_hs3.unwrap_deg([170.0, float("nan"), -170.0], [500.0, 1000.0, 2000.0],
+                             ref_hz=500.0)
+    assert ph[0] == pytest.approx(170.0, abs=0.1) and math.isnan(ph[1])
+    assert ph[2] == pytest.approx(190.0, abs=0.1)       # unwrapped through the finite ones
+    allNan = bode_hs3.unwrap_deg([float("nan"), float("nan")], [1.0, 2.0])
+    assert np.all(np.isnan(allNan))
+
+
+def test_dsp7_10_dead_point_in_bode_tab_does_not_break_derive_or_curves(app):
+    tab = tiepie_gui.BodeTab()
+    try:
+        tab._cfg = SimpleNamespace(simulate=True, mode="transfer")
+        tab._sweep_probes = (1.0, 1.0)
+        good = dict(freq_hz=1e3, gain_db=0.0, phase_deg=0.0, vin_pk=1.0, vout_pk=1.0,
+                    fs=1e6, range_ch1=2.0, range_ch2=2.0, captures=1, clip_ch1=False,
+                    clip_ch2=False, aliased=False, mode="transfer")
+        dead = dict(good, freq_hz=2e3, gain_db=float("nan"), phase_deg=float("nan"),
+                    dead_ch1=True)
+        good2 = dict(good, freq_hz=4e3, gain_db=-1.0, phase_deg=-2.0)
+        tab.raw_results[:] = [good, dead, good2]
+        tab._derive()
+        assert tab.results[1].get("dead_ch1") and math.isnan(tab.results[1]["phase_deg"])
+        assert tab.results[2]["phase_deg"] == pytest.approx(-2.0, abs=1e-6)
+        f, g, p, bad = tab._side_data(0)
+        assert f == [1e3, 4e3]                        # the NaN point is left out of the curve
+        tab._update_summary()
+        assert tab._summ[0] is not None
+        tab._draw_results()                           # no crash
+    finally:
+        tab.close()

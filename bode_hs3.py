@@ -111,16 +111,25 @@ def gain_db(H):
 def unwrap_deg(phases, freqs=None, ref_hz=1e3):
     """Unwrap a phase curve (degrees) and shift it by a whole number of turns so the
     point nearest ref_hz lies in (-180°, 180°]. Without the shift an inverting device
-    reads +180° or -180° depending on noise in the first point."""
-    ph = np.degrees(np.unwrap(np.radians(np.asarray(phases, dtype=float))))
-    if len(ph) == 0:
-        return ph
-    i = 0 if freqs is None else int(np.argmin(np.abs(np.log10(np.asarray(freqs, float))
-                                                    - math.log10(ref_hz))))
+    reads +180° or -180° depending on noise in the first point.
+    Points without a phase (NaN: a dead input or a failed trigger, DSP7-3/DSP7-10) are
+    left as NaN and do not disturb the unwrapping or the turn of the other points."""
+    raw = np.asarray(phases, dtype=float)
+    out = np.full(len(raw), np.nan)
+    ok = np.isfinite(raw)
+    if not ok.any():
+        return out
+    ph = np.degrees(np.unwrap(np.radians(raw[ok])))
+    if freqs is None or len(raw) != len(freqs):
+        i = 0
+    else:
+        lf = np.log10(np.maximum(np.asarray(freqs, float)[ok], 1e-12))
+        i = int(np.argmin(np.abs(lf - math.log10(ref_hz))))
     turns = math.floor((ph[i] + 180.0) / 360.0)
     if ph[i] - 360.0 * turns <= -180.0:
         turns -= 1
-    return ph - 360.0 * turns
+    out[ok] = ph - 360.0 * turns
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -524,6 +533,9 @@ def measure_point(dev, f, args, rng_state):
             gain1, phase1 = gain_db(H1), math.degrees(np.angle(H1))
             gain2, phase2 = gain_db(H2), math.degrees(np.angle(H2))
             vout, vout2 = abs(p1), abs(p2)
+            if failed:
+                # too few valid captures: no gain or phase (left out, trigger_failed)
+                gain1 = phase1 = gain2 = phase2 = float("nan")
         else:
             p1 = p2 = complex(0.0)
             gain1 = phase1 = gain2 = phase2 = vout = vout2 = float("nan")

@@ -883,7 +883,9 @@ class BodeTab(QWidget):
 
     def _draw_difference(self):
         """Difference view: CH1 − CH2 gain (dB) and phase (°), clipped points marked."""
-        both = [r for r in self.results if "gain2_db" in r]
+        both = [r for r in self.results if "gain2_db" in r
+                and all(math.isfinite(r.get(k, float("nan")))
+                        for k in ("gain_db", "phase_deg", "gain2_db", "phase2_deg"))]
         opposite = bool(self._bal and self._bal.opposite_polarity)
         f, dg, dp = bb.difference([r["freq_hz"] for r in both],
                                   [r["gain_db"] for r in both], [r["phase_deg"] for r in both],
@@ -902,9 +904,12 @@ class BodeTab(QWidget):
             self.clip_marks[self.phase_plot, 0].setData(np.log10(bf), bp)
 
     def _side_data(self, side):
-        """Trace `side` (0: transfer / CH1, 1: CH2): freqs, gain, phase, clipped flags."""
+        """Trace `side` (0: transfer / CH1, 1: CH2): freqs, gain, phase, clipped flags.
+        Points without a gain or phase (dead input, failed trigger: NaN, DSP7-3/DSP7-10)
+        are left out of the curves, the marks and the summary."""
         gk, pk = (("gain_db", "phase_deg"), ("gain2_db", "phase2_deg"))[side]
-        pts = [r for r in self.results if gk in r]
+        pts = [r for r in self.results if gk in r and pk in r
+               and math.isfinite(r[gk]) and math.isfinite(r[pk])]
         return ([r["freq_hz"] for r in pts], [r[gk] for r in pts], [r[pk] for r in pts],
                 [_clipped(r, side) for r in pts])
 
@@ -925,8 +930,11 @@ class BodeTab(QWidget):
         sim = self._cfg.simulate if self._cfg is not None else None
         out = []
         for raw, r in zip(self.raw_results, self.results):
-            if gk not in r:
-                continue
+            if gk not in r or not all(math.isfinite(r.get(k, float("nan")))
+                                      for k in (("gain_db", "phase_deg")
+                                                if gk == "gain_db"
+                                                else ("gain2_db", "phase2_deg"))):
+                continue                       # left out of the curve (NaN point)
             cal = None if self._calibrating else self._active_calibration(
                 bode_cal.result_mode(raw), sim)
             out.append(cal is not None and not r.get("calibrated"))
