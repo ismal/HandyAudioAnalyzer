@@ -11,6 +11,7 @@ input needed for 1 W and (extrapolated) for the rated power, and the channel bal
 
 import math
 import re
+import threading
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -92,14 +93,75 @@ class GainWorker(QThread):
         super().__init__()
         self.cfg = cfg
         self._stop = False
+        self._lock = threading.Lock()
+        self._limits = None               # pending (gen_limit V pk, max_power W)
+        self._applied_pk = 0.0            # generator amplitude set right now, V pk
+        self._gain = None                 # largest gain measured at the last level
+        self._clamps = 0                  # times a lowered limit cut the amplitude
 
     def stop(self):
         self._stop = True
 
+    def set_limits(self, gen_limit=None, max_power=None):
+        """Limits changed on the Amplifier tab while the test runs (review LIM6-6).
+        Thread-safe: the worker adopts them before its next amplitude or stop check and
+        lowers the generator at once if it is driving above them."""
+        with self._lock:
+            pg, pp = self._limits if self._limits is not None else (None, None)
+            self._limits = (gen_limit if gen_limit is not None else pg,
+                            max_power if max_power is not None else pp)
+
+    def _adopt(self):
+        """Copy pending limits set by set_limits() into cfg (worker thread)."""
+        with self._lock:
+            lim, self._limits = self._limits, None
+        if lim is None:
+            return
+        gen_limit, max_power = lim
+        if gen_limit is not None:
+            self.cfg.gen_limit = float(gen_limit)
+        if max_power is not None:
+            self.cfg.max_power = float(max_power)
+
+    def _clamp(self, dev):
+        """Adopt changed limits; lower the generator at once when its amplitude is above
+        the generator limit, or (from the last measured gain) drives more than the max.
+        output power. Returns True when the amplitude was lowered."""
+        self._adopt()
+        c = self.cfg
+        pk = self._applied_pk
+        if pk <= 0:
+            return False
+        new_pk = min(pk, c.gen_limit)
+        if self._gain and self._gain > 0:
+            vmax = math.sqrt(max(c.max_power, 0.0) * c.load) / self._gain
+            new_pk = min(new_pk, vmax * math.sqrt(2))
+        if new_pk < pk * (1 - 1e-9):
+            dev.set_amplitude(new_pk)
+            self._applied_pk = new_pk
+            self._clamps += 1
+            return True
+        return False
+
+    def _stop_now(self, dev):
+        """should_stop for the device and wait(): Stop, and adopt lowered limits at once."""
+        self._clamp(dev)
+        return self._stop
+
+    def _measure(self, dev, f_act, vin, rng, label):
+        """Measure one point at `vin` rms. If a limit lowered while the point was measured
+        changed the drive, measure again at the level now applied. -> (res, vin used)."""
+        while True:
+            n0 = self._clamps
+            r = bode_hs3.measure_point(dev, f_act, self._args(vin), rng)
+            self._clamp(dev)
+            if self._clamps == n0:
+                return self._result(r, vin, label), vin
+            vin = self._applied_pk / math.sqrt(2)
+
     def run(self):
         c = self.cfg
         dev = None
-        stop = lambda: self._stop          # noqa: E731
         try:
             self.status.emit("Opening instrument…")
             # the same resolution (and so sample rate) in both, or Simulate hid the
@@ -109,6 +171,7 @@ class GainWorker(QThread):
                                          resolution=c.resolution)
             else:
                 dev = bode_hs3.HS3(c.resolution)
+            stop = lambda: self._stop_now(dev)          # noqa: E731
             dev.should_stop = stop
             dev.set_generator_trigger(True)
             rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
@@ -116,20 +179,36 @@ class GainWorker(QThread):
             # 1. small level: rise from 10 mV in steps of at most x4, with the power limit
             # checked before every increase. A large "First level" (up to 5 V rms) is then
             # never applied unchecked: 5 V rms x20 gave 578 W into 8 Ω (review SEQ4-6).
+            # Limits lowered in the meantime are adopted before each step (review LIM6-6).
+            self._adopt()
             target_vin = c.level_rms
-            vin = min(target_vin, SAFE_FIRST_RMS)
+            vin = min(target_vin, SAFE_FIRST_RMS, c.gen_limit / math.sqrt(2))
             c.f_act = dev.start_generator(c.freq, vin * math.sqrt(2))
+            self._applied_pk = vin * math.sqrt(2)
             self.status.emit(f"Measuring at {fmt_v(vin)} rms input…")
             wait(0.3 if not c.simulate else 0.05, stop)
-            r = bode_hs3.measure_point(dev, c.f_act, self._args(vin), rng)
-            res = self._result(r, vin, "small signal")
+            self._clamp(dev)
+            vin = self._applied_pk / math.sqrt(2)
+            res, vin = self._measure(dev, c.f_act, vin, rng, "small signal")
+            self._gain = max(res["gain"])
             while True:
+                self._adopt()
                 if self._too_much(res):
                     self.step.emit(res)
                     return
                 if vin >= target_vin:
                     break
                 nxt = min(target_vin, vin * 4)
+                cap = c.gen_limit / math.sqrt(2)
+                if nxt > cap:
+                    nxt = cap
+                if nxt <= vin * (1 + 1e-9):
+                    self.step.emit(res)
+                    self.status.emit(
+                        f"Stopped: generator limit of {c.gen_limit:g} V pk reached at "
+                        f"{fmt_v(vin)} rms input (First level {fmt_v(target_vin)} not "
+                        "reached).")
+                    return
                 p_pred = (max(res["gain"]) * nxt) ** 2 / c.load
                 if p_pred > c.max_power * 1.05:
                     self.step.emit(res)
@@ -139,17 +218,23 @@ class GainWorker(QThread):
                     return
                 vin = nxt
                 dev.set_amplitude(vin * math.sqrt(2))
+                self._applied_pk = vin * math.sqrt(2)
                 self.status.emit(f"Measuring at {fmt_v(vin)} rms input…")
                 wait(0.3 if not c.simulate else 0.05, stop)
-                r = bode_hs3.measure_point(dev, c.f_act, self._args(vin), rng)
-                res = self._result(r, vin, "small signal")
+                self._clamp(dev)
+                vin = self._applied_pk / math.sqrt(2)
+                res, vin = self._measure(dev, c.f_act, vin, rng, "small signal")
+                self._gain = max(res["gain"])
             self.step.emit(res)
-            # 2. at 1 W (the louder channel), if the limits allow it
+            # 2. at 1 W (the louder channel), if the limits allow it. Limits lowered in
+            # the meantime are adopted before every step (review LIM6-6).
             if c.at_1w:
                 g = max(res["gain"])
                 if g <= 0:
                     raise RuntimeError("No output signal: check the wiring.")
-                target = min(1.0, c.max_power)
+                self._adopt()
+                lim_p = c.max_power
+                target = min(1.0, lim_p)
                 vin1 = math.sqrt(target * c.load) / g
                 if vin1 * math.sqrt(2) > c.gen_limit:
                     self.status.emit(f"Not measured at {fmt_w(target)}: needs "
@@ -159,16 +244,44 @@ class GainWorker(QThread):
                 # raise the level in steps, so a channel that behaves differently is
                 # caught before the full level
                 for v in (vin1 / 4, vin1):
+                    self._adopt()
+                    if self._too_much(res):
+                        return
+                    if c.max_power != lim_p:
+                        # Max. output power changed: retarget the 1 W point (or lower)
+                        lim_p = c.max_power
+                        target = min(1.0, lim_p)
+                        vin1 = math.sqrt(target * c.load) / max(res["gain"])
+                    if vin1 * math.sqrt(2) > c.gen_limit:
+                        self.status.emit(f"Not measured at {fmt_w(target)}: needs "
+                                         f"{fmt_v(vin1 * math.sqrt(2))} pk from the "
+                                         f"generator, above the limit of {c.gen_limit:g} "
+                                         "V pk.")
+                        return
+                    v = min(v, vin1)
+                    cap = c.gen_limit / math.sqrt(2)
+                    if v > cap:
+                        v = cap
                     if v <= vin:
                         continue
                     dev.set_amplitude(v * math.sqrt(2))
+                    self._applied_pk = v * math.sqrt(2)
                     wait(0.3 if not c.simulate else 0.05, stop)
-                    r = bode_hs3.measure_point(dev, c.f_act, self._args(v), rng)
-                    res = self._result(r, v, f"{fmt_w(target)}" if v == vin1 else "¼ level")
-                    if v == vin1:
+                    self._clamp(dev)
+                    v = self._applied_pk / math.sqrt(2)
+                    at_target = v >= vin1 * (1 - 1e-6)
+                    res, v = self._measure(dev, c.f_act, v, rng,
+                                           f"{fmt_w(target)}" if at_target else "¼ level")
+                    at_target = v >= vin1 * (1 - 1e-6)
+                    res["label"] = f"{fmt_w(target)}" if at_target else "¼ level"
+                    self._gain = max(res["gain"])
+                    if at_target:
                         self.step.emit(res)
                     if self._too_much(res):
                         return
+            self._adopt()
+            if self._too_much(res):
+                return
             self.status.emit("Done")
         except Aborted:
             self.status.emit("Stopped")
@@ -192,6 +305,7 @@ class GainWorker(QThread):
                     clip=[r["clip_ch1"], r["clip_ch2"]], freq=r["freq_hz"], load=c.load)
 
     def _too_much(self, res):
+        self._adopt()
         c = self.cfg
         if max(res["power"]) > c.max_power * 1.05:
             self.status.emit(f"Stopped: output {fmt_w(max(res['power']))} is above the "
@@ -462,6 +576,11 @@ class AmpTab(QWidget):
         hs3_common.RAMP_SECONDS = self.ramp.value()
         hs3_common.set_probe_factors(*self.probe_factors())
         levels.configure(self.load_ohm(), self.level_unit.currentText())
+        w = self.worker
+        if w is not None and hasattr(w, "set_limits"):
+            # a limit lowered during the gain test reaches the running worker at once
+            # (review LIM6-6): the fields stay editable for a runaway test
+            w.set_limits(self.gen_limit_vpk(), self.max_power_w())
         r = self.load_ohm()
         v1, vr = math.sqrt(r), math.sqrt(self.rated_w() * r)
         bad = parse_load(self.load.currentText()) is None

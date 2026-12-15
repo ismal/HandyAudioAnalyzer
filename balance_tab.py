@@ -62,10 +62,14 @@ MIN_I = 1e-3              # below 1 mA: no cathode current to speak of (not a vo
                           # sense resistor may be 0.1 Ω, where 35 mA is only 3.5 mV)
 TRANSFORMER_MAX_VPK = 80.0  # largest HS3 range; the primary of an output transformer carries
                             # n × the generator voltage (the input rating is 200 V pk)
+HS3_INPUT_MAX_VPK = 200.0  # HS3 input rating, V pk (DC + AC peak) at the BNC
+TRANSFORMER_PROBE_VPK = 0.05  # first (turns-ratio) capture of the transformer sweep, V pk
+INPUT_IMP_MAX_VPK = 0.5   # Input impedance is a small-signal check with the amplifier on
+                          # and driven at its input: Start refuses a higher level (BIC6-5)
 DEFAULTS = {               # per sweep mode: start, stop, generator V pk, CH1 / CH2 probe
-    1: ("20", "100k", 0.1, 1, 1),
+    1: ("20", "100k", 0.1, 10, 10),   # push-pull balance: 1:10 probes rated for B+
     2: ("20", "100k", 0.2, 1, 1),
-    3: ("20", "200k", 0.5, 1, 1),
+    3: ("20", "200k", 0.5, 1, 10),    # output transformer: ×10 probe on the primary (CH2)
 }
 
 
@@ -241,9 +245,13 @@ class BiasWorker(StepWorker):
             dev.should_stop = self._stopping
             dev.set_resolution(16)
             rng = [dev.set_range(ch, 8) for ch in (0, 1)]
+            have_reading = False
             self.status.emit("Reading… (Stop to end)")
             while not self._stop:
-                zero = self.zero_pending.is_set()
+                # a zero requested before any normal reading is deferred until one has
+                # established the range: storing it on the initial 8 V range would never
+                # apply to the 0.8 / 2 V reading range (review BIC6-6)
+                zero = self.zero_pending.is_set() and have_reading
                 if zero:
                     self.zero_pending.clear()
                 # a zero is taken on the range the readings use: autoranging a shorted
@@ -257,6 +265,8 @@ class BiasWorker(StepWorker):
                     r.update(clip=clip[ch], range=rng[ch] * c.probes[ch])
                     out[ch] = r
                 self.reading.emit(dict(run=c.run, t=time.time(), chans=out, zero=zero))
+                if not zero:
+                    have_reading = True
                 if c.simulate:
                     wait(0.3, self._stopping)
             self.status.emit("Stopped")
@@ -284,10 +294,16 @@ class SweepWorker(QThread):
     def stop(self):
         self._stop = True
 
+    def _cap(self, amplitude):
+        """Largest level for the sweep's mode: input impedance is a small-signal check
+        (review BIC6-5)."""
+        amplitude = float(amplitude)
+        return min(amplitude, INPUT_IMP_MAX_VPK) if self.cfg.mode == 2 else amplitude
+
     def set_amplitude(self, amplitude):
         """Generator limit lowered while the sweep runs (Amplifier tab): apply it at the
         next point, before that point is measured (review BOD4-2, as the Bode tab)."""
-        self._new_amp = float(amplitude)
+        self._new_amp = self._cap(amplitude)
 
     def run(self):
         c = self.cfg
@@ -300,9 +316,44 @@ class SweepWorker(QThread):
             dev.set_coupling(c.mode == 1)
             rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
             dev.set_generator_trigger(False)
-            dev.start_generator(c.freqs[0], c.amplitude)
+            # output transformer: measure n at a safe low level first, before the full
+            # amplitude can reach the primary (review BIC6-2). Without a x10 probe on
+            # CH2 the probe level is scaled down further.
+            c.amplitude = self._cap(c.amplitude)
+            start_amp = c.amplitude
+            if c.mode == 3:
+                start_amp = min(c.amplitude,
+                                TRANSFORMER_PROBE_VPK * min(1.0, c.probe2 / 10.0))
+            dev.start_generator(c.freqs[0], start_amp)
             if c.mode == 1:
                 wait(0.05 if c.simulate else 1.0, stop)   # AC coupling settles
+            if c.mode == 3:
+                f0 = dev.set_frequency(c.freqs[0])
+                wait(0.03 if c.simulate else 0.05 + 5.0 / f0, stop)
+                # the probe capture autoranges for the low level; keep the sweep's own
+                # range state and restore the device ranges afterwards
+                prng = list(rng)
+                r = bode_hs3.measure_point(dev, f0, c, prng)
+                for ch in (0, 1):
+                    dev.set_range(ch, rng[ch])
+                if r["clip_ch1"] or r["clip_ch2"]:
+                    raise RuntimeError(
+                        "The primary clipped while measuring the turns ratio at the low "
+                        f"level ({start_amp:g} V pk): use a ×10 probe on CH2, or lower the "
+                        "generator amplitude.")
+                n = abs(h_from_point(r)) * c.probe2 / c.probe1
+                if self._new_amp is not None:
+                    c.amplitude = self._new_amp
+                v_primary = n * c.amplitude           # volts pk at the CH2 probe tip
+                v_hs3 = v_primary / c.probe2          # volts pk at the HS3 input
+                if v_hs3 > min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK):
+                    raise RuntimeError(
+                        f"The primary would carry {n:.3g} × {c.amplitude:g} V pk = "
+                        f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe: "
+                        f"{v_hs3:.3g} V at the HS3 input). That is above the HS3's "
+                        f"{TRANSFORMER_MAX_VPK:g} V range ({HS3_INPUT_MAX_VPK:g} V input "
+                        "rating): lower the generator amplitude, or use a ×10 probe on CH2.")
+                dev.set_amplitude(c.amplitude)
             self.status.emit("Calibrating (open)…" if c.calibrating else "Sweeping…")
             k = c.probe2 / c.probe1
             for i, f in enumerate(c.freqs):
@@ -325,15 +376,17 @@ class SweepWorker(QThread):
                          calibrating=c.calibrating)
                 if c.mode == 3:
                     # the primary carries the turns ratio × the generator voltage (plus the
-                    # resonance): check it after the first point, before driving on into an
-                    # 80 V range or the 200 V input rating (review BAL4-2)
+                    # resonance): check it on each point, before driving on into an 80 V
+                    # range or the 200 V input rating (review BAL4-2, BIC6-2)
                     n = abs(H)
-                    v_primary = n * c.amplitude / c.probe2
-                    if v_primary > TRANSFORMER_MAX_VPK:
+                    v_primary = n * c.amplitude
+                    v_hs3 = v_primary / c.probe2
+                    if v_hs3 > min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK):
                         raise RuntimeError(
                             f"The primary would carry {n:.3g} × {c.amplitude:g} V pk = "
-                            f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe). That is "
-                            f"above the HS3's {TRANSFORMER_MAX_VPK:g} V range (200 V input "
+                            f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe: "
+                            f"{v_hs3:.3g} V at the HS3 input). That is above the HS3's "
+                            f"{TRANSFORMER_MAX_VPK:g} V range ({HS3_INPUT_MAX_VPK:g} V input "
                             "rating): lower the generator amplitude, or use a ×10 probe on "
                             "CH2.")
                 if c.mode == 2:
@@ -380,6 +433,9 @@ class BalanceTab(QWidget):
         self._zero_next = False
         self.open_timeout = 15.0
         self.cfg = None
+        self._probe_untouched = True      # the user has not chosen probes yet
+        self._probe_modes = set()         # sweep modes whose probe defaults were applied
+        self._setting_probes = False
 
         self.mode = QComboBox()
         self.mode.addItems(MODES)
@@ -444,7 +500,11 @@ class BalanceTab(QWidget):
                 w.addItem(f"{p}×", p)
             w.setToolTip("Probe attenuation on this channel: the readings are scaled by it.\n"
                          "Use probes rated for the voltage (B+) on anything inside the\n"
-                         "amplifier. The HS3 input takes at most 200 V (DC + AC peak).")
+                         "amplifier: push-pull balance needs 1:10 probes on both channels,\n"
+                         "and the output transformer a ×10 probe on CH2. The HS3 input\n"
+                         "takes at most 200 V (DC + AC peak).")
+        self.probe1.currentIndexChanged.connect(self._probe_changed)
+        self.probe2.currentIndexChanged.connect(self._probe_changed)
         self.channel = QComboBox()
         self.channel.addItems(["CH1 + CH2", "CH1", "CH2"])
         self.averages = QSpinBox()
@@ -586,6 +646,19 @@ class BalanceTab(QWidget):
         layout.addLayout(right, 1)
         self._mode_changed()
 
+    def _set_probes(self, p1, p2):
+        """Set both probe boxes without counting it as a user choice."""
+        self._setting_probes = True
+        try:
+            self.probe1.setCurrentIndex(PROBES.index(p1))
+            self.probe2.setCurrentIndex(PROBES.index(p2))
+        finally:
+            self._setting_probes = False
+
+    def _probe_changed(self, *_):
+        if not self._setting_probes:
+            self._probe_untouched = False
+
     # ------------------------------------------------------------------ setup
     def _mains(self):
         return self.setup.mains_hz() if self.setup is not None else 50.0
@@ -618,8 +691,14 @@ class BalanceTab(QWidget):
             self.fstart.setText(f0)
             self.fstop.setText(f1)
             self.amplitude.setValue(amp)
-            self.probe1.setCurrentIndex(PROBES.index(p1))
-            self.probe2.setCurrentIndex(PROBES.index(p2))
+            # default probes apply on a mode's first entry while the user has not chosen
+            # any; they are never lowered on a mode switch (review BIC6-3, BIC6-2)
+            if mode not in self._probe_modes:
+                if self._probe_untouched:
+                    self._set_probes(
+                        max(self.probe1.currentData(), p1),
+                        max(self.probe2.currentData(), p2))
+                self._probe_modes.add(mode)
             self.resolution.setCurrentText("12" if mode == 3 else "16")
         self.pages.setCurrentIndex(0 if bias else 1)
         self.wiring.setText([
@@ -632,13 +711,15 @@ class BalanceTab(QWidget):
             "transformer halves: amplifier <b>off</b>, generator on the secondary, centre tap "
             "to ground, CH1 / CH2 on the two plate ends.",
             "<b>Wiring</b>: generator to CH1 and to a series resistor; its other end to the "
-            "amplifier input and CH2. Amplifier on, load connected, volume up. First "
+            "amplifier input and CH2. Amplifier on, load connected, volume up. Small "
+            "signal: generator at most "
+            f"{INPUT_IMP_MAX_VPK:g} V pk (0.2 V pk default). First "
             "<i>Measure open</i> with the amplifier input unplugged.",
             "<b>Wiring</b>: amplifier <b>off and unplugged</b>. Generator to the secondary "
             "(the tap for the nominal load) and CH1; CH2 across the <b>whole primary</b> "
             "(plate to plate: one plate end to the ground clip, the other to the probe tip - "
-            "never half of the winding). The primary carries n × the generator voltage "
-            "(25 × 0.5 V = 12.5 V pk)."][mode])
+            "never half of the winding), through a <b>×10 probe</b>. The primary carries "
+            "n × the generator voltage (25 × 0.5 V = 12.5 V pk)."][mode])
         self._redraw()
 
     # ------------------------------------------------------------------ run
@@ -656,9 +737,30 @@ class BalanceTab(QWidget):
         if self.is_running():
             return
         mode = self.mode.currentIndex()
+        probes = [self.probe1.currentData(), self.probe2.currentData()]
+        if mode == 1 and (probes[0] < 10 or probes[1] < 10):
+            QMessageBox.warning(
+                self, "Probe needed",
+                "Push-pull balance measures points inside the amplifier that sit at B+ "
+                "(150–400 V DC): use 1:10 probes rated for B+ on both CH1 and CH2 (set "
+                "both probe factors to 10×).")
+            return
+        if mode == 3 and probes[1] < 10:
+            QMessageBox.warning(
+                self, "Probe needed",
+                "Output transformer: the primary carries n × the generator voltage; use a "
+                "×10 probe on CH2 (10×) so it stays below the HS3's 80 V range (200 V "
+                "input rating).")
+            return
+        if mode == 2 and self.amplitude.value() > INPUT_IMP_MAX_VPK:
+            QMessageBox.warning(
+                self, "Level too high",
+                f"Input impedance is a small-signal measurement with the amplifier on, the "
+                f"volume up and the generator driving its input: the generator level is "
+                f"limited to {INPUT_IMP_MAX_VPK:g} V pk. Set a lower level, e.g. 0.2 V pk.")
+            return
         self._run += 1
         self._zero_next = False               # a pending zero does not cross a run boundary
-        probes = [self.probe1.currentData(), self.probe2.currentData()]
         if mode == 0:
             chs = {0: [0, 1], 1: [0], 2: [1]}[self.channel.currentIndex()]
             cfg = SimpleNamespace(run=self._run, mode=0, channels=chs, probes=probes,
@@ -794,7 +896,12 @@ class BalanceTab(QWidget):
         self._zero_next = True
         if isinstance(self.worker, BiasWorker):
             self.worker.zero_pending.set()    # the next capture keeps the range (BAL4-7)
-        self.status.setText("Zeroing at the next reading, on the range in use…")
+        if self.last is None:
+            # no reading has established the range yet: the worker defers the zero until
+            # one normal reading has done so (review BIC6-6)
+            self.status.setText("Zeroing after the first reading (to set the range)…")
+        else:
+            self.status.setText("Zeroing at the next reading, on the range in use…")
 
     def _on_reading(self, r):
         if r["run"] != self._run:

@@ -37,8 +37,8 @@ from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import (CHANNEL_CHOICES, MAX_STEP, PROBE_VRMS, check_probe_gain, QUANTITIES, LogAxis, PowerSweepWorker,
-                       SimAmp, check_band, finite_max, fmt_pct_axis, fmt_w, no_thd_stop,
-                       power_at_thd)
+                       SimAmp, check_band, check_band_low, finite_max, fmt_pct_axis, fmt_w,
+                       no_thd_stop, power_at_thd)
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, Hs3Backend
 
@@ -65,27 +65,41 @@ def mains_clearance(f, mains, n_harm=5):
     return d
 
 
-def avoid_mains(f, mains, need=2.0, n_harm=5, max_shift=0.04):
+def avoid_mains(f, mains, need=2.0, n_harm=5, max_shift=0.04, lo=None, hi=None):
     """f, nudged by at most max_shift so that its first harmonics stay `need` Hz away from the
     mains lines (only matters below a few hundred Hz). The closest frequency that does it, or
-    the best one found."""
+    the best one found. With lo/hi, only candidates inside [lo, hi] are used: boundary points
+    are nudged inward, not out of the requested range (review FHI6-2)."""
+    lo = -math.inf if lo is None else lo
+    hi = math.inf if hi is None else hi
+    tol = 1e-9 * max(1.0, abs(f))
     if mains_clearance(f, mains, n_harm) >= need:
         return f
     best, best_d = f, mains_clearance(f, mains, n_harm)
     for k in range(1, 401):
         for s in (1, -1):
             g = f * (1 + s * max_shift * k / 400)
+            if g < lo - tol or g > hi + tol:
+                continue
             d = mains_clearance(g, mains, n_harm)
             if d >= need:
-                return g
+                return min(max(g, lo), hi)
             if d > best_d:
                 best, best_d = g, d
-    return best
+    return min(max(best, lo), hi)
 
 
-def freq_grid(f0, f1, ppd, mains):
+def freq_grid(f0, f1, ppd, mains, band=None):
+    """Log-even frequencies from f0 to f1, nudged off the mains lines, but never outside
+    [f0, f1]; a point at or below half the THD+N band is not nudged above band/2 (FHI6-2)."""
     n = max(2, int(round(math.log10(f1 / f0) * ppd)) + 1)
-    return [avoid_mains(f, mains) for f in np.geomspace(f0, f1, n)]
+    out = []
+    for f in np.geomspace(f0, f1, n):
+        hi = f1
+        if band is not None and 2 * f <= band:
+            hi = min(hi, band / 2)
+        out.append(avoid_mains(float(f), mains, lo=f0, hi=hi))
+    return out
 
 
 def bandwidth_edges(points, ch, ref_f=1e3, drop=0.5):
@@ -174,12 +188,15 @@ class FreqSweepWorker(PowerSweepWorker):
         chs = list(c.channels)
         gain = None
         off = 0                                         # points still off the set power
+        gen_limited_any = False
         vin = PROBE_VRMS
         rng = [dev.set_range(0.8, ch) for ch in chs]   # kept from frequency to frequency
         for i, f in enumerate(c.freqs):
             if self._stop:
                 return "stopped"
             self._adopt_gen_limit(dev)
+            if self._load_error:
+                return self._load_error
             fs = self._acquisition(dev, rates, f)
             settle = 0.3 + 5.0 / f
             prelevel = None                    # first levelling step, from measured power
@@ -188,12 +205,16 @@ class FreqSweepWorker(PowerSweepWorker):
                 vin = min(PROBE_VRMS, lim / math.sqrt(2))
                 f_act, vin = self._start_drive(dev, f, vin)
                 self._settle(dev, settle)
+                if self._load_error:
+                    return self._load_error
                 vin = self._drive_vin(dev, vin)
                 self._label = (i, "gain at a small level")
                 p = self._measure(dev, f_act, fs, rng, vin)
                 lim = self._adopt_gen_limit(dev)
-                if p["vin"] * math.sqrt(2) > lim * (1 + 1e-9):
-                    p["vin"] = lim / math.sqrt(2)
+                if self._load_error:
+                    return self._load_error
+                # p["vin"] is the drive the captures were really taken at; never relabel
+                # them with a limit lowered after the capture (review LIM6-4)
                 vin = p["vin"]
                 gain = max(p["v1"][ch] for ch in chs) / vin
                 check_probe_gain(gain)
@@ -201,16 +222,20 @@ class FreqSweepWorker(PowerSweepWorker):
                 # the gain at the new frequency may be higher (a peak, a resonance): level
                 # down to half first (at most ¼ of the power at the same gain), then measure
                 lim = self._adopt_gen_limit(dev)
+                if self._load_error:
+                    return self._load_error
                 vin = min(max(vin / 2, PROBE_VRMS), lim / math.sqrt(2))
                 vin = self._set_drive(dev, vin)
                 f_act = self._set_freq(dev, f)
                 self._settle(dev, settle)
+                if self._load_error:
+                    return self._load_error
                 vin = self._drive_vin(dev, vin)
                 self._label = (i, "gain at half the level")
                 p = self._measure(dev, f_act, fs, rng, vin)
                 lim = self._adopt_gen_limit(dev)
-                if p["vin"] * math.sqrt(2) > lim * (1 + 1e-9):
-                    p["vin"] = lim / math.sqrt(2)
+                if self._load_error:
+                    return self._load_error
                 vin = p["vin"]
                 g = max(p["v1"][ch] for ch in chs) / vin
                 if g > 0:
@@ -233,6 +258,8 @@ class FreqSweepWorker(PowerSweepWorker):
             for _step in range(LEVEL_STEPS_MAX):
                 was_pk = self._applied_pk
                 lim = self._adopt_gen_limit(dev)
+                if self._load_error:
+                    return self._load_error
                 if self._applied_pk < was_pk:
                     vin = lim / math.sqrt(2)   # lowered at once to the new limit
                 want = math.sqrt(c.power * c.load) / gain
@@ -246,9 +273,13 @@ class FreqSweepWorker(PowerSweepWorker):
                     vin = lim / math.sqrt(2)
                 needed_vin = vin
                 vin = self._set_drive(dev, vin)
+                if self._load_error:
+                    return self._load_error
                 if vin < needed_vin * (1 - 1e-9):
                     limited = True              # the limit was lowered just before applying
                 self._settle(dev, settle)
+                if self._load_error:
+                    return self._load_error
                 lim = self._adopt_gen_limit(dev)
                 if vin * math.sqrt(2) > lim * (1 + 1e-9):
                     # lowered while settling: the generator is at the new limit now
@@ -258,9 +289,11 @@ class FreqSweepWorker(PowerSweepWorker):
                 self._label = (i, f"levelling to {fmt_w(c.power)}, step {_step + 1}")
                 p = self._measure(dev, f_act, fs, rng, vin)
                 lim = self._adopt_gen_limit(dev)
+                if self._load_error:
+                    return self._load_error
                 if p["vin"] * math.sqrt(2) > lim * (1 + 1e-9):
-                    # lowered during the capture: the result reports the new limit
-                    p["vin"] = lim / math.sqrt(2)
+                    # lowered after the captures finished: keep the drive the point was
+                    # measured at (p["vin"]) and end as generator-limited (review LIM6-4)
                     limited = True
                 elif p["vin"] < vin * (1 - 1e-9):
                     limited = True              # lowered during the capture
@@ -291,9 +324,11 @@ class FreqSweepWorker(PowerSweepWorker):
             p["power_ratio"] = pw / c.power
             p["off_target"] = not limited and abs(pw / c.power - 1) > LEVEL_TOL
             off += p["off_target"]
+            gen_limited_any = gen_limited_any or limited
             self.point.emit(p)
             if limited and self._limit_lowered:
-                return (f"{fmt_freq(f_act)}: generator limit {c.gen_limit:g} V pk reached")
+                return (f"⚠ {fmt_freq(f_act)}: generator limit {c.gen_limit:g} V pk "
+                        "reached")
             if pw > c.max_power * 1.05:
                 return (f"{fmt_freq(f_act)}: output {fmt_w(pw)} above the max. output power "
                         f"{fmt_w(c.max_power)} (Amplifier tab)")
@@ -302,8 +337,15 @@ class FreqSweepWorker(PowerSweepWorker):
             if finite_max(p["thd"][ch] for ch in chs) > c.max_thd:
                 return (f"{fmt_freq(f_act)}: THD above the {c.max_thd:g} % limit (Amplifier "
                         "tab): lower the power")
-        return f"{len(c.freqs)} frequencies at {fmt_w(c.power)}" + (
-            f", {off} of them more than {100 * LEVEL_TOL:g} % off it" if off else "")
+        msg = f"{len(c.freqs)} frequencies at {fmt_w(c.power)}"
+        notes = []
+        if off:
+            notes.append(f"{off} of them more than {100 * LEVEL_TOL:g} % off it")
+        if gen_limited_any:
+            notes.append(f"generator limit {c.gen_limit:g} V pk reached")
+        if notes:
+            msg = f"⚠ {msg}, " + ", ".join(notes)
+        return msg
 
     _label = None                  # (index, step) of the measurement in hand: status line
 
@@ -375,8 +417,10 @@ class FreqSweepWorker(PowerSweepWorker):
                                  reached=[max((q["power"][ch] for q in self._ramp), default=0)
                                           if ch in chs else None for ch in (0, 1)]))
             reasons.append(reason)
+            if reason.startswith("load changed"):
+                return f"⚠ {reason}"
             if self._limit_lowered and reason.startswith("generator limit"):
-                return f"{fmt_freq(f)}: {reason}"
+                return f"⚠ {fmt_freq(f)}: {reason}"
         return f"{len(c.freqs)} frequencies"
 
 
@@ -584,16 +628,24 @@ class FreqTab(QWidget):
                             f"{max_p:g} W · max. THD {max_thd:g} % · generator ≤ {gen_lim:g} V pk"
                             "</span>")
         if self.setup is not None:
-            self._push_gen_limit(gen_lim)
+            self._push_limits(load=load, max_power=max_p, max_thd=max_thd, gen_limit=gen_lim)
 
-    def _push_gen_limit(self, lim):
-        """Forward the Amplifier tab's generator limit to a running sweep (review LIVE5-1)."""
+    def _push_limits(self, **kw):
+        """Forward the Amplifier tab's limits/load to a running sweep (LIVE5-1, LIM6-5)."""
         w = self.worker
         if w is None or not getattr(w, "isRunning", lambda: False)():
             return
-        setter = getattr(w, "set_gen_limit", None)
+        setter = getattr(w, "set_limits", None)
         if callable(setter):
-            setter(lim)
+            setter(**kw)
+            return
+        gen = getattr(w, "set_gen_limit", None)
+        if callable(gen) and "gen_limit" in kw:
+            gen(kw["gen_limit"])
+
+    def _push_gen_limit(self, lim):
+        """Forward the Amplifier tab's generator limit to a running sweep (LIVE5-1)."""
+        self._push_limits(gen_limit=lim)
 
     def _fit_empty(self, f0=None, f1=None):
         """Without measured points, show the sweep's frequencies (the default view of an
@@ -657,7 +709,7 @@ class FreqTab(QWidget):
             QMessageBox.warning(self, "Invalid settings", "The ramp start power is above the "
                                 "power limit (Amplifier tab).")
             return
-        freqs = freq_grid(f0, f1, self.ppd.value(), mains)
+        freqs = freq_grid(f0, f1, self.ppd.value(), mains, band=bw)
         if mode == 1:
             # power bandwidth ramps the power up until THD reaches the level: without a
             # harmonic in the band there is no THD and nothing to stop the ramp (review
@@ -668,6 +720,11 @@ class FreqTab(QWidget):
             except ValueError as e:
                 QMessageBox.warning(self, "Invalid settings", str(e))
                 return
+        try:
+            check_band_low(freqs, bw)
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
         self._run += 1
         cfg = SimpleNamespace(
             run=self._run, mode=mode, freqs=freqs,
@@ -929,7 +986,7 @@ class FreqTab(QWidget):
                         and not _below(p, ch) and p.get("reason") != "stopped"]
                 if miss:
                     top = max(p["reached"][ch] or 0 for p in miss)
-                    lines.append(f"&nbsp;&nbsp;{c_level:g} % not reached at {len(miss)} "
+                    lines.append(f"&nbsp;&nbsp;⚠ {c_level:g} % not reached at {len(miss)} "
                                  f"frequencies (up to {fmt_w(top)}: power or generator limit)")
         if mode == 0 and any(p.get("gen_limited") for p in self.points):
             lines.append("⚠ generator limit: some frequencies below the set power")

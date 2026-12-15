@@ -86,6 +86,7 @@ class SimBackend:
         self.rng = np.random.default_rng()
         self.bits, self.fs, self.n = 16, 97656.25, 131072
         self.shorted = cfg.floor            # floor measurement: inputs shorted
+        self.mains = getattr(cfg, "mains", 50.0) or 50.0   # Amplifier tab (FHI6-1)
 
     def rates(self):
         return dict(NOMINAL_RATES)
@@ -113,8 +114,9 @@ class SimBackend:
                 if ch == 1:
                     hum[1] *= 0.6
                     hum[2] *= 1.3
-                x = x + ha.synth(self.fs, self.n, hum=hum, noise_rms=120e-6 * (1 + 0.2 * ch),
-                                 rng=self.rng)
+                # the hum lines follow the Mains setting (50.03 Hz for 50 Hz, as before)
+                x = x + ha.synth(self.fs, self.n, mains=self.mains * 1.0006, hum=hum,
+                                 noise_rms=120e-6 * (1 + 0.2 * ch), rng=self.rng)
             out.append(np.clip(np.round(x / q) * q, -r, r - q))
         return out
 
@@ -271,6 +273,7 @@ class HumTab(QWidget):
         self.worker = None
         self.last = None
         self._holding = False
+        self._stopping = False          # Stop pressed: keep the status until "Stopped"
         self.open_timeout = 15.0
         self.floor_data = {}            # (channel, range) -> instrument floor (this session)
 
@@ -569,6 +572,7 @@ class HumTab(QWidget):
         if self._running():
             return
         self._zoomed_once = False
+        self._stopping = False
         try:
             cfg = self._read_settings(continuous, floor)
         except ValueError as e:
@@ -608,6 +612,7 @@ class HumTab(QWidget):
 
     def stop(self):
         if self._running():
+            self._stopping = True
             self.worker.stop()
             self.status.setText("Stopping…")
 
@@ -640,8 +645,12 @@ class HumTab(QWidget):
         self._release()
         self._set_running(False)
         self.export_btn.setEnabled(self.last is not None)
-        if self.status.text() == "Stopping…":
+        st = self.status.text()
+        if self._stopping and not st.startswith("Error"):
+            self.status.setText("Stopped")       # Stop during analysis was overwritten (FHI6-4)
+        elif st == "Stopping…":
             self.status.setText("Stopped")
+        self._stopping = False
 
     def _on_floor(self, data):
         self.floor_data.update(data)
@@ -745,7 +754,8 @@ class HumTab(QWidget):
             msg += "  (" + "; ".join(notes) + ")"
         if warnings:
             msg += "  ⚠ " + "  ⚠ ".join(warnings)
-        self.status.setText(msg)
+        if not self._stopping:                   # Stop owns the status until "Stopped"
+            self.status.setText(msg)
 
     def _fill_table(self, chans):
         by = {x["ch"]: x["res"] for x in chans}

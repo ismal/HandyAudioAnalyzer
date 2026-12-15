@@ -119,12 +119,11 @@ class HumNoiseResult:
 
 
 def _median_correction(n_avg):
-    """Mean / median of an averaged noise power bin (chi² with 2 n_avg degrees of
-    freedom): turns a robust median into a mean density. At one capture the exact ratio
-    is 1 / ln 2; Wilson–Hilferty was 1.3 % low there (review DSP4-7)."""
-    if n_avg <= 1:
-        return 1.0 / math.log(2.0)
-    return 1.0 / (1.0 - 1.0 / (9.0 * n_avg)) ** 3
+    """Mean / median of an averaged noise power bin (Gamma(n_avg)): turns a robust median
+    into a mean density, using thd_analysis.gamma_median (exact ln 2 at one capture,
+    Choi series above; Wilson–Hilferty was 1.3 % low at 1 and 0.39 % low at 2 averages,
+    review DSP4-7, DSP6-5)."""
+    return 1.0 / ta.gamma_median(n_avg)
 
 
 def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="bh7"):

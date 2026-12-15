@@ -6,6 +6,8 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QFrame, QHBoxLayout, QPushButton,
                                QSizePolicy, QStyle, QStyleOption)
 
+import theme
+
 REF_COLORS = ("#9467bd", "#ff7f0e")       # default reference colours per channel
 
 
@@ -132,7 +134,8 @@ class ChannelRefSlot(QFrame):
         return self.data is not None and self.show_box.isChecked()
 
     def _refresh(self):
-        self.swatch.setStyleSheet(f"QPushButton {{ background: {self.color}; "
+        color = theme.css_literal_color(self.color)
+        self.swatch.setStyleSheet(f"QPushButton {{ background: {color}; "
                                   "border: 1px solid #888888; border-radius: 3px; }")
         name = self.data["name"] if self.data else "(empty)"
         self.show_box.setText(f"{self.label} · {name}" if self.data else f"{self.label} {name}")

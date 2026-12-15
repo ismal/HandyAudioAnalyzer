@@ -722,8 +722,9 @@ class SequenceTab(QWidget):
                 note = self._configure_step(key, tab)
             except Exception as e:                      # a step's settings are wrong
                 self._record(self._queue[self._i], "failed", str(e), 0.0)
-                self._i += 1
-                continue
+                self._restore_settings()
+                self._stopping = True                   # stop here (review XS6-2)
+                break
             self.main.tabs.setCurrentWidget(tab)
             self.status.setText(f"Step {self._i + 1}/{len(self._queue)}: {title}…")
             self.main.statusBar().showMessage(
@@ -743,8 +744,8 @@ class SequenceTab(QWidget):
                 self._record(self._queue[self._i], "failed",
                              st or "did not start (see the message on the tab)", 0.0)
                 self._restore_settings()
-                self._i += 1
-                continue
+                self._stopping = True                   # stop here (review XS6-2)
+                break
             self._poll.start()
             return
         self._finish()
@@ -823,7 +824,10 @@ class SequenceTab(QWidget):
             state = "stopped"
         else:
             state = "done" if step_ok(st) else "check"
-        if key == "gain" and state == "done" and getattr(tab, "results", None):
+        # the measured gain is usable even when the step is marked 'check' (e.g. the benign
+        # "Not measured at 1 W" note, or a polarity/balance warning, review XS6-3)
+        if (key == "gain" and state not in ("failed", "stopped")
+                and getattr(tab, "results", None)):
             self._gain = max(tab.results[-1]["gain"])
         try:
             self._record(self._queue[self._i], state, st, dt, tab)
@@ -844,7 +848,10 @@ class SequenceTab(QWidget):
                    image=None, csv=None)
         self._note = ""
         if tab is not None and (getattr(tab, "last", 0) is None or
-                                getattr(tab, "result", 0) is None):
+                                getattr(tab, "result", 0) is None or
+                                # the Amplifier tab keeps its result list in `results`
+                                (isinstance(getattr(tab, "results", None), (list, tuple))
+                                 and not tab.results)):
             tab = None                    # the run gave no result: the tab still shows an old one
         if tab is not None:
             parts = []

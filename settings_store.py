@@ -102,26 +102,34 @@ def _set(w, kind, text):
             w.setCurrentIndex(i)
         elif w.isEditable():                     # a value typed by hand (time span, load)
             w.setCurrentText(text)
+        else:
+            return f"“{text}” is not one of the choices; kept “{w.currentText()}”"
+        if w.isEditable():                       # let the tab react as after typing
             le = w.lineEdit()
             if le is not None:
                 le.editingFinished.emit()
-        else:
-            return f"“{text}” is not one of the choices; kept “{w.currentText()}”"
     elif kind in ("int", "float"):
         f = float(text)
         if not math.isfinite(f):                 # "inf", "nan", 1e999, a 5000-digit number
             raise ValueError(text)
         wanted = int(f) if kind == "int" else f
         lo, hi = getattr(w, "minimum", None), getattr(w, "maximum", None)
-        want = wanted
         if callable(lo) and callable(hi):
+            lo_v, hi_v = lo(), hi()
+        else:
+            # ValueSlider (kind float) has no minimum()/maximum(): its QSlider counts steps
+            slider, step = getattr(w, "slider", None), getattr(w, "STEP", None)
+            lo_v, hi_v = ((slider.minimum() * step, slider.maximum() * step)
+                          if slider is not None and step else (None, None))
+        want = wanted
+        if lo_v is not None:
             # inside the widget's own range: a huge integer would otherwise raise
             # OverflowError in setValue instead of being limited with a note (SH5-1)
-            want = min(max(want, lo()), hi())
+            want = min(max(want, lo_v), hi_v)
         w.setValue(want)
         if abs(w.value() - wanted) > 1e-9 * max(1.0, abs(wanted)):
-            rng = f" outside {lo():g} … {hi():g};" if callable(lo) and callable(hi) else \
-                " out of range;"
+            rng = (f" outside {lo_v:g} … {hi_v:g};" if lo_v is not None
+                   else " out of range;")
             return f"{wanted:g} is{rng} set to {w.value():g}"
     else:
         w.setText(text)

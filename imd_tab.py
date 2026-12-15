@@ -258,6 +258,8 @@ class ImdWorker(QThread):
             self.status.emit("Opening instrument…")
             dev = SimImd(c) if c.simulate else ImdHS3()
             dev.should_stop = stop
+            if self._stop:                          # Stop while opening: don't start the generator
+                raise Aborted
             multi = c.method == "multitone"
             if multi:
                 counts = ia.multitone_plan(dev.fa, N_BUF)
@@ -278,6 +280,9 @@ class ImdWorker(QThread):
 
             # level: gain at a tone with a small signal, then the equivalent sine of the power
             self.status.emit("Measuring the gain…")
+            self._adopt_limit(dev)                  # a limit lowered while opening applies to
+            if self._stop:                          # the probe too; Stop during opening must
+                raise Aborted                       # not start the generator (review FHI6-3)
             probe = min(PROBE_VPK, c.gen_limit)
             dev.start(probe)
             self._amp = probe
@@ -342,18 +347,35 @@ class ImdWorker(QThread):
                     if not c.sweep:
                         self.status.emit("Measuring…" if rnd == 1 else
                                          f"Measuring (round {rnd})…")
-                    caps = {0: [], 1: []}
-                    spec = [np.zeros(N_REC // 2 + 1), np.zeros(N_REC // 2 + 1)]
-                    clipped = [False, False]
-                    for k in range(c.averages):
-                        fs, xs, clip = self._capture(dev, N_REC, rng, autorange=False)
-                        recut(dev)
-                        for ch in (0, 1):
-                            if not multi:
-                                caps[ch].append(ia.phasors(xs[ch], fs, freqs, w))
-                            spec[ch] += np.abs(np.fft.rfft(xs[ch] * w)) ** 2
-                            clipped[ch] = clipped[ch] or clip[ch]
-                        self.progress.emit(li * c.averages + k + 1, total)
+                    # Discard and restart a partial average if the applied amplitude changed
+                    # in the middle (review LIM6-9): all captures of a result are then at
+                    # one generator level and the point's labels describe that level.
+                    while True:
+                        caps = {0: [], 1: []}
+                        spec = [np.zeros(N_REC // 2 + 1), np.zeros(N_REC // 2 + 1)]
+                        clipped = [False, False]
+                        amp_avg = None
+                        restart = False
+                        for k in range(c.averages):
+                            recut(dev)              # adopt a lowered limit before the capture
+                            a0 = amp
+                            if amp_avg is not None and a0 != amp_avg:
+                                restart = True
+                                break
+                            fs, xs, clip = self._capture(dev, N_REC, rng, autorange=False)
+                            recut(dev)
+                            if amp != a0:
+                                restart = True       # limit changed during the capture
+                                break
+                            amp_avg = a0
+                            for ch in (0, 1):
+                                if not multi:
+                                    caps[ch].append(ia.phasors(xs[ch], fs, freqs, w))
+                                spec[ch] += np.abs(np.fft.rfft(xs[ch] * w)) ** 2
+                                clipped[ch] = clipped[ch] or clip[ch]
+                            self.progress.emit(li * c.averages + k + 1, total)
+                        if not restart:
+                            break
                     chans = {}
                     scale = 2 / w.sum()
                     for ch in (0, 1):
@@ -389,7 +411,14 @@ class ImdWorker(QThread):
                                       p_eq=(v2 / a2) ** 2 / 2 / c.load)
                     recut(dev)
                     key = ia.MAIN[c.method]
-                    point = dict(power=power, vpk=amp, at_limit=at_limit,
+                    if amp_avg is None:
+                        amp_avg = amp
+                    # labels describe the captures actually averaged (review LIM6-9); the
+                    # same 0.05 % tolerance as _level_to's "there" test
+                    at_limit = vpk_eq / gain > amp_avg * 1.0005
+                    p_act = (amp_avg * gain) ** 2 / 2 / c.load
+                    self.level.emit(amp_avg, gain, p_act)
+                    point = dict(power=power, vpk=amp_avg, at_limit=at_limit,
                                  p=[chans[ch]["p_eq"] for ch in (0, 1)],
                                  main=[chans[ch]["res"][key] for ch in (0, 1)],
                                  clip=[chans[ch]["clip"] for ch in (0, 1)])
@@ -446,6 +475,7 @@ class ImdTab(QWidget):
         self.cfg = None
         self.last = None
         self.level = None
+        self._detail = ""                 # the single-level detail line (FHI6-5)
 
         # ---- settings ----
         self.method = QComboBox()
@@ -688,6 +718,7 @@ class ImdTab(QWidget):
         self.last = None
         self.points = []
         self.level = None
+        self._detail = ""
         self.save_btn.setEnabled(False)
         self.table.clear()
         self.table.setRowCount(0)
@@ -742,12 +773,14 @@ class ImdTab(QWidget):
         self.cfg = cfg
         self.level = None
         self.last = None                  # a failed run must not leave the old result to save
+        self._detail = ""
         self.save_btn.setEnabled(False)
         self.points = []
-        if cfg.sweep:
-            for ch in (0, 1):
-                self.scurves[ch].setData([], [])
-                self.slimits[ch].setData([])
+        # clear the IMD-vs-power curves on every start, not only sweep runs: otherwise a
+        # single-level run leaves the old sweep and re-ticking "Sweep" shows it (FHI6-8)
+        for ch in (0, 1):
+            self.scurves[ch].setData([], [])
+            self.slimits[ch].setData([])
         self.progress.setRange(0, cfg.averages * (len(cfg.levels) if cfg.sweep else 1))
         self.progress.setValue(0)
         self.worker = ImdWorker(cfg)
@@ -797,19 +830,33 @@ class ImdTab(QWidget):
         self._release()
         self._set_running(False)
         self.save_btn.setEnabled(self.last is not None)
-        if self.status.text() == "Stopping…":
-            self.status.setText("Stopped")
-        if self.last is not None and any(c["clip"] for c in self.last["chans"].values()):
-            self.status.setText(self.status.text() + "  ⚠ clipped: lower the power.")
-        elif self.last is not None and not self.cfg.sweep and self.level is not None:
-            # as crosstalk (XT-1): the worker's "Measuring…" / "Done" overwrote _on_level's
-            # warning, so a run held back by the generator limit ended "Done" and the
-            # sequence passed the step at the wrong power (review IMD-R3-2)
-            want, got = self.cfg.power, self.level[2]
-            if got < want * 0.98:
-                self.status.setText(
-                    self.status.text() + f"  ⚠ generator limit: {got:.3g} W instead of "
-                    f"{want:g} W: raise the generator limit or lower the power.")
+        st = self.status.text()
+        if st == "Stopping…":
+            st = "Stopped"
+        r = self.last
+        if r is not None and self._detail and self.cfg is not None and not self.cfg.sweep:
+            # _fill_table's detail line was overwritten by the worker's final "Done": apply
+            # it here, once the final status is in (review FHI6-5)
+            st = st.split("  (")[0].rstrip() + "  " + self._detail
+        if r is not None and any(c["clip"] for c in r["chans"].values()):
+            st += "  ⚠ clipped: lower the power."
+        elif r is not None and self.cfg is not None:
+            if not self.cfg.sweep and self.level is not None:
+                # as crosstalk (XT-1): the worker's "Measuring…" / "Done" overwrote
+                # _on_level's warning, so a run held back by the generator limit ended
+                # "Done" and the sequence passed the step at the wrong power (IMD-R3-2)
+                want, got = self.cfg.power, self.level[2]
+                if got < want * 0.98:
+                    st += (f"  ⚠ generator limit: {got:.3g} W instead of {want:g} W: "
+                           "raise the generator limit or lower the power.")
+            elif self.cfg.sweep and (
+                    "generator limit reached" in st
+                    or (self.points and self.points[-1].get("at_limit"))):
+                # a sweep stopped at the generator limit gets the warning marker too
+                # (review FHI6-7), so the sequence marks the step "check"
+                st += ("  ⚠ generator limit: the sweep stopped at the generator limit: "
+                       "raise the generator limit or lower the power.")
+        self.status.setText(st)
 
     def _on_level(self, run, vpk, gain, p):
         if run != self._run:
@@ -1002,10 +1049,13 @@ class ImdTab(QWidget):
         lvl = r.get("level")
         if lvl and not r.get("sweep"):
             vpk, gain, p = lvl
-            self.status.setText(self.status.text().split("  (")[0] +
-                                f"  ({p:.3g} W equivalent sine, generator {vpk:.3f} V pk, "
-                                f"gain {20 * math.log10(max(gain, 1e-9)):.1f} dB, "
-                                f"{r['averages']} captures)")
+            # built here and applied by _on_finished after the worker's final status
+            # (review FHI6-5)
+            self._detail = (f"({p:.3g} W equivalent sine, generator {vpk:.3f} V pk, "
+                            f"gain {20 * math.log10(max(gain, 1e-9)):.1f} dB, "
+                            f"{r['averages']} captures)")
+        else:
+            self._detail = ""
 
     def changeEvent(self, e):
         if e.type() == QEvent.PaletteChange and hasattr(self, "key"):

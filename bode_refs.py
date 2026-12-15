@@ -7,12 +7,14 @@ current measurement), and a menu with Load CSV…, Export CSV… and Clear.
 """
 
 import csv
+import math
 import os
 import time
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 
+import theme
 from ref_slot import ElidedCheckBox, compact
 from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
@@ -41,7 +43,10 @@ def _number(s, comma_decimal):
             s = s.replace(",", "")
     elif "," in s and comma_decimal:
         s = s.replace(",", ".")
-    return float(s)
+    v = float(s)
+    if not math.isfinite(v):                     # no nan/inf gain or phase points
+        raise ValueError(s)
+    return v
 
 
 def _delimiter(lines):
@@ -118,8 +123,14 @@ def load_bode_csv(path):
                 except (ValueError, IndexError):
                     pass
             if g2 is not None and p2 is not None:
-                d["gain2_db"] = _number(r[g2], comma_decimal)
-                d["phase2_deg"] = _number(r[p2], comma_decimal)
+                try:                              # a bad CH2 cell keeps the CH1 point
+                    d["gain2_db"] = _number(r[g2], comma_decimal)
+                except (ValueError, IndexError):
+                    pass
+                try:
+                    d["phase2_deg"] = _number(r[p2], comma_decimal)
+                except (ValueError, IndexError):
+                    pass
             if d["freq_hz"] > 0:
                 out.append(d)
         except (ValueError, IndexError):
@@ -276,7 +287,8 @@ class RefSlot(QFrame):
             pen = pg.mkPen(self.color, width=2, style=Qt.DotLine if dotted else Qt.DashLine)
             curve.setData([p["freq_hz"] for p in pts], [p[key] for p in pts], pen=pen)
         self.swatch.setStyleSheet(
-            f"background-color: {self.color.name()}; border: 1px solid #555; border-radius: 3px;")
+            f"background-color: {theme.css_literal_color(self.color)}; "
+            "border: 1px solid #555; border-radius: 3px;")
         self.show_box.setText(self.name if has else f"Ref {self.index + 1} (empty)")
         self.show_box.setEnabled(has)
         self.show_box.setToolTip(f"{len(self.points)} points" if has else "Empty slot")

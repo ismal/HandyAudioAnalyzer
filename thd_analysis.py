@@ -438,6 +438,8 @@ def power_spectrum(x, window="bh7"):
         pbin[-1] /= 2
     tone = np.sqrt(2 * p) / s1
     tone[0] /= math.sqrt(2)
+    if n % 2 == 0:
+        tone[-1] /= math.sqrt(2)        # Nyquist: one bin, not a pair (review DSP6-6)
     return pbin, tone, n, n_avg, s1, s2
 
 
@@ -544,12 +546,18 @@ def analyze(x, fs, f0_hint=None, n_harmonics=10, window="bh7", bandwidth=None,
         harmonics.append(Harmonic(order, order * f0, False, note="above Nyquist"))
 
     # ---- noise ----
+    if k_hi < k_lo:
+        # an empty band left p_rest = p_noise = 0: THD+N 0 %, SNR inf, noise 0 V and
+        # f_low > f_high (review DSP6-2)
+        raise ValueError(f"The analysis band is empty: no bin between "
+                         f"{max(k_lo * df, f_low):.4g} Hz and {f_high:.4g} Hz "
+                         f"(bin width {df:.4g} Hz).")
     rest = band & ~fund
     if not rest.any() and (band & fund).any():
         # every bin of the band lies in the fundamental's lobe: THD+N, SNR and the noise
         # would all read zero / infinite from an empty set (review DSP4-3). A band that
-        # does not hold the fundamental at all (or is empty) is not an error here: no
-        # harmonic lies in it, so THD is unavailable and the power ramp stops on "no THD".
+        # does not hold the fundamental at all is not an error here: no harmonic lies in
+        # it, so THD is unavailable and the power ramp stops on "no THD".
         raise ValueError("The THD+N band holds no bin outside the fundamental: widen it "
                          f"(the fundamental is at {f0:.4g} Hz, the band is "
                          f"{k_lo * df:.4g}–{k_hi * df:.4g} Hz).")

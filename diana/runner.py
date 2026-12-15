@@ -13,6 +13,7 @@ harmonics as its own distortion (review B10).
 """
 
 import math
+import sys
 import time
 from dataclasses import dataclass, replace
 
@@ -156,6 +157,11 @@ class Runner:
             raise Aborted
         return fr
 
+    def _aborting(self):
+        """True when Stop was pressed or an exception is propagating through a finally
+        block: the generator must not be raised again on the way out (review XS6-1)."""
+        return sys.exc_info()[0] is not None or bool(self.stop_flag())
+
     def _autorange_N(self):
         """Record length for auto ranging: the main one, or, when a main record lasts more
         than AUTORANGE_SHORT_S (low frequencies: 10.7 s at 1 Hz), the shortest power of two
@@ -186,7 +192,15 @@ class Runner:
             return self._autorange_loop(rs, ranges)
         finally:                        # back to the main record (also on Stop)
             self.hw = replace(main_hw, ranges=self.hw.ranges)
-            self.cur = self.scope.configure(self.hw)
+            if self._aborting():
+                # Stop / error: turn the generator off (ramp down) instead of restarting
+                # it at the measurement level on the way out (review XS6-1)
+                try:
+                    self.cur = self.scope.configure(replace(self.hw, gen_on=False))
+                except Exception:
+                    pass
+            else:
+                self.cur = self.scope.configure(self.hw)
 
     def _autorange_loop(self, rs, ranges):
         for _ in range(4):
@@ -275,10 +289,18 @@ class Runner:
         finally:
             self.hw = main_hw
             self.drop = config.DROP_AFTER_CHANGE
+            aborted = self._aborting()
             try:
-                self.cur = self.scope.configure(main_hw)
+                if aborted:
+                    # Stop / error: do not raise the generator from the step level (¼)
+                    # back to full amplitude on the way out; turning it off ramps down
+                    # what is playing, and scope.close() then has nothing to ramp up
+                    # (review XS6-1)
+                    self.cur = self.scope.configure(replace(main_hw, gen_on=False))
+                else:
+                    self.cur = self.scope.configure(main_hw)
             except Exception:
-                if completed:
+                if completed and not aborted:
                     raise
                 # Stop pressed (Aborted) or a driver error: report that one, not this
         if not np.isfinite(H[0]) or H[0] == 0:

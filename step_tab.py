@@ -25,6 +25,7 @@ import array
 import csv
 import math
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -249,33 +250,51 @@ class StepWorker(QThread):
         super().__init__()
         self.cfg = cfg
         self._stop = False
-        self._new_limit = None
-        self._new_level = None
+        self._lock = threading.Lock()
+        self._pending = {}
         self._driven = None
 
     def stop(self):
         self._stop = True
 
+    def _push(self, **kw):
+        """Leave a value for the worker thread to adopt (thread-safe)."""
+        with self._lock:
+            for k, v in kw.items():
+                if v is not None:
+                    self._pending[k] = float(v)
+
     def set_gen_limit(self, lim):
         """The Amplifier tab's generator limit changed while the run continues: adopt it
         before the next amplitude decision / capture and lower the drive if it is above."""
-        self._new_limit = float(lim)
+        self._push(gen_limit=lim)
 
     def set_level(self, level):
         """The tab's output level was clamped (power limit changed) mid-run."""
-        self._new_level = float(level)
+        self._push(level=level)
+
+    def set_setup(self, load=None, max_power=None, power=None, level=None):
+        """Load / power limit / target power changed on the Amplifier tab mid-run."""
+        self._push(load=load, max_power=max_power, power=power, level=level)
+
+    def set_load(self, load):
+        self._push(load=load)
+
+    def set_max_power(self, max_power):
+        self._push(max_power=max_power)
+
+    def set_power(self, power):
+        self._push(power=power)
 
     def _adopt_limit(self):
-        """Take over a limit / level pushed mid-run; True when something changed."""
+        """Take over pending settings pushed mid-run; True when something changed."""
+        with self._lock:
+            pending, self._pending = self._pending, {}
         changed = False
-        lim = self._new_limit
-        if lim is not None and getattr(self.cfg, "gen_limit", None) != lim:
-            self.cfg.gen_limit = lim
-            changed = True
-        level = self._new_level
-        if level is not None and getattr(self.cfg, "level", None) != level:
-            self.cfg.level = level
-            changed = True
+        for key, value in pending.items():
+            if getattr(self.cfg, key, None) != value:
+                setattr(self.cfg, key, value)
+                changed = True
         return changed
 
     def _current_amp(self, dev):
@@ -289,11 +308,27 @@ class StepWorker(QThread):
                     a = gen.amplitude
                 except Exception:
                     a = None
-        return None
+        return a
 
     def _set_amp(self, dev, amp):
         dev.set_amplitude(amp)
         self._driven = amp
+        return amp
+
+    def _sync_after_capture(self, dev, amp, gain=None):
+        """The drive actually used for the capture just taken: adopt a limit changed
+        meanwhile and lower the generator at once if it is above it, report a changed
+        amplitude and return the amplitude for the result / next decision."""
+        self._adopt_limit()
+        lim = getattr(self.cfg, "gen_limit", None)
+        cur = self._driven if self._driven is not None else amp
+        if lim is not None and cur is not None and cur > lim:
+            self._set_amp(dev, lim)
+            cur = lim
+        if cur is not None and cur != amp:
+            amp = cur
+            if gain is not None:
+                self.level.emit(amp, gain)
         return amp
 
     def _lower_if_above(self, dev, amp):
@@ -323,8 +358,24 @@ class StepWorker(QThread):
     def _stopping(self):
         return self._stop
 
-    def _settle(self, s):
-        wait(0.02 if self.cfg.simulate else s, self._stopping)
+    def _settle(self, s, dev=None):
+        """Wait for settling / the ramp-down; poll the stop flag and, when a device is
+        given, adopt a changed generator limit and lower the drive above it at once."""
+        if self.cfg.simulate:
+            s = 0.02
+        if dev is None:
+            wait(s, self._stopping)
+            return
+
+        def poll():
+            self._adopt_limit()
+            lim = getattr(self.cfg, "gen_limit", None)
+            cur = self._current_amp(dev)
+            if lim is not None and cur is not None and cur > lim:
+                self._set_amp(dev, lim)
+            return self._stop
+
+        wait(s, poll)
 
     def _tone_off(self, dev):
         """Switch the tone off after the ramp-down the Amplifier tab sets (review SEQ4-7);
@@ -410,16 +461,17 @@ class StepWorker(QThread):
         probe = self._probe()
         f_act = dev.standard("Square", c.freq, probe)
         self._driven = probe
-        self._settle(settle)
+        self._settle(settle, dev)
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
         self._adopt_limit()
         gain = self._check_gain([self._square_amp(x, fs) for x in xs])
         amp = min(c.level / gain, c.gen_limit)
         self._set_amp(dev, amp)
         self.level.emit(amp, gain)
-        self._settle(settle)
+        self._settle(settle, dev)
         amp = self._target_amp(gain, amp, dev, force=True)
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
+        amp = self._sync_after_capture(dev, amp, gain)
         rnd = 0
         while not self._stop:
             rnd += 1
@@ -431,6 +483,7 @@ class StepWorker(QThread):
             for k in range(c.averages):
                 amp = self._target_amp(gain, amp, dev)
                 fs, xs, clip = self._capture(dev, fs, N_REC, rng, autorange=False)
+                amp = self._sync_after_capture(dev, amp, gain)
                 for ch in c.channels:
                     e = sa.edges(xs[ch])
                     t0, p = sa.period_fit(e)
@@ -466,7 +519,7 @@ class StepWorker(QThread):
         f_act = dev.standard("Sine", c.osc_freq, probe)
         self._driven = probe
         self.status.emit("Measuring the gain…")
-        self._settle(0.3)
+        self._settle(0.3, dev)
         # gain from a sine fit at the generator's frequency over several periods: a 13 ms
         # record at 10 MSa/s holds a quarter period of 20 Hz, whose std() reads 0.15 … 0.6 of
         # the amplitude - and the generator would be set up to 7 times too high
@@ -502,7 +555,7 @@ class StepWorker(QThread):
             # changed it), so idle oscillations of a few mV are not lost on a large range
             for ch in (0, 1):
                 rng_idle[ch] = dev.set_range(ch, rng_idle[ch])
-            self._settle(0.3)
+            self._settle(0.3, dev)
             fs, xs, clip_i = self._capture(dev, fs_max, N_REC, rng_idle)
             idle = {ch: sa.oscillation(xs[ch], fs, None) for ch in c.channels}
             self.progress.emit(1, n_rec + 1)
@@ -511,12 +564,13 @@ class StepWorker(QThread):
                 rng[ch] = dev.set_range(ch, rng[ch])
             amp = self._target_amp(gain, amp, dev)
             self._set_amp(dev, amp)
-            self._settle(0.3)
+            self._settle(0.3, dev)
             recs, clip = {ch: [] for ch in c.channels}, [False, False]
             for k in range(n_rec):
                 amp = self._target_amp(gain, amp, dev)
                 fs, xs, cl = self._capture(dev, fs_max, N_REC, rng,
                                            autorange=(k == 0 and whole))
+                amp = self._sync_after_capture(dev, amp, gain)
                 self._check_power(xs)             # every record: each covers part of a cycle
                 for ch in c.channels:
                     recs[ch].append(xs[ch].astype(np.float32))    # 12 bit: plenty
@@ -527,7 +581,7 @@ class StepWorker(QThread):
             chans = {}
             n_show = min(N_REC, int(round(2.5 * fs / f_act)))
             for ch in c.channels:
-                d = sa.oscillation(recs[ch], fs, f_act)
+                d = sa.oscillation(recs[ch], fs, f_act, clipped=clip[ch])
                 fi, si = sa.log_decimate(idle[ch]["freqs"], idle[ch]["spectrum"], 5e3, 5e6)
                 fd, sd = sa.log_decimate(d["freqs"], d["spectrum"], 5e3, 5e6)
                 for r in (idle[ch], d):
@@ -550,6 +604,7 @@ class StepWorker(QThread):
         gain, or an amplifier that is not what it seems). xs: captured records, or vpk: the
         predicted output peak (before driving)."""
         c = self.cfg
+        self._adopt_limit()
         verb = "would reach" if vpk is not None else "reached"
         if vpk is None:
             vpk = max(float(np.max(np.abs(xs[ch]))) for ch in c.channels)
@@ -597,7 +652,7 @@ class StepWorker(QThread):
         probe = self._probe()
         fa = dev.arbitrary(buf, REC_FA, probe)
         self._driven = probe
-        self._settle(0.7)
+        self._settle(0.7, dev)
         fs, xs, _ = self._capture(dev, REC_FS, 32768, rng)
         self._adopt_limit()
         amps = [float(np.median(sa.envelope(x, fs, f_t)[1])) for x in xs]
@@ -621,34 +676,60 @@ class StepWorker(QThread):
         buf, _ = sa.flat_buffer(REC_NBUF, REC_FA, c.rec_freq, 1.0)
         dev.arbitrary(buf, fa, quiet_in)
         self._driven = quiet_in
-        self._settle(0.7)
+        ref_level = quiet_in                       # tone level the reference is measured at
+        self._settle(0.7, dev)
+        self._adopt_limit()
+        vin_lim, quiet_in, burst_in, quiet_rel, od_act, p_burst = \
+            self._recovery_levels(c, gain)
+        self._check_recovery(c, quiet_rel, p_burst)
         fs, xs, _ = self._capture(dev, REC_FS, 32768, rng)
+        self._adopt_limit()
         ref = {ch: float(np.median(sa.envelope(xs[ch], fs, f_t)[1])) for ch in c.channels}
 
         self._adopt_limit()
         vin_lim, quiet_in, burst_in, quiet_rel, od_act, p_burst = \
             self._recovery_levels(c, gain)
+        quiet_rel = ref_level / burst_in           # the tail stays at the reference level
+        p_burst = (burst_in * gain) ** 2 / (2 * c.load)
         self._check_recovery(c, quiet_rel, p_burst)
         buf, f_t, _ = sa.burst_buffer(REC_NBUF, REC_FA, c.rec_freq, burst_s, quiet_rel)
         dev.arbitrary(buf, fa, burst_in)
         self._driven = burst_in
         span = REC_NBUF / fa - burst_s - 0.025
-        self._settle(0.7)
+        self._settle(0.7, dev)
         curves = {ch: [] for ch in c.channels}
         burst_pk = {ch: 0.0 for ch in c.channels}
         clipped = [False, False]
-        for k in range(c.averages):
+        k = 0
+        while k < c.averages:
             if self._stop:
                 return
             self._adopt_limit()
-            new_burst = min(vin_lim * 10 ** (c.overdrive / 20), c.gen_limit)
-            if new_burst < burst_in:
-                burst_in = new_burst
+            vin_lim, quiet_in, target_burst, _qr, _od, _pb = \
+                self._recovery_levels(c, gain)
+            od_act = 20 * math.log10(target_burst / vin_lim)
+            lowered = self._driven is not None and self._driven < burst_in
+            if target_burst < burst_in or lowered:
+                burst_in = target_burst
+                # the quiet tail of the buffer must stay at the reference level
+                quiet_rel = ref_level / burst_in
+                p_pred = (burst_in * gain) ** 2 / (2 * c.load)
+                self._check_recovery(c, quiet_rel, p_pred)
                 od_act = 20 * math.log10(burst_in / vin_lim)
+                buf, f_t_new, _ = sa.burst_buffer(REC_NBUF, REC_FA, c.rec_freq, burst_s,
+                                                  quiet_rel)
+                f_t = f_t_new
+                dev.arbitrary(buf, fa, burst_in)
+                self._driven = burst_in
                 self.level.emit(burst_in, gain)
-            self._lower_if_above(dev, burst_in)
+            else:
+                quiet_rel = ref_level / burst_in
             self.status.emit(f"Bursts: capture {k + 1} of {c.averages}…")
             fs, xs, clip = self._capture(dev, REC_FS, N_REC, rng, autorange=(k == 0))
+            if self._driven is not None and self._driven < burst_in:
+                # the limit was lowered inside the capture: the buffer still held the old
+                # quiet_rel, so rebuild it for the new burst level and redo this capture
+                continue
             for ch in c.channels:
                 t, a, d = sa.envelope(xs[ch], fs, f_t)
                 burst_pk[ch] = max(burst_pk[ch], float(np.percentile(a, 98)))
@@ -658,6 +739,7 @@ class StepWorker(QThread):
                     if rec is not None:
                         curves[ch].append(rec)
                         break
+            self._adopt_limit()
             p_burst = max(v ** 2 / 2 / c.load for v in burst_pk.values())
             if p_burst > 2 * c.max_power:
                 raise RuntimeError(
@@ -666,6 +748,8 @@ class StepWorker(QThread):
                     "the power limit on the Amplifier tab to about the clipping power, or lower "
                     "the overdrive.")
             self.progress.emit(k + 1, c.averages)
+            k += 1
+        self._adopt_limit()
         chans = {}
         for ch in c.channels:
             if not curves[ch]:
@@ -939,10 +1023,18 @@ class StepTab(QWidget):
         self.limits.setText(f"<span style='color:gray'>Amplifier tab: load {load:g} Ω · max. "
                             f"{max_p:g} W (square ≤ {vmax:.3g} V pk) · generator ≤ {gen_lim:g} "
                             f"V pk · quiet tone {QUIET_DB:g} dB re {max_p:g} W</span>")
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.set_gen_limit(gen_lim)
-            if self.level.value() != before and hasattr(self.worker, "set_level"):
-                self.worker.set_level(self.level.value())
+        w = self.worker
+        if w is not None and getattr(w, "isRunning", lambda: False)():
+            setter = getattr(w, "set_gen_limit", None)
+            if callable(setter):
+                setter(gen_lim)
+            setup_setter = getattr(w, "set_setup", None)
+            if callable(setup_setter):
+                setup_setter(load=load, max_power=max_p)
+            if self.level.value() != before:
+                level_setter = getattr(w, "set_level", None)
+                if callable(level_setter):
+                    level_setter(self.level.value())
 
     def _set_cursor_text(self, html):
         self.cursor_info.setText(html)
@@ -1315,6 +1407,9 @@ class StepTab(QWidget):
         self.key.setText(" &nbsp;&nbsp; ".join(key))
 
         def verdict(o):
+            if o["verdict"] == "clipped":
+                return ("no verdict: the output clipped (harmonics of the clipped tone are "
+                        "not masked)")
             if o["verdict"] == "masked":
                 return "no verdict: the whole band is the tone's harmonics"
             txt = f"{fmt_v(o['level'])} at {fmt_freq(o['line_f'])}"

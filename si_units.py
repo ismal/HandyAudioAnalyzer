@@ -1,6 +1,7 @@
 """Small helpers for reading and writing frequencies, times and sample rates
 with SI prefixes. Shared by the Bode and oscilloscope tabs."""
 
+import math
 import re
 
 _SI = {"": 1, "k": 1e3, "K": 1e3, "m": 1e-3, "M": 1e6, "meg": 1e6}
@@ -17,7 +18,10 @@ def parse_freq(text):
                      _decimal(text))
     if not m:
         raise ValueError(f"Can't read frequency '{text}'. Use e.g. 10, 1k, 2.5M or 1e6.")
-    return float(m.group(1)) * _SI[m.group(2)]
+    v = float(m.group(1)) * _SI[m.group(2)]
+    if not math.isfinite(v):                     # e.g. 1e999 -> not a frequency
+        raise ValueError(f"Can't read frequency '{text}': not a finite number.")
+    return v
 
 
 def fmt_freq(f):
@@ -37,7 +41,10 @@ def parse_time(text):
                      _decimal(text))
     if not m:
         raise ValueError(f"Can't read time '{text}'. Use e.g. 1m, 200u, 10 ms or 0.5 s.")
-    return float(m.group(1)) * _T_PREFIX[m.group(2)]
+    v = float(m.group(1)) * _T_PREFIX[m.group(2)]
+    if not math.isfinite(v):                     # e.g. 1e999 -> not a time
+        raise ValueError(f"Can't read time '{text}': not a finite number.")
+    return v
 
 
 def fmt_time(t):

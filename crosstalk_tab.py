@@ -88,7 +88,9 @@ def crosstalk_point(values):
     if se > 0:
         k = significance(len(values))
         if abs(m) < k * se:
-            return db(k * se), None, False
+            # the true magnitude can add to the noise: |m| + k·SE, not k·SE alone
+            # (which understated the bound by up to 6 dB at n = 2; review BIC6-8)
+            return db(abs(m) + k * se), None, False
     return db(m), math.degrees(cmath.phase(m)), True
 
 
@@ -175,6 +177,7 @@ class CrosstalkWorker(QThread):
         self.cfg = cfg
         self._stop = False
         self._new_limit = None
+        self._new_power = None           # pending (max power W, target power W or None)
         self._amp = None                 # generator V pk currently applied
 
     def stop(self):
@@ -184,6 +187,12 @@ class CrosstalkWorker(QThread):
         """Generator limit lowered while the sweep runs (Amplifier tab): adopted before the
         next capture/step and the generator lowered at once (review BOD5-2/FFT5-1)."""
         self._new_limit = float(lim)
+
+    def set_max_power(self, max_w, target_w=None):
+        """Max. output power lowered while the sweep runs, and the target power after the
+        power box was clamped to it (review LIM6-10). A single pending tuple, adopted before
+        the next level/stop; thread-safe because reading/writing one attribute is atomic."""
+        self._new_power = (float(max_w), None if target_w is None else float(target_w))
 
     def _set_amp(self, dev, amp):
         r = dev.set_amplitude(amp)
@@ -201,6 +210,29 @@ class CrosstalkWorker(QThread):
         if dev is not None and self._amp is not None and self._amp > lim:
             self._set_amp(dev, lim)
 
+    def _adopt_power(self, dev, state):
+        """Adopt a lowered Max. output power (and the target power if the box was clamped):
+        recompute the generator level and the output target at once (review LIM6-10)."""
+        pending = self._new_power
+        if pending is None:
+            return
+        self._new_power = None
+        max_w, target_w = pending
+        c = self.cfg
+        if hasattr(c, "max_power"):
+            c.max_power = max_w
+        if target_w is None:
+            target_w = min(c.power, max_w)
+        target_w = min(float(target_w), max_w)
+        if target_w == c.power:
+            return
+        c.power = target_w
+        if state["gain"] is not None:
+            vpk, _ = generator_level(c.power, c.load, state["gain"], c.gen_limit)
+            vpk = min(vpk, c.gen_limit)
+            self._set_amp(dev, vpk)
+            state["target"] = vpk * state["gain"]
+
     def run(self):
         c = self.cfg
         dev = None
@@ -214,24 +246,23 @@ class CrosstalkWorker(QThread):
             def adopt():
                 old = self._amp
                 self._adopt_limit(dev)
+                self._adopt_power(dev, state)
                 if self._amp != old and state["gain"] is not None:
                     p = (self._amp * state["gain"]) ** 2 / 2 / c.load
                     self.level.emit(self._amp, state["gain"], p)
                 return self._amp
 
             def should_stop():
-                if self._stop:
-                    return True
                 adopt()                 # before every capture inside measure_point
-                return False
+                return self._stop
 
             def wait_here(seconds):
                 adopt()
                 end = time.monotonic() + seconds
                 while True:
+                    adopt()
                     if self._stop:
                         raise Aborted
-                    adopt()
                     rem = end - time.monotonic()
                     if rem <= 0:
                         return
@@ -241,6 +272,7 @@ class CrosstalkWorker(QThread):
 
             # level: measure the gain at 1 kHz with a small signal, then aim at the power
             self.status.emit("Measuring the gain…")
+            self._adopt_limit(dev)       # a limit lowered while opening applies to the probe
             probe = min(LEVEL_PROBE_VPK, c.gen_limit)
             dev.start_generator(LEVEL_F, probe)
             self._amp = probe
@@ -264,30 +296,54 @@ class CrosstalkWorker(QThread):
             self.level.emit(vpk, gain, p_act)
 
             def measure(f_act):
-                hs, v1, clip, caps = [], 0.0, False, 0
-                for _ in range(c.averages):
-                    adopt()
-                    r = bode_hs3.measure_point(dev, f_act, c, rng)
-                    hs.append(10 ** (r["gain_db"] / 20)
-                              * cmath.exp(1j * math.radians(r["phase_deg"])))
-                    v1 += r["vin_pk"]
-                    clip = clip or r["clip_ch1"] or r["clip_ch2"]
-                    caps += r["captures"]
-                return hs, v1 / c.averages, clip, caps
+                """Average the complex readings, discarding a partial average if the applied
+                amplitude changed in the middle (review LIM6-9): all captures of one point
+                are then at one generator level. Returns (hs, v1, clip, caps, amp)."""
+                while True:
+                    hs, v1, clip, caps = [], 0.0, False, 0
+                    amp_avg = None
+                    restart = False
+                    while len(hs) < c.averages:
+                        adopt()
+                        a0 = self._amp
+                        if amp_avg is not None and a0 != amp_avg:
+                            restart = True
+                            break
+                        r = bode_hs3.measure_point(dev, f_act, c, rng)
+                        adopt()
+                        if self._amp != a0:
+                            # the limit changed during the capture: it straddles two levels
+                            restart = True
+                            break
+                        amp_avg = a0
+                        hs.append(10 ** (r["gain_db"] / 20)
+                                  * cmath.exp(1j * math.radians(r["phase_deg"])))
+                        v1 += r["vin_pk"]
+                        clip = clip or r["clip_ch1"] or r["clip_ch2"]
+                        caps += r["captures"]
+                    if not restart:
+                        return hs, v1 / len(hs), clip, caps, amp_avg
 
             self.status.emit("Sweeping…")
             for i, f in enumerate(c.freqs):
+                adopt()
                 if self._stop:
                     break
-                adopt()
                 f_act = dev.set_frequency(f)
                 wait_here(0.03 if c.simulate else 0.05 + 5.0 / f_act)
                 # the gain falls at the band edges: re-level each frequency to the same
                 # output power (the crosstalk is relative, but the supply coupling is not)
-                for attempt in range(RELEVEL_TRIES):
+                attempt = retargets = 0
+                while attempt < RELEVEL_TRIES:
                     adopt()
-                    hs, v1, clip, caps = measure(f_act)
+                    target_before = state["target"]
+                    hs, v1, clip, caps, amp_avg = measure(f_act)
                     adopt()
+                    if state["target"] != target_before and not clip and retargets < 3:
+                        # Max. output power lowered during this measurement: the point
+                        # was measured at the old target; measure it again at the new one
+                        retargets += 1
+                        continue
                     err = v1 / state["target"] if state["target"] > 0 else 1.0
                     if clip or c.direction == 2 or abs(err - 1) <= RELEVEL_TOL \
                             or attempt == RELEVEL_TRIES - 1:
@@ -297,12 +353,13 @@ class CrosstalkWorker(QThread):
                         break
                     self._set_amp(dev, new)
                     wait_here(0.03 if c.simulate else 0.05 + 3.0 / f_act)
+                    attempt += 1
                 adopt()
                 xt_db, phase, measured = crosstalk_point(hs)
                 m, se = average_complex(hs)
                 self.point.emit(dict(
                     dir=c.direction, run=c.run, freq=f_act, db=xt_db, phase=phase,
-                    measured=measured, H=m, se=se, v1=v1, gen_vpk=self._amp,
+                    measured=measured, H=m, se=se, v1=v1, gen_vpk=amp_avg,
                     power=v1 * v1 / 2 / c.load, clip=clip,
                     captures=caps, range1=rng[0], range2=rng[1]))
                 self.progress.emit(i + 1, len(c.freqs))
@@ -469,12 +526,18 @@ class CrosstalkTab(QWidget):
 
     def update_from_setup(self):
         if self.setup is not None:
-            self.power.setMaximum(max(0.01, self.setup.max_power_w()))
+            max_w = max(0.01, self.setup.max_power_w())
+            self.power.setMaximum(max_w)            # clamps the box to the new maximum
             if self.is_running():
                 lim_fn = getattr(self.setup, "gen_limit_vpk", None)
                 setter = getattr(self.worker, "set_gen_limit", None)
                 if callable(lim_fn) and callable(setter):
                     setter(lim_fn())
+                # a lowered Max. output power: the worker follows the clamped target power
+                # (review LIM6-10)
+                pwr_setter = getattr(self.worker, "set_max_power", None)
+                if callable(pwr_setter):
+                    pwr_setter(max_w, self.power.value())
         self._update_summary()
 
     # ------------------------------------------------------------------ run
@@ -499,6 +562,7 @@ class CrosstalkTab(QWidget):
         s = self.setup
         cfg = SimpleNamespace(
             freqs=freqs, direction=self.direction.currentIndex(), power=self.power.value(),
+            max_power=s.max_power_w() if s is not None else 100.0,
             load=self._load(), gen_limit=s.gen_limit_vpk() if s is not None else 12.0,
             averages=self.averages.value(), resolution=int(self.resolution.currentText()),
             simulate=self.simulate.isChecked(), mode="transfer",
@@ -599,9 +663,10 @@ class CrosstalkTab(QWidget):
         if run != self._runs.get(d):
             return
         self.levels[d] = (vpk, gain, p)
-        if p < self.power.value() * 0.98:
+        want = self.cfg.power if self.cfg is not None else self.power.value()
+        if p < want * 0.98:
             self.status.setText(f"Generator limit: {p:.3g} W instead of "
-                                f"{self.power.value():g} W. Sweeping…")
+                                f"{want:g} W. Sweeping…")
         self._update_summary()
 
     def _on_point(self, p):
@@ -621,11 +686,22 @@ class CrosstalkTab(QWidget):
         self._update_summary()
 
     def _fmt_db(self, pts, f):
-        v = interp_db(pts, f)
+        good = sorted((p for p in pts if not p["clip"]), key=lambda p: p["freq"])
+        v = interp_db(good, f)
         if v is None:
             return None
-        near = min(pts, key=lambda p: abs(math.log10(p["freq"] / f)))
-        return f"{'&lt; ' if not near['measured'] else ''}{v:.1f} dB"  # rich text
+        # the limit flag comes from the non-clipped points that bracket f (an exact point
+        # keeps its own): an interpolated value is an upper limit if either is (BIC6-7,
+        # as FHI4-8 in the frequency tab)
+        exact = next((p for p in good if abs(p["freq"] - f) <= 1e-9 * f), None)
+        if exact is not None:
+            lim = not exact["measured"]
+        else:
+            fs = [p["freq"] for p in good]
+            i = int(np.searchsorted(fs, f))
+            lo, hi = max(i - 1, 0), min(i, len(good) - 1)
+            lim = not (good[lo]["measured"] and good[hi]["measured"])
+        return f"{'&lt; ' if lim else ''}{v:.1f} dB"  # rich text
 
     def _update_key(self):
         colors = (CH_COLORS[0], CH_COLORS[1], FLOOR_COLOR)

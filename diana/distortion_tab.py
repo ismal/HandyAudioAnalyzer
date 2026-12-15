@@ -189,6 +189,7 @@ class DistortionTab(QWidget):
         self.worker = None
         self.latest = None
         self._dirty = False
+        self._stale = False         # the display was cleared as a previous run (settings changed)
         self._holding = False
 
         # ---- source ----
@@ -451,6 +452,23 @@ class DistortionTab(QWidget):
         # measured (generator off, or the gain step failed)
         self.polarity.setEnabled(on)
 
+    @staticmethod
+    def _display_key(s):
+        """The settings that determine what the tiles and plots show: a change in any of
+        them makes the result on screen stale (review XS6-4)."""
+        return (s.channel, s.reference, s.polarity, s.K, s.N, s.band,
+                s.auto_range, s.range_v, s.res_choice, s.gen_on, s.gen_freq, s.gen_amp,
+                s.coherent, s.measure_gains)
+
+    def update_from_setup(self):
+        """Amplifier tab changed: the power readout and the power / THD limit warnings of
+        the result on screen depend on load, max. output power and max. THD, so redraw
+        them (review XS6-4). A display already cleared as a previous run stays cleared."""
+        if self.is_running() or self.latest is None or self._stale:
+            return
+        self._dirty = True
+        self._redraw()
+
     def _settings_changed(self, *_):
         if self.is_running():
             try:
@@ -459,12 +477,16 @@ class DistortionTab(QWidget):
                 self.status.setText(str(e))
         elif self.latest is not None:
             s = self.latest["settings"]
-            if (s.channel != self.channel.currentIndex()
-                    or s.reference != self.reference.isChecked()):
+            try:
+                changed = self._display_key(self.read_settings()) != self._display_key(s)
+            except ValueError:
+                changed = True                  # invalid text: don't show the old result as this
+            if changed:
                 # the tiles and plots still show the previous run: clear them and say
-                # which channel it was, so they are not read as this channel's
-                # (review SEQ4-8)
+                # which channel it was, so they are not read as these settings'
+                # (review SEQ4-8, XS6-4)
                 prev = f"CH{s.channel + 1}" + (" · reference mode" if s.reference else "")
+                self._stale = True
                 self._clear_display(self.reference.isChecked())
                 self.details.setText(f"previous run: {prev} (settings changed)")
 
@@ -490,6 +512,7 @@ class DistortionTab(QWidget):
                 return
             self._holding = True
         self.latest = None
+        self._stale = False
         self._clear_display(s.reference)
         self.worker = DianaWorker(s, sim)
         self.worker.update.connect(self._on_update)
@@ -539,6 +562,7 @@ class DistortionTab(QWidget):
 
     def _on_update(self, r):
         self.latest = r
+        self._stale = False
         self._dirty = True
         self.save_btn.setEnabled(True)
 

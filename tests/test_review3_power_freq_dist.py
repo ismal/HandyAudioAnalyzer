@@ -56,7 +56,7 @@ def _sim(cfg, seed=1):
 # --------------------------------------------------------------------------- #
 # DPF3-1: no harmonic in the band -> no THD; the ramp must not run on to the power limit
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("f,bw", [(12e3, 20e3), (997.0, 1500.0), (997.0, 20.0)])
+@pytest.mark.parametrize("f,bw", [(12e3, 20e3), (997.0, 1500.0), (997.0, 25.0)])
 def test_dpf3_1_power_ramp_stops_without_thd(app, f, bw):
     """Was 'power limit 15 W reached' with the simulated amp saturated at ~9.5-10 W."""
     cfg = _cfg(freqs=[f], bandwidth=bw)

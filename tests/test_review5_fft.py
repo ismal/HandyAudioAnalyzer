@@ -86,6 +86,9 @@ def test_fft5_1_generator_follows_in_a_continuous_run(app, monkeypatch):
     _wait(app, lambda: len(amps) > seen)
     assert amps[-1] == pytest.approx(0.5)
     assert tab.worker.cfg.amplitude == pytest.approx(0.5)
+    # the previous result keeps its frozen cfg (review LIM6-2); wait for the next result
+    _wait(app, lambda: tab.last.get("cfg") is not None
+          and tab.last["cfg"].amplitude == pytest.approx(0.5))
     assert tab.last["cfg"].amplitude == pytest.approx(0.5)
     tab.stop()
     _wait(app, lambda: not tab.is_running())

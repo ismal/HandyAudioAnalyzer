@@ -790,7 +790,7 @@ class ScopeTab(QWidget):
             self.ch_range.append(rng)
             self.ch_coupling.append(cpl)
             en.toggled.connect(lambda on, i=i: self._on_channel_toggled(i, on))
-            rng.currentIndexChanged.connect(self._on_range_changed)
+            rng.currentIndexChanged.connect(lambda _idx, i=i: self._on_range_changed(i))
             cpl.currentIndexChanged.connect(self._push)
         ch_box = QGroupBox("Channels")
         ch_box.setLayout(grid)
@@ -1029,7 +1029,7 @@ class ScopeTab(QWidget):
         self.reset_y_btn.setToolTip("Both channel axes back to their input range.\n"
                                     "Scroll or drag on the left / right axis to zoom or move "
                                     "CH1 / CH2 only; in the plot, the time axis.")
-        self.reset_y_btn.clicked.connect(self._update_y_range)
+        self.reset_y_btn.clicked.connect(lambda: self._update_y_range())
         self.meas = QLabel("")
         self.meas.setTextFormat(Qt.RichText)
         self.meas.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
@@ -1089,6 +1089,13 @@ class ScopeTab(QWidget):
         if not 1e-6 <= span <= 10:
             raise ValueError("Time span must be between 1 µs and 10 s.")
         src = self.trig_source.currentIndex()
+        wave = self.gen_wave.currentText()
+        if wave in ("DC", "Noise"):
+            # the Frequency field is disabled and ignored for these waveforms (BOD6-7)
+            gen_freq = (self._last_settings.gen_freq
+                        if self._last_settings is not None else 1e3)
+        else:
+            gen_freq = self._gen_freq_value()
         return ScopeSettings(
             simulate=self.simulate.isChecked(),
             enabled=tuple(c.isChecked() for c in self.ch_en),
@@ -1101,8 +1108,8 @@ class ScopeTab(QWidget):
             trig_level=self.trig_level.value(),
             trig_auto=self.trig_mode.currentIndex() == 0,
             gen_on=self.gen_btn.isChecked(),
-            gen_wave=self.gen_wave.currentText(),
-            gen_freq=self._gen_freq_value(),
+            gen_wave=wave,
+            gen_freq=gen_freq,
             gen_amp=self.gen_amp.value(),
             gen_offset=self.gen_offset.value(),
         )
@@ -1112,6 +1119,7 @@ class ScopeTab(QWidget):
 
     def _push(self, *_args, gen_off=False):
         """Send the current settings to the running worker (applied on the next capture).
+        Returns False when a field does not parse (and was not switched off).
 
         With `gen_off`, a field that does not parse must not keep the generator running:
         the last settings that did parse are sent with gen_on=False (review BOD4-1)."""
@@ -1124,10 +1132,12 @@ class ScopeTab(QWidget):
                 base = self._last_settings if self._last_settings is not None \
                     else ScopeSettings()
                 self.worker.update_settings(replace(base, gen_on=False))
-            return
+                return True
+            return False
         self._last_settings = s
         if self.is_running():
             self.worker.update_settings(s)
+        return True
 
     def _set_status(self, text, error=False):
         self.status.setText(text)
@@ -1146,12 +1156,12 @@ class ScopeTab(QWidget):
         self.curves[i].setVisible(on)
         if not on:
             self.curves[i].setData([], [])
-        self._update_y_range()
+        self._update_y_range(i)
         self._show_meas(self.last_frame)
         self._push()
 
-    def _on_range_changed(self, *_):
-        self._update_y_range()
+    def _on_range_changed(self, i=None):
+        self._update_y_range(i)
         self._update_trigger_line()          # level clamped to the (new) source range
         self._push()
 
@@ -1176,7 +1186,9 @@ class ScopeTab(QWidget):
         if on and not self.is_running():
             self.start_acquisition(single=False)            # open device + Run
         else:
-            self._push(gen_off=not on)                      # Stop: even if a field is invalid
+            ok = self._push(gen_off=not on)                 # Stop: even if a field is invalid
+            if on and not ok:
+                self._set_gen_button(False)                 # start failed: generator stays off
 
     def _on_gen_wave_changed(self, *_):
         self._update_gen_fields()
@@ -1222,7 +1234,9 @@ class ScopeTab(QWidget):
         self.gen_amp.blockSignals(True)
         self.gen_amp.setRange(0.0, amp_max)
         self.gen_amp.blockSignals(False)
-        if self.gen_amp.value() != before:
+        last_amp = self._last_settings.gen_amp if self._last_settings is not None else None
+        if self.gen_amp.value() != before or (
+                self.is_running() and last_amp is not None and last_amp > amp_max):
             self._push_amp_limit(amp_max)
         self.gen_amp.setToolTip(
             f"Peak amplitude, 0 … {amp_max:g} V (arrow keys 10 mV, Page Up/Down 1 V; "
@@ -1231,16 +1245,19 @@ class ScopeTab(QWidget):
 
     def _push_amp_limit(self, amp_max):
         """The range pulled the amplitude down (a lowered limit): the running generator must
-        follow, not only the slider (review BOD5-2). Also when another field does not parse
-        (then _push sends nothing): the last settings that did, with the amplitude capped."""
+        follow, not only the slider (review BOD5-2, LIM6-7). Also when another field does not
+        parse (then _push sends nothing): the last settings that did, with the amplitude
+        capped, and those capped settings become the fallback for the next push."""
         if not self.is_running():
             return
         try:
             self.settings()
         except ValueError:
-            if self._last_settings is not None:
-                base = self._last_settings
-                self.worker.update_settings(replace(base, gen_amp=min(base.gen_amp, amp_max)))
+            base = self._last_settings if self._last_settings is not None else \
+                ScopeSettings(gen_on=self.gen_btn.isChecked())
+            s = replace(base, gen_amp=min(base.gen_amp, amp_max))
+            self._last_settings = s
+            self.worker.update_settings(s)
             return
         self._push()
 
@@ -1284,11 +1301,12 @@ class ScopeTab(QWidget):
     def _update_x_range(self, span):
         self.plot.setXRange(-span / 2, span / 2, padding=0)
 
-    def _update_y_range(self, *_):
-        """Each channel's axis spans its own input range."""
-        for vb, c in zip((self.vb1, self.vb2), self.ch_range):
-            r = c.currentData() or 8.0
-            vb.setYRange(-r, r, padding=0.02)
+    def _update_y_range(self, ch=None):
+        """Each channel's axis spans its own input range; with `ch`, only that channel
+        (review BOD6-8: one channel's range or enable box must not reset the other's zoom)."""
+        for i in (range(2) if ch is None else (ch,)):
+            r = self.ch_range[i].currentData() or 8.0
+            (self.vb1 if i == 0 else self.vb2).setYRange(-r, r, padding=0.02)
 
     # ------------------------------------------------------------ references
     def _store_ref(self, ch):
@@ -1386,7 +1404,7 @@ class ScopeTab(QWidget):
         self.worker.configured.connect(self._on_configured)
         self.worker.gen_state.connect(self._on_gen_state)
         self.worker.frame.connect(self._on_frame)
-        self.worker.status.connect(self._set_status)
+        self.worker.status.connect(self._on_worker_status)
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_worker_finished)
         self._set_running(True)
@@ -1426,6 +1444,12 @@ class ScopeTab(QWidget):
         self.simulate.setEnabled(not running)
 
     # ------------------------------------------------------- worker signals
+    def _on_worker_status(self, text):
+        """Worker progress text; a parse error shown in the status line stays visible
+        (review BOD6-5)."""
+        if not self._status_is_error():
+            self._set_status(text)
+
     def set_probe_factors(self, k):
         """Amplifier tab: probe / divider factor per channel. The range lists are the HS3's
         ranges × the factor (V at the tip); the same position in the list is kept."""

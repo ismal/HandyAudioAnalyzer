@@ -302,11 +302,24 @@ class SpectrumXCursor(XCursor):
         """The axis switched between linear and log: the lines keep their frequencies."""
         if on == self.log:
             return
+        if not self.state:
+            self.log = on
+            return
+        # convert both lines with their signals blocked: converting one at a time ran
+        # _texts() with one log and one linear value (10 ** 1000 -> OverflowError)
+        vals = [np.log10(max(ln.value(), 0.1)) if on else 10 ** ln.value()
+                for ln in self.lines]
+        blocked = [ln.signalsBlocked() for ln in self.lines]
+        for ln in self.lines:
+            ln.blockSignals(True)
+        try:
+            for ln, v in zip(self.lines, vals):
+                ln.setValue(v)
+        finally:
+            for ln, was in zip(self.lines, blocked):
+                ln.blockSignals(was)
         self.log = on
-        if self.state:
-            for ln in self.lines:
-                v = ln.value()
-                ln.setValue(np.log10(max(v, 0.1)) if on else 10 ** v)
+        self._changed()
 
     def _texts(self, a, b):
         f1, f2 = self._hz(a), self._hz(b)

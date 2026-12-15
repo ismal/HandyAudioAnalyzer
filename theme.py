@@ -21,6 +21,7 @@ gain, cyan CH2 / phase, as on most bench oscilloscopes.
 
 import re
 
+import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QObject, QPointF, QRect, QSettings, Qt, Signal
 from PySide6.QtGui import QActionGroup, QBrush, QColor, QPainter, QPalette, QPen
@@ -68,11 +69,14 @@ DARK_MAP = {
     "#000000": "#d8dee6",   # black -> text
     "#202020": "#ffffff",   # oscilloscope X-cursor: dark grey -> white
 }
-# CSS only: white in a style sheet is a background and becomes the plot background.
-# Foregrounds (map_qcolor / map_pen) are not mapped: a colour the user picked as white
-# (a reference's swatch and curve) must stay white in the dark theme too.
+# CSS only: white in a background declaration is the light plot and becomes the dark plot
+# background. Foregrounds (map_qcolor / map_pen, colour/background: white) are not mapped:
+# a colour the user picked as white (a reference's swatch and curve) must stay white in
+# the dark theme too.
 CSS_MAP = {**DARK_MAP, "#ffffff": DARK["plot"]}
 _NAMED = {"w": "#ffffff", "white": "#ffffff", "k": "#000000", "black": "#000000"}
+_BG_PROPS = {"background", "background-color", "selection-background-color",
+             "alternate-background-color"}
 
 _active = LIGHT
 
@@ -111,6 +115,16 @@ def map_color(hexstr):
     return DARK_MAP.get(_norm(hexstr), hexstr)
 
 
+def css_literal_color(color):
+    """A user-chosen colour for a style sheet: mapped with the theme as usual, but white
+    is written as rgb(...) so map_css cannot mistake it for a light-theme plot background
+    (a white reference swatch stays white in the dark theme)."""
+    c = QColor(color)
+    if c.isValid() and c.name().lower() == "#ffffff":
+        return f"rgb({c.red()}, {c.green()}, {c.blue()})"
+    return color if isinstance(color, str) else c.name()
+
+
 def map_qcolor(c):
     if _active is LIGHT or c is None:
         return c
@@ -139,14 +153,49 @@ def map_brush(v):
 
 
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])|#[0-9a-fA-F]{3}(?![0-9a-fA-F])")
-_NAME_RE = re.compile(r"(?<=:)\s*(white|black)\b", re.I)
+_NAME_RE = re.compile(r"(?P<colon>:)\s*(?P<name>white|black)\b", re.I)
+
+
+def _css_property(css, pos):
+    """The property name of the declaration whose value contains `pos` (None if outside
+    one)."""
+    i = pos
+    while i > 0:
+        ch = css[i - 1]
+        if ch in ";{}":
+            return None
+        if ch == ":":
+            j = i - 1
+            while j > 0 and (css[j - 1].isalnum() or css[j - 1] in "-_"):
+                j -= 1
+            return css[j:i - 1].strip().lower() or None
+        i -= 1
+    return None
 
 
 def map_css(css):
     if _active is LIGHT or not css:
         return css
-    css = _NAME_RE.sub(lambda m: " " + _NAMED[m.group(1).lower()], css)
-    return _HEX_RE.sub(lambda m: CSS_MAP.get(_norm(m.group(0)), m.group(0)), css)
+
+    def hex_sub(m):
+        token = m.group(0)
+        key = _norm(token)
+        if key == "#ffffff":
+            if _css_property(css, m.start()) in _BG_PROPS:
+                return _active["plot"]
+            return token
+        return DARK_MAP.get(key, token)
+
+    def name_sub(m):
+        name = m.group("name").lower()
+        if name == "black":
+            return m.group("colon") + " " + DARK_MAP["#000000"]
+        if _css_property(css, m.start("name")) in _BG_PROPS:
+            return m.group("colon") + " " + _active["plot"]
+        return m.group(0)
+
+    css = _HEX_RE.sub(hex_sub, css)
+    return _NAME_RE.sub(name_sub, css)
 
 
 # --------------------------------------------------------------------------- #
@@ -203,10 +252,12 @@ def install():
         return
     _installed = True
     PDI, IL, TI, BGI = pg.PlotDataItem, pg.InfiniteLine, pg.TextItem, pg.BarGraphItem
+    SC = pg.ScatterPlotItem
     _orig.update(setData=PDI.setData, setPen=PDI.setPen, setSymbolPen=PDI.setSymbolPen,
                  setSymbolBrush=PDI.setSymbolBrush, setFillBrush=PDI.setFillBrush,
                  il_setPen=IL.setPen, il_setHoverPen=IL.setHoverPen,
                  ti_setColor=TI.setColor, bgi_setOpts=BGI.setOpts,
+                 sc_setData=SC.setData, sc_setPen=SC.setPen, sc_setBrush=SC.setBrush,
                  setStyleSheet=QWidget.setStyleSheet)
 
     def setData(self, *args, **kw):
@@ -248,6 +299,70 @@ def install():
                 _remember(self, k, opts[k])
                 opts[k] = _mapped(k, opts[k])
         return _orig["bgi_setOpts"](self, **opts)
+
+    def _sc_is_list(v):
+        # like pyqtgraph's own setPen/setBrush: only a list/array is per-point; a tuple
+        # like (200, 200, 200) is one RGB colour
+        return isinstance(v, (list, np.ndarray))
+
+    def _sc_map_spots(spots):
+        orig = [dict(sp) for sp in spots]
+        mapped = []
+        for sp in orig:
+            ms = dict(sp)
+            if ms.get("pen") is not None:
+                ms["pen"] = map_pen(pg.mkPen(ms["pen"]))
+            if ms.get("brush") is not None:
+                ms["brush"] = map_brush(pg.mkBrush(ms["brush"]))
+            mapped.append(ms)
+        return orig, mapped
+
+    def sc_setData(self, *args, **kw):
+        o = getattr(self, "_theme_orig", None)
+        if o:
+            for k in ("sc_pens", "sc_brushes", "sc_spots"):
+                o.pop(k, None)
+        if len(args) == 1 and isinstance(args[0], (list, tuple)) and \
+                args[0] and isinstance(args[0][0], dict):
+            orig, mapped = _sc_map_spots(args[0])
+            _remember(self, "sc_spots", orig)
+            args = (mapped,) + args[1:]
+        elif kw.get("spots"):
+            orig, mapped = _sc_map_spots(kw["spots"])
+            _remember(self, "sc_spots", orig)
+            kw["spots"] = mapped
+        for k, mapper, key in (("hoverPen", map_pen, "sc_hoverPen"),
+                               ("hoverBrush", map_brush, "sc_hoverBrush")):
+            if kw.get(k) is not None:
+                _remember(self, key, kw[k])
+                kw[k] = mapper(kw[k])
+        return _orig["sc_setData"](self, *args, **kw)
+
+    def sc_setPen(self, *args, **kw):
+        ctrl = {k: kw.pop(k) for k in ("update", "dataSet", "mask") if k in kw}
+        if len(args) == 1 and _sc_is_list(args[0]):
+            orig = list(args[0])
+            _remember(self, "sc_pens", orig)
+            return _orig["sc_setPen"](self, [map_pen(v) for v in orig], **kw, **ctrl)
+        if len(args) == 1 and args[0] is None and not kw:
+            _remember(self, "sc_pen", None)
+            return _orig["sc_setPen"](self, None, **ctrl)
+        v = pg.mkPen(*args, **kw)
+        _remember(self, "sc_pen", v)
+        return _orig["sc_setPen"](self, map_pen(v), **ctrl)
+
+    def sc_setBrush(self, *args, **kw):
+        ctrl = {k: kw.pop(k) for k in ("update", "dataSet", "mask") if k in kw}
+        if len(args) == 1 and _sc_is_list(args[0]):
+            orig = list(args[0])
+            _remember(self, "sc_brushes", orig)
+            return _orig["sc_setBrush"](self, [map_brush(v) for v in orig], **kw, **ctrl)
+        if len(args) == 1 and args[0] is None and not kw:
+            _remember(self, "sc_brush", None)
+            return _orig["sc_setBrush"](self, None, **ctrl)
+        v = pg.mkBrush(*args, **kw)
+        _remember(self, "sc_brush", v)
+        return _orig["sc_setBrush"](self, map_brush(v), **ctrl)
 
     def setStyleSheet(self, css):
         self.setProperty("_themeCss", css)
@@ -296,6 +411,9 @@ def install():
     PDI.setSymbolPen = single("setSymbolPen", "symbolPen")
     PDI.setSymbolBrush = single("setSymbolBrush", "symbolBrush")
     PDI.setFillBrush = single("setFillBrush", "fillBrush")
+    SC.setData = sc_setData
+    SC.setPen = sc_setPen
+    SC.setBrush = sc_setBrush
     IL.setPen = il_setPen
     IL.setHoverPen = il_setHoverPen
     TI.setColor = ti_setColor
@@ -323,6 +441,28 @@ def _restyle_item(item):
         _orig["ti_setColor"](item, map_qcolor(pg.mkColor(o["color"])))
     elif isinstance(item, pg.BarGraphItem):
         _orig["bgi_setOpts"](item, **{k: _mapped(k, v) for k, v in o.items()})
+    elif isinstance(item, pg.ScatterPlotItem):
+        if "sc_pen" in o:
+            op = o["sc_pen"]
+            _orig["sc_setPen"](item, None if op is None else map_pen(op))
+        if "sc_brush" in o:
+            ob = o["sc_brush"]
+            _orig["sc_setBrush"](item, None if ob is None else map_brush(ob))
+        if "sc_pens" in o and len(o["sc_pens"]) == len(item.data):
+            _orig["sc_setPen"](item, [map_pen(v) for v in o["sc_pens"]])
+        if "sc_brushes" in o and len(o["sc_brushes"]) == len(item.data):
+            _orig["sc_setBrush"](item, [map_brush(v) for v in o["sc_brushes"]])
+        if "sc_spots" in o and len(o["sc_spots"]) == len(item.data):
+            for i, sp in enumerate(o["sc_spots"]):
+                if sp.get("pen") is not None:
+                    item.data["pen"][i] = map_pen(pg.mkPen(sp["pen"]))
+                if sp.get("brush") is not None:
+                    item.data["brush"][i] = map_brush(pg.mkBrush(sp["brush"]))
+            item.updateSpots()
+        if "sc_hoverPen" in o:
+            item.opts["hoverPen"] = map_pen(pg.mkPen(o["sc_hoverPen"]))
+        if "sc_hoverBrush" in o:
+            item.opts["hoverBrush"] = map_brush(pg.mkBrush(o["sc_hoverBrush"]))
 
 
 # --------------------------------------------------------------------------- #

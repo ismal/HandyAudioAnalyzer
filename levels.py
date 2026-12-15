@@ -22,6 +22,9 @@ _boxes = weakref.WeakSet()
 
 _NUM = r"[-+−]?\d+(?:[.,]\d*)?(?:[eE][-+]?\d+)?|[-+−]?[.,]\d+(?:[eE][-+]?\d+)?"
 _RE = re.compile(rf"^\s*({_NUM})\s*([a-zA-Zµμ]*(?:\s*rms)?)\s*$", re.IGNORECASE)
+# a number still being typed: a lone sign / separator, a decimal mantissa, or a trailing
+# "e"/"E" and exponent sign ("4.5e", "4,5e-"), which validate() accepts while typing
+_HALF_RE = re.compile(r"[-+−]?(?:[.,]?|(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+]?)?)")
 _SUFFIX = {"w": ("W", 1.0), "mw": ("W", 1e-3), "kw": ("W", 1e3),
            "v": ("V", 1.0), "vrms": ("V", 1.0), "mv": ("V", 1e-3), "mvrms": ("V", 1e-3),
            "dbv": ("dBV", 1.0), "dbu": ("dBu", 1.0)}
@@ -53,7 +56,11 @@ def from_unit(x, unit, load):
     if unit == "V rms":
         return power_of(x, load)
     ref = 1.0 if unit == "dBV" else DBU_REF
-    return power_of(ref * 10 ** (x / 20), load)
+    try:
+        v = ref * 10 ** (x / 20)
+    except OverflowError:                    # e.g. 7000 dBV: far above any power
+        return math.inf
+    return power_of(v, load)
 
 
 def format_level(p, unit, load):
@@ -148,22 +155,23 @@ class PowerSpin(QDoubleSpinBox):
         if text.strip() == self.textFromValue(self.value()):
             return self.value()
         try:
-            return parse_level(text, _state["unit"], _state["load"])
-        except ValueError:
+            p = parse_level(text, _state["unit"], _state["load"])
+        except (ValueError, OverflowError):
             return self.value()
+        return p if math.isfinite(p) else self.value()
 
     def validate(self, text, pos):
         t = text.strip()
         try:
             p = parse_level(t, _state["unit"], _state["load"])
-        except ValueError:
+        except (ValueError, OverflowError):
             # only half-typed input may still become valid: a sign, a trailing "." / "e" /
             # exponent sign, or a unit being typed ("12 d", "4 Vr"); a complete number
             # ("5", "-6") parses above and is taken in the unit shown
-            half = (not t or re.fullmatch(r"[-+−]?[.,]?|[-+−]?\d+[.,eE]?[-+]?", t)
-                    or _partial_unit(t))
+            half = not t or _HALF_RE.fullmatch(t) is not None or _partial_unit(t)
             return (QValidator.Intermediate if half else QValidator.Invalid), text, pos
-        ok = self.minimum() - 1e-12 <= p <= self.maximum() + 1e-12
+        ok = (math.isfinite(p)
+              and self.minimum() - 1e-12 <= p <= self.maximum() + 1e-12)
         return (QValidator.Acceptable if ok else QValidator.Intermediate), text, pos
 
     def fixup(self, text):

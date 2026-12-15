@@ -19,8 +19,10 @@ Oscillation check
              the harmonics, and the band-passed residual in time (where in the cycle it happens).
              Only harmonics up to 100 kHz that stand above the noise are masked (their main
              lobe), at the generator's frequency. An oscillation on part of the cycle is spread
-             into sidebands spaced by the tone: their sum (±3 tone spacings) is the level that is
-             judged. Below 763 Hz (10 periods per record) the records are analysed in overlapping
+             into sidebands spaced by the tone: their sum (±3 tone spacings, widened for short
+             gated bursts) is the level that is judged. A driven capture whose output clipped
+             gets verdict "clipped" (its unmasked harmonics cannot be told from oscillation).
+             Below 763 Hz (10 periods per record) the records are analysed in overlapping
              quarter-length segments, and several records cover more of the cycle.
 
 Overload recovery
@@ -109,7 +111,8 @@ def fold(x, t0, period, m):
     """Average every period of x into m bins; the rising edge (at t0) lands at EDGE_AT·m."""
     x = np.asarray(x, float)
     u = ((np.arange(len(x)) - t0) / period + EDGE_AT) % 1.0
-    b = np.minimum((u * m).astype(np.int64), m - 1)
+    # tolerance and wrap as in xy_analysis.fold (review DSP6-1)
+    b = np.floor(u * m + 1e-6).astype(np.int64) % m
     s = np.bincount(b, weights=x, minlength=m)
     c = np.bincount(b, minlength=m)
     with np.errstate(invalid="ignore"):
@@ -385,13 +388,51 @@ def _tukey(n, frac=0.05):
     return w
 
 
-def oscillation(x, fs, f0=None, band=OSC_BAND):
+def _sideband_window(spec, sel_nh, i, df, f0, floor, base):
+    """(lo, hi) of the sideband sum around the line at bin i. Starts at ±max(3 f0, 3 kHz)
+    plus the BH4 main-lobe margin, then widens in steps of one tone spacing while the next
+    shell around it still holds significant power (needed for short gated bursts, whose
+    sidebands reach far beyond ±3 f0; review DSP6-3). Stops at two consecutive shells that
+    are no more than 8× the expected noise or 1e-5 of the power collected so far."""
+    n = len(spec)
+    lo, hi = max(0, i - base), min(n - 1, i + base)
+
+    def power(a, b):
+        m = sel_nh[a:b + 1]
+        return float(np.sum(spec[a:b + 1][m] ** 2))
+
+    if not f0 or f0 <= 0:
+        return lo, hi
+    step = max(1, int(round(f0 / df)))
+    p_noise = floor * floor / math.log(2.0)       # mean power per noise bin (median -> mean)
+    cum, quiet = power(lo, hi), 0
+    for _ in range(1000):
+        nlo, nhi = max(0, lo - step), min(n - 1, hi + step)
+        if (nlo == lo and nhi == hi) or i - lo >= n // 4 or hi - i >= n // 4:
+            break
+        idx = np.r_[np.arange(nlo, lo), np.arange(hi + 1, nhi + 1)]
+        idx = idx[sel_nh[idx]]
+        sig = float(np.sum(spec[idx] ** 2)) if len(idx) else 0.0
+        if sig <= max(8.0 * p_noise * len(idx), 1e-5 * cum):
+            quiet += 1
+            if quiet >= 2:
+                break
+        else:
+            quiet = 0
+        lo, hi = nlo, nhi
+        cum += sig
+    return lo, hi
+
+
+def oscillation(x, fs, f0=None, band=OSC_BAND, clipped=False):
     """Wideband check of one channel. f0: the test tone, the generator's actual frequency
     (None or 0 = idle). x: one record, or several (records × samples) whose power spectra are
     averaged. A record holding fewer than 10 periods (2.5 lobes: its harmonics could not be told
     from sidebands anyway) is analysed in quarter-length segments overlapping by 3/4, so that
     an oscillation on part of the cycle counts the same wherever it falls in the record; the
-    records then add the rest of the cycle. The residual is that of the first record."""
+    records then add the rest of the cycle. The residual is that of the first record.
+    clipped: the driven capture's output clipped; the verdict is then "clipped" (the
+    harmonics of the flattened waveform cannot be told from an oscillation)."""
     xs = [x] if np.ndim(x) == 1 else x
     x = np.asarray(xs[0], float)
     n = len(x)
@@ -411,7 +452,10 @@ def oscillation(x, fs, f0=None, band=OSC_BAND):
     sel = (fr >= band[0]) & (fr <= hi)
     above = fr >= band[0]                             # noise floor: not from a narrow band
     floor = float(np.median(spec[above])) if np.any(above) else 0.0
-    harm = harmonic_mask(spec, df, f0, sel, floor)
+    # a clipped driven waveform's harmonics reach up the whole band; masking them changes
+    # only the line / level / masked readings, the verdict is "clipped" either way (DSP6-4)
+    harm = harmonic_mask(spec, df, f0, sel, floor,
+                         f_max=fs / 2 if (clipped and f0) else HARM_MAX_F)
     sel_nh = sel & ~harm
     enbw = 2.004                                      # BH4 noise bandwidth, bins
     band_rms = float(np.sqrt(np.sum(spec[sel_nh] ** 2) / enbw))
@@ -425,13 +469,16 @@ def oscillation(x, fs, f0=None, band=OSC_BAND):
             if abs(pos - k * f0 / df) <= HARM_TOL + CLOCK_PPM * pos:
                 line_harm = k                         # on the tone's comb (locked to it)
         # an oscillation on part of the cycle is spread into sidebands f_osc ± k·f0: add them up
-        half = int(round(max(3 * (f0 or 0), 3e3) / df))
-        win = sel_nh[max(0, i - half):i + half + 1]
-        level = float(np.sqrt(np.sum(spec[max(0, i - half):i + half + 1][win] ** 2) / enbw))
+        base = int(math.ceil(max(3 * (f0 or 0), 3e3) / df + BH4_LOBE))
+        lo, hi_w = _sideband_window(spec, sel_nh, i, df, f0, floor, base)
+        win = sel_nh[lo:hi_w + 1]
+        level = float(np.sqrt(np.sum(spec[lo:hi_w + 1][win] ** 2) / enbw))
         level = max(level, line_v)
         verdict = "oscillation" if level >= OSC_WARN else "note" if level >= OSC_NOTE else "ok"
     else:                                             # all of the band is the tone's harmonics
         line_v, line_f, level, verdict = 0.0, None, 0.0, "masked"
+    if clipped and f0:
+        verdict = "clipped"
     # band-passed residual in time: the tone fitted at its known frequency and removed (so it
     # does not leak into the band), then an FFT band-pass without the harmonics - shows where
     # in the cycle it oscillates
@@ -471,17 +518,28 @@ def log_decimate(freqs, spec, f_lo, f_hi, n_out=1500):
 # --------------------------------------------------------------------------- #
 def burst_buffer(n_buf, fa, f, burst_s, quiet_rel):
     """Generator buffer: a burst of the tone at peak 1 for burst_s seconds, then the tone at
-    quiet_rel for the rest. Whole cycles, starting and switching at zero crossings. (The HS3
-    scales every buffer to peak 1: a buffer at a lower level plays at full amplitude.)
+    quiet_rel for the rest. The buffer holds whole cycles (seamless loop); the burst ends at
+    the sample nearest a zero crossing of the tone (phase 0 or π), and the burst amplitude
+    tapers smoothly to quiet_rel over the last cycle before that sample, so the switch adds
+    no step at the edge whose recovery is measured (review DSP6-7). (The HS3 scales every
+    buffer to peak 1: a buffer at a lower level plays at full amplitude.)
     Returns (buffer, tone frequency, burst samples)."""
     t_buf = n_buf / fa
     cycles = max(1, round(f * t_buf))
     f_act = cycles / t_buf
     i = np.arange(n_buf)
     tone = np.sin(2 * np.pi * cycles * i / n_buf)
-    nb = int(round(round(burst_s * f_act) / f_act * fa))
+    target = burst_s * fa
+    k = int(round(2 * cycles * target / n_buf))          # nearest zero crossing (phase 0/π)
+    nb = int(round(k * n_buf / (2 * cycles)))
+    nb = min(max(nb, 0), n_buf)
     amp = np.full(n_buf, quiet_rel)
     amp[:nb] = 1.0
+    if nb > 0 and quiet_rel != 1.0:
+        L = max(1, int(round(n_buf / cycles)))
+        m0 = max(0, nb - L)
+        u = (np.arange(m0, nb) - m0) / (nb - m0)
+        amp[m0:nb] = quiet_rel + (1.0 - quiet_rel) * 0.5 * (1 + np.cos(np.pi * u))
     return tone * amp, f_act, nb
 
 

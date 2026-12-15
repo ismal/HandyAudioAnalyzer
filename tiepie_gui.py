@@ -134,46 +134,91 @@ class SweepWorker(QThread):
         self.cfg = cfg
         self._stop = False
         self._new_amp = None
+        self._restart_point = False
+        self._amp_changed = False
 
     def stop(self):
         self._stop = True
 
     def set_amplitude(self, amplitude):
-        """Generator limit lowered while the sweep runs (Amplifier tab): apply it at the
-        next point, before that point is measured (review BOD4-2)."""
+        """Generator limit lowered while the sweep runs (Amplifier tab): lower the
+        generator at once, also during a settle wait or a capture (LIM6-11)."""
         self._new_amp = float(amplitude)
+
+    def _adopt_amp(self, dev):
+        """Apply a pending amplitude from set_amplitude to the running generator right
+        away. Returns True when the amplitude changed."""
+        a = self._new_amp
+        if a is not None and a != self.cfg.amplitude:
+            self.cfg.amplitude = a
+            dev.set_amplitude(a)
+            self._amp_changed = True
+            return True
+        return False
+
+    def _abort_check(self, dev):
+        """should_stop for wait() and measure_point: stop on request, or abort the
+        current point when the amplitude changed mid-point (the loop redoes it)."""
+        if self._stop:
+            return True
+        if self._adopt_amp(dev):
+            self._restart_point = True
+            return True
+        return False
 
     def run(self):
         c = self.cfg
         dev = None
-        stop = lambda: self._stop                   # noqa: E731
         try:
             self.status.emit("Opening instrument…")
             dev = (bode_hs3.Simulated(resolution=c.resolution) if c.simulate
                    else bode_hs3.HS3(c.resolution))
-            dev.should_stop = stop                  # Stop also interrupts a capture
+            dev.should_stop = lambda: self._abort_check(dev)   # Stop / new amplitude
+            if self._stop:                          # stopped while opening (BOD6-1)
+                self.status.emit("Stopped")
+                return
             freqs = c.freqs
             rng_state = [dev.set_range(0, 8), dev.set_range(1, 8)]
             dev.set_generator_trigger(c.mode == "stereo")
+            self._adopt_amp(dev)                    # limit lowered while opening
+            if self._stop:                          # stopped during the setup above
+                self.status.emit("Stopped")
+                return
             dev.start_generator(freqs[0], c.amplitude)
             self.status.emit("Sweeping…")
+            stopped = False
             for i, f in enumerate(freqs):
                 if self._stop:
-                    self.status.emit("Stopped")
+                    stopped = True
                     break
-                if self._new_amp is not None and self._new_amp != c.amplitude:
-                    c.amplitude = self._new_amp   # generator limit changed mid-sweep
-                    dev.set_amplitude(c.amplitude)
-                f_act = dev.set_frequency(f)
-                if c.simulate:
-                    wait(0.03, stop)               # just so the live update is visible
-                else:
-                    wait(c.settle + c.settle_periods / f_act, stop)
-                r = bode_hs3.measure_point(dev, f_act, c, rng_state)
+                self._adopt_amp(dev)                # apply a pending limit before the point
+                while True:
+                    if self._stop:
+                        stopped = True
+                        break
+                    self._restart_point = False
+                    f_act = dev.set_frequency(f)
+                    try:
+                        if c.simulate:
+                            wait(0.03, lambda: self._abort_check(dev))
+                        else:
+                            wait(c.settle + c.settle_periods / f_act,
+                                 lambda: self._abort_check(dev))
+                        r = bode_hs3.measure_point(dev, f_act, c, rng_state)
+                    except Aborted:
+                        if self._stop or not self._restart_point:
+                            stopped = True
+                            break
+                        continue                # amplitude changed: redo at the new one
+                    if self._adopt_amp(dev):
+                        # changed while the point was measured (no poll got in between)
+                        continue
+                    break
+                if stopped:
+                    break
                 self.point.emit(r)
                 self.progress.emit(i + 1, len(freqs))
-            else:
-                self.status.emit("Done")
+            self.status.emit("Stopped" if stopped else "Done")
         except Aborted:
             self.status.emit("Stopped")
         except Exception as e:                      # report to GUI instead of dying silently
@@ -189,6 +234,25 @@ def _clipped(r, side):
     if "gain2_db" in r:
         return bool(r.get("clip_ch1" if side == 0 else "clip_ch2"))
     return side == 0 and bool(r.get("clip_ch1") or r.get("clip_ch2"))
+
+
+# CSV column order (review BOD6-4): the manual's documented order first, then the stereo
+# keys, mode, the calibration columns and the remaining extras. Unknown keys follow.
+RESULT_KEY_ORDER = (
+    "freq_hz", "gain_db", "phase_deg", "vin_pk", "vout_pk",
+    "fs", "range_ch1", "range_ch2", "captures", "clip_ch1", "clip_ch2",
+    "gain2_db", "phase2_deg", "vout2_pk",
+    "mode",
+    "calibrated", "cal_range_differs", "cal_probe_differs",
+    "aliased", "trigger_timeouts",
+)
+
+
+def _ordered_result(r):
+    """Result dict with the keys in the documented CSV order (other keys kept, at the end)."""
+    out = {k: r[k] for k in RESULT_KEY_ORDER if k in r}
+    out.update((k, v) for k, v in r.items() if k not in out)
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -441,6 +505,20 @@ class BodeTab(QWidget):
                 m.setZValue(9)
                 (p.getPlotItem() if side == 0 else self.vb2[p]).addItem(m)
                 self.uncal_marks[p, side] = m
+        # normalised view: CH2 is on the main axes, so its clip / uncalibrated marks
+        # go there too, with its trace (review BOD6-3)
+        self.clip_marks_norm = {}
+        self.uncal_marks_norm = {}
+        for p in (self.gain_plot, self.phase_plot):
+            m = pg.ScatterPlotItem(symbol="x", size=14, pen=pg.mkPen(CLIP_COLOR, width=2),
+                                   brush=pg.mkBrush(CLIP_COLOR))
+            m.setZValue(10)
+            p.getPlotItem().addItem(m)
+            self.clip_marks_norm[p] = m
+            m = pg.ScatterPlotItem(symbol="o", size=8)
+            m.setZValue(9)
+            p.getPlotItem().addItem(m)
+            self.uncal_marks_norm[p] = m
         # normalised view: CH2 on the main axes; difference view: ±0.5 dB band
         self.norm2_gain, self.norm2_phase = [
             p.plot(pen=pg.mkPen(CH_COLORS[1], width=2), symbol="o", symbolSize=5,
@@ -583,6 +661,18 @@ class BodeTab(QWidget):
         return (f"above {fmt_freq(half)} (half the sample rate at {cfg.resolution} bit) the "
                 f"points are measured through aliasing: use 12 bit for a better measurement")
 
+    @staticmethod
+    def _singular_frequency(cfg):
+        """First sweep frequency that cannot be measured at the chosen resolution (review
+        BOD6-2): every sample rate the HS3 sets there is a multiple of half the sample
+        rate (on the HS3's rate grid), where the sine fit is singular. None if all clear."""
+        fs_max = HS3_FS_MAX.get(cfg.resolution, HS3_FS_MAX[12])
+        for f in cfg.freqs:
+            fs = min(f * cfg.record_length / cfg.periods, fs_max)
+            if bode_hs3.clear_rate(f, fs, cfg.record_length, fs_max) is None:
+                return f
+        return None
+
     def start_sweep(self, calibrate=False):
         if self.worker is not None and self.worker.isRunning():
             return
@@ -595,6 +685,15 @@ class BodeTab(QWidget):
         if nyq and cfg.mode == "stereo":
             QMessageBox.warning(self, "Stop frequency too high", nyq)
             return
+        bad_f = self._singular_frequency(cfg)
+        if bad_f is not None:
+            msg = (f"{bad_f / 1e3:.7g} kHz cannot be measured at {cfg.resolution} bit: "
+                   "every sample rate the instrument sets at this resolution lies on a "
+                   "multiple of half the sample rate, where the sine fit is singular. "
+                   "Use 12 bit, or leave this frequency out of the sweep.")
+            self.status.setText(msg)
+            QMessageBox.warning(self, "Frequency cannot be measured", msg)
+            return
         if not cfg.simulate:
             if not self.guard.acquire(self.OWNER):
                 msg = (f"The HS3 is in use by the {self.guard.owner}. "
@@ -606,6 +705,7 @@ class BodeTab(QWidget):
         self.results.clear()
         self.raw_results.clear()
         self._calibrating, self._cfg = calibrate, cfg
+        self._sweep_amp0 = cfg.amplitude
         self._prev_phase = {}
         for c in (self.gain_curve, self.phase_curve, self.gain2_curve, self.phase2_curve,
                   self.norm2_gain, self.norm2_phase, *self.marks.values()):
@@ -623,10 +723,10 @@ class BodeTab(QWidget):
         self.progress.setValue(0)
         self.readout.setText("")
         self.save_btn.setEnabled(False)
-        for m in self.clip_marks.values():
+        for m in (*self.clip_marks.values(), *self.clip_marks_norm.values()):
             m.setData([], [])
-        for m in self.uncal_marks.values():     # hollow circles of the previous sweep
-            m.setData([], [])                   # (review BOD4-7)
+        for m in (*self.uncal_marks.values(), *self.uncal_marks_norm.values()):
+            m.setData([], [])                   # hollow circles of the previous sweep (BOD4-7)
 
         self.worker = SweepWorker(cfg)
         self.worker.point.connect(self._on_point)
@@ -661,8 +761,8 @@ class BodeTab(QWidget):
     # ---- worker callbacks ----
     def _on_point(self, raw):
         # the mode the point was measured in, so a later Mode change cannot relabel it
-        raw = dict(raw, mode=self._cfg.mode if self._cfg is not None
-                   else bode_cal.result_mode(raw))
+        raw = _ordered_result(dict(raw, mode=self._cfg.mode if self._cfg is not None
+                                   else bode_cal.result_mode(raw)))
         self.raw_results.append(raw)
         self._derive()
         self._draw_results()
@@ -706,7 +806,8 @@ class BodeTab(QWidget):
         view = self.view.currentIndex()
         empty = ([], [])
         for c in (self.gain2_curve, self.phase2_curve, self.norm2_gain, self.norm2_phase,
-                  *self.marks.values(), *self.clip_marks.values(), *self.uncal_marks.values()):
+                  *self.marks.values(), *self.clip_marks.values(), *self.uncal_marks.values(),
+                  *self.clip_marks_norm.values(), *self.uncal_marks_norm.values()):
             c.setData(*empty)
         if view == VIEW_DIFF:
             self._draw_difference()
@@ -726,20 +827,23 @@ class BodeTab(QWidget):
             g = [v - off for v in g]
             g_curve.setData(f, g)
             p_curve.setData(f, p)
+            norm_side1 = view == VIEW_NORM and side == 1
             uncal = self._uncalibrated(side)
-            if any(uncal) and not all(uncal) and (view == VIEW_ABS or side == 0):
+            if any(uncal) and not all(uncal):
                 lf = [math.log10(x) for x, u in zip(f, uncal) if u]
                 pen = pg.mkPen(theme.map_color(self._side_color(side)), width=1.5)
                 brush = pg.mkBrush(theme.current()["plot"])         # the plot background
                 for plot, ys in ((self.gain_plot, g), (self.phase_plot, p)):
-                    self.uncal_marks[plot, side].setData(
-                        lf, [v for v, u in zip(ys, uncal) if u], pen=pen, brush=brush)
-            if view == VIEW_ABS or side == 0:      # clip marks: on the trace's own axes
-                lf = [math.log10(x) for x, b in zip(f, bad) if b]
-                self.clip_marks[self.gain_plot, side].setData(
-                    lf, [v for v, b in zip(g, bad) if b])
-                self.clip_marks[self.phase_plot, side].setData(
-                    lf, [v for v, b in zip(p, bad) if b])
+                    target = (self.uncal_marks_norm[plot] if norm_side1
+                              else self.uncal_marks[plot, side])
+                    target.setData(lf, [v for v, u in zip(ys, uncal) if u],
+                                   pen=pen, brush=brush)
+            # clip marks: on the trace's own axes (normalised CH2: main axes, offset)
+            lf = [math.log10(x) for x, b in zip(f, bad) if b]
+            for plot, ys in ((self.gain_plot, g), (self.phase_plot, p)):
+                target = (self.clip_marks_norm[plot] if norm_side1
+                          else self.clip_marks[plot, side])
+                target.setData(lf, [v for v, b in zip(ys, bad) if b])
             if s is not None:
                 ref = 0.0 if view == VIEW_NORM else s.gain_db
                 xs, ys, sym = [], [], []
@@ -999,8 +1103,9 @@ class BodeTab(QWidget):
                 f"{' …' if len(timed_out) > 3 else ''}): their phase is not valid.")
         n_alias = sum(1 for r in self.raw_results if r.get("aliased"))
         if n_alias and self._cfg is not None:
-            self.status.setText(f"{self.status.text()}  ⚠ {n_alias} point(s) "
-                                f"{self._nyquist_note(self._cfg)}.")
+            note = self._nyquist_note(self._cfg)
+            if note:                                # never "⚠ 1 point(s) ." (BOD6-2)
+                self.status.setText(f"{self.status.text()}  ⚠ {n_alias} point(s) {note}.")
         if self._calibrating:
             self._calibrating = False
             self._store_calibration()
@@ -1045,6 +1150,14 @@ class BodeTab(QWidget):
         cfg = self._cfg
         if cfg is None or len(self.raw_results) < len(cfg.freqs):
             self.status.setText("Calibration not stored: the sweep did not finish.")
+            return
+        amp0 = getattr(self, "_sweep_amp0", cfg.amplitude)
+        if (abs(cfg.amplitude - amp0) > 1e-9
+                or getattr(self.worker, "_amp_changed", False)):
+            self.status.setText(
+                "Calibration not stored: the generator amplitude changed during the sweep "
+                f"(from {amp0:g} to {cfg.amplitude:g} V pk), so its points were measured at "
+                "different amplitudes. Calibrate again at the new amplitude.")
             return
         bad = [r["freq_hz"] for r in self.raw_results
                if r.get("trigger_timeouts") or r.get("clip_ch1") or r.get("clip_ch2")]
@@ -1151,8 +1264,8 @@ class BodeTab(QWidget):
             sim = self._cfg.simulate if self._cfg is not None else None
             cal = None if self._calibrating else self._active_calibration(
                 bode_cal.result_mode(raw), sim)
-            out.append(cal.correct(raw, probes=None if sim else probe_factors())
-                       if cal else dict(raw, calibrated=False))
+            out.append(_ordered_result(cal.correct(raw, probes=None if sim else probe_factors())
+                                       if cal else dict(raw, calibrated=False)))
         for key in ("phase_deg", "phase2_deg"):
             idx = [i for i, x in enumerate(out) if key in x]
             if idx:
@@ -1392,6 +1505,7 @@ class MainWindow(QMainWindow):
         self.scope.set_gen_amp_limit(lim)
         self.scope.set_probe_factors(self.amp.probe_factors())
         self.dist.set_probe_factors(self.amp.probe_factors())
+        getattr(self.dist, "update_from_setup", lambda: None)()    # load/limits -> tiles
         self.hum.update_from_setup()
         self.power.update_from_setup()
         self.zout.update_from_setup()

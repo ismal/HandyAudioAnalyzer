@@ -116,21 +116,31 @@ class XYWorker(StepWorker):
             if dev is not None:
                 dev.close()
 
-    def _sync_xy_amp(self, dev, gain, target, amp, force=False):
-        """Adopt a lowered generator limit before a re-levelling / capture and lower the
-        generator at once if it is above the new target; update _p_actual too."""
+    def _sync_after_capture(self, dev, amp, gain=None):
+        amp = super()._sync_after_capture(dev, amp, gain)
+        if gain is not None and amp is not None:
+            self._p_actual = (gain * amp) ** 2 / (2 * self.cfg.load)
+        return amp
+
+    def _sync_xy_amp(self, dev, gain, amp, force=False):
+        """Adopt changed setup values before a re-levelling / capture, compute the target
+        from the current power, load and generator limit, lower the generator at once if
+        it is above the new target and update _p_actual from the current load."""
         self._adopt_limit()
-        new = min(target / gain, self.cfg.gen_limit)
         c = self.cfg
+        target = math.sqrt(2 * c.power * c.load)
+        new = min(target / gain, c.gen_limit)
+        changed = False
         if new < amp:
             amp = new
-            self._p_actual = (gain * amp) ** 2 / (2 * c.load)
+            changed = True
             self._lower_if_above(dev, amp)
-            self.level.emit(amp, gain)
         elif force and new != amp:
             amp = new
-            self._p_actual = (gain * amp) ** 2 / (2 * c.load)
+            changed = True
             self._set_amp(dev, amp)
+        self._p_actual = (gain * amp) ** 2 / (2 * c.load)
+        if changed:
             self.level.emit(amp, gain)
         return amp
 
@@ -145,7 +155,7 @@ class XYWorker(StepWorker):
         probe = self._probe()
         f = dev.standard("Sine", c.freq, probe)
         self._driven = probe
-        self._settle(0.3 + 5 / f)
+        self._settle(0.3 + 5 / f, dev)
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
         self._adopt_limit()
         m = xa.bins_for(fs, f)
@@ -164,32 +174,35 @@ class XYWorker(StepWorker):
         dead = [ch for ch in outs if c.mode == 1
                 and (amps[ch] < 2e-3 or amps[ch] / probe < 0.05)]
         self._dead = dead
-        target = math.sqrt(2 * c.power * c.load)
         self._adopt_limit()
+        target = math.sqrt(2 * c.power * c.load)
         amp = min(target / gain, c.gen_limit)
         self._p_actual = (gain * amp) ** 2 / (2 * c.load)
         self._set_amp(dev, amp)
         self.level.emit(amp, gain)
-        self._settle(0.3 + 5 / f)
-        amp = self._sync_xy_amp(dev, gain, target, amp, force=True)
+        self._settle(0.3 + 5 / f, dev)
+        amp = self._sync_xy_amp(dev, gain, amp, force=True)
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
+        amp = self._sync_after_capture(dev, amp, gain)
         rnd = 0
         while not self._stop:
             rnd += 1
-            amp = self._sync_xy_amp(dev, gain, target, amp, force=True)
+            amp = self._sync_xy_amp(dev, gain, amp, force=True)
             self.status.emit(f"14 bit · {fs / 1e6:.4g} MSa/s · measuring"
                              + (f" (round {rnd})…" if rnd > 1 else "…"))
             sums = [np.zeros(m), np.zeros(m)]
             clipped = [False, False]
             for k in range(c.averages):
-                amp = self._sync_xy_amp(dev, gain, target, amp)
+                amp = self._sync_xy_amp(dev, gain, amp)
                 fs, xs, clip = self._capture(dev, fs, N_REC, rng, autorange=False)
+                amp = self._sync_after_capture(dev, amp, gain)
                 folded = [xa.fold(x, fs, f, m) for x in xs]
                 for ch in (0, 1):
                     ref = folded[0] if c.mode == 0 else folded[ch]
                     sums[ch] += xa.align_to(folded[ch], xa.fundamental(ref))
                     clipped[ch] = clipped[ch] or clip[ch]
                 self.progress.emit(k + 1, c.averages)
+            amp = self._sync_after_capture(dev, amp, gain)
             folded = [s / c.averages for s in sums]
             chans = {}
             for ch in outs:
@@ -349,8 +362,15 @@ class XYTab(QWidget):
         self.power.setMaximum(max(0.001, max_p))
         self.limits.setText(f"<span style='color:gray'>Amplifier tab: load {load:g} Ω · max. "
                             f"{max_p:g} W · generator ≤ {gen_lim:g} V pk</span>")
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.set_gen_limit(gen_lim)
+        w = self.worker
+        if w is not None and getattr(w, "isRunning", lambda: False)():
+            setter = getattr(w, "set_gen_limit", None)
+            if callable(setter):
+                setter(gen_lim)
+            setup_setter = getattr(w, "set_setup", None)
+            if callable(setup_setter):
+                setup_setter(load=load, max_power=max_p,
+                             power=min(self.power.value(), max_p))
 
     def _mode_changed(self, *_):
         if self.mode.currentIndex() == 0:
@@ -604,9 +624,20 @@ class XYTab(QWidget):
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
                 w.writerows(dut_rows(getattr(self, "setup", None)))
-                w.writerow(["# XY transfer", time.strftime("%Y-%m-%d %H:%M:%S"),
-                            f"{r['f']:.6g} Hz", MODES[r["mode"]], f"{r['power']:g} W",
-                            f"load {r['load']:g} ohm"])
+                got = r.get("power_achieved")
+                head = ["# XY transfer", time.strftime("%Y-%m-%d %H:%M:%S"),
+                        f"{r['f']:.6g} Hz", MODES[r["mode"]],
+                        f"{r['power']:g} W requested"]
+                head.append(f"{got:.6g} W achieved ({fmt_w(got)})" if got is not None
+                            else "achieved power not recorded")
+                head.append(f"load {r['load']:g} ohm")
+                w.writerow(head)
+                for ch in r.get("dead", []):
+                    amps = r.get("amps", [])
+                    amp = amps[ch] * 1e3 if ch < len(amps) else float("nan")
+                    w.writerow([f"# CH{ch + 1}",
+                                f"not measured: hardly any signal ({amp:.2f} mV pk) — "
+                                "check the wiring"])
                 for ch in chs:
                     m = r["chans"][ch]["m"]
                     w.writerow([f"# CH{ch + 1}"] + [f"{k}={v}" for k, v in m.items()])

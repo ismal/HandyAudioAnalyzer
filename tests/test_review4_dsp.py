@@ -156,8 +156,10 @@ def test_median_to_mean_at_one_average_is_exact():
     1.3 % low (hum) and 0.9 % low (multitone)."""
     assert ha._median_correction(1) == pytest.approx(1.0 / math.log(2.0), rel=1e-12)
     assert ia.median_to_mean(1) == pytest.approx(math.log(2.0), rel=1e-12)
-    # more averages keep the previous (Wilson–Hilferty) values
-    assert ha._median_correction(4) == pytest.approx(1 / (1 - 1 / 36) ** 3)
+    # more averages: hum now uses the exact Gamma median too (review DSP6-5); the
+    # multitone approximation keeps its series
+    assert ha._median_correction(4) == pytest.approx(1 / ta.gamma_median(4), rel=1e-12)
+    assert ha._median_correction(2) == pytest.approx(1 / ta.gamma_median(2), rel=1e-12)
     assert ia.median_to_mean(4) == pytest.approx(1 - 1 / 12 + 0.02 / 16)
 
 

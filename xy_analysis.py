@@ -33,7 +33,9 @@ def fold(x, fs, f, m):
     """One cycle of x (m bins, averaged over every cycle in the record)."""
     x = np.asarray(x, float)
     u = (np.arange(len(x)) * (f / fs)) % 1.0
-    b = np.minimum((u * m).astype(np.int64), m - 1)
+    # the small tolerance puts samples on an exact bin boundary into the later bin and
+    # wraps the last bin back to 0 (review DSP6-1)
+    b = np.floor(u * m + 1e-6).astype(np.int64) % m
     s = np.bincount(b, weights=x, minlength=m)
     c = np.bincount(b, minlength=m)
     with np.errstate(invalid="ignore"):

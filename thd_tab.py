@@ -12,6 +12,7 @@ Maths lives in thd_analysis.py (numpy only).
 Run standalone for testing:  python thd_tab.py
 """
 
+import copy
 import csv
 import math
 import os
@@ -32,8 +33,8 @@ from PySide6.QtWidgets import (
 
 import thd_analysis as ta
 from dut_info import dut_rows
-from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, close_instrument, driver_error, hw_range,
-                        probe_factors, real_limits)
+from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, Aborted, close_instrument, driver_error,
+                        hw_range, probe_factors, real_limits, wait)
 
 try:                                   # shared helpers (no Qt, no circular import)
     from si_units import fmt_freq, fmt_rate, parse_freq
@@ -358,7 +359,23 @@ class SimBackend:
         self.amp = amplitude
 
     def capture(self, should_stop=None):
-        time.sleep(min(self.n / self.fs, 0.15))
+        delay = min(self.n / self.fs, 0.15)
+        if should_stop is None:
+            time.sleep(delay)
+        else:
+            end = time.monotonic() + delay
+            while True:
+                if should_stop():
+                    raise InterruptedError
+                rem = end - time.monotonic()
+                if rem <= 0:
+                    break
+                before = time.monotonic()
+                time.sleep(min(rem, 0.02))
+                if time.monotonic() - before < 1e-4:
+                    break                  # sleep patched out (tests): no real waiting
+            if should_stop():
+                raise InterruptedError
         c = self.cfg
         phase = self.rng.uniform(0, 2 * np.pi)
         out = []
@@ -415,18 +432,47 @@ class ThdWorker(QThread):
     def _stopping(self):
         return self._stop
 
+    def _adopt_amplitude(self, dev=None):
+        """Adopt a generator limit lowered while the run is in progress (review FFT5-1,
+        LIM6-2). Returns True when the amplitude changed."""
+        new = self._new_amp
+        if new is None or self.cfg.source != "gen" or new == self.cfg.amplitude:
+            return False
+        self.cfg.amplitude = new
+        if dev is not None and hasattr(dev, "set_amplitude"):
+            dev.set_amplitude(new)
+        return True
+
+    def _poll(self, dev):
+        """Poll callback for a capture: stops on request and lowers the generator at once
+        when the limit was lowered meanwhile."""
+        def should_stop():
+            self._adopt_amplitude(dev)
+            return self._stop
+        return should_stop
+
     def run(self):
         c = self.cfg
         dev = None
         try:
+            if self._stop:                       # Stop already pressed (FFT6-1)
+                self.status.emit("Stopped")
+                return
             self.status.emit("Opening instrument…")
             if c.simulate:
                 dev = SimBackend(c)
             else:
                 dev = Hs3Backend(c.channels, c.coupling_ac, timeout=c.open_timeout,
                                  should_stop=self._stopping, status=self.status.emit)
+            if self._stop:                       # Stop pressed while opening (FFT6-1)
+                self.status.emit("Stopped")
+                return
             rates = dev.rates()
             self.rates = rates
+            self._adopt_amplitude(dev)
+            if self._stop:
+                self.status.emit("Stopped")
+                return
 
             chs = list(c.channels)
             # input ranges (one per channel): a first guess, refined by auto ranging below
@@ -440,11 +486,20 @@ class ThdWorker(QThread):
 
             f_gen = None
             if c.source == "gen":
+                self._adopt_amplitude(dev)        # before start_gen (LIM6-2)
+                if self._stop:
+                    self.status.emit("Stopped")
+                    return
                 f_gen = dev.start_gen(c.waveform, c.freq, c.amplitude)
                 f0 = f_gen
-                time.sleep(0.2)                    # let the generator settle
+                # let the generator settle, but stop at once and follow a lowered limit
+                wait(0.2, self._poll(dev))
+                self._adopt_amplitude(dev)
             else:
                 f0 = c.hint
+            if self._stop:
+                self.status.emit("Stopped")
+                return
 
             if c.auto_acq:
                 if f0 is None:
@@ -481,17 +536,29 @@ class ThdWorker(QThread):
             if c.range is None:
                 self.status.emit("Auto ranging…")
                 rng = self._autorange(dev, rng)
+            if self._stop:
+                self.status.emit("Stopped")
+                return
 
             first = True
             self.status.emit("Measuring…" if not c.continuous else "Measuring continuously…")
             while not self._stop:
-                if (c.source == "gen" and self._new_amp is not None
-                        and self._new_amp != c.amplitude):
-                    c.amplitude = self._new_amp        # generator limit lowered mid-run
-                    dev.set_amplitude(c.amplitude)
+                self._adopt_amplitude(dev)
+                amp_used = c.amplitude
                 caps, clipped = [], [False] * len(chs)     # caps: list of [x per channel]
                 while len(caps) < c.n_avg and not self._stop:
-                    xs = dev.capture(self._stopping)
+                    if self._stop:
+                        raise InterruptedError
+                    self._adopt_amplitude(dev)
+                    before = c.amplitude
+                    xs = dev.capture(self._poll(dev))
+                    changed = self._adopt_amplitude(dev) or c.amplitude != before
+                    if changed or c.amplitude != amp_used:
+                        # limit lowered while capturing: restart the average at the new level
+                        amp_used = c.amplitude
+                        caps = []
+                        clipped = [False] * len(chs)
+                        continue
                     clip = [bool(np.max(np.abs(x)) >= CLIP_FRACTION * r)
                             for x, r in zip(xs, rng)]
                     if any(clip) and c.range is None:
@@ -522,9 +589,11 @@ class ThdWorker(QThread):
                                     clipped=clipped[i]))
                 if c.source == "ext":
                     f0 = per[0]["res"].f0             # track a drifting external source
-                # the result carries its own settings (the tab's may change meanwhile)
+                # the result carries its own frozen settings: the worker's cfg keeps
+                # changing in a continuous run, the previous result must not (LIM6-2)
                 self.result.emit(dict(chans=per, fs=fs_act, bits=bits, f_gen=f_gen,
-                                      first=first, n_avg=len(caps), n=n_act, cfg=c))
+                                      first=first, n_avg=len(caps), n=n_act,
+                                      cfg=copy.copy(c)))
                 first = False
                 if c.range is None:                    # down-range if the signal shrank
                     for i, ch in enumerate(chs):
@@ -537,7 +606,7 @@ class ThdWorker(QThread):
             if self._stop and first:
                 self.status.emit("Stopped")
             # otherwise the last result's status line (with any clipping warning) stays
-        except InterruptedError:
+        except (InterruptedError, Aborted):
             self.status.emit("Stopped")
         except Exception as e:
             self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
@@ -551,8 +620,17 @@ class ThdWorker(QThread):
     def _autorange(self, dev, rng):
         """rng: list of ranges, one per measured channel (changed in place and returned)."""
         chs = list(self.cfg.channels)
-        for _ in range(8):
-            xs = dev.capture(self._stopping)
+        stable, attempts = 0, 0
+        while stable < 8 and attempts < 16:
+            if self._stop:
+                raise InterruptedError
+            attempts += 1
+            self._adopt_amplitude(dev)
+            before = self.cfg.amplitude
+            xs = dev.capture(self._poll(dev))
+            if self._adopt_amplitude(dev) or self.cfg.amplitude != before:
+                continue                 # drive changed: range the signal at its new level
+            stable += 1
             done = True
             for i, (x, ch) in enumerate(zip(xs, chs)):
                 peak = float(np.max(np.abs(x)))
@@ -571,10 +649,16 @@ class ThdWorker(QThread):
         n = min(65536, rates[bits][1])
         f0 = None
         for _ in range(6):
+            if self._stop:
+                raise InterruptedError
+            self._adopt_amplitude(dev)
             fs_act, n_act = dev.configure(bits, fs, n)
             if self.cfg.range is None:
                 rng = self._autorange(dev, rng)
-            x = dev.capture(self._stopping)[0]        # first measured channel
+            if self._stop:
+                raise InterruptedError
+            self._adopt_amplitude(dev)
+            x = dev.capture(self._poll(dev))[0]       # first measured channel
             try:
                 r = ta.analyze(x, fs_act, n_harmonics=2, window=self.cfg.window)
                 # A tone that sits inside the DC lobe at this rate (below ~95 Hz at
@@ -1057,9 +1141,11 @@ class ThdTab(QWidget):
                 f0 = parse_freq(self.hint.text())
             else:
                 return None
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
-        return f0 if f0 > 0 else None       # 0 Hz is as good as empty (review FFT4-4)
+        # 0 Hz is as good as empty (review FFT4-4); an overflowing value like 1e999 parses
+        # to inf and is treated as invalid, not passed on to the maths (SH6-10)
+        return f0 if math.isfinite(f0) and f0 > 0 else None
 
     def _update_preview(self):
         if self.auto_acq.isChecked():
@@ -1070,21 +1156,25 @@ class ThdTab(QWidget):
                 else:
                     self.acq_label.setText("–")
                 return
-            bits, fs, ok = ta.choose_acquisition(
-                f0, self.n_harm.value(), self.record_length.currentData(),
-                {b: v[0] for b, v in self._rates.items()})
-            n = ta.choose_record(fs, self.record_length.currentData(), self._rates[bits][1])
-            txt = f"Planned: {bits} bit, ≈{fmt_rate(fs)}, {n // 1024} k points " \
-                  f"(bin ≈{fs / n:.2g} Hz)"
-            if not ok:
-                txt += f"\nH{self.n_harm.value()} is above what the instrument can sample; " \
-                       "higher harmonics will be skipped."
-            txt += self._lobe_warning(fs / n)
-            self.acq_label.setText(txt)
+            try:
+                bits, fs, ok = ta.choose_acquisition(
+                    f0, self.n_harm.value(), self.record_length.currentData(),
+                    {b: v[0] for b, v in self._rates.items()})
+                n = ta.choose_record(fs, self.record_length.currentData(), self._rates[bits][1])
+                txt = f"Planned: {bits} bit, ≈{fmt_rate(fs)}, {n // 1024} k points " \
+                      f"(bin ≈{fs / n:.2g} Hz)"
+                if not ok:
+                    txt += f"\nH{self.n_harm.value()} is above what the instrument can sample; " \
+                           "higher harmonics will be skipped."
+                txt += self._lobe_warning(fs / n)
+                self.acq_label.setText(txt)
+            except (ValueError, OverflowError, ZeroDivisionError):
+                self.acq_label.setText("–")    # no planned acquisition for this frequency
         else:
             try:
                 fs = parse_freq(self.fs_edit.text())
-                if not fs > 0:                 # 0 would divide by zero below (FFT4-4)
+                # 0 would divide by zero below (FFT4-4); inf is not a usable rate (SH6-10)
+                if not (math.isfinite(fs) and fs > 0):
                     raise ValueError("sample rate")
                 bits = int(self.resolution.currentText())
                 fmax = self._rates[bits][0]
@@ -1102,7 +1192,7 @@ class ThdTab(QWidget):
                 n = min(self.record_length.currentData(), self._rates[bits][1])
                 txt += self._lobe_warning(min(fs, fmax) / n)
                 self.acq_label.setText(txt)
-            except ValueError:
+            except (ValueError, OverflowError, ZeroDivisionError):
                 self.acq_label.setText("Invalid sample rate")
 
     def _lobe_warning(self, df, window=None):
@@ -1119,23 +1209,29 @@ class ThdTab(QWidget):
     def _read_settings(self, continuous):
         gen = self.source.currentIndex() == 0
         freq = parse_freq(self.freq.text()) if gen else None
-        if gen and not GEN_FMIN <= freq <= GEN_FMAX:
+        if gen and not (math.isfinite(freq) and GEN_FMIN <= freq <= GEN_FMAX):
             raise ValueError(f"Generator frequency must be between {fmt_freq(GEN_FMIN)} and "
                              f"{fmt_freq(GEN_FMAX)}.")
         hint = None
         if not gen and self.hint.text().strip():
             hint = parse_freq(self.hint.text())
+            if not math.isfinite(hint):
+                raise ValueError("The fundamental hint must be a finite frequency.")
             if not hint > 0:                   # 0 Hz would give fs = 0 (review FFT4-4)
                 hint = None
         bw = parse_freq(self.bandwidth.text()) if self.bandwidth.text().strip() else None
+        if bw is not None and not (math.isfinite(bw) and bw > 0):
+            raise ValueError("The THD+N bandwidth must be a finite frequency above 0.")
         f_low = parse_freq(self.band_low.text()) if self.band_low.text().strip() else 0.0
+        if not math.isfinite(f_low):
+            raise ValueError("The THD+N low edge must be a finite frequency.")
         if bw is not None and f_low >= bw:
             raise ValueError("The THD+N low edge must be below the bandwidth.")
         f0_known = freq if gen else hint
         if f0_known:
             check_band(f0_known, f_low, bw)
         fs = parse_freq(self.fs_edit.text()) if not self.auto_acq.isChecked() else None
-        if fs is not None and not fs > 0:
+        if fs is not None and not (math.isfinite(fs) and fs > 0):
             raise ValueError("The sample rate must be greater than 0 (e.g. 100k or 1M).")
         sim_harm = []
         if self.sim_harm.text().strip():
@@ -1406,12 +1502,16 @@ class ThdTab(QWidget):
             vb.removeItem(t)
         self._labels = []
         self._redraw_refs()             # stored references are not a previous result
+        self.info_label.setText("")
+        self.cursor_label.setText(" ")
         self.spec_plot.setLabel("left", "Level", units=self.units.currentText())
         for slot in self.ref_slots:
             slot.store_btn.setEnabled(False)
         self.export_btn.setEnabled(False)
-        self._cursors_for_view()
         self._update_preview()          # the label describes the plan, not a shown result
+        # reset the plot state too (right axis, area_x_only, labels); _redraw with
+        # self.last None does all of it (review FFT6-2)
+        self._redraw()
 
     def _color_axes(self):
         """Two channels: each level axis (numbers and label) in its channel's colour, as
