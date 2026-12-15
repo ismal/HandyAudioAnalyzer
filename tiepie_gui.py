@@ -22,7 +22,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import (QEvent, QSettings, Qt, QThread, QTimer, Signal, QtMsgType,
                             qInstallMessageHandler)
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
@@ -1710,6 +1710,43 @@ class MainWindow(QMainWindow):
                 and self.balance.cfg.mode == 0):
             self.balance.stop()         # the live bias readout; sweeps run on
 
+    # ------------------------------------------------------------------ start-up tab
+    DEFAULT_START_TAB = "Bode plot"
+
+    def _tab_titles(self):
+        return [self.tabs.tabText(i) for i in range(self.tabs.count())]
+
+    def start_tab(self):
+        """The tab opened at start-up (Settings → Start-up tab), remembered per user."""
+        t = self.qsettings.value("start_tab", self.DEFAULT_START_TAB, type=str)
+        return t if t in self._tab_titles() else self.DEFAULT_START_TAB
+
+    def set_start_tab(self, title):
+        self.qsettings.setValue("start_tab", title)
+        for a in getattr(self, "_start_tab_actions", ()):
+            a.setChecked(a.data() == title)
+
+    def show_start_tab(self):
+        titles = self._tab_titles()
+        self.tabs.setCurrentIndex(titles.index(self.start_tab()))
+
+    def add_start_tab_menu(self, menu):
+        """Settings → Start-up tab: one choice per tab (the current one checked)."""
+        sub = menu.addMenu("Start-up &tab")
+        sub.setToolTipsVisible(True)
+        group = QActionGroup(sub)
+        current = self.start_tab()
+        self._start_tab_actions = []
+        for title in self._tab_titles():
+            a = sub.addAction(title)            # "&&" shows as "&" in a menu, as on the tab
+            a.setData(title)
+            a.setCheckable(True)
+            a.setChecked(title == current)
+            a.triggered.connect(lambda _=False, t=title: self.set_start_tab(t))
+            group.addAction(a)
+            self._start_tab_actions.append(a)
+        return sub
+
     def add_help_menu(self):
         m = self.menuBar().addMenu("&Help")
         m.addAction(f"&About {app_info.NAME}…", self.show_about)
@@ -1775,9 +1812,10 @@ def main():
     app.setApplicationVersion(app_info.VERSION)
     themes = theme.ThemeManager(app)        # applies the saved theme (default: follow Windows)
     w = MainWindow()
-    themes.add_menu(w.menuBar())
+    w.add_start_tab_menu(themes.add_menu(w.menuBar()))     # Settings: Theme, Start-up tab
     w.add_help_menu()
     w.restore_last_settings()
+    w.show_start_tab()                      # the chosen start-up tab, not the file's last one
     w.show()
     sys.exit(app.exec())
 

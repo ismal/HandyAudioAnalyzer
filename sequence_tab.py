@@ -307,11 +307,13 @@ class ThumpWorker(QThread):
             dev.should_stop = lambda: self._stop
             dev.set_resolution(16)
             rng = [dev.set_range(ch, c.range) for ch in (0, 1)]
-            self.status.emit("Recording 10.7 s: switch the amplifier on now…")
+            self.status.emit("Simulating a power-up thump (Simulate is ticked: no HS3)…"
+                             if c.simulate else
+                             "Recording 10.7 s: switch the amplifier on now…")
             fs, x1, x2 = dev.acquire(THUMP_FS, THUMP_N)
             self.result.emit(dict(run=c.run, fs=fs, x=[np.asarray(x1), np.asarray(x2)],
                                   m=thump_metrics((x1, x2), fs, c.load, rng), load=c.load,
-                                  range=rng))
+                                  range=rng, sim=bool(c.simulate)))
             self.status.emit("Done")
         except Aborted:
             self.status.emit("Stopped")
@@ -469,10 +471,16 @@ class SequenceTab(QWidget):
         self.plot.setLabel("bottom", "Time", units="s")
         self.plot.setLabel("left", "Output", units="V")
         self.plot.getAxis("left").setWidth(60)
+        self.plot.addLegend(offset=(-10, 10))       # which colour is CH1 / CH2
         self.plot.setVisible(False)
+        # what the thump plot shows (and whether it is simulated): above the plot
+        self.plot_caption = QLabel()
+        self.plot_caption.setWordWrap(True)
+        self.plot_caption.setVisible(False)
         right = QVBoxLayout()
         right.addWidget(self.nav)
         right.addWidget(self.log, 3)
+        right.addWidget(self.plot_caption)
         right.addWidget(self.plot, 2)
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
@@ -995,7 +1003,10 @@ class SequenceTab(QWidget):
         """The thump recorded for the device now named on the Amplifier tab, else None."""
         th = self.thump
         name = self.setup.dut_name() if self.setup else ""
-        return th if th is not None and th.get("device", "") == name else None
+        if th is None or th.get("device", "") != name:
+            return None
+        # a simulated thump never goes into the report of a real sequence (nor the reverse)
+        return th if bool(th.get("sim")) == bool(getattr(self, "_sim", False)) else None
 
     def _thump_html(self):
         th = self.thump
@@ -1004,7 +1015,8 @@ class SequenceTab(QWidget):
             rows.append(f"<tr><td>CH{ch + 1}</td><td>{'≥ ' if m['clip'] else ''}{m['peak']:+.3g} V"
                         f"</td><td>{m['t']:.2f} s</td><td>{fmt_w(m['p_peak'])}</td>"
                         f"<td>{m['dc_end'] * 1e3:+.1f} mV</td></tr>")
-        return ("<h2>Power-up thump</h2><table border='1' cellspacing='0' cellpadding='3'>"
+        return ("<h2>Power-up thump" + (" · simulated" if th.get("sim") else "")
+                + "</h2><table border='1' cellspacing='0' cellpadding='3'>"
                 "<tr><th></th><th>Largest swing</th><th>at</th><th>Peak power</th>"
                 "<th>DC after 10 s</th></tr>" + "".join(rows) + "</table>"
                 + (f"<p><img src='{th['image']}' width='640'></p>" if th.get("image") else ""))
@@ -1084,6 +1096,13 @@ class SequenceTab(QWidget):
             return
         self.plot.setVisible(True)
         self.plot.clear()
+        sim = bool(r.get("sim"))
+        self.plot_caption.setText(
+            ("<b>SIMULATED</b> (Simulate is ticked: no HS3, a made-up thump). " if sim else "")
+            + "Power-up thump: both outputs, DC-coupled, in volts at the probe tip over the "
+              "whole 10.7 s record. A normal thump is one short swing (a few hundred mV to a "
+              "volt or two) that settles within a second; the rest stays near 0 V.")
+        self.plot_caption.setVisible(True)
         t = np.arange(len(r["x"][0])) / r["fs"]
         step = max(1, len(t) // 20000)
         for ch in (0, 1):
@@ -1099,7 +1118,8 @@ class SequenceTab(QWidget):
                          f"{m['peak']:+.3g} V at {m['t']:.2f} s, peak {fmt_w(m['p_peak'])} into "
                          f"{r['load']:g} Ω, DC after 10 s {m['dc_end'] * 1e3:+.1f} mV"
                          + (" (clipped: use a larger range)" if m["clip"] else ""))
-        self._log("<b>Power-up thump</b><br>" + "<br>".join(lines))
+        self._log("<b>Power-up thump</b>" + (" · <b>simulated</b>" if sim else "") + "<br>"
+                  + "<br>".join(lines))
         r["image"] = None
         r["device"] = self.setup.dut_name() if self.setup else ""
         self.thump = r

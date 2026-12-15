@@ -87,7 +87,8 @@ python tiepie_gui.py
 or double-click **`HandyAudioAnalyzer.pyw`** (no console window). Errors at start-up are then
 shown in a message box and written to `Documents\HandyAudioAnalyzer\HandyAudioAnalyzer.log`.
 
-The window opens on the **Bode plot** tab. Every tab has a **Simulate** checkbox, so the whole
+The window opens on the **Bode plot** tab; choose another under **Settings → Start-up tab**
+(see [Light and dark theme](#21-light-and-dark-theme)). Every tab has a **Simulate** checkbox, so the whole
 program can be explored without an instrument connected. Simulate is never saved: the program
 always starts measuring for real.
 
@@ -253,7 +254,8 @@ the **channel balance** (CH2 − CH1), the **input needed for 1 W** and **for th
 (extrapolated from the 1 W gain: a tube amplifier usually compresses a little towards full
 power), and the gain change between the two levels. Notes warn about opposite polarity of the
 channels (a reversed output transformer or speaker connection), a balance worse than 1 dB, and
-a rated power that needs more than the generator limit.
+a rated power that needs more than the generator limit. The results and the notes are shown
+in a larger font than the rest of the tab, to be read from a distance at the bench.
 
 The gain test stops at once when an output exceeds the max. output power or an input clips.
 A generator limit or max. output power lowered while the test runs is adopted at once: the
@@ -341,7 +343,15 @@ the amplifier on now** (about a second later, once the HS3 is open), switch it o
 second or two. Per channel: the largest swing from the starting level and when it happened, the
 peak power into the load and the DC left at the end. Choose the **Range** large enough: a
 clipped record says "≥". The picture is added to the next report, as long as the device name
-on the Amplifier tab is still the same.
+on the Amplifier tab is still the same and the report is of the same kind (a simulated thump
+only in a simulated sequence's report, a real one only in a real one).
+
+The plot shows both outputs (key: CH1 / CH2), DC-coupled, in volts at the probe tip over the
+whole 10.7 s record. A normal thump is one short swing of a few hundred mV to a volt or two that
+settles within a second; on the 10.7 s axis it is a narrow spike with the rest of the trace near
+0 V. With **Simulate** ticked there is no dialog and no HS3: a made-up thump (a swing of about
+1.8 V at about 2 s) appears at once, marked *SIMULATED* above the plot, in the log and in the
+report.
 
 ## 7. Oscilloscope tab
 
@@ -1769,12 +1779,16 @@ that look real.
 - Files are kept in *Documents\HandyAudioAnalyzer* by default. They are plain XML and can be
   read or edited in any text editor.
 - Not stored: measurement results and reference traces (save those with *Export CSV…*), and
-  the theme, which the View menu remembers on its own. The **Show** checkboxes of THD vs power
+  the theme and the start-up tab, which the Settings menu remembers on its own. A settings file
+reopened at start-up does not change the start-up tab; opening one later shows its saved tab. The **Show** checkboxes of THD vs power
   and THD vs frequency (THD, THD+N, H2, H3) are stored; older files simply lack them.
 
 ## 21. Light and dark theme
 
-**View → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
+**Settings → Start-up tab**: the tab the window opens on, *Bode plot* by default. The choice is
+remembered (per Windows user, like the theme) and takes effect at the next start.
+
+**Settings → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
 choice is remembered. In the dark theme CH1 / gain traces are yellow and CH2 / phase traces
 cyan, as on most bench oscilloscopes; panels are blue-grey, plot areas a shade darker, and the
 selected tab's name is orange and bold. In both themes a progress bar's text is dark over the
@@ -1864,7 +1878,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `imd_tab.py`, `imd_analysis.py` | IMD tab (arbitrary two-tone buffer, simulated amplifier) and its analysis (phase-aligned averaging, SMPTE / DIN / CCIF figures, reference subtraction) |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and its analysis (hum lines, noise without hum, A-weighting) |
 | `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |
-| `theme.py` | Light/dark themes and the View → Theme menu |
+| `theme.py` | Light/dark themes and the Settings menu (Theme; `tiepie_gui.py` adds Start-up tab) |
 | `settings_store.py` | Settings files (XML) for the File menu |
 | `app_info.py` | Program name and version |
 | `si_units.py` | Frequency/time parsing and formatting |
@@ -1877,7 +1891,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 python -m pytest tests diana/tests -q
 ```
 
-883 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+892 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths

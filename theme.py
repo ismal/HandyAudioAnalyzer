@@ -657,7 +657,7 @@ class ThemeManager(QObject):
         self.changed.emit(name)
 
     def add_menu(self, menubar):
-        view = menubar.addMenu("&View")
+        view = menubar.addMenu("&Settings")
         sub = view.addMenu("&Theme")
         group = QActionGroup(sub)
         for label, key in self.CHOICES:

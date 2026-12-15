@@ -75,7 +75,8 @@ light and dark themes.
   at 50/100/150 Hz … (mains frequency measured) with their likely causes, noise without the
   hum lines, A-weighted (IEC 61672) and unweighted, S/N re a power into the load, live hum bars
   for adjusting a hum-balance pot, and a stored instrument floor.
-- **Light / dark theme** (View → Theme, follows Windows by default).
+- **Light / dark theme** (Settings → Theme, follows Windows by default) and a chosen
+  **start-up tab** (Settings → Start-up tab).
 - **Settings files** (File menu): every parameter saved as XML; the last settings are restored
   at start, and the program offers to save changes on close.
 - Every tab has a **Simulate** mode, so the program runs without hardware.

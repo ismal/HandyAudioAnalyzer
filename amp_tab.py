@@ -15,7 +15,7 @@ import threading
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget,
@@ -33,6 +33,7 @@ OWNER = "Gain test"
 GEN_MAX_VPK = 12.0                 # the HS3 generator's own maximum
 SAFE_FIRST_RMS = 0.010              # gain test: the first level rises from here (review SEQ4-6)
 CH_COLORS = ("#1f77b4", "#d62728")
+REPORT_FONT_SCALE = 1.35          # result table and notes: larger than the setup controls
 F_MIN, F_MAX = 10.0, 100e3         # gain test frequency range
 RES16_F_MAX = 5e3                  # 16 bit up to here, 14 bit above (review AMP-1)
 
@@ -608,6 +609,11 @@ class AmpTab(QWidget):
         hh.setSectionResizeMode(2, QHeaderView.Stretch)
         self.note = QLabel("")
         self.note.setWordWrap(True)
+        # the results and the notes under them are what is read off: larger than the rest
+        big = QFont(self.table.font())
+        big.setPointSizeF(big.pointSizeF() * REPORT_FONT_SCALE)
+        for w in (self.table, self.note):
+            w.setFont(big)              # the header and every cell inherit it
         right = QVBoxLayout()
         right.addWidget(wiring)
         right.addWidget(self.table, 1)
@@ -799,7 +805,7 @@ class AmpTab(QWidget):
         for i, (name, vals) in enumerate(rows):
             it = QTableWidgetItem(name)
             if not name.startswith("  "):
-                f = it.font()
+                f = QFont(self.table.font())    # the table's larger size, bold
                 f.setBold(True)
                 it.setFont(f)
             self.table.setItem(i, 0, it)
@@ -809,6 +815,7 @@ class AmpTab(QWidget):
                 if "inverted" in v or "⚠" in v:
                     cell.setForeground(QColor("#d62728"))
                 self.table.setItem(i, j + 1, cell)
+        self.table.resizeRowsToContents()       # rows fit the larger font
         pol = [polarity(p) for p in last["phase"]]
         notes = [f"At {fmt_freq(last['freq'])} into {load:g} Ω. Gain is the output over the "
                  "generator's set level (±0.1 dB); phase is against the generator."]
