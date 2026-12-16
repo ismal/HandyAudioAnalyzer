@@ -1679,7 +1679,7 @@ power, as its 2nd-order products grow with the level.
 ![Distortion](screenshots/distortion.png)
 
 The Distortion tab implements the method of **DiAna** (a sound-card distortion analyzer
-discussed on diyAudio). Each capture's harmonics are measured as complex numbers relative to
+discussed on diyAudio: [DiAna, a software distortion analyzer](https://www.diyaudio.com/community/threads/diana-a-software-distortion-analyzer.315785/)). Each capture's harmonics are measured as complex numbers relative to
 the fundamental's phase and **averaged over many captures**: random noise falls by √N, while
 distortion, which is locked to the fundamental, stays. 64 captures lower the noise per harmonic
 by 18 dB.

@@ -171,7 +171,7 @@ Tests: `python -m pytest tests diana/tests -q`.
 ## Credits
 
 - Distortion method after **DiAna**, a software distortion analyzer presented on the
-  diyAudio forum ("DiAna, a software distortion analyzer").
+  diyAudio forum ("[DiAna, a software distortion analyzer](https://www.diyaudio.com/community/threads/diana-a-software-distortion-analyzer.315785/)").
 - Uses [TiePie engineering](https://www.tiepie.com/en)'s **[libtiepie-hw SDK](https://www.tiepie.com/en/libtiepie-hw-sdk)** via `python-libtiepie`.
   Instrument: [Handyscope HS3](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3) (product page with datasheet and manual).
   TiePie and Handyscope are trademarks of TiePie engineering; this project is not affiliated
