@@ -567,7 +567,9 @@ class ImdWorker(QThread):
                         if c.reference:
                             m, se = ia.subtract_input(comps, chans[1]["mean"], chans[1]["se"],
                                                       chans[0]["mean"], chans[0]["se"])
-                            chans[1].update(mean=m, se=se)
+                            # 2·f1, 3·f1 are corrected only for a flat gain (DSP8-3)
+                            flat = ia.gain_flat(chans[1]["mean"], chans[0]["mean"])
+                            chans[1].update(mean=m, se=se, harm_subtracted=flat)
                         for ch in (0, 1):
                             cc = chans[ch]
                             mags, ok = ia.magnitudes(cc["mean"], cc["se"], c.averages)
@@ -636,6 +638,15 @@ def sweep_levels(p_from, p_to, per_decade):
     return [p_from * (p_to / p_from) ** (i / n) for i in range(n + 1)]
 
 
+class _MethodCombo(QComboBox):
+    """The Method box: also finds a method by its label of an older version, so a settings
+    file saved before the Multitone label was corrected still selects Multitone
+    (settings_store restores a choice by its text; review DSP8-2)."""
+
+    def findText(self, text, *args):
+        return super().findText(ia.OLD_LABELS.get(text, text), *args)
+
+
 # --------------------------------------------------------------------------- #
 # Tab
 # --------------------------------------------------------------------------- #
@@ -653,7 +664,7 @@ class ImdTab(QWidget):
         self._detail = ""                 # the single-level detail line (FHI6-5)
 
         # ---- settings ----
-        self.method = QComboBox()
+        self.method = _MethodCombo()
         for k in METHOD_KEYS:
             self.method.addItem(ia.METHODS[k][0], k)
         self.method.setToolTip(
@@ -671,6 +682,7 @@ class ImdTab(QWidget):
             "Stereo: generator to both inputs, left output → CH1, right → CH2.\n"
             "Reference: one channel; generator to its input and to CH1, its output → CH2. The\n"
             "generator's own products (≈ 0.1 % SMPTE) are subtracted: use it below ~0.3 %.\n"
+            "Its own 2·f1 and 3·f1 only when the gain is flat from f1 to f2.\n"
             "SMPTE and DIN only.")
         self.power = PowerSpin()
         self.power.setRange(0.01, 100)
@@ -898,9 +910,11 @@ class ImdTab(QWidget):
                                       or self.last.get("reference") != self._reference()):
             self._clear_result()                # the old result belongs to other settings
 
-    def _clear_result(self):
+    def _clear_result(self, note="Settings changed: measure again"):
         """A Method/Mode change makes the previous table and plots meaningless (SMPTE rows
-        under CCIF, a two-tone spectrum under Multitone): clear them (review FHI4-6)."""
+        under CCIF, a two-tone spectrum under Multitone): clear them (review FHI4-6). Start
+        clears them too, so a run that fails or is stopped before its first result does not
+        leave the previous one on screen, unmarked (review HIS8-4)."""
         self.last = None
         self.points = []
         self.level = None
@@ -918,7 +932,8 @@ class ImdTab(QWidget):
         multi = self._method_key() == "multitone"
         self.full.setLabel("left", "dB re one tone" if multi else "dB re f2")
         self.zoom.setLabel("left", "dB re f2")
-        self.status.setText("Settings changed: measure again")
+        if note:
+            self.status.setText(note)
 
     def _update_key(self):
         names = (("Input (CH1)", "Output (CH2)") if self._reference()
@@ -959,16 +974,10 @@ class ImdTab(QWidget):
                 return
             self._holding = True
         self.cfg = cfg
-        self.level = None
-        self.last = None                  # a failed run must not leave the old result to save
-        self._detail = ""
-        self.save_btn.setEnabled(False)
-        self.points = []
-        # clear the IMD-vs-power curves on every start, not only sweep runs: otherwise a
-        # single-level run leaves the old sweep and re-ticking "Sweep" shows it (FHI6-8)
-        for ch in (0, 1):
-            self.scurves[ch].setData([], [])
-            self.slimits[ch].setData([])
+        # a failed or stopped run must not leave the old result to see or save: clear the
+        # table, spectra and IMD-vs-power curves (the latter on every start, FHI6-8; all
+        # of it, review HIS8-4)
+        self._clear_result(note=None)
         self.progress.setRange(0, cfg.averages * (len(cfg.levels) if cfg.sweep else 1))
         self.progress.setValue(0)
         self.worker = ImdWorker(cfg)
@@ -1100,10 +1109,12 @@ class ImdTab(QWidget):
             self.slimits[ch].setData(lim, pen=pg.mkPen(CH_COLORS[ch],
                                                        width=1.5), brush=None)
 
-    def _draw(self):
+    def _draw(self, rezoom=True):
+        """rezoom=False (a theme change) keeps the user's zoom (review HIS8-5, as Hum's
+        FHI4-10)."""
         r = self.last
         if ia.kind(r["method"]) == "multitone":
-            self._draw_multitone()
+            self._draw_multitone(rezoom)
             return
         self.zoom.setLabel("left", "dB re f2")
         self.full.setLabel("left", "dB re f2")
@@ -1136,13 +1147,14 @@ class ImdTab(QWidget):
                                    brush=None)
             self.fmarks[ch].setData(fpts, pen=pg.mkPen(CH_COLORS[ch],
                                                        width=1.2), brush=None)
-        self.zoom.setXRange(lo, hi, padding=0.02)
-        self.full.setXRange(math.log10(20), math.log10(r["fs"] / 2), padding=0.01)
-        self.zoom.setYRange(-130, 5, padding=0)
-        self.full.setYRange(-130, 20, padding=0)        # f1 is 12 dB above f2 (4:1)
+        if rezoom:
+            self.zoom.setXRange(lo, hi, padding=0.02)
+            self.full.setXRange(math.log10(20), math.log10(r["fs"] / 2), padding=0.01)
+            self.zoom.setYRange(-130, 5, padding=0)
+            self.full.setYRange(-130, 20, padding=0)    # f1 is 12 dB above f2 (4:1)
         self._update_key()
 
-    def _draw_multitone(self):
+    def _draw_multitone(self, rezoom=True):
         r = self.last
         f = r["spec_f"]
         pos = f > 0
@@ -1160,8 +1172,10 @@ class ImdTab(QWidget):
                    for fr, a in zip(mt["prod_f"][sig], mt["prod_amp"][sig])]
             self.fmarks[ch].setData(pts, pen=pg.mkPen(CH_COLORS[ch],
                                                       width=1.2), brush=None)
-        self.full.setXRange(math.log10(15), math.log10(min(r["fs"] / 2, 25000)), padding=0.01)
-        self.full.setYRange(-140, 10, padding=0)
+        if rezoom:
+            self.full.setXRange(math.log10(15), math.log10(min(r["fs"] / 2, 25000)),
+                                padding=0.01)
+            self.full.setYRange(-140, 10, padding=0)
         self._update_key()
 
     def _fill_table(self):
@@ -1181,6 +1195,11 @@ class ImdTab(QWidget):
             rows = [("Total (rms)", "total"), ("Arithmetic sum", "arith"),
                     ("d2  f2 ± f1", "d2"), ("d3  f2 ± 2·f1", "d3"), ("d4  f2 ± 3·f1", "d4"),
                     ("d5  f2 ± 4·f1", "d5"), ("2·f1 re f1", "2f1"), ("3·f1 re f1", "3f1")]
+            if ref and not r["chans"][1].get("harm_subtracted", False):
+                # the generator's own 2·f1 and 3·f1 are not taken out unless the gain is
+                # flat from f1 to f2 (review DSP8-3)
+                rows[-2:] = [("2·f1 re f1 (incl. generator)", "2f1"),
+                             ("3·f1 re f1 (incl. generator)", "3f1")]
         else:
             rows = [("DFD total", "total"), ("d2  f2 − f1 (DFD)", "d2"),
                     ("d3  2f1−f2, 2f2−f1", "d3"), ("d5  3f1−2f2, 3f2−2f1", "d5"),
@@ -1249,7 +1268,7 @@ class ImdTab(QWidget):
         if e.type() == QEvent.PaletteChange and hasattr(self, "key"):
             self._update_key()
             if self.last is not None:
-                self._draw()
+                self._draw(rezoom=False)        # recolour only: keep the zoom (HIS8-5)
                 if self.points:
                     self._draw_sweep()
         super().changeEvent(e)
@@ -1305,6 +1324,11 @@ class ImdTab(QWidget):
                 w.writerow(["channel", "result", "percent", "db", "measured"])
                 for ch in (0, 1):
                     for key, (v, ok) in r["chans"][ch]["res"].items():
+                        # reference mode takes the generator's products out of the output,
+                        # but not its own 2·f1 and 3·f1 (review DSP8-3)
+                        if (r["reference"] and key in ("2f1", "3f1")
+                                and not r["chans"][1].get("harm_subtracted", False)):
+                            key += " (incl. generator)"
                         w.writerow([names[ch], key, ia.pct(v), ia.db(v),
                                     "yes" if ok else "upper limit"])
                 pts = r.get("points") or []

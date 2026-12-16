@@ -102,6 +102,21 @@ def freq_grid(f0, f1, ppd, mains, band=None):
     return out
 
 
+def run_powers(c):
+    """(lowest, highest) power a fixed-power run was levelled to: the worker records it
+    per point, as Max. output power lowered mid-run lowers the target; before the first
+    point, the requested power within Max. output power (review FFT8-2)."""
+    rp = getattr(c, "run_powers", None)
+    if rp:
+        return rp
+    p = min(c.power, c.max_power)
+    return p, p
+
+
+def fmt_run_powers(lo, hi):
+    return f"{lo:g} W" if math.isclose(lo, hi, rel_tol=1e-9) else f"{lo:g}–{hi:g} W"
+
+
 def bandwidth_edges(points, ch, ref_f=1e3, drop=0.5):
     """Lowest and highest frequency where the power at the THD level is still `drop` (−3 dB)
     of its value at ref_f (interpolated in log-log). Returns (p_ref, f_lo, f_hi); f_lo / f_hi
@@ -378,6 +393,11 @@ class FreqSweepWorker(PowerSweepWorker):
                                and abs(pw / target_p - 1) > LEVEL_TOL)
             off += p["off_target"]
             gen_limited_any = gen_limited_any or limited
+            # the powers the points were really levelled to: Max. output power lowered
+            # mid-run changes the target, and the tab's CSV header, reference label and
+            # mismatch check must show that, not the requested power (review FFT8-2)
+            lo, hi = getattr(c, "run_powers", None) or (target_p, target_p)
+            c.run_powers = (min(lo, target_p), max(hi, target_p))
             self.point.emit(p)
             last_p = p
             if limited and self._limit_lowered:
@@ -891,14 +911,19 @@ class FreqTab(QWidget):
         c = self.cfg
         if c is None:
             return None
-        return dict(mode=c.mode, power=c.power, level=c.level, n_harm=c.n_harm,
-                    n_avg=c.n_avg, bandwidth=c.bandwidth)
+        lo, hi = run_powers(c)
+        s = dict(mode=c.mode, power=lo, level=c.level, n_harm=c.n_harm,
+                 n_avg=c.n_avg, bandwidth=c.bandwidth)
+        if not math.isclose(lo, hi, rel_tol=1e-9):
+            s["power_hi"] = hi                  # Max. output power changed mid-run
+        return s
 
     def _reference_text(self):
         s = self.ref_settings
         if not s:
             return "reference"
-        head = f"{s['power']:g} W" if s["mode"] == 0 else f"THD {s['level']:g} %"
+        head = (fmt_run_powers(s["power"], s.get("power_hi", s["power"]))
+                if s["mode"] == 0 else f"THD {s['level']:g} %")
         return (f"reference ({head}, H2–H{s['n_harm']}, {s['n_avg']} avg, "
                 f"band {fmt_freq(s['bandwidth'])})")
 
@@ -907,9 +932,15 @@ class FreqTab(QWidget):
         s, c = self.ref_settings, self.cfg
         if not s or c is None or self.reference is None:
             return False
-        keys = ("n_harm", "n_avg", "bandwidth") + (("power",) if s["mode"] == 0
-                                                   else ("level",))
-        return any(getattr(c, k) != s[k] for k in keys)
+        keys = ("n_harm", "n_avg", "bandwidth") + (() if s["mode"] == 0 else ("level",))
+        if any(getattr(c, k) != s[k] for k in keys):
+            return True
+        if s["mode"] == 0:
+            # the powers really run at, not the requested one (review FFT8-2)
+            ref = (s["power"], s.get("power_hi", s["power"]))
+            return any(not math.isclose(a, b, rel_tol=1e-9)
+                       for a, b in zip(run_powers(c), ref))
+        return False
 
     def _series(self, mode, points):
         """[(ch, key, xs, ys, lims)] for the plot; lims: THD point is an upper limit."""
@@ -1130,7 +1161,8 @@ class FreqTab(QWidget):
                 w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# " + MODES[self.mode_of_points], time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"load {c.load:g} ohm",
-                            f"power {c.power:g} W" if self.mode_of_points == 0
+                            f"power {fmt_run_powers(*run_powers(c))}"
+                            if self.mode_of_points == 0
                             else f"THD level {c.level:g} %"])
                 if self.mode_of_points == 0:
                     w.writerow(["freq_hz", "channel", "vin_rms", "vout_rms", "power_w",

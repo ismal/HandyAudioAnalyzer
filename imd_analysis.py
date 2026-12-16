@@ -10,8 +10,9 @@ CCIF / DFD   two high tones of equal level, f2 − f1 = 1 kHz. Difference-freque
                  d2 = V(f2 − f1),  d3 = V(2f1 − f2) + V(2f2 − f1),  d5 = V(3f1 − 2f2) + V(3f2 − 2f1)
              IEC 60268 DFD relative to the sum of both tones (= twice one tone); CCIF/ITU relative
              to one tone, 6.02 dB higher.
-Multitone    27 tones of equal level over 20 Hz – 20 kHz, all on odd multiples of the
-             buffer's frequency step. The counts come from a 3-sum-free set (no count is
+Multitone    27 tones of equal level, linearly spaced from about 36 Hz to 17 kHz (at the
+             HS3's 3.125 MHz generator rate; only 2 lie below 1.8 kHz), all on odd multiples
+             of the buffer's frequency step. The counts come from a 3-sum-free set (no count is
              a+b−c or 3a of the counts), so difference-frequency third-order products and
              3a harmonics never land on a tone bin. Every product of a periodic signal also
              sits on that grid: the even-order products (sum or difference of two odd
@@ -40,8 +41,14 @@ METHODS = {
     "smpte": ("SMPTE (60 Hz + 7 kHz, 4:1)", 60.0, 7000.0, 4.0),
     "din": ("DIN (250 Hz + 8 kHz, 4:1)", 250.0, 8000.0, 4.0),
     "ccif": ("CCIF / DFD (19 + 20 kHz, 1:1)", 19000.0, 20000.0, 1.0),
-    "multitone": ("Multitone (20 Hz – 20 kHz, 1/3 octave)", 20.0, 20000.0, None),
+    # the 27 tones are linearly spaced 36 Hz – 17 kHz since FHI4-1, not 1/3 octave over
+    # 20 Hz – 20 kHz as this label said (review DSP8-2); f1, f2 stay the plan's limits
+    "multitone": ("Multitone (27 tones, 36 Hz – 17 kHz)", 20.0, 20000.0, None),
 }
+
+# labels of older versions, so saved settings files still select the same method
+# (review DSP8-2)
+OLD_LABELS = {"Multitone (20 Hz – 20 kHz, 1/3 octave)": METHODS["multitone"][0]}
 
 # the figure that sums up a method (IMD vs power)
 MAIN = {"smpte": "total", "din": "total", "ccif": "total", "multitone": "td"}
@@ -125,16 +132,35 @@ def align(per_capture, comps, timing=None):
     return out
 
 
+FLAT_TOL = 0.02     # gain at f1 and f2 within 2 % (0.17 dB, 1.1°): flat in between
+
+
+def gain_flat(out_mean, in_mean):
+    """True when the complex gain at f1 and at f2 agree within FLAT_TOL. 2·f1 and 3·f1 lie
+    between them, so the gain there is then known too: an LF corner moves f1 more than
+    2·f1, an HF one f2 more than 3·f1 (review DSP8-3)."""
+    h1 = out_mean[0] / in_mean[0]
+    h2 = out_mean[1] / in_mean[1]
+    return bool(abs(h1 / h2 - 1) <= FLAT_TOL)
+
+
 def subtract_input(comps, out_mean, out_se, in_mean, in_se):
     """Reference mode (SMPTE / DIN): take the products already present at the amplifier input
     (the generator's own IMD) out of the output. Each input product reaches the output with the
     amplifier's gain at its frequency; the sidebands of f2 lie within ±4·f1 of it, so the gain at
-    f2 (output ÷ input, complex) stands for theirs, and the gain at f1 for 2·f1 and 3·f1."""
+    f2 (output ÷ input, complex) stands for theirs.
+
+    2·f1 and 3·f1 are taken out only when the gain is flat from f1 to f2 (gain_flat), else
+    left as measured, generator's harmonics included: the gain there is not measured, and the
+    gain at f1 used for them before is off in phase near a low-frequency corner (f_L 20 Hz,
+    f1 60 Hz: 18.4° at f1 against 9.5° at 2·f1), so the generator's harmonics were taken out
+    only to 8–15 % (review DSP8-3). They are not part of the IMD figures."""
     h1 = out_mean[0] / in_mean[0]
     h2 = out_mean[1] / in_mean[1]
+    flat = gain_flat(out_mean, in_mean)
     m, se = out_mean.copy(), out_se.copy()
     for i, (_, a, b) in enumerate(comps):
-        if i < 2:
+        if i < 2 or (b == 0 and not flat):
             continue
         h = h2 if b != 0 else h1
         m[i] = out_mean[i] - h * in_mean[i]

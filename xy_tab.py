@@ -35,7 +35,7 @@ import xy_analysis as xa
 from hs3_common import Aborted, driver_error
 from power_tab import fmt_w
 from si_units import fmt_freq, parse_freq
-from step_tab import SimStep, StepHS3, StepWorker
+from step_tab import SimStep, StepHS3, StepWorker, redraw_keeping_view
 from thd_tab import CH_COLORS
 
 OWNER = "XY transfer"
@@ -130,7 +130,8 @@ class XYWorker(StepWorker):
         it is above the new target and update _p_actual from the current load."""
         self._adopt_limit()
         c = self.cfg
-        target = math.sqrt(2 * c.power * c.load)
+        # the tab pushes power and Max. output power together; clamp anyway (HIS8-1)
+        target = math.sqrt(2 * min(c.power, c.max_power) * c.load)
         new = min(target / gain, c.gen_limit)
         changed = False
         if new < amp:
@@ -145,6 +146,14 @@ class XYWorker(StepWorker):
         if changed:
             self.level.emit(amp, gain)
         return amp
+
+    def _check_xy_power(self, xs, dead, max_power):
+        """Stop if a captured output's (sine) peak is above Max. output power, as the
+        oscillation check does; the manual says XY warns above it (review HIS8-1)."""
+        outs = [ch for ch in self.cfg.channels if ch not in dead]
+        if outs:
+            self._check_output_power(max(float(np.max(np.abs(xs[ch]))) for ch in outs),
+                                     max_power, square=False)
 
     def _measure(self, dev):
         c = self.cfg
@@ -162,13 +171,14 @@ class XYWorker(StepWorker):
         f = dev.standard("Sine", c.freq, probe)
         self._driven = probe
         self._settle(0.3 + 5 / f, dev)
-        fs, xs, _ = self._capture(dev, fs, N_REC, rng)
-        self._adopt_limit()
+        # the gain against the amplitude actually driven during the capture, not a
+        # re-read probe level (review HIS8-1)
+        (fs, xs, _), probe = self._gain_capture(
+            dev, 0.3 + 5 / f, lambda: self._capture(dev, fs, N_REC, rng))
         m = xa.bins_for(fs, f)
         amps = [abs(xa.fundamental(xa.fold(x, fs, f, m))) for x in xs]
         self.cfg.channels = outs
-        gain = self._check_gain(amps)
-        probe = self._probe()
+        gain = self._check_gain(amps, probe)
         if c.mode == 0 and amps[0] < 2e-3:
             # the generator is wired straight to CH1: nothing there means it is unplugged
             raise RuntimeError(
@@ -181,14 +191,17 @@ class XYWorker(StepWorker):
                 and (amps[ch] < 2e-3 or amps[ch] / probe < 0.05)]
         self._dead = dead
         self._adopt_limit()
-        target = math.sqrt(2 * c.power * c.load)
+        target = math.sqrt(2 * min(c.power, c.max_power) * c.load)
         amp = min(target / gain, c.gen_limit)
         self._p_actual = (gain * amp) ** 2 / (2 * c.load)
         self._set_amp(dev, amp)
         self.level.emit(amp, gain)
         self._settle(0.3 + 5 / f, dev)
         amp = self._sync_xy_amp(dev, gain, amp, force=True)
+        mp0 = c.max_power
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
+        # a limit lowered during the capture must not stop the run (HIS8-1)
+        self._check_xy_power(xs, dead, max(mp0, c.max_power))
         amp = self._sync_after_capture(dev, amp, gain)
         rnd = 0
         while not self._stop:
@@ -218,6 +231,7 @@ class XYWorker(StepWorker):
                     if amp != a0 or (c.power, c.load, c.max_power, c.gen_limit) != setup0:
                         restart = True                 # changed during the capture
                         break
+                    self._check_xy_power(xs, dead, c.max_power)        # HIS8-1
                     folded = [xa.fold(x, fs, f, m) for x in xs]
                     for ch in (0, 1):
                         ref = folded[0] if c.mode == 0 else folded[ch]
@@ -442,6 +456,12 @@ class XYTab(QWidget):
         self.progress.setValue(0)
         self.result = None                # a failed run must not leave the old result to export
         self.export_btn.setEnabled(False)
+        # nor on screen, unmarked, after a failed or stopped new run (review HIS8-4, as
+        # FFT4-1); a kept reference is still available through its button
+        self._clear()
+        self.summary.setText("")
+        self.key.setText(" ")
+        self.ref_btn.setEnabled(self.reference is not None)
         self.worker = XYWorker(cfg)
         self.worker.result.connect(lambda r: self._on_result(r) if r["run"] == self._run else None)
         self.worker.level.connect(lambda a, g, r=cfg.run: self._on_level(r, a, g))
@@ -633,7 +653,7 @@ class XYTab(QWidget):
 
     def changeEvent(self, e):
         if e.type() == QEvent.PaletteChange and hasattr(self, "summary") and self.result:
-            self._redraw()
+            redraw_keeping_view((self.top, self.bot), self._redraw)        # HIS8-5
         super().changeEvent(e)
 
     # ------------------------------------------------------------------ export

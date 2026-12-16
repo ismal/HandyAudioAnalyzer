@@ -6,7 +6,7 @@ reference traces in bode_refs.py), Square & stability (step_tab.py), XY transfer
 (crosstalk_tab.py), FFT (thd_tab.py), THD vs power (power_tab.py), THD vs frequency
 (freq_tab.py), IMD (imd_tab.py),
 Distortion (diana/), Hum & noise (hum_tab.py).
-Light/dark theme: theme.py, View → Theme.
+Light/dark theme: theme.py, Settings → Theme (and Settings → Start-up tab).
 
     pip install -r requirements.txt
     python tiepie_gui.py
@@ -1477,7 +1477,8 @@ class MainWindow(QMainWindow):
         self.stop_all_btn.setToolTip(
             "Stops every running measurement on every tab and the test sequence, and switches\n"
             "the generator off: each one ramps the generator\n"
-            "down, switches it off and releases the HS3. Shortcut F12, from anywhere.")
+            "down, switches it off and releases the HS3. Shortcut F12, from every tab\n"
+            "(not while a dialog box is open: close it first).")   # review SH8-4
         theme.set_role(self.stop_all_btn, "stop")   # white bold text in both themes
         self.stop_all_btn.clicked.connect(self.stop_all)
         corner = QWidget()                      # 8 px between the button and the window edge
@@ -1558,21 +1559,22 @@ class MainWindow(QMainWindow):
                      self.balance.amplitude):
             spin.setMaximum(lim)
             spin.setToolTip(f"Peak amplitude, at most {lim:g} V (generator limit, Amplifier tab).")
-        self.scope.set_gen_amp_limit(lim)
-        self.scope.set_probe_factors(self.amp.probe_factors())
-        self.dist.set_probe_factors(self.amp.probe_factors())
-        self.bode._calibration_context_changed()       # probes/limit changed (BOD7-5)
-        getattr(self.dist, "update_from_setup", lambda: None)()    # load/limits -> tiles
-        self.hum.update_from_setup()
-        self.power.update_from_setup()
-        self.zout.update_from_setup()
-        self.xtalk.update_from_setup()
-        self.imd.update_from_setup()
-        self.freq.update_from_setup()
-        self.step.update_from_setup()
-        self.xy.update_from_setup()
-        self.balance.update_from_setup()
-        self.seq.update_from_setup()
+        # each tab on its own: one failing update must not keep the others from a lowered
+        # generator limit (review SH8-3, as in stop_all)
+        for fn in (lambda: self.scope.set_gen_amp_limit(lim),
+                   lambda: self.scope.set_probe_factors(self.amp.probe_factors()),
+                   lambda: self.dist.set_probe_factors(self.amp.probe_factors()),
+                   self.bode._calibration_context_changed,       # probes/limit changed (BOD7-5)
+                   getattr(self.dist, "update_from_setup", lambda: None),   # load/limits -> tiles
+                   self.hum.update_from_setup, self.power.update_from_setup,
+                   self.zout.update_from_setup, self.xtalk.update_from_setup,
+                   self.imd.update_from_setup, self.freq.update_from_setup,
+                   self.step.update_from_setup, self.xy.update_from_setup,
+                   self.balance.update_from_setup, self.seq.update_from_setup):
+            try:
+                fn()
+            except Exception:
+                traceback.print_exc()
 
     def _refuse_if_busy(self):
         if self._busy():

@@ -482,10 +482,23 @@ class HwScope:
         # (noise reports has_frequency but frequency_max = 0 on the HS3: leave it alone)
         if gen.has_frequency and s.gen_wave not in ("DC", "Noise"):
             gen.frequency = min(max(s.gen_freq, gen.frequency_min), gen.frequency_max)
-        if gen.has_amplitude:
-            gen.amplitude = min(max(s.gen_amp, gen.amplitude_min), gen.amplitude_max)
-        if gen.has_offset:
-            gen.offset = min(max(s.gen_offset, gen.offset_min), gen.offset_max)
+        amp = min(max(s.gen_amp, gen.amplitude_min), gen.amplitude_max) \
+            if gen.has_amplitude else None
+        off = min(max(s.gen_offset, gen.offset_min), gen.offset_max) if gen.has_offset else None
+        # on a running output, write the offset first when it shrinks or the amplitude
+        # rises, so amplitude + |offset| never passes the limit in between (review BOD8-2)
+        offset_first = False
+        if amp is not None and off is not None and gen.is_running:
+            try:
+                offset_first = abs(off) < abs(gen.offset) or amp > gen.amplitude
+            except Exception:
+                offset_first = True
+        if offset_first:
+            gen.offset = off
+        if amp is not None:
+            gen.amplitude = amp
+        if off is not None and not offset_first:
+            gen.offset = off
         gen.output_enable = True
         if not gen.is_running:
             gen.start()
@@ -1280,12 +1293,15 @@ class ScopeTab(QWidget):
         before_off = self.gen_offset.value()
         self._sync_offset_range()
         off_max = self._offset_limit()
-        last_amp = self._last_settings.gen_amp if self._last_settings is not None else None
-        last_off = self._last_settings.gen_offset if self._last_settings is not None else None
+        # judged on the settings the worker holds, not on the UI fields: with a field
+        # invalid they can differ in amplitude and waveform (review BOD8-1)
+        base = self._last_settings
+        over = False
+        if base is not None:
+            _, w_off = self._worker_gen_caps(base, amp_max)
+            over = base.gen_amp > amp_max + 1e-9 or abs(base.gen_offset) > w_off + 1e-9
         if (self.gen_amp.value() != before or self.gen_offset.value() != before_off
-                or (self.is_running() and (
-                    (last_amp is not None and last_amp > amp_max + 1e-9)
-                    or (last_off is not None and abs(last_off) > off_max + 1e-9)))):
+                or (self.is_running() and over)):
             self._push_amp_limit(amp_max, off_max)
         self.gen_amp.setToolTip(
             f"Peak amplitude, 0 … {amp_max:g} V (arrow keys 10 mV, Page Up/Down 1 V; "
@@ -1297,6 +1313,13 @@ class ScopeTab(QWidget):
             f"amplitude + offset stay within the generator limit ({amp_max:g} V"
             + (", Amplifier tab)." if amp_max < g["amp_max"] else ")."))
 
+    def _worker_gen_caps(self, s, lim):
+        """(amplitude, largest |offset|) allowed for settings `s` under limit `lim`, by
+        s's own waveform: DC alone within the limit, otherwise amplitude + |offset| (BOD8-1)."""
+        amp = max(0.0, min(s.gen_amp, lim))
+        cap = min(lim, max(0.0, self.gen_limits.get("offset_max", lim)))
+        return amp, (cap if s.gen_wave == "DC" else max(0.0, cap - amp))
+
     def _push_amp_limit(self, amp_max, off_max=None):
         """The range pulled the amplitude/offset down (a lowered limit): the running
         generator must follow, not only the sliders (review BOD5-2, LIM6-7, BOD7-2). Also
@@ -1305,16 +1328,17 @@ class ScopeTab(QWidget):
         for the next push."""
         if not self.is_running():
             return
-        if off_max is None:
-            off_max = self._offset_limit()
+        # (off_max, the UI's offset limit, is no longer used: the fallback clamps with
+        # the worker's own waveform and amplitude, BOD8-1)
         try:
             self.settings()
         except ValueError:
             base = self._last_settings if self._last_settings is not None else \
                 ScopeSettings(gen_on=self.gen_btn.isChecked())
-            s = replace(base, gen_on=self.gen_btn.isChecked(),
-                        gen_amp=min(base.gen_amp, amp_max),
-                        gen_offset=max(-off_max, min(off_max, base.gen_offset)))
+            # clamp with the worker's own amplitude and waveform, not the UI's (BOD8-1)
+            amp, off_lim = self._worker_gen_caps(base, amp_max)
+            s = replace(base, gen_on=self.gen_btn.isChecked(), gen_amp=amp,
+                        gen_offset=max(-off_lim, min(off_lim, base.gen_offset)))
             self._last_settings = s
             self.worker.update_settings(s)
             return
@@ -1481,6 +1505,9 @@ class ScopeTab(QWidget):
         if self.worker is None or self.worker.isRunning():
             return
         single = self.worker.single
+        # keep the finished worker alive: its signals still queued then carry it as
+        # sender() and are told apart from a new worker's (review BOD8-3)
+        self._old_worker = self.worker
         self.worker = None
         if self._holding_guard:
             self.guard.release(self.OWNER)
@@ -1498,9 +1525,21 @@ class ScopeTab(QWidget):
         self.simulate.setEnabled(not running)
 
     # ------------------------------------------------------- worker signals
+    def _stale_sender(self):
+        """A queued signal from a worker that is no longer self.worker (after a
+        synchronous stop): drop it, as _on_frame does (review BOD8-3). A finished worker is
+        kept in _old_worker so sender() still names it; with no sender (a direct call, or a
+        worker already freed) the call counts only while a worker runs."""
+        w = self.sender()
+        if w is None:
+            return self.worker is None
+        return w is not self.worker
+
     def _on_worker_status(self, text):
         """Worker progress text; a parse error shown in the status line stays visible
         (review BOD6-5)."""
+        if self._stale_sender():
+            return
         if not self._status_is_error():
             self._set_status(text)
 
@@ -1521,6 +1560,8 @@ class ScopeTab(QWidget):
         self._on_range_changed()
 
     def _on_info(self, info):
+        if self._stale_sender():
+            return
         self._hw_ranges = list(info["ranges"])
         for i in range(2):
             self._fill_ranges(self.ch_range[i], [r * self._probe_k[i] for r in self._hw_ranges],
@@ -1544,6 +1585,8 @@ class ScopeTab(QWidget):
         self._push()
 
     def _on_configured(self, cfg):
+        if self._stale_sender():
+            return
         fs, n = cfg["fs"], cfg["n"]
         note = "  (max rate)" if fs >= cfg["sr_max"] * 0.999 else ""
         self.rate_label.setText(f"{fmt_rate(fs)}{note}\n{n:,} pts × {fmt_time(1 / fs)} "
@@ -1551,6 +1594,8 @@ class ScopeTab(QWidget):
         self._update_x_range(n / fs)
 
     def _on_gen_state(self, g):
+        if self._stale_sender():
+            return
         if not g.get("on"):
             self.gen_actual.setText("")
             return
@@ -1588,6 +1633,8 @@ class ScopeTab(QWidget):
                 worker.ack()
 
     def _on_failed(self, msg):
+        if self._stale_sender():
+            return
         self._set_status(f"Error: {msg}", error=True)
         QMessageBox.critical(self, "Oscilloscope error", msg)
 

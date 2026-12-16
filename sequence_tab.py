@@ -728,6 +728,12 @@ class SequenceTab(QWidget):
             if group != self._group:
                 self.main.tabs.setCurrentWidget(self)
                 ans = self._ask_wiring(title, WIRING[group])
+                # the sequence may have been stopped (and even finished, by a _next queued
+                # from stop()) while the modal box was open: start nothing (review AMP8-8)
+                if not self._active:
+                    return
+                if self._stopping:
+                    break
                 if ans == "stop":
                     self._stopping = True
                     break
@@ -801,7 +807,14 @@ class SequenceTab(QWidget):
                     p = (lim * g) ** 2 / (2 * self.setup.load_ohm())
                     return (f"⚠ generator {lim:.3g} V pk (generator limit): about {fmt_w(p)} "
                             f"instead of {fmt_w(P)}")
-                return f"generator {tab.amplitude.value():.3g} V pk for {fmt_w(P)}"
+                got = tab.amplitude.value()
+                if abs(got - vin) > 0.02 * vin:
+                    # the spin box's minimum / decimals moved the level (e.g. 0.008 -> 0.01 V pk,
+                    # 1.56x the power): say what the sweep really runs at (review AMP8-7)
+                    p = (got * g) ** 2 / (2 * self.setup.load_ohm())
+                    return (f"⚠ generator {got:.3g} V pk (the Bode amplitude box cannot set "
+                            f"{vin:.3g} V pk): about {fmt_w(p)} instead of {fmt_w(P)}")
+                return f"generator {got:.3g} V pk for {fmt_w(P)}"
             return (f"generator {tab.amplitude.value():.3g} V pk as set on the Bode tab (no gain "
                     "measured in this sequence)")
         elif key == "thd_f":
@@ -876,7 +889,10 @@ class SequenceTab(QWidget):
         self._note = ""
         no_result = tab is not None and (
             getattr(tab, "last", 0) is None or getattr(tab, "result", 0) is None)
-        if tab is not None and not no_result:
+        # a tab that keeps its result in `last` / `result` is judged by that alone: IMD also
+        # has `points` (its sweep), empty after a single measurement (review AMP8-4)
+        own = tab is not None and (hasattr(tab, "last") or hasattr(tab, "result"))
+        if tab is not None and not no_result and not own:
             # result containers of the tabs: Amplifier and Bode keep `results`, THD vs
             # power and THD vs frequency `points`, Crosstalk and Output impedance `data`
             # (dict of lists); the others `last` / `result` above (review AMP7-10)

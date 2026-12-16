@@ -109,6 +109,30 @@ def generator_level(target_w, load, gain, gen_limit):
     return vpk, (vpk * gain) ** 2 / 2 / load
 
 
+NO_SIGNAL_ERR = 0.1     # CH1 below 10 % of the target level: no signal (review BIC8-2)
+RELEVEL_STEP = 2.0      # one re-level changes the generator level by at most 2× (BIC8-2)
+
+
+def no_signal_message(f, v1):
+    return (f"No signal on CH1 at {f:.0f} Hz ({v1 * 1e3:.2f} mV pk): sweep stopped, "
+            "generator off. CH1 belongs on the driven output: check the probe and that "
+            "the amplifier is on.")
+
+
+def relevel_amplitude(amp, err, v1, amp_avg, c):
+    """Next generator V pk after reading err = v1 / target at amp (review BIC8-2): one
+    step changes the level by at most RELEVEL_STEP, and the result never exceeds the
+    generator limit or the level that gives Max. output power into the load at the gain
+    just measured (v1 / amp_avg)."""
+    ratio = min(max(1.0 / err, 1.0 / RELEVEL_STEP), RELEVEL_STEP)
+    new = min(amp * ratio, c.gen_limit)
+    max_w = getattr(c, "max_power", None)
+    if max_w and amp_avg and v1 > 0:
+        gain_f = v1 / amp_avg
+        new = min(new, math.sqrt(2 * max_w * c.load) / gain_f)
+    return new
+
+
 def interp_db(points, f):
     """Crosstalk in dB at f, linear in log f, from measured points; None outside."""
     pts = sorted((p["freq"], p["db"]) for p in points if not p["clip"])
@@ -385,6 +409,11 @@ class CrosstalkWorker(QThread):
                             restart = True
                             break
                         amp_avg = a0
+                        if r.get("dead_ch1") or not (math.isfinite(r["gain_db"])
+                                                     and math.isfinite(r["phase_deg"])):
+                            # nothing on CH1: no ratio, and the re-level would drive
+                            # the generator to its limit (review BIC8-2)
+                            raise RuntimeError(no_signal_message(f_act, r["vin_pk"]))
                         hs.append(10 ** (r["gain_db"] / 20)
                                   * cmath.exp(1j * math.radians(r["phase_deg"])))
                         v1 += r["vin_pk"]
@@ -423,8 +452,12 @@ class CrosstalkWorker(QThread):
                     if clip or c.direction == 2 or abs(err - 1) <= RELEVEL_TOL \
                             or attempt == RELEVEL_TRIES - 1:
                         break
-                    new = min(self._amp / max(err, 1e-3), c.gen_limit)
-                    if abs(new - self._amp) <= 1e-3 * self._amp:   # at the generator limit
+                    if err < NO_SIGNAL_ERR:
+                        # CH1 reads a small fraction of the level it read at 1 kHz: a
+                        # slipped probe, not a roll-off; never chase it (review BIC8-2)
+                        raise RuntimeError(no_signal_message(f_act, v1))
+                    new = relevel_amplitude(self._amp, err, v1, amp_avg, c)
+                    if abs(new - self._amp) <= 1e-3 * self._amp:   # at a limit
                         break
                     self._set_amp(dev, new)
                     wait_here(0.03 if c.simulate else 0.05 + 3.0 / f_act)

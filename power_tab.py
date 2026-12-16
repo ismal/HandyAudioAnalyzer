@@ -46,6 +46,8 @@ CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 PROBE_VRMS = 0.01                                    # first generator level: gain estimate
 MIN_GAIN = 0.1        # below this the probe found no amplifier (off, standby, volume at 0)
 MAX_STEP = 4.0        # the generator level rises at most 4× (12 dB) from one step to the next
+LIMIT_NEAR = 0.95     # the ramp ends on Max. output power once a point is this close to it
+LIMIT_TRIES = 3       # steps aimed at Max. output power (not held by MAX_STEP) at most
 MIN_BINS = 40         # fundamental at least this many bins from DC (as choose_acquisition)
 
 
@@ -457,6 +459,10 @@ class PowerSweepWorker(QThread):
     def _start_drive(self, dev, f, vin):
         """Start the generator at f and vin V rms, clamped to the current limits and to
         Max. output power when the gain is known."""
+        if self._stopping():
+            # Stop pressed while the instrument was opening or configuring: never start
+            # the generator (review FFT8-3, as BIC7-8); run() reports "Stopped"
+            raise InterruptedError
         lim = self._adopt_gen_limit(dev)
         vin = min(vin, lim / math.sqrt(2))
         c = self.cfg
@@ -609,7 +615,7 @@ class PowerSweepWorker(QThread):
 
         # 2. power steps from the start power up
         k = 0
-        last_vin, last_power, last_p, final = 0.0, 0.0, None, False
+        last_vin, last_power, last_p, limit_tries = 0.0, 0.0, None, 0
         while not self._stop:
             was_pk = self._applied_pk
             lim = self._adopt_gen_limit(dev)
@@ -628,9 +634,14 @@ class PowerSweepWorker(QThread):
             target = c.p_start * 10 ** (k / c.ppd)
             limit_step = target > c.max_power * 1.0001
             if limit_step:
-                # one last step aimed at the limit itself, unless the last point is close
-                if final or last_power >= 0.95 * c.max_power:
+                # aim at the limit itself until a point is close to it. One step with the
+                # previous (higher) gain landed a compressing amplifier well short (7.36 W
+                # of 8.5 W) and the ramp ended there, losing P at Max. THD: re-aim with the
+                # gain just measured, a few times at most (review FFT8-1)
+                if last_power >= LIMIT_NEAR * c.max_power:
                     return f"power limit {fmt_w(c.max_power)} reached"
+                if limit_tries >= LIMIT_TRIES:
+                    return f"power limit: reached only {fmt_w(last_power)}"
                 target = c.max_power
             want = math.sqrt(target * c.load) / gain
             # never more than MAX_STEP above the level measured last: a wrong gain estimate
@@ -644,7 +655,7 @@ class PowerSweepWorker(QThread):
                     return f"generator limit {lim:g} V pk reached"
             if vin <= last_vin * 1.001:
                 k += 1                       # gain estimate rose: skip to a higher target
-                final = final or limit_step
+                limit_tries += limit_step    # bounded: the same limit target again
                 continue
             wanted_vin = vin
             g0 = self._gen_clamps
@@ -711,7 +722,7 @@ class PowerSweepWorker(QThread):
                 # only on the way to it: aim at the same target again, so the ramp really
                 # starts at the start power and keeps its steps per decade (review DPF-5)
                 k += 1
-                final = limit_step
+                limit_tries += limit_step
         return "stopped"
 
     def _poll(self, dev):

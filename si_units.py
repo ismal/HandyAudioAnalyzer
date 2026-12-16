@@ -7,15 +7,34 @@ import re
 _SI = {"": 1, "k": 1e3, "K": 1e3, "m": 1e-3, "M": 1e6, "meg": 1e6}
 
 
-def _decimal(text):
-    """A decimal comma is accepted as in the level fields and the CSV files ("1,5k")."""
+# "20,000" / "1,000 Hz": a comma followed by groups of exactly three digits reads as a
+# thousands separator to many people, but as a decimal comma here (-> 20 / 1). Refused
+# rather than guessed (review SH8-2). A leading 0 ("0,500 s") can't be grouping.
+_GROUPED = re.compile(r"\s*[-+]?[1-9]\d{0,2}(?:,\d{3})+(?![\d.,])")
+
+
+def _decimal(text, k_hint=False):
+    """A decimal comma is accepted as in the level fields and the CSV files ("1,5k").
+    `k_hint`: also suggest the 'k' form when refusing (frequencies without a prefix)."""
+    m = _GROUPED.match(text)
+    if m:
+        num = m.group(0).strip()
+        whole = num.replace(",", "")
+        rest = text[m.end():]
+        sep = " " if rest[:1].isspace() else ""
+        rest = sep + rest.strip()
+        if k_hint and not re.match(r"\s*(meg|[kKmM])", rest):
+            hint = f"{whole}{rest} or {float(whole) / 1e3:g}k"          # "20000 or 20k"
+        else:                       # both readings: "1500k or 1.5k", "1000 ms or 1 ms"
+            hint = f"{whole}{rest} or {float(num.replace(',', '.')):g}{rest}"
+        raise ValueError(f"\u201c{text.strip()}\u201d is ambiguous: write {hint}.")
     return text.replace(",", ".")
 
 
 def parse_freq(text):
     """'10', '1k', '1.5 kHz', '1,5k', '2M', '2e6', '250 Hz' -> float Hz."""
     m = re.fullmatch(r"\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*(meg|[kKmM]?)\s*(?:[hH][zZ])?\s*",
-                     _decimal(text))
+                     _decimal(text, k_hint=True))
     if not m:
         raise ValueError(f"Can't read frequency '{text}'. Use e.g. 10, 1k, 2.5M or 1e6.")
     v = float(m.group(1)) * _SI[m.group(2)]

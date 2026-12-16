@@ -8,8 +8,9 @@ Square wave
   fold()     averages all periods of a record into one, the rising edge at 10 % of the period
   square_metrics()
              10–90 % rise and fall time, overshoot, ringing frequency and damping (ζ from the
-             logarithmic decrement of the ringing lobes), LF tilt (droop of the plateaus, from a
-             line fitted to each one) with its first-order equivalent corner frequency
+             logarithmic decrement of the ringing lobes), LF tilt (droop of the plateaus, from an
+             exponential or a line fitted to each one after its ringing) with its
+             first-order equivalent corner frequency
              f_L = 2 f atanh(tilt) / π, and the bandwidth equivalent of the rise time 0.35 / t_r.
 
 Oscillation check
@@ -187,6 +188,12 @@ def _ringing(r, noise):
     cross = [float(np.mean(z)) for z in (zf[(zf > p0) & (zf < p1)] for p0, p1 in
                                            zip(pos[:-1], pos[1:])) if len(z)]
     half = float(np.median(np.concatenate([np.diff(pos), np.diff(cross)])))
+    if half < RING_MIN_HALF:
+        # fewer than 8 samples per cycle: the lobes' peaks are sampled off their tops, and
+        # frequency and ζ are not measured (10 Hz at 327 kSa/s, a 60.6 kHz ring read 63.4
+        # kHz). The line fitted to a tilted plateau used to hide such a ring under its bow;
+        # the exponential plateau leaves it in the residual (review DSP8-1)
+        return None, None
     dec = np.log(amp[:-1] / amp[1:])                 # per half cycle
     delta = 2 * float(np.median(dec))                # per cycle
     if delta <= 0:
@@ -200,19 +207,95 @@ ENV_CYCLES = 4            # envelope(): window length in cycles of the tone
 ENV_STEP = 5e-4           # envelope(): s between windows
 TILT_MAX_F = 1000.0       # tilt is reported up to this square-wave frequency
 RING_LEFT_WARN = 15.0     # % of the step still ringing at the next edge: metrics approximate
+RING_MIN_HALF = 4.0       # _ringing(): bins per half cycle needed to measure a ring
 
 
-def _plateau(y2, e0, e1, use_line):
-    """Level of the plateau between edges e0 and e1 as a function of the index: a line fitted
-    over 20 … 95 % of it (low frequencies: tilt), or its median over 50 … 95 % (high
-    frequencies, where ringing would bend a line)."""
+PLATEAU_TAU_MIN = 0.25    # _plateau(): shortest LF time constant tried, in half periods
+PLATEAU_F = 25.0          # _plateau(): the exponential must beat the line by this F ratio
+RING_DECAY = 5.0          # _plateau(): fit starts this many ringing time constants after the
+RING_START_MAX = 0.5      # edge, but no later than this fraction of the half period
+
+
+def _ring_bins(e, dt):
+    """(rad per bin, decay per bin) of an edge's ringing from _edge(), or None."""
+    if not e.get("ring_hz") or e.get("zeta") is None:
+        return None
+    w = 2 * math.pi * e["ring_hz"] * dt
+    z = min(float(e["zeta"]), 0.99)
+    return w, w * z / math.sqrt(1 - z * z)
+
+
+def _plateau(y2, e0, e1, use_line, ring=None):
+    """Level of the plateau between edges e0 and e1 as a function of the index: fitted over
+    20 … 95 % of it (low frequencies: tilt), or its median over 50 … 95 % (high frequencies,
+    where ringing would bend a fit).
+    The fit is a + b·exp(−t/τ) - the plateau of a first-order LF roll-off is an exponential,
+    and the straight line through its convex curve, extended back to the edge, sat below the
+    true level there: a false overshoot (100 Hz with f_L 20 Hz: 2.9 %, 40 Hz with f_L 10 Hz:
+    4.7 %) and a low tilt. τ is searched from PLATEAU_TAU_MIN half periods upwards; the line
+    (τ → ∞) is kept unless the exponential fits significantly better (F ratio > PLATEAU_F), so
+    noise on a flat plateau cannot pick a short τ that would blow up at the edge. ring: the
+    edge's ringing (rad/bin, decay/bin, from a first pass): the fit then starts RING_DECAY time
+    constants after the edge (at most RING_START_MAX of the half period) and a damped sine of
+    that frequency is fitted along with it, so ringing not yet decayed at 20 % no longer bends
+    the line (a DC-coupled amplifier with a 20 kHz ζ 0.1 ring read a tilt of 2.9 %, f_L
+    18.8 Hz) (review DSP8-1)."""
     h = e1 - e0
-    if use_line:
-        p0, p1 = int(e0 + 0.2 * h), int(e0 + 0.95 * h)
-        slope, icept = np.polyfit(np.arange(p0, p1), y2[p0:p1], 1)
-        return lambda i: slope * np.asarray(i, float) + icept
-    v = float(np.median(y2[int(e0 + 0.5 * h):int(e0 + 0.95 * h)]))
-    return lambda i: np.full(np.shape(i), v) if np.ndim(i) else v
+    if not use_line:
+        v = float(np.median(y2[int(e0 + 0.5 * h):int(e0 + 0.95 * h)]))
+        return lambda i: np.full(np.shape(i), v) if np.ndim(i) else v
+    start = 0.2 * h
+    extra = []
+    if ring is not None:
+        w, alpha = ring
+        start = max(start, min(RING_START_MAX * h, RING_DECAY / alpha if alpha > 0 else h))
+    p0, p1 = int(e0 + start), int(e0 + 0.95 * h)
+    i = np.arange(p0, p1, dtype=float)
+    yy = y2[p0:p1]
+    u = (i - p0) / h                                  # half periods from the start of the fit
+
+    def fit(col):
+        a = np.column_stack([np.ones_like(u), col] + extra)
+        c, *_ = np.linalg.lstsq(a, yy, rcond=None)
+        return c, float(np.sum((a @ c - yy) ** 2))
+
+    def ring_cols(w, alpha):
+        d = np.exp(-alpha * (i - p0))                 # 1 at the start of the fit
+        ph = w * (i - e0)
+        return [d * np.cos(ph), d * np.sin(ph)]
+
+    if ring is not None and math.exp(-alpha * (p0 - e0)) > 1e-5:
+        # the first pass's frequency and decay are good to ≈ 0.1 % and 1 %, but the
+        # ringing left at the start of the fit is still a few % of the step at ζ 0.1, so a
+        # small local search refines both (on the line model)
+        best = None
+        for kw in np.linspace(0.99, 1.01, 9):
+            for ka in np.linspace(0.8, 1.2, 9):
+                extra = ring_cols(w * kw, alpha * ka)
+                rss = fit(u)[1]
+                if best is None or rss < best[0]:
+                    best = (rss, kw, ka)
+        extra = ring_cols(w * best[1], alpha * best[2])
+
+    c_line, rss_line = fit(u)
+    slope, icept = c_line[1] / h, c_line[0] - c_line[1] * p0 / h
+    line = lambda j: slope * np.asarray(j, float) + icept  # noqa: E731
+    span = (p1 - p0) / h
+    if len(u) < 8 or span <= 0:
+        return line
+    best = None
+    for tau in np.geomspace(PLATEAU_TAU_MIN, 50.0, 48):
+        c, rss = fit(np.exp(-u / tau))
+        if best is None or rss < best[1]:
+            best = (tau, rss, c)
+    tau, rss, c = best
+    dof = max(1, len(u) - 2 - len(extra))
+    if not (rss_line - rss > PLATEAU_F * max(rss / dof, 1e-30 * float(np.mean(yy * yy)))):
+        return line                                   # no significant curvature: the line
+    if tau >= 50.0 or not np.all(np.isfinite(c)):
+        return line                                   # ill-conditioned: as good as a line
+    a0, b0 = float(c[0]), float(c[1])
+    return lambda j: a0 + b0 * np.exp(-((np.asarray(j, float) - p0) / h) / tau)
 
 
 def _edge(y2, e0, e1, before, after, dt):
@@ -293,11 +376,17 @@ def square_metrics(y, period_s):
         return None
     y2 = np.concatenate([y, y, y])
     tilt_ok = 1 / period_s <= TILT_MAX_F * 1.001
-    high = _plateau(y2, e_r, e_f, tilt_ok)
-    low_ = _plateau(y2, e_f, e_r + m, tilt_ok)
-    low = lambda i: low_(np.asarray(i, float) % m + (np.asarray(i, float) % m < e_f) * m)  # noqa: E731
-    r = _edge(y2, e_r + m, e_f + m, low, lambda i: high(np.asarray(i, float) - m), dt)
-    f = _edge(-y2, e_f, e_r + m, lambda i: -high(i), lambda i: -low_(i), dt)
+    def edges_with(high, low_):
+        low = lambda i: low_(np.asarray(i, float) % m + (np.asarray(i, float) % m < e_f) * m)  # noqa: E731
+        return (_edge(y2, e_r + m, e_f + m, low, lambda i: high(np.asarray(i, float) - m), dt),
+                _edge(-y2, e_f, e_r + m, lambda i: -high(i), lambda i: -low_(i), dt))
+
+    r, f = edges_with(_plateau(y2, e_r, e_f, tilt_ok), _plateau(y2, e_f, e_r + m, tilt_ok))
+    if tilt_ok and (r["ring_hz"] or f["ring_hz"]):
+        # second pass: the plateaus fitted after (and with) the ringing found in the first
+        # (review DSP8-1)
+        r, f = edges_with(_plateau(y2, e_r, e_f, True, _ring_bins(r, dt)),
+                          _plateau(y2, e_f, e_r + m, True, _ring_bins(f, dt)))
     hi = float(np.median(y2[int(e_r + 0.5 * (e_f - e_r)):int(e_r + 0.95 * (e_f - e_r))]))
     lo = float(np.median(y2[int(e_f + 0.5 * (m - e_f + e_r)):int(e_f + 0.95 * (m - e_f + e_r))]))
     tilt = 0.5 * (r["tilt"] + f["tilt"]) if tilt_ok else None
@@ -462,6 +551,14 @@ def waveform_clipped(x):
         parts.append(z)
     z = np.concatenate(parts)
     z = z - z.mean()
+    # the scope's quantisation step, from the first record's raw samples (0 for unquantised
+    # data): a record holding only part of a slow cycle (20 Hz in 6.5 ms) can have a side
+    # whose 1 % band below the peak is narrower than one step, and then every sample in it
+    # sits on one code and looks flat - a sine with 20 % H3 was taken for clipped. A side
+    # whose band is narrower than one step cannot show its shape and is not judged
+    # (review DSP8-5).
+    lv = np.unique(np.asarray(xs[0], float)[:200_000])
+    q = float(np.median(np.diff(lv))) if len(lv) > 1 else 0.0
     rms = float(np.sqrt(np.mean(z * z)))
     if rms <= 0:
         return False
@@ -474,7 +571,7 @@ def waveform_clipped(x):
         if len(v) < 16:
             return False
         p = float(np.percentile(v, 99.5))
-        if p <= 0:
+        if p <= 0 or 0.01 * p < q:
             return False
         broad = float(np.mean(v >= 0.99 * p))
         tight = float(np.mean(v >= 0.999 * p))

@@ -32,8 +32,8 @@ from PySide6.QtWidgets import (
 import hum_analysis as ha
 from hs3_common import driver_error, generator_off, probe_factors
 from si_units import fmt_freq, parse_freq
-from thd_tab import (CLIP_FRACTION, CH_COLORS, HS3_RANGES, NOMINAL_RATES, Hs3Backend, HzAxis,
-                     fmt_volt, pick_range, range_list, theme_color)
+from thd_tab import (CLIP_FRACTION, CH_COLORS, HEADROOM, HS3_RANGES, NOMINAL_RATES,
+                     Hs3Backend, HzAxis, fmt_volt, pick_range, range_list, theme_color)
 import theme
 from levels import PowerSpin
 
@@ -44,6 +44,11 @@ CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 RESOLUTIONS = [(1, "1.5 Hz (0.67 s)"), (2, "0.75 Hz (1.3 s)"), (4, "0.37 Hz (2.7 s)")]
 FLOOR_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0]   # instrument floor measured on these
 BIG_SIGNAL = 0.1        # V rms: more than hum + noise of any amplifier at rest
+# Continuous with Auto range: a range raised by one switch-on thump comes back down one step
+# after DOWN_RECORDS records in a row whose peak fits the next lower range with DOWN_MARGIN
+# times the usual headroom (hysteresis against the clip-up rule; review HIS8-6)
+DOWN_RECORDS = 3
+DOWN_MARGIN = 2.0
 
 
 def _db(v):
@@ -163,8 +168,11 @@ class HumWorker(QThread):
             fs, n = dev.configure(bits, fmax / c.divider, nmax, fs_min=2.2 * c.f_high)
             # The Range combo and FLOOR_RANGES are HS3 hardware ranges, but set_range takes
             # volts at the probe tip: scale by the probe factor (review FHI4-4). Simulators
-            # ignore the factors.
-            k = [1.0, 1.0] if c.simulate else list(probe_factors())
+            # ignore the factors. The backend's own factors (read when it opened), not a
+            # fresh probe_factors(): a probe change while "Opening…" gave a range 10× off
+            # and a floor stored under the wrong probe (review HIS8-3).
+            k = ([1.0, 1.0] if c.simulate
+                 else list(getattr(dev, "k", None) or probe_factors()))
             self.info.emit(f"{bits} bit · {fs / 1e3:.4g} kSa/s · {n} pts "
                            f"({n / fs:.3g} s) · bin {fs / n:.3g} Hz")
             if c.floor:
@@ -178,6 +186,7 @@ class HumWorker(QThread):
             else:
                 rng = [dev.set_range(c.range * k[ch], ch) for ch in chs]
             self.status.emit("Measuring…" if not c.continuous else "Measuring continuously…")
+            below = [0] * len(chs)
             while not self._stop:
                 caps, clipped = self._capture_set(dev, rng)
                 if caps is None:
@@ -190,6 +199,8 @@ class HumWorker(QThread):
                 self.result.emit(dict(chans=per, fs=fs, bits=bits, n=n, cfg=c, probe=k))
                 if not c.continuous:
                     break
+                if c.range is None:
+                    self._range_down(dev, rng, caps, below)
         except InterruptedError:
             self.status.emit("Stopped")
         except Exception as e:
@@ -226,6 +237,22 @@ class HumWorker(QThread):
             caps.append(xs)
         return caps, clipped
 
+    def _range_down(self, dev, rng, caps, below):
+        """Continuous with Auto range: Auto used only ever to raise the range, so one
+        switch-on thump left the rest of the session on a noisier range. A channel whose
+        peak fits the next lower range with DOWN_MARGIN x the headroom in DOWN_RECORDS
+        records in a row steps down one range (review HIS8-6)."""
+        for i, ch in enumerate(self.cfg.channels):
+            peak = max(float(np.max(np.abs(x[i]))) for x in caps)
+            lower = [r for r in range_list(dev, ch) if r < rng[i] * 0.9999]
+            if lower and peak * HEADROOM * DOWN_MARGIN <= lower[-1]:
+                below[i] += 1
+            else:
+                below[i] = 0
+            if below[i] >= DOWN_RECORDS:
+                rng[i] = dev.set_range(lower[-1], ch)
+                below[i] = 0
+
     def _autorange(self, dev, rng):
         chs = list(self.cfg.channels)
         for _ in range(8):
@@ -258,7 +285,10 @@ class HumWorker(QThread):
                 # so the floor silently did nothing (review HUM-R3-3)
                 out[(ch, rng[i])] = dict(noise=res.noise_rms, a_noise=res.a_noise_rms,
                                          hum=res.hum_rms, f_low=res.f_low, f_high=res.f_high,
-                                         fs=fs, n=res.n_samples, probe=k[ch], hw=r)
+                                         fs=fs, n=res.n_samples, probe=k[ch], hw=r,
+                                         # a floor from the simulator is not the HS3's
+                                         # (review HIS8-2)
+                                         simulate=bool(c.simulate))
         self.floor.emit(out)
         self.status.emit("Instrument floor stored")
 
@@ -586,8 +616,9 @@ class HumTab(QWidget):
                 return
             self._holding = True
         if not floor:
-            self.last = None              # a failed run must not leave the old result to export
-            self.export_btn.setEnabled(False)
+            # a failed or stopped run must not leave the old result to see or export
+            # (review HIS8-4; the floor measurement shows no result and keeps it)
+            self._clear_results()
         self.worker = HumWorker(cfg)
         self.worker.result.connect(self._on_result)
         self.worker.floor.connect(self._on_floor)
@@ -597,6 +628,25 @@ class HumTab(QWidget):
         self.worker.finished.connect(self._on_finished)
         self._set_running(True)
         self.worker.start()
+
+    def _clear_results(self):
+        """Nothing measured on screen or exportable: tiles, table, spectrum, hum bars
+        (review HIS8-4, as thd_tab's FFT4-1)."""
+        self.last = None
+        self.export_btn.setEnabled(False)
+        for val, sub, _ in self.tiles.values():
+            val.setText("–")
+            sub.setText(" ")
+        self.table.setRowCount(0)
+        for ch in (0, 1):
+            self.spec_curves[ch].setData([], [])
+            self.line_marks[ch].setData([], [])
+            self.bars[ch].setOpts(x=[], height=[], y0=[])
+        for ln in self.mains_lines:
+            self.spec_plot.removeItem(ln)
+        self.mains_lines = []
+        for ln in self.band_lines:
+            ln.hide()
 
     def measure_floor(self):
         box = QMessageBox(self)
@@ -665,20 +715,27 @@ class HumTab(QWidget):
             parts.append(f"CH{ch + 1}: {fmt_volt(lo['noise'])} (±0.2 V) … "
                          f"{fmt_volt(hi['noise'])} (±8 V)")
         d0 = data[next(iter(data))]
+        sim = "simulated, " if d0.get("simulate") else ""       # (review HIS8-2)
         # the resolution too: the floor applies only to measurements made with it
         # (review HUM-R3-3)
-        self.floor_label.setText(f"Stored (bin {d0['fs'] / d0['n']:.3g} Hz), noise without "
+        self.floor_label.setText(f"Stored ({sim}bin {d0['fs'] / d0['n']:.3g} Hz), noise without "
                                  f"hum in {fmt_freq(d0['f_low'])}–{fmt_freq(d0['f_high'])}:\n"
                                  + "\n".join(parts))
 
     # ------------------------------------------------------------------ results
-    def _floor_for(self, ch, rng, res, probe=None):
+    def _floor_for(self, ch, rng, res, probe=None, simulate=None):
         """(floor, note): the stored instrument floor for this channel and range if it was
-        measured with the same band, resolution and probe factor, else None; note says why a
-        stored floor does not apply ('' if there is none)."""
+        measured with the same band, resolution, probe factor and Simulate setting, else
+        None; note says why a stored floor does not apply ('' if there is none)."""
         fl = self.floor_data.get((ch, rng))
         if fl is None:
             return None, ""
+        # a floor measured in Simulate was subtracted from real measurements (and the
+        # other way round): the record holds the flag (review HIS8-2)
+        if simulate is not None and "simulate" in fl and bool(fl["simulate"]) != bool(simulate):
+            return None, ("HS3 floor not applied: it was measured in Simulate" if fl["simulate"]
+                          else "HS3 floor not applied: it was measured on the HS3, "
+                               "not in Simulate")
         # The range is in tip volts, so the same tip range can be another hardware range
         # after a probe change: the floor is tied to the probe factor it was measured with
         # (review FHI4-4).
@@ -694,6 +751,20 @@ class HumTab(QWidget):
             return None, "HS3 floor not applied: it was measured with another band"
         return fl, ""
 
+    def _floor_correction(self, x, d):
+        """(floor, note, amp) for one channel's result x of result d: the stored floor that
+        applies (or None and why not), and the noise without hum of the amplifier alone
+        (None when within 3 dB of the floor)."""
+        probe = d.get("probe")
+        res, ch = x["res"], x["ch"]
+        fl, note = self._floor_for(ch, x["range"], res,
+                                   probe=(probe[ch] if probe else None),
+                                   simulate=getattr(d["cfg"], "simulate", None))
+        amp = None
+        if fl is not None and res.noise_rms >= math.sqrt(2) * fl["noise"]:
+            amp = math.sqrt(res.noise_rms ** 2 - fl["noise"] ** 2)
+        return fl, note, amp
+
     def _on_result(self, d, rezoom=True, update_status=True):
         self.last = d
         c = d["cfg"]
@@ -706,22 +777,19 @@ class HumTab(QWidget):
         tiles = {k: [] for k in self.tiles}
         warnings = []
         notes = []          # information, not a problem with the measurement (no ⚠)
-        probe = d.get("probe")
         for x in chans:
             res, ch = x["res"], x["ch"]
             warn = "⚠ " if x["clipped"] else ""
-            fl, fl_note = self._floor_for(ch, x["range"], res,
-                                          probe=(probe[ch] if probe else None))
+            fl, fl_note, amp = self._floor_correction(x, d)
             noise_sub = f"{fmt_dbv(res.noise_rms)} · BW {fmt_freq(res.f_low)}–{fmt_freq(res.f_high)}"
             if fl_note:
                 noise_sub += " · HS3 floor not applied"     # why: in the status line
                 if fl_note not in notes:
                     notes.append(fl_note)
             if fl is not None:
-                if res.noise_rms < math.sqrt(2) * fl["noise"]:
+                if amp is None:
                     noise_sub = f"⚠ within 3 dB of the HS3 floor ({fmt_volt(fl['noise'])})"
                 else:
-                    amp = math.sqrt(res.noise_rms ** 2 - fl["noise"] ** 2)
                     noise_sub = f"amp only ≈ {fmt_volt(amp)} (HS3 floor {fmt_volt(fl['noise'])})"
             tiles["hum"].append((ch, warn + fmt_volt(res.hum_rms),
                                  f"{fmt_dbv(res.hum_rms)} · {_db(res.hum_rms / vref):.1f} dB "
@@ -899,6 +967,15 @@ class HumTab(QWidget):
                         w.writerow(["S/N A-weighted", _db(vref / res.a_rms), "dB"])
                     if res.total_rms > 0:
                         w.writerow(["S/N unweighted", _db(vref / res.total_rms), "dB"])
+                    # the instrument-floor correction shown on the Noise tile (review HIS8-6)
+                    fl, note, amp = self._floor_correction(x, d)
+                    if fl is not None:
+                        w.writerow(["HS3 floor (noise without hum)", fl["noise"], "V rms"])
+                        w.writerow(["Noise without hum, amp only",
+                                    amp if amp is not None else "within 3 dB of the HS3 floor",
+                                    "V rms" if amp is not None else ""])
+                    elif note:
+                        w.writerow(["HS3 floor", note, ""])
                     w.writerow([])
                     w.writerow(["Line", "Frequency (Hz)", "V rms", "dBV", "present",
                                 "noise in lobe (V rms)", "likely cause",

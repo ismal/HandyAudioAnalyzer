@@ -128,6 +128,10 @@ def _median_correction(n_avg):
 
 def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="bh7"):
     raw = np.atleast_2d(np.asarray(x, dtype=float))
+    # one NaN sample used to give NaN results with no error, as thd_analysis.analyze
+    # refuses it (review DSP8-4)
+    if not np.all(np.isfinite(raw)):
+        raise ValueError("The record holds invalid samples (NaN or infinite).")
     dc = float(raw.mean())
     peak = float(np.max(np.abs(raw - raw.mean(axis=1, keepdims=True))))
     pbin, tone, n, n_avg, _s1, _s2 = ta.power_spectrum(raw, window)

@@ -70,6 +70,11 @@ TRANSFORMER_PROBE_VPK = 0.05  # low-level (turns-ratio) scan of the transformer 
 INPUT_IMP_MAX_VPK = 0.5   # Input impedance is a small-signal check with the amplifier on
                           # and driven at its input: Start refuses a higher level (BIC6-5)
 BALANCE_MAX_VPK = 0.5     # Push-pull balance also drives a live amplifier's input (BIC7-5)
+ZERO_DC_FRACTION = 0.1    # a bias reading whose |DC| is at least this share of its range is
+                          # across a resistor (a shorted tip reads a few mV): the zero is
+                          # captured on the range of the last such reading and its
+                          # neighbours (review BIC8-4)
+NO_CH1 = "No signal on CH1: check the generator → CH1 wiring"
 DEFAULTS = {               # per sweep mode: start, stop, generator V pk, CH1 / CH2 probe
     1: ("20", "100k", 0.1, 10, 10),   # push-pull balance: 1:10 probes rated for B+
     2: ("20", "100k", 0.2, 1, 1),
@@ -159,6 +164,31 @@ def input_impedance(H, rs, y_scope):
     return 1 / y
 
 
+def ch2_advice(probe2):
+    """How to bring the primary down: a ×10 probe is only advised when CH2 does not
+    already have one (review BIC8-7)."""
+    if probe2 < 10:
+        return "lower the generator amplitude, or use a ×10 probe on CH2."
+    if probe2 < 100:
+        return "lower the generator amplitude, or use a ×100 probe on CH2."
+    return "lower the generator amplitude."
+
+
+def point_dead(r):
+    """A measure_point result without a usable CH1 signal: dead_ch1 or a non-finite
+    ratio (review BIC8-1, BIC8-3)."""
+    if r.get("dead_ch1"):
+        return True
+    try:
+        return not cmath.isfinite(h_from_point(r))
+    except (OverflowError, ValueError, TypeError):
+        return True
+
+
+def finite(v):
+    return v is not None and cmath.isfinite(complex(v))
+
+
 def r_parallel_c(z, f):
     """Equivalent R ∥ C of an impedance at f: (R Ω, C F)."""
     y = 1 / z
@@ -169,7 +199,7 @@ def r_parallel_c(z, f):
 def interp_complex(points, f, key):
     """Interpolated complex value at f from the measured (unclipped) points."""
     pts = sorted((p["freq"], p[key]) for p in points
-                 if p.get(key) is not None and not p.get("clip"))
+                 if finite(p.get(key)) and not p.get("clip"))     # no NaN (BIC8-3)
     if len(pts) < 2 or not pts[0][0] * 0.98 <= f <= pts[-1][0] * 1.02:
         return None
     lf = np.log10([p[0] for p in pts])
@@ -262,6 +292,7 @@ class BiasWorker(StepWorker):
             dev.should_stop = self._stopping
             dev.set_resolution(16)
             rng = [dev.set_range(ch, 8) for ch in (0, 1)]
+            dc_rng = [None, None]       # range of the last reading with real DC (BIC8-4)
             have_reading = False
             self.status.emit("Reading… (Stop to end)")
             while not self._stop:
@@ -273,14 +304,45 @@ class BiasWorker(StepWorker):
                     self.zero_pending.clear()
                 # a zero is taken on the range the readings use: autoranging a shorted
                 # probe would drop to the smallest range, whose offset is not the one for
-                # the 0.8 / 2 V range of the real reading (review BAL4-7)
-                fs, xs, clip = self._capture(dev, BIAS_FS, BIAS_N, rng, autorange=not zero)
-                out = {}
-                for ch in c.channels:
-                    x = xs[ch] * c.probes[ch]
-                    r = bias_reading(x, fs, c.mains, c.r_ohm[ch])
-                    r.update(clip=clip[ch], range=rng[ch] * c.probes[ch])
-                    out[ch] = r
+                # the 0.8 / 2 V range of the real reading (review BAL4-7). In the documented
+                # workflow the tips are already shorted before Zero is clicked, so the
+                # readings have autoranged down. The zero is captured on the range of the
+                # last reading across the resistor and on its two neighbours: with the
+                # autorange hysteresis the same DC settles on one of two adjacent ranges,
+                # depending on the direction it came from (review BIC8-4)
+                if zero:
+                    zeros = {ch: {} for ch in c.channels}
+                    out = None
+                    for step in (0, -1, 1):
+                        if self._stop:
+                            break
+                        for ch in (0, 1):
+                            rs = dev.ranges(ch)
+                            base = dc_rng[ch] if dc_rng[ch] is not None else rng[ch]
+                            i = min(range(len(rs)), key=lambda j: abs(rs[j] - base))
+                            want = rs[min(max(i + step, 0), len(rs) - 1)]
+                            if want != rng[ch]:
+                                rng[ch] = dev.set_range(ch, want)
+                        if step and all(rng[ch] * c.probes[ch] in zeros[ch]
+                                        for ch in c.channels):
+                            continue                # clamped at the end of the ranges
+                        fs, xs, clip = self._capture(dev, BIAS_FS, BIAS_N, rng,
+                                                     autorange=False)
+                        chans = self._bias_chans(xs, fs, clip, rng)
+                        for ch, d in chans.items():
+                            zeros[ch][d["range"]] = d["dc"]
+                        if out is None:
+                            out = chans
+                    if out is None:
+                        break
+                    for ch, d in out.items():
+                        d["zeros"] = zeros[ch]
+                else:
+                    fs, xs, clip = self._capture(dev, BIAS_FS, BIAS_N, rng)
+                    for ch in (0, 1):
+                        if abs(float(np.mean(xs[ch]))) >= ZERO_DC_FRACTION * rng[ch]:
+                            dc_rng[ch] = rng[ch]
+                    out = self._bias_chans(xs, fs, clip, rng)
                 self.reading.emit(dict(run=c.run, t=time.time(), chans=out, zero=zero))
                 if not zero:
                     have_reading = True
@@ -294,6 +356,16 @@ class BiasWorker(StepWorker):
         finally:
             if dev is not None:
                 dev.close()
+
+    def _bias_chans(self, xs, fs, clip, rng):
+        c = self.cfg
+        out = {}
+        for ch in c.channels:
+            x = xs[ch] * c.probes[ch]
+            r = bias_reading(x, fs, c.mains, c.r_ohm[ch])
+            r.update(clip=clip[ch], range=rng[ch] * c.probes[ch])
+            out[ch] = r
+        return out
 
 
 class SweepWorker(QThread):
@@ -412,8 +484,14 @@ class SweepWorker(QThread):
                     if r["clip_ch1"] or r["clip_ch2"]:
                         raise RuntimeError(
                             f"The primary clipped while measuring the turns ratio at the "
-                            f"low level ({low_amp:g} V pk, {f_act:.4g} Hz): use a ×10 "
-                            "probe on CH2, or lower the generator amplitude.")
+                            f"low level ({low_amp:g} V pk, {f_act:.4g} Hz): "
+                            + ch2_advice(c.probe2))
+                    # a dead CH1 gives a NaN ratio: max(n_max, nan) kept 0 and the
+                    # ceiling became infinite (review BIC8-1). Fatal, before full drive.
+                    if point_dead(r):
+                        raise RuntimeError(
+                            f"{NO_CH1} (at {f_act:.4g} Hz, while measuring the turns "
+                            "ratio at the low level). Nothing was driven at the full level.")
                     n_max = max(n_max, abs(h_from_point(r)) * c.probe2 / c.probe1)
                     break
         finally:
@@ -464,7 +542,8 @@ class SweepWorker(QThread):
                 dev.should_stop = lambda: self._abort_check(dev)
                 safe = (TRANSFORMER_CEILING_VPK * c.probe2 / n_max
                         if n_max > 0 else math.inf)
-                self._adopt_amp(dev)                # adopt a pending limit
+                # adopt a pending limit into cfg only: the generator is set after the
+                # ceiling check, never before it (review BIC8-6)
                 self._take_pending()
                 c.amplitude = self._cap(c.amplitude)
                 v_primary = n_max * c.amplitude
@@ -476,8 +555,8 @@ class SweepWorker(QThread):
                         f"{v_hs3:.3g} V at the HS3 input). That is above the safe ceiling "
                         f"{TRANSFORMER_CEILING_VPK:g} V at the HS3 input (keeping headroom "
                         f"below the HS3's {TRANSFORMER_MAX_VPK:g} V range, "
-                        f"{HS3_INPUT_MAX_VPK:g} V input rating): lower the generator "
-                        "amplitude, or use a ×10 probe on CH2.")
+                        f"{HS3_INPUT_MAX_VPK:g} V input rating): "
+                        + ch2_advice(c.probe2))
                 if self._stop:
                     raise Aborted
                 self._mode3_ceiling = safe
@@ -485,6 +564,7 @@ class SweepWorker(QThread):
             self.status.emit("Calibrating (open)…" if c.calibrating else "Sweeping…")
             k = c.probe2 / c.probe1
             stopped = False
+            dead_freqs = []                 # points without a CH1 signal (BIC8-3)
             for i, f in enumerate(c.freqs):
                 if self._stop:
                     stopped = True
@@ -499,7 +579,7 @@ class SweepWorker(QThread):
                     try:
                         wait(0.03 if c.simulate else 0.05 + 5.0 / f_act,
                              lambda: self._abort_check(dev))
-                        H, v1, v2, clip = 0j, 0.0, 0.0, False
+                        H, v1, v2, clip, dead = 0j, 0.0, 0.0, False, False
                         for _ in range(c.averages):
                             if self._adopt_amp(dev):
                                 self._restart_point = True
@@ -508,15 +588,26 @@ class SweepWorker(QThread):
                             if self._adopt_amp(dev):
                                 self._restart_point = True
                                 raise Aborted
-                            H += h_from_point(r)
-                            v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
                             clip = clip or r["clip_ch1"] or r["clip_ch2"]
                             if c.mode == 3 and clip:
                                 raise RuntimeError(
                                     f"The primary clipped at {f_act:.4g} Hz "
                                     f"({c.amplitude:g} V pk from the generator, "
-                                    f"{c.probe2:g}× probe): lower the generator "
-                                    "amplitude, or use a ×10 probe on CH2.")
+                                    f"{c.probe2:g}× probe): " + ch2_advice(c.probe2))
+                            if point_dead(r):
+                                # a NaN ratio passed "NaN > ceiling" unnoticed: in the
+                                # transformer mode the primary is no longer checked, so
+                                # it is fatal (review BIC8-1); elsewhere the point is no
+                                # measurement and is left out (review BIC8-3)
+                                if c.mode == 3:
+                                    raise RuntimeError(
+                                        f"{NO_CH1} (at {f_act:.4g} Hz). The sweep was "
+                                        "stopped and the generator switched off: without "
+                                        "CH1 the voltage on the primary cannot be checked.")
+                                dead = True
+                                break
+                            H += h_from_point(r)
+                            v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
                     except Aborted:
                         if self._stop:
                             stopped = True
@@ -530,6 +621,10 @@ class SweepWorker(QThread):
                     break
                 if stopped:
                     break
+                if dead:
+                    dead_freqs.append(f_act)
+                    self.progress.emit(i + 1, len(c.freqs))
+                    continue
                 p = dict(run=c.run, mode=c.mode, freq=f_act, H=H, clip=clip,
                          v1=v1 / c.averages * c.probe1, v2=v2 / c.averages * c.probe2,
                          calibrating=c.calibrating)
@@ -539,8 +634,8 @@ class SweepWorker(QThread):
                     if clip:
                         raise RuntimeError(
                             f"The primary clipped at {f_act:.4g} Hz ({c.amplitude:g} V "
-                            f"pk from the generator, {c.probe2:g}× probe): lower the "
-                            "generator amplitude, or use a ×10 probe on CH2.")
+                            f"pk from the generator, {c.probe2:g}× probe): "
+                            + ch2_advice(c.probe2))
                     n = abs(H)
                     v_primary = n * c.amplitude
                     v_hs3 = v_primary / c.probe2
@@ -551,8 +646,8 @@ class SweepWorker(QThread):
                             f"{v_hs3:.3g} V at the HS3 input). That is above the safe "
                             f"ceiling {TRANSFORMER_CEILING_VPK:g} V at the HS3 input "
                             f"(keeping headroom below the HS3's {TRANSFORMER_MAX_VPK:g} V "
-                            f"range, {HS3_INPUT_MAX_VPK:g} V input rating): lower the "
-                            "generator amplitude, or use a ×10 probe on CH2.")
+                            f"range, {HS3_INPUT_MAX_VPK:g} V input rating): "
+                            + ch2_advice(c.probe2))
                 if c.mode == 2:
                     zn = node_impedance(H, c.rs)
                     p["y_open"] = (1 / zn) if zn else None
@@ -564,8 +659,24 @@ class SweepWorker(QThread):
                         p["outside_cal"] = not open_cal_covers(f_act, c.open_cal)
                 self.point.emit(p)
                 self.progress.emit(i + 1, len(c.freqs))
-            self.status.emit("Stopped" if (self._stop or stopped) else
-                             ("Open calibration stored" if c.calibrating else "Done"))
+            if dead_freqs and not (self._stop or stopped) and \
+                    len(dead_freqs) == len(c.freqs):
+                raise RuntimeError(f"{NO_CH1} (no signal at any frequency).")
+            if self._stop or stopped:
+                self.status.emit("Stopped")
+            elif dead_freqs:
+                # not "Done" with NaN points; an open calibration with holes is refused
+                # (review BIC8-3)
+                where = (f"{len(dead_freqs)} frequenc{'y' if len(dead_freqs) == 1 else 'ies'}"
+                         f" ({fmt_freq(min(dead_freqs))} … {fmt_freq(max(dead_freqs))})")
+                if c.calibrating:
+                    self.status.emit(f"Calibration not stored: no signal at CH1 at {where}. "
+                                     "Check the generator → CH1 wiring.")
+                else:
+                    self.status.emit(f"No signal at CH1 at {where}, left out: check the "
+                                     "generator → CH1 wiring.")
+            else:
+                self.status.emit("Open calibration stored" if c.calibrating else "Done")
         except Aborted:
             self.status.emit("Stopped")
         except Exception as e:
@@ -708,9 +819,12 @@ class BalanceTab(QWidget):
         self.zero_btn = QPushButton("Zero (probe tips shorted)")
         self.zero_btn.setToolTip("While reading: short each probe tip to its ground clip (or\n"
                                  "connect it to the amplifier ground), then click. The next\n"
-                                 "reading is stored as the offset, on the range in use (which\n"
-                                 "is held for that reading), and taken off every later reading\n"
-                                 "on that range (the HS3 reads a few mV at 0 V). It is kept\n"
+                                 "readings (about 2 s) are stored as the offsets, on the range the\n"
+                                 "last reading across the resistor used and the ranges either\n"
+                                 "side of it (not the small range a shorted tip drops to), and\n"
+                                 "taken off every later reading on those ranges (the HS3 reads\n"
+                                 "a few mV at 0 V; each range has its own offset).\n"
+                                 "Read once across the resistors before zeroing. It is kept\n"
                                  "until you zero again.")
         self.zero_btn.setEnabled(False)
         self.zero_btn.clicked.connect(self._zero_clicked)
@@ -1032,14 +1146,20 @@ class BalanceTab(QWidget):
         self._set_running(False)
         c = self.cfg
         if c is not None and c.mode == 2 and c.calibrating:
-            pts = [(p["freq"], p["y_open"]) for p in self._cal_points if p["y_open"]]
-            drop = [abs(1 - p["H"]) for p in self._cal_points]
+            # a NaN entry is truthy and would poison every later sweep through
+            # np.interp: only finite points are stored (review BIC8-3)
+            pts = [(p["freq"], p["y_open"]) for p in self._cal_points
+                   if finite(p.get("y_open")) and p["y_open"] != 0]
+            drop = [abs(1 - p["H"]) for p in self._cal_points if finite(p.get("H"))]
             if drop and float(np.median(drop)) < 1e-3 and self.status.text() == \
                     "Open calibration stored":
                 pts = []
                 self.status.setText("Calibration not stored: CH2 reads the same as CH1, so "
                                     "no current flows into the HS3 input. Is the series "
                                     "resistor between them?")
+            if len(pts) < 2 and self.status.text() == "Open calibration stored":
+                self.status.setText("Calibration not stored: fewer than two valid points. "
+                                    "Check the generator → CH1 wiring.")
             if len(pts) >= 2 and self.status.text() == "Open calibration stored":
                 self.open_cal = pts
                 self.open_cal_probe = c.probe2
@@ -1070,7 +1190,8 @@ class BalanceTab(QWidget):
             # one normal reading has done so (review BIC6-6)
             self.status.setText("Zeroing after the first reading (to set the range)…")
         else:
-            self.status.setText("Zeroing at the next reading, on the range in use…")
+            self.status.setText("Zeroing at the next readings, on the ranges of the "
+                                "resistor readings…")
 
     def _on_reading(self, r):
         if r["run"] != self._run:
@@ -1080,8 +1201,10 @@ class BalanceTab(QWidget):
                 return                        # an unmatched zero after Stop: drop it (BIC7-9)
             self._zero_next = False
             for ch, d in r["chans"].items():
-                # per range: an offset taken on one HS3 range must not be applied on another
-                self.zero.setdefault(ch, {})[d.get("range", 0.0)] = d["dc"]
+                # per range: an offset taken on one HS3 range must not be applied on another;
+                # the worker zeroes the resistor reading's range and its neighbours (BIC8-4)
+                zs = d.get("zeros") or {d.get("range", 0.0): d["dc"]}
+                self.zero.setdefault(ch, {}).update(zs)
             self.status.setText("Zeroed: offset " + ", ".join(self._zero_text()) +
                                 ". Reading…")
             for q in self.avg.values():
@@ -1221,9 +1344,19 @@ class BalanceTab(QWidget):
                         self._add(self.trend, pg.PlotDataItem(
                             [a for a, _ in pts], [b for _, b in pts], pen=pg.mkPen(col, width=2)))
             z = self._zero_text()
+            # a zero applies only on the range it was taken on: say so when the reading
+            # in hand runs on another one (review BIC8-4)
+            off = []
+            if self.history:
+                for ch, d in sorted(self.history[-1]["chans"].items()):
+                    zs = self.zero.get(ch, {})
+                    if any(zs.values()) and d.get("range") not in zs:
+                        off.append(f"CH{ch + 1} now on ±{d.get('range', 0):g} V")
             self.key.setText("Live: one reading every ~0.7 s (16 bit, DC coupled); trend of the "
                              "last few minutes above" + (" · zero offset " + ", ".join(z)
-                                                         if z else " · not zeroed"))
+                                                         + " (taken off readings on that range)"
+                                                         if z else " · not zeroed")
+                             + (" · " + ", ".join(off) + ": not zeroed there" if off else ""))
             return
         labels = {1: (("Imbalance |CH2| / |CH1| − 1 (%)", None), ("Phase error from 180° (°)", None)),
                   2: (("|Zin|", "Ω"), ("Phase of Zin (°)", None)),
@@ -1271,8 +1404,9 @@ class BalanceTab(QWidget):
             return ""
         lines = []
         clip = any(p["clip"] for p in all_pts)
-        # a clipped point is not a measurement: it stays off the numbers (BAL4-4)
-        pts = [p for p in all_pts if not p.get("clip")]
+        # a clipped point is not a measurement: it stays off the numbers (BAL4-4), nor is
+        # a point without a CH1 signal (NaN ratio: no "nan %", no argmax on NaN; BIC8-3)
+        pts = [p for p in all_pts if not p.get("clip") and finite(p.get("H"))]
         f = [p["freq"] for p in pts]
         if pts and mode == 1:
             for fr in (20.0, 1e3, 20e3):

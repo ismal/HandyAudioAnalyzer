@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import replace
 
 import numpy as np
 import pyqtgraph as pg
@@ -400,6 +401,10 @@ class DistortionTab(QWidget):
         for w in (self.freq, self.band):
             w.editingFinished.connect(self._settings_changed)
         for w in (self.amp, self.K, self.captures):
+            # typing "500" must not send 5, then 50, to a running worker: 5 captures may
+            # already be done and end the run (review AMP8-5); arrows and the generator
+            # limit's setMaximum still apply at once
+            w.setKeyboardTracking(False)
             w.valueChanged.connect(self._settings_changed)
         for w in (self.channel, self.polarity, self.range, self.N, self.res):
             w.currentIndexChanged.connect(self._settings_changed)
@@ -516,9 +521,19 @@ class DistortionTab(QWidget):
     def _settings_changed(self, *_):
         if self.is_running():
             try:
-                self.worker.set_settings(self.read_settings())
+                s = self.read_settings()
             except ValueError as e:
                 self.status.setText(str(e))
+                # invalid Frequency / band text must not hold back a lowered generator limit
+                # or the generator switch: send the last valid settings with the current
+                # (capped) amplitude and on/off state (review AMP8-6)
+                s = getattr(self, "_sent", None)
+                if s is None or (s.gen_amp == self.amp.value()
+                                 and s.gen_on == self.gen_on.isChecked()):
+                    return
+                s = replace(s, gen_amp=self.amp.value(), gen_on=self.gen_on.isChecked())
+            self._sent = s
+            self.worker.set_settings(s)
         elif self.latest is not None:
             self._mark_stale()
 
@@ -546,6 +561,7 @@ class DistortionTab(QWidget):
         self.latest = None
         self._stale = False
         self._clear_display(s.reference)
+        self._sent = s                          # last valid settings given to the worker
         self.worker = DianaWorker(s, sim)
         self.worker.update.connect(self._on_update)
         self.worker.status.connect(self.status.setText)

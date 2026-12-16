@@ -101,23 +101,27 @@ def injection_max_amplitude(rs):
     return min(GEN_MAX_VPK, MAX_INJECT_A_PK * rs)
 
 
-def two_load_max_amplitude(r1, max_power=None):
+def two_load_max_amplitude(r1, max_power=None, r2=None):
     """Largest generator amplitude for two loads (V pk): at most TWO_LOADS_MAX_VPK and,
-    when the Amplifier tab's Max. output power and R1 are known, the input that would
-    give that power into R1 at a conservative ×20 assumed gain (review BIC7-7)."""
+    when the Amplifier tab's Max. output power is known, the input that would give that
+    power into the lower of R1 and R2 at a conservative ×20 assumed gain (review BIC7-7).
+    Sweep 2 drives R2 at the same amplitude, and R2 may be down to R1/4: the cap from R1
+    alone allowed up to 4× Max. output power there (review BIC8-5). R2 = 0 is open."""
     cap = TWO_LOADS_MAX_VPK
-    if max_power is not None and r1 > 0:
-        cap = min(cap, math.sqrt(2.0 * float(max_power) * float(r1))
-                  / TWO_LOADS_MAX_GAIN)
+    r = float(r1)
+    if r2 is not None and r2 > 0:
+        r = min(r, float(r2))
+    if max_power is not None and r > 0:
+        cap = min(cap, math.sqrt(2.0 * float(max_power) * r) / TWO_LOADS_MAX_GAIN)
     return cap
 
 
-def method_max_amplitude(method, rs, r1=None, max_power=None):
+def method_max_amplitude(method, rs, r1=None, max_power=None, r2=None):
     """Largest generator amplitude for a method (V pk), from its safety limits."""
     if method == TWO_LOADS:
         if r1 is None:
             return TWO_LOADS_MAX_VPK
-        return two_load_max_amplitude(r1, max_power)
+        return two_load_max_amplitude(r1, max_power, r2)
     return injection_max_amplitude(rs)
 
 
@@ -336,7 +340,8 @@ class ZoutWorker(QThread):
         c = self.cfg
         a = min(float(a), GEN_MAX_VPK,
                 method_max_amplitude(c.method, c.rs, getattr(c, "r1", None),
-                                     getattr(c, "max_power", None)))
+                                     getattr(c, "max_power", None),
+                                     getattr(c, "r2", None)))
         lim = getattr(c, "gen_limit", None)
         if lim is not None:
             a = min(a, float(lim))
@@ -435,12 +440,16 @@ class ZoutWorker(QThread):
             if not two:
                 self.status.emit("Sweeping…")
                 for i, (f_act, H, v1, v2, clip, caps) in enumerate(self._sweep(dev, rng)):
-                    dead = not ch2_signal(v1, v2)
+                    # a dead CH1 gives a NaN H: "no signal at CH1", not a NaN Zout that
+                    # passes the `is None` checks and reads "open" (review BIC8-3)
+                    no1 = not cmath.isfinite(H)
+                    dead = not no1 and not ch2_signal(v1, v2)
                     self.point.emit(dict(
                         ch=c.channel, run=c.run, freq=f_act, H=H, v1=v1, v2=v2,
-                        znode=node_impedance(H, c.rs),
-                        zout=None if dead else output_impedance(H, c.rs, c.load),
-                        no_ch2=dead, clip=clip, captures=caps, range1=rng[0], range2=rng[1]))
+                        znode=None if no1 else node_impedance(H, c.rs),
+                        zout=None if dead or no1 else output_impedance(H, c.rs, c.load),
+                        no_ch1=no1, no_ch2=dead, clip=clip, captures=caps,
+                        range1=rng[0], range2=rng[1]))
                     self.progress.emit(i + 1, n)
             else:
                 self.status.emit(f"Sweep 1 of 2, load R1 = {c.r1:g} Ω…")
@@ -481,12 +490,15 @@ class ZoutWorker(QThread):
                                      "Sweep 2 of 2, no load…")
                     for i, (f_act, H2, v1, v2, clip, caps) in enumerate(self._sweep(dev, rng)):
                         f1, H1, _a, v2a, clip1, caps1 = first[i]
-                        dead = not ch2_signal(v1, v2)
+                        no1 = not (cmath.isfinite(H1) and cmath.isfinite(H2))  # BIC8-3
+                        dead = not no1 and not ch2_signal(v1, v2)
                         self.point.emit(dict(
                             ch=c.channel, run=c.run, freq=f_act, H=H2, H1=H1, v1=v1, v2=v2,
                             v2_r1=v2a, znode=None,
-                            zout=None if dead else two_load_impedance(H1, H2, c.r1, c.r2),
-                            no_ch2=dead, clip=clip or clip1, captures=caps + caps1,
+                            zout=(None if dead or no1
+                                  else two_load_impedance(H1, H2, c.r1, c.r2)),
+                            no_ch1=no1, no_ch2=dead, clip=clip or clip1,
+                            captures=caps + caps1,
                             range1=rng[0], range2=rng[1]))
                         self.progress.emit(n + i + 1, 2 * n)
             self.status.emit("Stopped" if self._stop else "Done")
@@ -584,6 +596,7 @@ class ZoutTab(QWidget):
         self.amplitude.valueChanged.connect(self._on_amplitude_changed)
         self.rs.valueChanged.connect(self._apply_amplitude_limits)
         self.r1.valueChanged.connect(self._apply_amplitude_limits)
+        self.r2.valueChanged.connect(self._apply_amplitude_limits)   # BIC8-5
         self.averages = QSpinBox()
         self.averages.setRange(1, 16)
         self.averages.setValue(2)
@@ -764,8 +777,9 @@ class ZoutTab(QWidget):
                 "Generator level at the amplifier input: small, so the output stays well\n"
                 "below clipping on both loads (0.1 V pk is about 1 W from a ×20 amplifier\n"
                 f"into 8 Ω). Capped at {TWO_LOADS_MAX_VPK:g} V pk and, from Max. output\n"
-                f"power and R1 (a ×{TWO_LOADS_MAX_GAIN:g} gain assumed), lower still: the\n"
-                "amplifier is driven at its input directly. Limited on the Amplifier tab.")
+                f"power and the lower of R1 and R2 (a ×{TWO_LOADS_MAX_GAIN:g} gain assumed),\n"
+                "lower still: the amplifier is driven at its input directly (sweep 2 at\n"
+                "the same level on R2). Limited on the Amplifier tab.")
         else:
             self.wiring.setText(
                 "<b>Wiring</b> (one channel at a time): amplifier on, its <b>input shorted</b>, "
@@ -796,7 +810,8 @@ class ZoutTab(QWidget):
         lim = self._gen_limit()
         maxp = self.setup.max_power_w() if self.setup is not None else None
         cap = min(GEN_MAX_VPK, float(lim), method_max_amplitude(
-            self.method.currentIndex(), self.rs.value(), self.r1.value(), maxp))
+            self.method.currentIndex(), self.rs.value(), self.r1.value(), maxp,
+            self.r2.value()))
         top = max(self.amplitude.minimum(),
                   floor_to_decimals(cap, self.amplitude.decimals()))
         before = self.amplitude.value()
@@ -811,7 +826,8 @@ class ZoutTab(QWidget):
                 self.worker.set_max_power(maxp)
             cur = getattr(getattr(self.worker, "cfg", None), "amplitude", 0.0)
             if changed or cur > float(lim) or cur > method_max_amplitude(
-                    self.method.currentIndex(), self.rs.value(), self.r1.value(), maxp):
+                    self.method.currentIndex(), self.rs.value(), self.r1.value(), maxp,
+                    self.r2.value()):
                 if hasattr(self.worker, "set_amplitude"):
                     self.worker.set_amplitude(self.amplitude.value())
 
@@ -867,15 +883,18 @@ class ZoutTab(QWidget):
                     f"Use at least {TWO_LOADS_R1_MIN:g} Ω (e.g. 4 and 8 Ω, or 8 and 16 Ω).")
                 return
             maxp = self.setup.max_power_w() if self.setup is not None else None
-            cap = two_load_max_amplitude(r1, maxp)
+            cap = two_load_max_amplitude(r1, maxp, r2)
             if amp > cap + 1e-9:
+                rlo = min(r1, r2) if r2 > 0 else r1
+                which = "R2" if r2 > 0 and r2 < r1 else "R1"
                 QMessageBox.warning(
                     self, "Amplitude too high",
                     f"Two loads drives the amplifier's input directly: {amp:g} V pk is too "
-                    f"high (a ×{TWO_LOADS_MAX_GAIN:g} amplifier into R1 = {r1:g} Ω would be "
-                    f"driven at {amp * TWO_LOADS_MAX_GAIN:g} V pk). Keep the amplitude at "
-                    f"{cap:g} V pk or less (derived from Max. output power and R1; 0.1 V pk "
-                    "is about 1 W from a ×20 amplifier into 8 Ω).")
+                    f"high (a ×{TWO_LOADS_MAX_GAIN:g} amplifier into {which} = {rlo:g} Ω "
+                    f"would be driven at {amp * TWO_LOADS_MAX_GAIN:g} V pk). Keep the "
+                    f"amplitude at {cap:g} V pk or less (derived from Max. output power and "
+                    "the lower of R1 and R2; 0.1 V pk is about 1 W from a ×20 amplifier "
+                    "into 8 Ω).")
                 return
             if r2 > 0 and r2 < MIN_LOAD_RATIO * r1:
                 QMessageBox.warning(
@@ -1004,12 +1023,19 @@ class ZoutTab(QWidget):
             self.status.setText("Stopped")
         pts = self.data[self.cfg.channel] if self.cfg else []
         lost = [p for p in pts if p.get("no_ch2")]
-        if lost:
+        no1 = [p for p in pts if p.get("no_ch1")]
+        if no1:
+            # NaN points are not results: say so instead of "Done" alone (review BIC8-3)
+            self.status.setText(self.status.text() + f"  ⚠ no signal at CH1 at {len(no1)} "
+                                f"of {len(pts)} point(s), left out: check the CH1 probe "
+                                "and ground, and the generator connection.")
+        elif lost:
             self.status.setText(self.status.text() + f"  ⚠ no signal at CH2 at {len(lost)} "
                                 "point(s): check the CH2 probe and ground, and that the "
                                 "amplifier output is connected.")
         elif pts and self.cfg.method == TWO_LOADS and sum(
-                abs(p["H"] / p["H1"] - 1) < SAME_OUTPUT for p in pts if p.get("H1")) > 0.8 * len(pts):
+                abs(p["H"] / p["H1"] - 1) < SAME_OUTPUT for p in pts if p.get("H1")
+                and not p.get("no_ch1")) > 0.8 * len(pts):
             self.status.setText(self.status.text() + "  ⚠ the output hardly changed between "
                                 "the two sweeps: was the load changed to R2?")
         elif pts and all(p["zout"] is None for p in pts):
@@ -1134,6 +1160,10 @@ class ZoutTab(QWidget):
                    else f" · Rs {m['rs']:g} Ω")
             lines.append(f"<b style='color:{col}'>{CHANNELS[ch]}</b>"
                          f"<span style='color:gray'>{how}</span>")
+            no1 = [p for p in pts if p.get("no_ch1")]
+            if no1:
+                lines.append(f"&nbsp;&nbsp;<b>⚠ no signal at CH1</b> at {len(no1)} point(s), "
+                             "left out: check the CH1 probe and the generator connection")
             lost = [p for p in pts if p.get("no_ch2")]
             if lost:
                 lines.append(f"&nbsp;&nbsp;<b>⚠ no signal at CH2</b> at {len(lost)} point(s): "
@@ -1224,15 +1254,20 @@ class ZoutTab(QWidget):
                         z, zn, H, H1 = p["zout"], p["znode"], p["H"], p.get("H1")
                         d = (speaker_response_db(z, speaker_at(self._speaker, p["freq"]), nom)
                              if spk else None)
+                        # a point without CH1 signal is marked, not written as NaN
+                        # (review BIC8-3)
+                        h_ok = cmath.isfinite(H)
+                        h1_ok = bool(H1) and cmath.isfinite(H1)
                         w.writerow([CHANNELS[ch], p["freq"],
+                                    "no CH1 signal" if p.get("no_ch1") else
                                     abs(z) if z is not None else "open",
                                     math.degrees(cmath.phase(z)) if z is not None else "",
                                     nom / abs(z) if z else "",
                                     abs(zn) if zn is not None else "",
-                                    20 * math.log10(max(abs(H), 1e-15)),
-                                    math.degrees(cmath.phase(H)),
-                                    20 * math.log10(max(abs(H1), 1e-15)) if H1 else "",
-                                    math.degrees(cmath.phase(H1)) if H1 else "",
+                                    20 * math.log10(max(abs(H), 1e-15)) if h_ok else "",
+                                    math.degrees(cmath.phase(H)) if h_ok else "",
+                                    20 * math.log10(max(abs(H1), 1e-15)) if h1_ok else "",
+                                    math.degrees(cmath.phase(H1)) if h1_ok else "",
                                     p["v1"], p["v2"], "yes" if p["clip"] else "no"]
                                    + ([d if d is not None else ""] if spk else []))
         except OSError as e:

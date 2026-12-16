@@ -9,6 +9,7 @@ current measurement), and a menu with Load CSV…, Export CSV… and Clear.
 import csv
 import math
 import os
+import re
 import time
 
 import pyqtgraph as pg
@@ -43,6 +44,9 @@ def _number(s, comma_decimal):
             s = s.replace(",", "")
     elif "," in s and comma_decimal:
         s = s.replace(",", ".")
+    elif comma_decimal and re.fullmatch(r"[-+]?\d{1,3}(?:\.\d{3})+", s):
+        # decimal-comma file: '1.000' / '20.000' are thousands-grouped, not 1 / 20 (review SH8-1)
+        s = s.replace(".", "")
     v = float(s)
     if not math.isfinite(v):                     # no nan/inf gain or phase points
         raise ValueError(s)
