@@ -42,6 +42,7 @@ OWNER = "XY transfer"
 MODES = ["Input (CH1) and output (CH2)", "Both outputs (CH1, CH2)"]
 N_REC = 131072
 CYCLES = 20               # at least this many cycles per record
+PEAK_MARGIN = 2.0         # raw sample peak: power allowed over the limit (HIS9-7)
 REF_COLOR = "#7f7f7f"
 
 
@@ -147,13 +148,20 @@ class XYWorker(StepWorker):
             self.level.emit(amp, gain)
         return amp
 
-    def _check_xy_power(self, xs, dead, max_power):
-        """Stop if a captured output's (sine) peak is above Max. output power, as the
-        oscillation check does; the manual says XY warns above it (review HIS8-1)."""
+    def _check_xy_power(self, xs, folded, dead, max_power):
+        """Stop if a captured output is above Max. output power; the manual says XY warns
+        above it (review HIS8-1). Judged on the output's fundamental (folded: the record
+        folded into one cycle), the sine whose power is set: the raw sample peak stopped
+        the run on a parasitic oscillation or noise burst riding on the peaks, which is
+        what XY looks for (review HIS9-7). Clipping never raises the fundamental above the
+        unclipped sine's, and a wrong gain raises it as much as the peak. A raw peak at
+        more than PEAK_MARGIN times the power still stops."""
         outs = [ch for ch in self.cfg.channels if ch not in dead]
         if outs:
-            self._check_output_power(max(float(np.max(np.abs(xs[ch]))) for ch in outs),
+            self._check_output_power(max(abs(xa.fundamental(folded[ch])) for ch in outs),
                                      max_power, square=False)
+            self._check_output_power(max(float(np.max(np.abs(xs[ch]))) for ch in outs),
+                                     max_power, square=False, margin=PEAK_MARGIN)
 
     def _measure(self, dev):
         c = self.cfg
@@ -201,7 +209,8 @@ class XYWorker(StepWorker):
         mp0 = c.max_power
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
         # a limit lowered during the capture must not stop the run (HIS8-1)
-        self._check_xy_power(xs, dead, max(mp0, c.max_power))
+        self._check_xy_power(xs, [xa.fold(x, fs, f, m) for x in xs], dead,
+                             max(mp0, c.max_power))
         amp = self._sync_after_capture(dev, amp, gain)
         rnd = 0
         while not self._stop:
@@ -231,8 +240,8 @@ class XYWorker(StepWorker):
                     if amp != a0 or (c.power, c.load, c.max_power, c.gen_limit) != setup0:
                         restart = True                 # changed during the capture
                         break
-                    self._check_xy_power(xs, dead, c.max_power)        # HIS8-1
                     folded = [xa.fold(x, fs, f, m) for x in xs]
+                    self._check_xy_power(xs, folded, dead, c.max_power)    # HIS8-1
                     for ch in (0, 1):
                         ref = folded[0] if c.mode == 0 else folded[ch]
                         sums[ch] += xa.align_to(folded[ch], xa.fundamental(ref))

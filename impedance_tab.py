@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
 import bode_hs3
 import theme
 from dut_info import dut_rows
-from bode_refs import _number
+from bode_refs import _NUMERIC, _number, uses_decimal_comma
 from hs3_common import Aborted, driver_error, generator_off, wait
 from power_tab import LogAxis
 from scope_tab import CH_COLORS
@@ -63,6 +63,9 @@ MAX_INJECT_A_PK = 0.1  # injection: largest current Amplitude / (Rs + Znode) all
 TWO_LOADS_MAX_VPK = 1.0  # two loads drives the amplifier input: largest safe level, V pk
 TWO_LOADS_R1_MIN = 2.0    # two loads: smallest sane R1, Ω (less is a near short)
 TWO_LOADS_MAX_GAIN = 20.0  # assumed voltage gain when deriving the cap from Max. power
+TWO_LOADS_POWER_MARGIN = 0.9  # two loads: over Max. power, drive 0.9 × the level that fits
+TWO_LOADS_POWER_TRIES = 3  # two loads: lowerings at one frequency before the sweep stops
+TWO_LOADS_CH2_MIN = 1e-3  # two loads: CH2 (amplifier output) below this × CH1: no signal
 MIN_LOAD_RATIO = 0.25  # two loads: R2 below this × R1 is a near short, refused
 REPORT_FREQS = (20.0, 1e3, 20e3)
 METHODS = ["Injection (series resistor)", "Two loads"]
@@ -166,11 +169,13 @@ def two_load_impedance(H1, H2, r1, r2):
     return (H2 - H1) / den
 
 
-def ch2_signal(v1, v2):
-    """True when CH2 carries a usable signal: |v2| at least CH2_SIGNAL_MIN × |v1|. A dead
+def ch2_signal(v1, v2, min_ratio=CH2_SIGNAL_MIN):
+    """True when CH2 carries a usable signal: |v2| at least min_ratio × |v1|. A dead
     or swapped channel reads noise (H ≈ 1e-5) and used to give a few mΩ of Zout with a
-    damping factor in the thousands, instead of "no signal at CH2"."""
-    return abs(v2) >= CH2_SIGNAL_MIN * max(abs(v1), 1e-12)
+    damping factor in the thousands, instead of "no signal at CH2". Two loads uses
+    TWO_LOADS_CH2_MIN: CH2 is the amplifier output there, and the noise of a dead CH2 is
+    ~1e-4 of the small input level (review BIC9-5)."""
+    return abs(v2) >= min_ratio * max(abs(v1), 1e-12)
 
 
 def speaker_model(f):
@@ -190,7 +195,7 @@ def load_speaker(path):
     with open(path, encoding="utf-8-sig", errors="replace") as fh:
         lines = [ln.strip() for ln in fh.read().splitlines()]
     lines = [ln for ln in lines if ln and ln[0] not in "*#;!\"'"]
-    out, has_phase = [], True
+    rows = []
     for ln in lines:
         # "20 6.1 -3", "20;6,1;-3", "20,6.1,-3", "20, 6.1, -3", "20\t6,1": spaces, tabs and
         # semicolons separate (a comma inside a cell is then a decimal comma), else commas
@@ -198,13 +203,21 @@ def load_speaker(path):
         comma_decimal = len(cells) >= 2
         if not comma_decimal:
             cells = ln.split(",")
+        rows.append((cells, comma_decimal))
+    # '20.000' is 20000 only in a file that really uses decimal commas, decided per file from
+    # its data lines: a .zma written with '%.3f' ('20.000 45.125') read 20 kHz, 45 kΩ (SH9-1)
+    dot_groups = uses_decimal_comma(c for cells, cd in rows if cd and _NUMERIC.fullmatch(
+        cells[0].strip()) for c in cells)
+    out, has_phase = [], True
+    for cells, comma_decimal in rows:
+        groups = comma_decimal and dot_groups
         try:
-            f = _number(cells[0], comma_decimal)
-            m = _number(cells[1], comma_decimal)
+            f = _number(cells[0], comma_decimal, groups)
+            m = _number(cells[1], comma_decimal, groups)
         except (ValueError, IndexError):
             continue
         try:
-            ph = _number(cells[2], comma_decimal)
+            ph = _number(cells[2], comma_decimal, groups)
         except (ValueError, IndexError):
             ph, has_phase = 0.0, False
         if f > 0 and m > 0:
@@ -309,6 +322,8 @@ class ZoutWorker(QThread):
         self._go = threading.Event()
         self._new_amp = None
         self._restart_point = False
+        self._power_cap = None          # two loads: cap from the measured output power (BIC9-3)
+        self._power_what = self._power_note = ""
 
     def stop(self):
         self._stop = True
@@ -345,7 +360,46 @@ class ZoutWorker(QThread):
         lim = getattr(c, "gen_limit", None)
         if lim is not None:
             a = min(a, float(lim))
+        if self._power_cap is not None:
+            a = min(a, self._power_cap)
         return a
+
+    def _check_power(self, dev, f, v2, sweep):
+        """Two loads (review BIC9-3): the generator cap from Max. output power assumes a ×20
+        gain; a ×60 amplifier got 9× Max. output power. The measured output v2 (V pk) gives
+        v2²/(2·R) on the load of this sweep and, in sweep 1, v2²/(2·R2) predicted for sweep 2
+        (the same output voltage). Above Max. output power the drive is lowered to fit
+        (TWO_LOADS_POWER_MARGIN) and True is returned: measure the point again. RuntimeError
+        when even AMP_MIN would be too much."""
+        c = self.cfg
+        pmax = getattr(c, "max_power", None)
+        loads = ([("into R1 =", c.r1), ("predicted into R2 =", c.r2)] if sweep == 1 else
+                 [("into R2 =", c.r2)])
+        loads = [(name, r) for name, r in loads if r]          # R2 open: no power
+        if pmax is None or not pmax > 0 or not math.isfinite(v2) or not loads:
+            return False
+        p, name, r = max((v2 ** 2 / (2.0 * r), name, r) for name, r in loads)
+        if p <= pmax:
+            return False
+        a0 = c.amplitude
+        gain = v2 / a0 if a0 > 0 else float("inf")
+        a = a0 * math.sqrt(pmax / p) * TWO_LOADS_POWER_MARGIN
+        what = (f"{p:.3g} W {name} {r:g} Ω at {fmt_freq(f)} (measured gain ×{gain:.3g}) "
+                f"is above Max. output power ({pmax:g} W)")
+        if a < AMP_MIN:
+            raise RuntimeError(
+                f"Two loads stopped: {what} even at the lowest generator level "
+                f"({AMP_MIN:g} V pk). Check Max. output power on the Amplifier tab and the "
+                "amplifier's gain (volume control).")
+        self._power_cap = a if self._power_cap is None else min(self._power_cap, a)
+        a = self._limit(a0)
+        c.amplitude = a
+        dev.set_amplitude(a)
+        self._power_what = what
+        self._power_note = (f"{what}: generator lowered to {a:.3g} V pk. Set the Amplitude "
+                            f"to {floor_to_decimals(a):g} V pk or less.")
+        self.status.emit(f"⚠ {self._power_note}")
+        return True
 
     def _take_new_amp(self, dev=None):
         """Adopt a pending amplitude now; True when the applied amplitude changed."""
@@ -370,10 +424,13 @@ class ZoutWorker(QThread):
             return True
         return False
 
-    def _sweep(self, dev, rng):
-        """One sweep: (f, H, v1, v2, clip, captures) per frequency; ends early on Stop."""
+    def _sweep(self, dev, rng, power_sweep=None):
+        """One sweep: (f, H, v1, v2, clip, captures) per frequency; ends early on Stop.
+        power_sweep (two loads: 1 or 2): each point's output is checked against Max. output
+        power and measured again at a lowered level when above it (review BIC9-3)."""
         c = self.cfg
         for f in c.freqs:
+            lowered = 0
             while True:
                 if self._stop:
                     return
@@ -403,6 +460,14 @@ class ZoutWorker(QThread):
                         raise
                     continue
                 if self._take_new_amp(dev):
+                    continue
+                if power_sweep and self._check_power(dev, f_act, v2 / c.averages, power_sweep):
+                    lowered += 1                   # bounded: no endless re-measuring
+                    if lowered > TWO_LOADS_POWER_TRIES:
+                        raise RuntimeError(
+                            f"Two loads stopped: {self._power_what} even after lowering "
+                            f"the generator {TWO_LOADS_POWER_TRIES} times. Check Max. output "
+                            "power on the Amplifier tab and the amplifier's gain.")
                     continue
                 yield f_act, H / c.averages, v1 / c.averages, v2 / c.averages, clip, caps
                 break
@@ -454,9 +519,17 @@ class ZoutWorker(QThread):
             else:
                 self.status.emit(f"Sweep 1 of 2, load R1 = {c.r1:g} Ω…")
                 first = []
-                for i, m in enumerate(self._sweep(dev, rng)):
+                for i, m in enumerate(self._sweep(dev, rng, power_sweep=1)):
                     first.append(m)
                     self.progress.emit(i + 1, 2 * n)
+                live = [m for m in first if cmath.isfinite(m[1])]
+                if not self._stop and live and not any(
+                        ch2_signal(m[2], m[3], TWO_LOADS_CH2_MIN) for m in live):
+                    # a dead CH2 on R1 gave a plausible Zout ≈ R2 (review BIC9-5): stop
+                    # before the load swap instead of measuring sweep 2 for nothing
+                    raise RuntimeError(
+                        f"No signal at CH2 in sweep 1 (load R1 = {c.r1:g} Ω): check the CH2 "
+                        "probe and ground, and that CH2 is on the amplifier output.")
                 if not self._stop:
                     # no signal while the loads are swapped (a tube amplifier must not run
                     # open with signal); asked in the GUI, which calls proceed() or stop()
@@ -488,10 +561,13 @@ class ZoutWorker(QThread):
                         self._restart_point = False
                     self.status.emit(f"Sweep 2 of 2, load R2 = {c.r2:g} Ω…" if c.r2 else
                                      "Sweep 2 of 2, no load…")
-                    for i, (f_act, H2, v1, v2, clip, caps) in enumerate(self._sweep(dev, rng)):
-                        f1, H1, _a, v2a, clip1, caps1 = first[i]
+                    for i, (f_act, H2, v1, v2, clip, caps) in enumerate(
+                            self._sweep(dev, rng, power_sweep=2)):
+                        f1, H1, v1a, v2a, clip1, caps1 = first[i]
                         no1 = not (cmath.isfinite(H1) and cmath.isfinite(H2))  # BIC8-3
-                        dead = not no1 and not ch2_signal(v1, v2)
+                        # CH2 in both sweeps: a dead CH2 on R1 gave Zout ≈ R2 (BIC9-5)
+                        dead = not no1 and not (ch2_signal(v1, v2, TWO_LOADS_CH2_MIN) and
+                                                ch2_signal(v1a, v2a, TWO_LOADS_CH2_MIN))
                         self.point.emit(dict(
                             ch=c.channel, run=c.run, freq=f_act, H=H2, H1=H1, v1=v1, v2=v2,
                             v2_r1=v2a, znode=None,
@@ -501,7 +577,9 @@ class ZoutWorker(QThread):
                             captures=caps + caps1,
                             range1=rng[0], range2=rng[1]))
                         self.progress.emit(n + i + 1, 2 * n)
-            self.status.emit("Stopped" if self._stop else "Done")
+            # the drive lowered for Max. output power: said with the result (BIC9-3)
+            self.status.emit("Stopped" if self._stop else
+                             f"Done  ⚠ {self._power_note}" if self._power_note else "Done")
         except Aborted:
             self.status.emit("Stopped")
         except Exception as e:
@@ -779,7 +857,8 @@ class ZoutTab(QWidget):
                 f"into 8 Ω). Capped at {TWO_LOADS_MAX_VPK:g} V pk and, from Max. output\n"
                 f"power and the lower of R1 and R2 (a ×{TWO_LOADS_MAX_GAIN:g} gain assumed),\n"
                 "lower still: the amplifier is driven at its input directly (sweep 2 at\n"
-                "the same level on R2). Limited on the Amplifier tab.")
+                "the same level on R2). Limited on the Amplifier tab. The measured output\n"
+                "is checked too: above Max. output power the level is lowered to fit.")
         else:
             self.wiring.setText(
                 "<b>Wiring</b> (one channel at a time): amplifier on, its <b>input shorted</b>, "

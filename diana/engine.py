@@ -275,8 +275,10 @@ def analyse(x, w=None, K=config.DEFAULT_HARMONICS, fs=None, band=None, lsb=None,
 
                 def band_rms(e):
                     E = np.abs(np.fft.rfft(e * g)) ** 2
-                    P = (E[0] + 2.0 * E[1:kb + 1].sum()) / (N * S2)
-                    return math.sqrt(P)
+                    P = E[0] + 2.0 * E[1:kb + 1].sum()
+                    if kb == N // 2 and N % 2 == 0:
+                        P -= E[kb]          # Nyquist: one bin, not a pair (review DSP9-5)
+                    return math.sqrt(P / (N * S2))
                 cap.thdn_band = band_rms(e1) / a1rms
                 cap.noise_band = band_rms(eK) / a1rms
         ph = w * n + phi1
@@ -325,7 +327,10 @@ def analyse_coherent(x, M, K=config.DEFAULT_HARMONICS, fs=None, band=None, lsb=N
 
             def band_rms(e):
                 E = np.abs(np.fft.rfft(e)) ** 2
-                return math.sqrt((E[0] + 2.0 * E[1:kb + 1].sum()) / N ** 2)
+                P = E[0] + 2.0 * E[1:kb + 1].sum()
+                if kb == N // 2 and N % 2 == 0:
+                    P -= E[kb]              # Nyquist: one bin, not a pair (review DSP9-5)
+                return math.sqrt(P / N ** 2)
             cap.thdn_band = band_rms(e1) / a1rms
             cap.noise_band = band_rms(eK) / a1rms
     bins = np.floor((w * n + phi1) * fold_bins / TWO_PI).astype(np.int64) % fold_bins

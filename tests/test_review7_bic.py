@@ -115,7 +115,9 @@ def test_bic7_1_transformer_clip_in_mode3_is_fatal(monkeypatch):
             return h * self.cfg.probe1 / self.cfg.probe2
 
     monkeypatch.setattr(bt, "SimBalance", ClipFull)
-    cfg = SimpleNamespace(run=1, mode=3, freqs=[20.0], amplitude=12.0, rs=100e3,
+    # 3 V pk: 75 V pk on the primary passes the low-level check (12 V pk is now refused
+    # there by the 100 V pk primary limit, review BIC9-2)
+    cfg = SimpleNamespace(run=1, mode=3, freqs=[20.0], amplitude=3.0, rs=100e3,
                           c_in=100e-12, open_cal=None, calibrating=False, probe1=1,
                           probe2=10, averages=1, resolution=12, mains=50.0, simulate=True,
                           record_length=10000, periods=20)

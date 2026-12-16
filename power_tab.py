@@ -48,7 +48,14 @@ MIN_GAIN = 0.1        # below this the probe found no amplifier (off, standby, v
 MAX_STEP = 4.0        # the generator level rises at most 4× (12 dB) from one step to the next
 LIMIT_NEAR = 0.95     # the ramp ends on Max. output power once a point is this close to it
 LIMIT_TRIES = 3       # steps aimed at Max. output power (not held by MAX_STEP) at most
+LIMIT_AIM = 0.97      # with a gain rising with level, aim this far below Max. output power
+LIMIT_RISE = 1.5      # ... and near it raise the power at most this much a step (FFT9-3)
+EXPANDING = 0.01      # gain rising faster than drive^0.01 over the last steps: expanding
 MIN_BINS = 40         # fundamental at least this many bins from DC (as choose_acquisition)
+NO_SIGNAL = 0.01      # a channel below 1 % (−40 dB) of the expected output has no signal
+FOLLOW_FRAC = 0.1     # a step that gives less than 10 % of the rise asked for (in dB) ...
+FOLLOW_MIN = 1.2      # ... of at least 1.2x the power, twice in a row: output stuck (FFT9-5)
+NAN = float("nan")
 
 
 def check_probe_gain(gain):
@@ -58,6 +65,48 @@ def check_probe_gain(gain):
         raise RuntimeError(
             f"Hardly any signal at the output (gain {gain:.3g} at the probe level): is the "
             "amplifier on (not on standby), warmed up, with the volume up? Check the wiring.")
+
+
+def dead_channels(p, chs, expect=None):
+    """Channels of a measured point that have no signal (lead off, dead channel): output
+    below NO_SIGNAL of the other channel's, or of `expect` (V rms that the drive and the
+    gain measured last imply). Such a channel's noise read as THD 166–280 % at ~1e-11 W and
+    ended the ramp with "THD limit reached" or "lower the power" (review FFT9-2). A NaN
+    level is unreadable, not dead: the callers handle that as before (FHI4-2)."""
+    ref = max([p["v1"][ch] for ch in chs if math.isfinite(p["v1"][ch])]
+              + [expect if expect is not None and math.isfinite(expect) else 0.0])
+    if not ref > 0:
+        return []
+    return [ch for ch in chs if math.isfinite(p["v1"][ch]) and p["v1"][ch] < NO_SIGNAL * ref]
+
+
+def gain_slope(gains, span=1.1):
+    """d ln(gain) / d ln(drive) from the last (drive, gain) pair back to the latest one
+    at a drive at least `span` x lower; 0 when there is none. Two points close together
+    (a short re-aim) said nothing about the trend (review FFT9-3)."""
+    v1, g1 = gains[-1]
+    for v0, g0 in reversed(gains[:-1]):
+        if 0 < v0 * span <= v1:
+            return math.log(g1 / g0) / math.log(v1 / v0)
+    return 0.0
+
+
+def no_signal_reason(dead):
+    """Stop reason for the channels in `dead` (review FFT9-2)."""
+    return f"No signal on {' and '.join(f'CH{ch + 1}' for ch in dead)} (check the wiring)"
+
+
+def drop_channels(p, dead):
+    """Leave the dead channels out of a point: their values NaN, not in p['chs'], so they
+    are not plotted, tabulated or exported (review FFT9-2)."""
+    for ch in dead:
+        for key in ("v1", "power", "thd", "thdn"):
+            p[key][ch] = NAN
+        p["h"][ch] = {}
+    p["chs"] = [ch for ch in p["chs"] if ch not in dead]
+    return p
+
+
 SYMBOLS = ("o", "s", "t", "d", "+")                  # one per test frequency
 QUANTITIES = [("thd", "THD", Qt.SolidLine), ("thdn", "THD+N", Qt.DashLine),
               ("h2", "H2", Qt.DotLine), ("h3", "H3", Qt.DashDotLine)]
@@ -323,6 +372,7 @@ class PowerSweepWorker(QThread):
         self._power_clamps = 0             # times a lowered max power cut the drive
         self._power_lowered = False         # Max. output power was lowered this run
         self._seen_max_power = getattr(cfg, "max_power", None)
+        self.dead_chs = []                 # channels without signal that ended a ramp (FFT9-2)
 
     def stop(self):
         self._stop = True
@@ -577,9 +627,11 @@ class PowerSweepWorker(QThread):
         return float(dev.gen.frequency)
 
     def _sweep(self, dev, rates, fi, f):
-        """One frequency: returns the reason it ended."""
+        """One frequency: returns the reason it ended (self.dead_chs: the channels that had
+        no signal, when that ended it)."""
         c = self.cfg
         chs = list(c.channels)
+        self.dead_chs = []
         self._adopt_gen_limit(dev)
         if self._load_error:
             return self._load_error
@@ -609,9 +661,18 @@ class PowerSweepWorker(QThread):
         if self._load_error:
             return self._load_error
         vin = p["vin"]
+        # one channel far below the other: no signal there (lead off, dead channel); the
+        # ramp read its noise as THD 200 % and stopped "THD limit reached" (review FFT9-2)
+        dead = dead_channels(p, chs)
+        if dead:
+            self.dead_chs = dead
+            return no_signal_reason(dead)
         gain = max(p["v1"][ch] for ch in chs) / vin
         check_probe_gain(gain)
         self._gain = gain
+        # drive and power of the point before: does the output still follow (FFT9-5)
+        prev_vin, prev_power, stuck = vin, max(p["power"][ch] for ch in chs), 0
+        gains = [(vin, gain)]                # (drive, gain) of the points so far (FFT9-3)
 
         # 2. power steps from the start power up
         k = 0
@@ -632,7 +693,16 @@ class PowerSweepWorker(QThread):
                 if finite_max(last_p["thd"][ch] for ch in chs) > c.max_thd:
                     return f"THD limit {c.max_thd:g} % reached"
             target = c.p_start * 10 ** (k / c.ppd)
-            limit_step = target > c.max_power * 1.0001
+            # a gain that rose with the drive over the last steps (expanding) rises on: the
+            # step aimed at the limit with the last gain landed up to 13 % above it
+            # (review FFT9-3). Then aim a little below the limit, and near it raise the
+            # power at most LIMIT_RISE x from the point before (at the gain measured there),
+            # after one step to LIMIT_AIM / LIMIT_RISE of the limit when that point is
+            # lower: the gain changes little over such a step. A compressing amplifier
+            # lands short anyway and keeps aiming at the limit itself (FFT8-1)
+            expanding = gain_slope(gains) > EXPANDING
+            top = c.max_power * (LIMIT_AIM if expanding else 1.0)
+            limit_step = target > top * 1.0001
             if limit_step:
                 # aim at the limit itself until a point is close to it. One step with the
                 # previous (higher) gain landed a compressing amplifier well short (7.36 W
@@ -642,8 +712,16 @@ class PowerSweepWorker(QThread):
                     return f"power limit {fmt_w(c.max_power)} reached"
                 if limit_tries >= LIMIT_TRIES:
                     return f"power limit: reached only {fmt_w(last_power)}"
-                target = c.max_power
+                target = top
             want = math.sqrt(target * c.load) / gain
+            approach = False
+            if expanding:
+                v_near = math.sqrt(top / LIMIT_RISE * c.load) / gain
+                if want > v_near * 1.001:
+                    cap = max(v_near, last_vin * math.sqrt(LIMIT_RISE))
+                    if cap < want * 0.999:
+                        want, approach = cap, True
+            aim = (want * gain) ** 2 / c.load      # the power this step is aimed at
             # never more than MAX_STEP above the level measured last: a wrong gain estimate
             # then costs a few steps, not an overdriven amplifier
             vin = min(want, max(last_vin, PROBE_VRMS) * MAX_STEP)
@@ -695,14 +773,33 @@ class PowerSweepWorker(QThread):
             power_clamped = self._power_clamps > p0
             vin = p["vin"]
             last_vin = vin
-            p["target"] = min(target, c.max_power)
+            p["target"] = min(aim, c.max_power)
             p["levelling"] = levelling and not at_gen_limit
+            # a channel far below the other one, or below what this drive gives at the gain
+            # measured last: no signal there (lead off, dead channel). Its point is left out
+            # and the ramp ends; its noise read as THD 200 % (review FFT9-2)
+            dead = dead_channels(p, chs, gain * vin)
+            if dead:
+                self.dead_chs = dead
+                end = p["ramp_end"] = no_signal_reason(dead)
+                if len(dead) < len(chs):
+                    self._on_step(drop_channels(p, dead))
+                return end
             last_power = max(p["power"][ch] for ch in chs)
             last_p = p
             g = max(p["v1"][ch] for ch in chs) / vin
             if g > 0:
                 gain = g
+                gains.append((vin, g))
                 self._gain = gain
+            # the output no longer follows the drive (an output stage or limiter at its end
+            # with THD still low): two steps in a row that asked for FOLLOW_MIN x the power
+            # or more gave under FOLLOW_FRAC of that rise in dB. The ramp went on to the
+            # generator limit (0.385 -> 12 V pk at a flat 2 W; review FFT9-5)
+            asked = (vin / prev_vin) ** 2 if prev_vin > 0 else 1.0
+            if asked >= FOLLOW_MIN and prev_power > 0:
+                stuck = 0 if last_power / prev_power >= asked ** FOLLOW_FRAC else stuck + 1
+            prev_vin, prev_power = vin, last_power
             if any(p["clip"]):
                 end = "an input clipped (output above the HS3 range)"
             else:
@@ -713,14 +810,17 @@ class PowerSweepWorker(QThread):
                 end = f"power limit {fmt_w(c.max_power)} reached"
             if not end and at_gen_limit:
                 end = f"generator limit {lim:g} V pk reached"
+            if not end and stuck >= 2:
+                end = f"output no longer follows the drive at {fmt_w(last_power)}"
             p["ramp_end"] = end
             self._on_step(p)
             if end:
                 return end
-            if not p["levelling"]:
+            if not p["levelling"] and not approach:
                 # this target is measured: on to the next. A step held back by MAX_STEP was
                 # only on the way to it: aim at the same target again, so the ramp really
-                # starts at the start power and keeps its steps per decade (review DPF-5)
+                # starts at the start power and keeps its steps per decade (review DPF-5).
+                # So was a step held back near the limit (FFT9-3), though it is shown
                 k += 1
                 limit_tries += limit_step
         return "stopped"
@@ -1158,8 +1258,9 @@ class PowerTab(QWidget):
                     pw = power_at_thd(pts, ch, lvl)
                     # no THD at all (no harmonic in the band): "< start" claimed the level was
                     # passed from the first point (review DPF3-1)
+                    # finite_max: a point that lost this channel (no signal, FFT9-2) is NaN
                     vals.append(fmt_w(pw) if pw else "–" if top != top else
-                                f"> {fmt_w(max(p['power'][ch] for p in pts))}"
+                                f"> {fmt_w(finite_max(p['power'][ch] for p in pts))}"
                                 if top < lvl else "< start")
                 rows.append((fmt_freq(f), ch, vals))
         self.summary.setRowCount(len(rows))

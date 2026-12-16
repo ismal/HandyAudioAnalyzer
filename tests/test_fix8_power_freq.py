@@ -61,13 +61,15 @@ class SeededAmp(power_tab.SimAmp):
 
 
 class CappedAmp(SeededAmp):
-    """Hard compression in front of the amplifier: the output never rises above what an
-    input of CAP V pk gives (~2.2 W), however far the generator is turned up."""
+    """Hard compression in front of the amplifier: above an input of CAP V pk (~2 W) the
+    input rises only as the 0.3th power of the drive, so the limit stays out of reach
+    however far the generator is turned up. (It was a flat cap; since review FFT9-5 an
+    output that no longer follows the drive at all ends the ramp before the limit tries.)"""
     CAP = 0.3
 
     def capture(self, should_stop=None):
         amp = self.amp
-        self.amp = min(amp, self.CAP)
+        self.amp = amp if amp <= self.CAP else self.CAP * (amp / self.CAP) ** 0.3
         try:
             return super().capture(should_stop)
         finally:

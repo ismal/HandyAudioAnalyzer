@@ -185,10 +185,12 @@ class SweepWorker(QThread):
             freqs = c.freqs
             rng_state = [dev.set_range(0, 8), dev.set_range(1, 8)]
             dev.set_generator_trigger(c.mode == "stereo")
-            self._adopt_amp(dev)                    # limit lowered while opening
             if self._stop:                          # stopped during the setup above
                 self.status.emit("Stopped")
                 return
+            # a limit lowered while opening: adopted right before the start, so nothing
+            # runs between reading it and starting the generator at it (review BOD9-7)
+            self._adopt_amp(dev)
             dev.start_generator(freqs[0], c.amplitude)
             self.status.emit("Sweeping…")
             stopped = False
@@ -248,6 +250,11 @@ def _clipped(r, side):
     if "gain2_db" in r:
         return bool(r.get("clip_ch1" if side == 0 else "clip_ch2"))
     return side == 0 and bool(r.get("clip_ch1") or r.get("clip_ch2"))
+
+
+def _finite(r, *keys):
+    """All `keys` of result `r` are present and finite (NaN: a point left out of the plots)."""
+    return all(math.isfinite(r.get(k, float("nan"))) for k in keys)
 
 
 # CSV column order (review BOD6-4/SH7-9): shared with bode_hs3.save_csv so the header is
@@ -1282,10 +1289,20 @@ class BodeTab(QWidget):
                   else probe_factors())
         if not self.simulate.isChecked() and cal.probes is not None \
                 and cal.probes_differ(probes):
-            text += (f"\n⚠ made with probes ×{cal.probes[0]:g} / ×{cal.probes[1]:g}; the "
-                     f"current probes are ×{probes[0]:g} / ×{probes[1]:g}. The correction "
-                     "includes the probe factors, so it is not applied: calibrate again "
-                     "with these probes.")
+            if not self._busy_sweep() and self._shown_corrected_by(cal):
+                # the shown sweep was corrected with its own probe snapshot, which matches
+                # the calibration: only the next sweep cannot use it (review BOD9-2)
+                sp = self._sweep_probes if self._sweep_probes is not None else cal.probes
+                text += (f"\n⚠ made with probes ×{cal.probes[0]:g} / ×{cal.probes[1]:g}; "
+                         f"the shown sweep (probes ×{sp[0]:g} / ×{sp[1]:g}) is corrected. "
+                         f"The current probes are ×{probes[0]:g} / ×{probes[1]:g}: the "
+                         "correction includes the probe factors, so the next sweep will "
+                         "not be corrected. Calibrate again with these probes.")
+            else:
+                text += (f"\n⚠ made with probes ×{cal.probes[0]:g} / ×{cal.probes[1]:g}; "
+                         f"the current probes are ×{probes[0]:g} / ×{probes[1]:g}. The "
+                         "correction includes the probe factors, so it is not applied: "
+                         "calibrate again with these probes.")
         if self.apply_cal.isChecked() and self.results and not self._calibrating:
             uncal = self._uncalibrated(0)
             mismatch = sum(1 for r in self.results if r.get("cal_probe_differs"))
@@ -1308,6 +1325,15 @@ class BodeTab(QWidget):
 
     def _busy_sweep(self):
         return self._running
+
+    def _shown_corrected_by(self, cal):
+        """Some shown point was corrected by `cal` (with the sweep's probe snapshot)."""
+        if self._calibrating:
+            return False
+        sim = self._cfg.simulate if self._cfg is not None else None
+        return any(r.get("calibrated")
+                   and self._active_calibration(bode_cal.result_mode(raw), sim) is cal
+                   for raw, r in zip(self.raw_results, self.results))
 
     def _derive(self):
         """self.results = raw results, calibrated (if wanted) and phase-unwrapped."""
@@ -1372,8 +1398,18 @@ class BodeTab(QWidget):
             self._show_hover("")
             return
         x = 10 ** vb.mapSceneToView(pos).x()
-        r = min(self.results, key=lambda r: abs(np.log10(r["freq_hz"]) - np.log10(x)))
         view = self.view.currentIndex()
+        # only points the shown traces have: a dead-CH1 or trigger-failed point (NaN) is
+        # left out of the plots, so it is not the "nearest point" either (review BOD9-3)
+        diff = view == VIEW_DIFF and self._stereo_data()
+        pts = [r for r in self.results
+               if (_finite(r, "gain_db", "phase_deg", "gain2_db", "phase2_deg") if diff
+                   else _finite(r, "gain_db", "phase_deg")
+                   or _finite(r, "gain2_db", "phase2_deg"))]
+        if not pts:
+            self._show_hover("")
+            return
+        r = min(pts, key=lambda r: abs(np.log10(r["freq_hz"]) - np.log10(x)))
         if view == VIEW_DIFF and "gain2_db" in r:
             opp = 180.0 if (self._bal and self._bal.opposite_polarity) else 0.0
             self._show_hover(
@@ -1388,10 +1424,13 @@ class BodeTab(QWidget):
             if "gain2_db" in r:
                 r["gain2_db"] -= o2
         if "gain2_db" in r:
+            def side(g, p):                 # one channel without a value: say so, no "nan"
+                return (f"{r[g]:+.3f} dB {r[p]:+.2f}°" if _finite(r, g, p)
+                        else "not valid")
             self._show_hover(
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
-                f"CH1 {r['gain_db']:+.3f} dB {r['phase_deg']:+.2f}°   "
-                f"CH2 {r['gain2_db']:+.3f} dB {r['phase2_deg']:+.2f}°")
+                f"CH1 {side('gain_db', 'phase_deg')}   "
+                f"CH2 {side('gain2_db', 'phase2_deg')}")
         else:
             self._show_hover(
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
@@ -1770,7 +1809,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         """Ask every running measurement to stop at once, then keep the event loop
         running ("Stopping measurements…") until all workers have finished, so each
-        one switches the generator off and gives the HS3 back before the program ends."""
+        one switches the generator off and gives the HS3 back before the program ends.
+        One that has still not finished after the wait: asks before quitting (SH9-2)."""
         if self._close_deadline is None:
             if not self._offer_save("Close " + app_info.NAME):
                 e.ignore()
@@ -1786,7 +1826,34 @@ class MainWindow(QMainWindow):
             return
         for t in tabs:
             t.shutdown()                # all stopped by now: only releases what is left
+        # a worker still running after all that (a hung driver call): ending the program
+        # now aborts Qt with its thread running, so its `finally` never switches the
+        # generator off. Ask first, default No: keep the window open (review SH9-2)
+        still = [t for t in tabs if t.is_running()]
+        if still and not self._quit_anyway(still):
+            e.ignore()
+            self._close_deadline = None         # a later close starts over
+            return
         super().closeEvent(e)
+
+    def _quit_anyway(self, still):
+        """Ask whether to quit while `still` (tabs) have a measurement that has not
+        stopped. The window is usable again either way (it was disabled while waiting)."""
+        names = ", ".join(self.tabs.tabText(self.tabs.indexOf(t)).replace("&&", "&")
+                          for t in still)
+        self.setEnabled(True)                   # the question must be answerable
+        self._update_title()
+        msg = (f"A measurement is still stopping ({names}): it has not finished since "
+               "Stop was sent, so the HS3 generator may still be on.\n\n"
+               "Quit anyway? The generator output may then stay on: switch the amplifier "
+               "off, or unplug the HS3.\n\n"
+               "No keeps the program open; close it again once the measurement has "
+               "stopped.")
+        ans = QMessageBox.question(self, "Close " + app_info.NAME, msg,
+                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            self.statusBar().showMessage(f"Still stopping: {names}.", 10000)
+        return ans == QMessageBox.Yes
 
 
 # Each plot's right-click menu (pyqtgraph) holds drop-down lists that start a 20 ms timer

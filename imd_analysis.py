@@ -63,11 +63,36 @@ def kind(method):
 # --------------------------------------------------------------------------- #
 # Stimulus
 # --------------------------------------------------------------------------- #
-def plan(f1, f2, fa, n_buf):
+MAINS_CLEAR_HZ = 4.5        # 6 bins of the 0.745 Hz IMD record: past the BH4 main lobe (±4)
+MAINS_ORDERS = 4            # f1 … 4·f1: the offsets of f2 ± n·f1, and 2·f1, 3·f1
+
+
+def mains_gap(f, mains, orders=MAINS_ORDERS):
+    """Smallest distance (Hz) of f, 2·f … orders·f from a harmonic of the mains."""
+    return min(abs(n * f - mains * round(n * f / mains)) for n in range(1, orders + 1))
+
+
+def plan(f1, f2, fa, n_buf, mains=None):
     """Whole numbers of cycles in a buffer of n_buf samples played at fa: (c1, c2, f1 actual,
-    f2 actual). The actual frequencies are c·fa / n_buf."""
+    f2 actual). The actual frequencies are c·fa / n_buf.
+
+    mains: the supply frequency. When f1 is the mains frequency itself (SMPTE's 60 Hz on
+    60 Hz mains), the 11.92 Hz buffer grid put it at 59.60 Hz, 0.4 Hz (0.53 bin) from the
+    mains: the supply's sidebands f2 ± k·60 Hz and the 120 / 180 Hz ripple then fall in the
+    window's main lobe of the products f2 ± n·f1 and of 2·f1, 3·f1. f1 then moves to the
+    nearest count whose f1 … 4·f1 all clear every mains harmonic by MAINS_CLEAR_HZ (71.53 Hz
+    at 3.125 MSa/s, 11.5 Hz from them; review DSP9-3). Otherwise (50 Hz mains, DIN, CCIF)
+    nothing changes."""
     c1 = max(1, int(round(f1 * n_buf / fa)))
     c2 = max(1, int(round(f2 * n_buf / fa)))
+    if mains and mains > 0 and abs(f1 - mains) < MAINS_CLEAR_HZ:
+        step = fa / n_buf
+        span = max(8, c1 // 2)
+        for c in sorted(range(max(1, c1 - span), c1 + span + 1),
+                        key=lambda k: (abs(k * step - f1), -k)):
+            if c != c2 and mains_gap(c * step, mains) >= MAINS_CLEAR_HZ:
+                c1 = c
+                break
     if c2 == c1:
         c2 += 1
     return c1, c2, c1 * fa / n_buf, c2 * fa / n_buf

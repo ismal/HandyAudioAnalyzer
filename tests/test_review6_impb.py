@@ -352,7 +352,9 @@ def test_transformer_measures_ratio_at_low_level_before_full_drive(monkeypatch):
 
 
 def test_transformer_sweep_safe_with_x10_probe_after_low_level_check():
-    cfg = SimpleNamespace(run=1, mode=3, freqs=[20.0, 100.0, 1e3], amplitude=12.0,
+    # 3 V pk: 25:1 puts 75 V pk on the primary, below its 100 V pk limit (12 V pk, 300 V pk,
+    # is now refused: review BIC9-2)
+    cfg = SimpleNamespace(run=1, mode=3, freqs=[20.0, 100.0, 1e3], amplitude=3.0,
                           rs=100e3, c_in=100e-12, open_cal=None, calibrating=False,
                           probe1=1, probe2=10, averages=1, resolution=12, mains=50.0,
                           simulate=True, record_length=10000, periods=20)
@@ -378,7 +380,7 @@ def test_transformer_sweep_safe_with_x10_probe_after_low_level_check():
         expected = 25.0 * abs((s / 4) / (1 + s / 4))
         assert abs(abs(p["H"]) - expected) < 0.3
     assert amps[0] <= 0.05 + 1e-9               # probe capture at the safe low level
-    assert max(amps) == pytest.approx(12.0, rel=0.01)
+    assert max(amps) == pytest.approx(3.0, rel=0.01)
 
 
 # --------------------------------------------------------------------------- BIC6-3

@@ -42,7 +42,7 @@ import theme
 from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error
-from power_tab import fmt_w
+from power_tab import MIN_GAIN, fmt_w
 from thd_tab import CH_COLORS
 
 OWNER = "Test sequence"
@@ -798,6 +798,16 @@ class SequenceTab(QWidget):
             # perhaps simulated at x20, would overdrive a x60 amplifier by (60/20)^2 in power
             if self._gain is not None:
                 g = self._gain
+                if not g >= MIN_GAIN:
+                    # lead off, volume at zero, standby: the gain test saw only noise, and
+                    # P / g would put the sweep at the generator limit, clipping a working
+                    # amplifier for the whole sweep. Refused: the step fails and the sequence
+                    # stops (review AMP9-1)
+                    raise RuntimeError(
+                        f"Not started: hardly any signal at the output in the gain test (gain "
+                        f"{g:.3g}, below {MIN_GAIN:g}), so the Bode level would be the "
+                        "generator limit. Is the amplifier on (not on standby), with the "
+                        "volume up? Check the wiring.")
                 vin = math.sqrt(2 * P * self.setup.load_ohm()) / max(g, 1e-6)
                 self._set(tab.amplitude, min(vin, tab.amplitude.maximum()))
                 if vin > tab.amplitude.maximum():
@@ -1097,11 +1107,17 @@ class SequenceTab(QWidget):
         self.thump_worker = ThumpWorker(cfg)
         self.thump_worker.result.connect(self._on_thump)
         self.thump_worker.status.connect(self.status.setText)
-        self.thump_worker.failed.connect(lambda m: QMessageBox.critical(self, "Thump failed", m))
+        self.thump_worker.failed.connect(self._thump_failed)
         self.thump_worker.finished.connect(self._thump_finished)
         self._set_running(True)
         self.stop_btn.setEnabled(True)
         self.thump_worker.start()
+
+    def _thump_failed(self, msg):
+        # the worker's last status was "Recording 10.7 s: switch the amplifier on now…":
+        # it stood after the failure (review AMP9-4). The buttons come back with `finished`
+        self.status.setText(f"Thump recording failed: {msg}")
+        QMessageBox.critical(self, "Thump failed", msg)
 
     def _thump_finished(self):
         self._release()

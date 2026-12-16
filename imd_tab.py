@@ -304,6 +304,23 @@ class ImdWorker(QThread):
                 for ch, x in enumerate((x1, x2))]
         return fs, (np.asarray(x1, float), np.asarray(x2, float)), clip
 
+    def _gain_capture(self, dev, rng, stop):
+        """The gain (probe) capture: (fs, xs, the generator amplitude actually driven during
+        it). The gain must be divided by that amplitude, not by one re-read afterwards: a
+        limit lowered during the capture made the gain too high (31.6 for 19.8), so the power
+        read high and the generator-limit warning was lost (review HIS9-2, as step_tab's
+        HIS8-1). If the drive changed while capturing (_capture adopts a lowered limit before
+        each acquire, without settling), settle and capture again at the new level."""
+        for _ in range(5):
+            driven = self._amp
+            fs, xs, _ = self._capture(dev, N_PROBE, rng)
+            self._adopt_limit(dev)
+            if self._amp == driven:
+                return fs, xs, driven
+            self._wait(dev, 0.05 if self.cfg.simulate else SETTLE, stop)
+        raise RuntimeError("The generator limit kept changing while the gain was measured. "
+                           "Start again once it is set.")
+
     def _level_to(self, dev, amp, gain, base_power, a_ref, f_ref, rng, stop, force=False):
         """Ramp the generator to the peak the target power needs, at most MAX_STEP (4x) per
         step, correcting the gain from the measured f_ref tone (review FHI4-3). The target
@@ -330,14 +347,14 @@ class ImdWorker(QThread):
             amp = self._set_amp(dev, nxt)
             self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
             self._adopt_limit(dev)
-            fs, xs, _ = self._capture(dev, N_PROBE, rng)
-            self._adopt_limit(dev)
+            # the gain over the amplitude driven during the capture (review HIS9-2)
+            fs, xs, driven = self._gain_capture(dev, rng, stop)
             amp = self._amp
             v = [abs(ia.phasors(x, fs, [f_ref])[0]) for x in xs]
             if c.reference:
                 g = v[1] / max(v[0], 1e-12)
             else:
-                g = max(v) / (amp * a_ref)
+                g = max(v) / (driven * a_ref)
             if g > 0:
                 gain = g
                 self._gain = gain
@@ -368,7 +385,9 @@ class ImdWorker(QThread):
                 comps, freqs, f1a, f2a = None, None, counts[0] * step, counts[-1] * step
             else:
                 _, f1, f2, ratio = ia.METHODS[c.method]
-                c1, c2, f1a, f2a = ia.plan(f1, f2, dev.fa, N_BUF)
+                # SMPTE's f1 kept clear of 60 Hz mains and its harmonics (review DSP9-3)
+                c1, c2, f1a, f2a = ia.plan(f1, f2, dev.fa, N_BUF,
+                                           mains=getattr(c, "mains", None))
                 buf, a1, a2 = ia.two_tone_buffer(c1, c2, ratio, N_BUF)
                 comps = ia.components(c.method, f1a, f2a)
                 freqs = [a * f1a + b * f2a for _, a, b in comps]
@@ -386,9 +405,9 @@ class ImdWorker(QThread):
             self._amp = probe
             self._adopt_limit(dev)
             self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
-            fs, xs, _ = self._capture(dev, N_PROBE, rng)
-            self._adopt_limit(dev)
-            probe = self._amp
+            # the amplitude driven during the capture, not one re-read after a limit lowered
+            # meanwhile (review HIS9-2)
+            fs, xs, probe = self._gain_capture(dev, rng, stop)
             v = [abs(ia.phasors(x, fs, [f_ref])[0]) for x in xs]
             if c.reference:
                 gain = v[1] / max(v[0], 1e-12)
@@ -668,7 +687,8 @@ class ImdTab(QWidget):
         for k in METHOD_KEYS:
             self.method.addItem(ia.METHODS[k][0], k)
         self.method.setToolTip(
-            "SMPTE: 60 Hz + 7 kHz at 4:1, sidebands of 7 kHz (the HS3 plays 59.6 + 6997.6 Hz).\n"
+            "SMPTE: 60 Hz + 7 kHz at 4:1, sidebands of 7 kHz (the HS3 plays 59.6 + 6997.6 Hz;\n"
+            "on 60 Hz mains 71.5 + 6997.6 Hz, so hum and ripple miss the products).\n"
             "DIN: 250 Hz + 8 kHz at 4:1. Both show output-transformer and power-supply\n"
             "modulation. CCIF / DFD: 19 + 20 kHz at equal level: high-frequency non-linearity,\n"
             "the products fall at 1 kHz and around the tones.\n"

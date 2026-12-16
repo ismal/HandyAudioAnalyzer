@@ -201,10 +201,10 @@ def test_transformer_ceiling_has_headroom(app):
     assert bt.TRANSFORMER_CEILING_VPK == pytest.approx(
         min(bt.TRANSFORMER_MAX_VPK, bt.HS3_INPUT_MAX_VPK) * bt.TRANSFORMER_HEADROOM)
 
-    def run(amplitude):
+    def run(amplitude, probe2=10):
         cfg = SimpleNamespace(run=1, mode=3, freqs=[1000.0], amplitude=amplitude,
                               rs=100e3, c_in=100e-12, open_cal=None, calibrating=False,
-                              probe1=1, probe2=10, averages=1, resolution=12, mains=50.0,
+                              probe1=1, probe2=probe2, averages=1, resolution=12, mains=50.0,
                               simulate=True, record_length=10000, periods=20)
         w = bt.SweepWorker(cfg)
         failed, pts = [], []
@@ -218,11 +218,16 @@ def test_transformer_ceiling_has_headroom(app):
     w, failed, pts = run(30.0)
     assert failed and not pts
     assert "safe ceiling" in failed[0] and "72 V" in failed[0]
-    # below the headroom ceiling (72 V * 10 / 25 = 28.8 V pk) the sweep runs
-    w, failed, pts = run(27.0)
+    # With a 1x CH2 the HS3 ceiling is the one that binds (through 10x the 100 V pk limit
+    # on the primary comes first, review BIC9-2): 72 V / 25 = 2.88 V pk
+    w, failed, pts = run(3.0, probe2=1)
+    assert failed and not pts
+    assert "safe ceiling" in failed[0] and "72 V" in failed[0]
+    # below the headroom ceiling the sweep runs
+    w, failed, pts = run(2.7, probe2=1)
     assert not failed, failed
     assert len(pts) == 1
-    assert w._mode3_ceiling == pytest.approx(72.0 * 10 / 25.0, rel=0.01)
+    assert w._mode3_ceiling == pytest.approx(72.0 / 25.0, rel=0.01)
 
 
 # --------------------------------------------------------------------------- FFT7-1 follow-up

@@ -255,6 +255,8 @@ class StepWorker(QThread):
         self._pending = {}
         self._driven = None
         self._limited = None             # (output V pk, level) when the generator limit cut it
+        self._dead = []                  # channels with hardly any signal (HIS9-1, XY5-1)
+        self._burst_gain = None          # Overload recovery bursts: the gain (HIS9-3)
 
     def stop(self):
         self._stop = True
@@ -360,6 +362,16 @@ class StepWorker(QThread):
     def _stopping(self):
         return self._stop
 
+    def _drive_cap(self):
+        """The highest drive allowed now: the generator limit; during the Overload recovery
+        bursts the burst level of the current power limit and load (never above the
+        generator limit), so a lowered Max. output power lowers the drive at once inside a
+        settle or capture, as a lowered generator limit does (review HIS9-3)."""
+        gain = getattr(self, "_burst_gain", None)
+        if gain is not None:
+            return self._recovery_levels(self.cfg, gain)[2]
+        return getattr(self.cfg, "gen_limit", None)
+
     def _settle(self, s, dev=None):
         """Wait for settling / the ramp-down; poll the stop flag and, when a device is
         given, adopt a changed generator limit and lower the drive above it at once."""
@@ -371,7 +383,7 @@ class StepWorker(QThread):
 
         def poll():
             self._adopt_limit()
-            lim = getattr(self.cfg, "gen_limit", None)
+            lim = self._drive_cap()
             cur = self._current_amp(dev)
             if lim is not None and cur is not None and cur > lim:
                 self._set_amp(dev, lim)
@@ -390,7 +402,7 @@ class StepWorker(QThread):
     def _capture(self, dev, fs, n, rng, autorange=True):
         for attempt in range(7):
             self._adopt_limit()
-            lim = getattr(self.cfg, "gen_limit", None)
+            lim = self._drive_cap()
             if lim is not None and self._driven is not None and self._driven > lim:
                 self._set_amp(dev, lim)           # lowered during a capture
             fs_act, x1, x2 = dev.acquire(fs, n)
@@ -444,6 +456,17 @@ class StepWorker(QThread):
                 "mV pk from the generator). Check the wiring, and that the amplifier is on.")
         return gain
 
+    def _no_signal(self, amps, probe):
+        """Channels with hardly any signal at the gain capture (a lead off, a dead channel):
+        _check_gain's criterion per channel (as XY's XY5-1), or below 5 % of the louder
+        channel (pickup on an open input). The gain comes from the louder channel, and a
+        dead channel's noise spectrum would pass the oscillation check as "none"
+        (review HIS9-1)."""
+        chans = self.cfg.channels
+        v = max(amps[ch] for ch in chans)
+        return [ch for ch in chans
+                if amps[ch] < 2e-3 or amps[ch] / probe < 0.05 or amps[ch] < 0.05 * v]
+
     def _level_cap(self):
         """Square wave: the output level, never above the power limit (V pk² / R). The tab
         pushes Max. output power and the clamped level separately, and the square wave's
@@ -454,14 +477,14 @@ class StepWorker(QThread):
             return c.level
         return min(c.level, math.sqrt(c.max_power * c.load))
 
-    def _check_output_power(self, vpk, max_power, square):
+    def _check_output_power(self, vpk, max_power, square, margin=POWER_MARGIN):
         """Stop if a captured output is above Max. output power (review HIS8-1; the
         manual says the Square and XY modes warn above it). vpk: the measured output peak
         (a square wave's plateau, V pk² / R; a sine's peak, V pk² / 2R). POWER_MARGIN
         covers the gain measurement's error at a level set right at the limit."""
         c = self.cfg
         p = vpk ** 2 / c.load / (1 if square else 2)
-        if p > POWER_MARGIN * max_power:
+        if p > margin * max_power:
             raise RuntimeError(
                 f"The output reached {fmt_v(vpk)} pk ({fmt_w(p)} into {c.load:g} Ω), above "
                 f"the power limit of the Amplifier tab ({fmt_w(max_power)}). Lower the "
@@ -477,17 +500,26 @@ class StepWorker(QThread):
             if self._stop:
                 raise Aborted
             self._limited = None
+            self._dead = []
+            self._burst_gain = None
             (self._square, self._oscillation, self._recovery)[c.mode](dev)
             if self._stop:
                 self.status.emit("Stopped")
-            elif self._limited is not None:
-                # the generator limit cut the level: say so in the final status as XY and
-                # IMD do, not only in the level label (review HIS8-6)
-                got, want = self._limited
-                self.status.emit(f"Done · ⚠ generator limit: output {got:.3g} V pk instead of "
-                                 f"{want:.3g} V pk")
             else:
-                self.status.emit("Done")
+                notes = []
+                if self._dead:
+                    # Square wave / oscillation check: a channel with no signal has no
+                    # result; the '⚠' marks a sequence step (review HIS9-1, as XY's XY5-1)
+                    notes.append("Hardly any signal at "
+                                 + ", ".join(f"CH{ch + 1}" for ch in self._dead)
+                                 + " (check the wiring)")
+                if self._limited is not None:
+                    # the generator limit cut the level: say so in the final status as XY
+                    # and IMD do, not only in the level label (review HIS8-6)
+                    got, want = self._limited
+                    notes.append(f"generator limit: output {got:.3g} V pk instead of "
+                                 f"{want:.3g} V pk")
+                self.status.emit("Done" + (" · ⚠ " + "; ".join(notes) if notes else ""))
         except Aborted:
             self.status.emit("Stopped")
         except Exception as e:
@@ -499,11 +531,14 @@ class StepWorker(QThread):
     # ---- square wave
     @staticmethod
     def _square_amp(x, fs):
-        """Peak of a square wave from its plateaus (not from overshoot or tilt)."""
+        """Peak of a square wave from its plateaus (not from overshoot or tilt). A channel
+        with no signal (edges found in its noise) can give no finite plateaus: the 95/5 %
+        spread then; a NaN here made the gain NaN through max() and the square wave's
+        averaging restart for ever (review HIS9-1, square part)."""
         t0, p = sa.period_fit(sa.edges(x))
         if p is not None:
             m = sa.square_metrics(sa.fold(x, t0, p, sa.fold_bins(p)), p / fs)
-            if m is not None:
+            if m is not None and np.isfinite(m["pp"]):
                 return m["pp"] / 2
         return 0.5 * float(np.subtract(*np.percentile(x, [95, 5])))
 
@@ -514,8 +549,10 @@ class StepWorker(QThread):
             and gain * amp < 0.999 * want else None
 
     def _check_square_power(self, xs, fs, max_power):
-        """Stop if a captured square wave's plateau is above Max. output power (HIS8-1)."""
-        self._check_output_power(max(self._square_amp(xs[ch], fs) for ch in self.cfg.channels),
+        """Stop if a captured square wave's plateau is above Max. output power (HIS8-1).
+        A channel with no signal is left out: its noise has no plateaus (HIS9-1)."""
+        live = [ch for ch in self.cfg.channels if ch not in self._dead]
+        self._check_output_power(max(self._square_amp(xs[ch], fs) for ch in live),
                                  max_power, square=True)
 
     def _square(self, dev):
@@ -535,7 +572,12 @@ class StepWorker(QThread):
         self._settle(settle, dev)
         (fs, xs, _), probe = self._gain_capture(
             dev, settle, lambda: self._capture(dev, fs, N_REC, rng))
-        gain = self._check_gain([self._square_amp(x, fs) for x in xs], probe)
+        amps = [self._square_amp(x, fs) for x in xs]
+        gain = self._check_gain(amps, probe)
+        # CH1 + CH2 with one lead off: the level comes from the louder channel, and the
+        # other's noise must not be reported as a step response (review HIS9-1, square part)
+        self._dead = self._no_signal(amps, probe)
+        live = [ch for ch in c.channels if ch not in self._dead]
         amp = min(self._level_cap() / gain, c.gen_limit)
         self._set_amp(dev, amp)
         self.level.emit(amp, gain)
@@ -575,16 +617,23 @@ class StepWorker(QThread):
                         restart = True                 # changed during the capture
                         break
                     self._check_square_power(xs, fs, c.max_power)      # HIS8-1
-                    for ch in c.channels:
-                        e = sa.edges(xs[ch])
-                        t0, p = sa.period_fit(e)
-                        if p is None:
-                            raise RuntimeError(f"No square wave found on CH{ch + 1}.")
+                    fit = None
+                    for ch in live + self._dead:
+                        if ch in self._dead:
+                            # no signal: folded on a live channel's edges (same generator),
+                            # so its trace and CSV column keep the shape; no metrics (HIS9-1)
+                            t0, p = fit
+                        else:
+                            e = sa.edges(xs[ch])
+                            t0, p = sa.period_fit(e)
+                            if p is None:
+                                raise RuntimeError(f"No square wave found on CH{ch + 1}.")
+                            periods.append(p)
+                            fit = fit or (t0, p)
                         if m is None:
                             m = sa.fold_bins(p)
                         y = sa.fold(xs[ch], t0, p, m)
                         sums[ch] = y if sums[ch] is None else sums[ch] + y
-                        periods.append(p)
                         clipped[ch] = clipped[ch] or clip[ch]
                     amp_avg = a0
                     self.progress.emit(k + 1, c.averages)
@@ -596,12 +645,13 @@ class StepWorker(QThread):
             chans = {}
             for ch in c.channels:
                 y = sums[ch] / c.averages
-                chans[ch] = dict(y=y, metrics=sa.square_metrics(y, period_s), clip=clipped[ch],
-                                 range=rng[ch])
+                dead = ch in self._dead
+                chans[ch] = dict(y=y, metrics=None if dead else sa.square_metrics(y, period_s),
+                                 clip=clipped[ch], range=rng[ch], no_signal=dead)
             self._note_limited(amp_avg, gain)
             self.result.emit(dict(run=c.run, mode=0, f=f_act, fs=fs, bits=bits,
                                   period=period_s, chans=chans, amp=amp_avg, gain=gain, round=rnd,
-                                  load=c.load_note))
+                                  load=c.load_note, dead=list(self._dead)))
             if not c.repeat:
                 break
 
@@ -627,6 +677,7 @@ class StepWorker(QThread):
             dev, 0.3, lambda: self._capture(dev, fs_g, N_REC, rng))
         amps = [abs(bode_hs3.sine_fit(x, fs_g, f_act)) for x in xs]
         gain = self._check_gain(amps, probe)
+        self._dead = self._no_signal(amps, probe)                 # HIS9-1
         amp = min(self._level_cap() / gain, c.gen_limit)
         self.level.emit(amp, gain)
         # the driven range and the power check from the gain capture (≥ 10 periods): below
@@ -690,10 +741,15 @@ class StepWorker(QThread):
                                                autorange=(k == 0 and whole))
                     amp = self._sync_after_capture(dev, amp, gain)
                     self._adopt_limit()
-                    self._check_power(xs)         # every record: each covers part of a cycle
                     if amp != a0 or (c.level, c.gen_limit, c.load, c.max_power) != setup0:
                         restart = True            # changed during the capture
                         break
+                    # every record (each covers part of a cycle), after the restart check
+                    # and against the limit it was taken at: a Max. output power lowered
+                    # during the capture re-levels the check instead of failing it on a
+                    # record taken at the old level; with POWER_MARGIN as Square / XY
+                    # (review HIS9-3)
+                    self._check_power(xs, max_power=setup0[3])
                     for ch in c.channels:
                         recs[ch].append(xs[ch].astype(np.float32))    # 12 bit: plenty
                         clip[ch] = clip[ch] or cl[ch]
@@ -713,6 +769,10 @@ class StepWorker(QThread):
                 # when the scope range had headroom (review HIS7-8)
                 cl_ch = bool(clip[ch] or sa.waveform_clipped(recs[ch]))
                 d = sa.oscillation(recs[ch], fs, f_act, clipped=cl_ch)
+                if ch in self._dead:
+                    # hardly any signal at the gain capture: its noise is no verdict,
+                    # idle or driven (review HIS9-1)
+                    idle[ch]["verdict"] = d["verdict"] = "no signal"
                 fi, si = sa.log_decimate(idle[ch]["freqs"], idle[ch]["spectrum"], 5e3, 5e6)
                 fd, sd = sa.log_decimate(d["freqs"], d["spectrum"], 5e3, 5e6)
                 for r in (idle[ch], d):
@@ -722,29 +782,37 @@ class StepWorker(QThread):
                 chans[ch] = dict(idle=idle[ch], driven=d, idle_plot=(fi, si), plot=(fd, sd),
                                  signal=x0[N_REC // 2:N_REC // 2 + n_show],
                                  residual=d["residual"][N_REC // 2:N_REC // 2 + n_show],
-                                 clip=cl_ch, range=rng[ch], range_idle=rng_idle[ch])
+                                 clip=cl_ch, range=rng[ch], range_idle=rng_idle[ch],
+                                 no_signal=ch in self._dead)
                 d.pop("residual")
                 idle[ch].pop("residual", None)
             self._note_limited(amp, gain)
             self.result.emit(dict(run=c.run, mode=1, f=f_act, fs=fs, chans=chans, amp=amp,
-                                  gain=gain, round=rnd, load=c.load_note))
+                                  gain=gain, round=rnd, load=c.load_note,
+                                  dead=list(self._dead)))
             if not c.repeat:
                 break
 
-    def _check_power(self, xs=None, vpk=None):
+    def _check_power(self, xs=None, vpk=None, max_power=None):
         """Stop if the driven output exceeds the power limit of the Amplifier tab (a wrong
-        gain, or an amplifier that is not what it seems). xs: captured records, or vpk: the
-        predicted output peak (before driving)."""
+        gain, or an amplifier that is not what it seems). xs: captured records, judged with
+        POWER_MARGIN as Square and XY judge theirs (review HIS9-3), or vpk: the predicted
+        output peak (before driving). max_power: the limit the records were taken at (the
+        caller adopted the setup and checked that it did not change); None adopts the
+        current one."""
         c = self.cfg
-        self._adopt_limit()
-        verb = "would reach" if vpk is not None else "reached"
+        if max_power is None:
+            self._adopt_limit()
+            max_power = c.max_power
         if vpk is None:
-            vpk = max(float(np.max(np.abs(xs[ch]))) for ch in c.channels)
+            self._check_output_power(max(float(np.max(np.abs(xs[ch]))) for ch in c.channels),
+                                     max_power, square=False)
+            return
         p = vpk ** 2 / 2 / c.load
-        if p > c.max_power:
+        if p > max_power:
             raise RuntimeError(
-                f"The output {verb} {fmt_v(vpk)} pk ({fmt_w(p)} into {c.load:g} Ω), above the "
-                f"power limit of the Amplifier tab ({fmt_w(c.max_power)}). Lower the output "
+                f"The output would reach {fmt_v(vpk)} pk ({fmt_w(p)} into {c.load:g} Ω), above "
+                f"the power limit of the Amplifier tab ({fmt_w(max_power)}). Lower the output "
                 "level, or check the gain.")
 
     # ---- overload recovery
@@ -772,6 +840,7 @@ class StepWorker(QThread):
 
     def _recovery(self, dev):
         c = self.cfg
+        self._burst_gain = None
         burst_s = c.burst_ms / 1000
         guard = sa.envelope_guard(c.rec_freq)          # window reach across a burst edge
         if burst_s < sa.min_burst(c.rec_freq):
@@ -834,6 +903,9 @@ class StepWorker(QThread):
         dev.arbitrary(buf, fa, burst_in)
         self._driven = burst_in
         span = REC_NBUF / fa - burst_s - 0.025
+        # from here on settles and captures cap the drive at the burst level of the current
+        # power limit and load, not only at the generator limit (review HIS9-3)
+        self._burst_gain = gain
         self._settle(0.7, dev)
         curves = {ch: [] for ch in c.channels}
         burst_pk = {ch: 0.0 for ch in c.channels}
@@ -845,6 +917,7 @@ class StepWorker(QThread):
             self._adopt_limit()
             vin_lim, quiet_in, target_burst, _qr, _od, _pb = \
                 self._recovery_levels(c, gain)
+            mp0 = c.max_power               # the power limit this burst is planned for
             lowered = self._driven is not None and self._driven < burst_in
             if target_burst != burst_in or lowered:
                 if k > 0:
@@ -868,14 +941,23 @@ class StepWorker(QThread):
                 dev.arbitrary(buf, fa, burst_in)
                 self._driven = burst_in
                 self.level.emit(burst_in, gain)
+                # the rebuilt burst settles as the first one did before it is captured
+                # (review HIS9-4)
+                self._settle(0.7, dev)
             else:
                 quiet_rel = ref_level / burst_in
             od_act = 20 * math.log10(burst_in / vin_lim)
             self.status.emit(f"Bursts: capture {k + 1} of {c.averages}…")
             fs, xs, clip = self._capture(dev, REC_FS, N_REC, rng, autorange=(k == 0))
-            if self._driven is not None and self._driven < burst_in:
-                # the limit was lowered inside the capture: the buffer still held the old
-                # quiet_rel, so rebuild it for the new burst level and redo this capture
+            self._adopt_limit()
+            if (self._driven is not None and self._driven < burst_in) \
+                    or self._recovery_levels(c, gain)[2] < burst_in:
+                # the limit was lowered inside the settle / capture (the buffer still held
+                # the old quiet_rel), or a lowered power limit / load now plans a lower
+                # burst: rebuild it for the new burst level and redo this capture rather
+                # than judge one driven at the old level against the new limit (HIS9-3).
+                # A raised one keeps the capture; the result then reports the overdrive
+                # actually delivered (HIS7-6)
                 continue
             for ch in c.channels:
                 t, a, d = sa.envelope(xs[ch], fs, f_t)
@@ -886,16 +968,20 @@ class StepWorker(QThread):
                     if rec is not None:
                         curves[ch].append(rec)
                         break
-            self._adopt_limit()
+            # judged against the power limit the burst was planned for, or a higher one set
+            # during the capture (as Square's max(mp0, …)), not against one lowered
+            # meanwhile (review HIS9-3)
+            mp = max(mp0, c.max_power)
             p_burst = max(v ** 2 / 2 / c.load for v in burst_pk.values())
-            if p_burst > 2 * c.max_power:
+            if p_burst > 2 * mp:
                 raise RuntimeError(
                     f"The burst reached {fmt_w(p_burst)}, more than twice the power limit "
-                    f"({fmt_w(c.max_power)}): the amplifier does not clip near the limit. Raise "
+                    f"({fmt_w(mp)}): the amplifier does not clip near the limit. Raise "
                     "the power limit on the Amplifier tab to about the clipping power, or lower "
                     "the overdrive.")
             self.progress.emit(k + 1, c.averages)
             k += 1
+        self._burst_gain = None
         self._adopt_limit()
         # report what was actually delivered against the (possibly changed) setup: the
         # burst's overdrive and the quiet tone's level relative to the current power limit
@@ -1512,6 +1598,12 @@ class StepTab(QWidget):
             d = r["chans"][ch]
             m = d["metrics"]
             col = CH_COLORS[ch]
+            if d.get("no_signal"):                    # review HIS9-1, square part
+                lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;<b style='color:"
+                             "#d62728'>no signal</b>")
+                lines.append("&nbsp;&nbsp;hardly any at the gain measurement: no result; "
+                             "check the wiring")
+                continue
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;{fmt_v(m['pp'] / 2) if m else '–'} pk"
                          + (" <b style='color:#d62728'>clipped</b>" if d["clip"] else ""))
             if m is None:
@@ -1527,7 +1619,14 @@ class StepTab(QWidget):
                     note = ("at the HS3's limit (a sample every 0.1 µs): faster than it can "
                             "resolve")
                 lines.append(f"&nbsp;&nbsp;<span style='color:gray'>({note})</span>")
-            lines.append(f"&nbsp;&nbsp;overshoot {m['overshoot']:.1f} % · {m['undershoot']:.1f} %")
+            # NaN when the plateau decays too fast to extrapolate to the edge (review DSP9-2)
+            ovs = [m[k] for k in ("overshoot", "undershoot")]
+            if all(v is not None and math.isfinite(v) for v in ovs):
+                lines.append(f"&nbsp;&nbsp;overshoot {ovs[0]:.1f} % · {ovs[1]:.1f} %")
+            else:
+                lines.append("&nbsp;&nbsp;overshoot – <span style='color:gray'>(the plateau "
+                             "decays too fast to measure it: use a higher square-wave "
+                             "frequency)</span>")
             # ringing that has not died away by the next edge: the plateaus, the overshoot and
             # ζ are then not those of one step - say so instead of a bare "no ringing" for an
             # amplifier that rings hard (review STEP-R1)
@@ -1580,6 +1679,9 @@ class StepTab(QWidget):
         self.key.setText(" &nbsp;&nbsp; ".join(key))
 
         def verdict(o):
+            if o["verdict"] == "no signal":           # review HIS9-1
+                return ("<b style='color:#d62728'>no signal</b> (hardly any at the gain "
+                        "measurement: no verdict; check the wiring)")
             if o["verdict"] == "clipped":
                 return ("no verdict: the output clipped (a clipped tone's harmonics cannot "
                         "be told from an oscillation)")
@@ -1697,6 +1799,9 @@ class StepTab(QWidget):
                     keys = ("pp", "rise", "fall", "overshoot", "undershoot", "ring_hz", "zeta",
                             "tilt", "f_l", "f_h")
                     for ch in chs:
+                        if r["chans"][ch].get("no_signal"):            # HIS9-1
+                            w.writerow([f"# CH{ch + 1}", "no signal"])
+                            continue
                         m = r["chans"][ch]["metrics"] or {}
                         w.writerow([f"# CH{ch + 1}"] + [f"{k}={m.get(k)}" for k in keys])
                     w.writerow(["time_s"] + [f"CH{ch + 1}_V" for ch in chs])

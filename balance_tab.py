@@ -67,6 +67,20 @@ TRANSFORMER_HEADROOM = 0.9  # keep the primary 10 % below the range edge: an amp
                             # exactly the edge can clip at the resonant frequency (BIC7-1)
 TRANSFORMER_CEILING_VPK = min(TRANSFORMER_MAX_VPK, HS3_INPUT_MAX_VPK) * TRANSFORMER_HEADROOM
 TRANSFORMER_PROBE_VPK = 0.05  # low-level (turns-ratio) scan of the transformer sweep, V pk
+PRIMARY_MAX_VPK = 100.0   # absolute limit on the transformer primary, V pk, whatever the CH2
+                          # probe: the HS3 ceiling alone allowed 720 V pk on the bare plate
+                          # leads through a ×10 probe, 7.2 kV through ×100 (review BIC9-2).
+                          # The turns ratio and the resonance are linear, so a few volts show
+                          # them (25 : 1 at the default 0.5 V pk is 12.5 V pk); 100 V pk is
+                          # well inside a ×10 probe's and the primary's ratings, and the
+                          # generator seen through n² (50 Ω × 625 ≈ 31 kΩ at 25 : 1) then
+                          # drives at most ~3 mA into a short. With a ×10 (or ×100) probe on
+                          # CH2 this limit, not the HS3 ceiling, sets the level
+CH1_GEN_MAX = 1.5         # CH1 × its probe factor above this × the generator amplitude: CH1
+                          # is not what it is set to (×10 set, 1× tee on the generator), and
+                          # the ratio would understate the primary 10 × (review BIC9-1). The
+                          # secondary can only load the generator (CH1 below the set level),
+                          # so 1.5 leaves room for the generator's and a probe's tolerance
 INPUT_IMP_MAX_VPK = 0.5   # Input impedance is a small-signal check with the amplifier on
                           # and driven at its input: Start refuses a higher level (BIC6-5)
 BALANCE_MAX_VPK = 0.5     # Push-pull balance also drives a live amplifier's input (BIC7-5)
@@ -166,12 +180,46 @@ def input_impedance(H, rs, y_scope):
 
 def ch2_advice(probe2):
     """How to bring the primary down: a ×10 probe is only advised when CH2 does not
-    already have one (review BIC8-7)."""
+    already have one (review BIC8-7). A ×100 probe is not advised: through ×10 the HS3
+    already reads up to 720 V on the primary, far above PRIMARY_MAX_VPK (review BIC9-2)."""
     if probe2 < 10:
         return "lower the generator amplitude, or use a ×10 probe on CH2."
-    if probe2 < 100:
-        return "lower the generator amplitude, or use a ×100 probe on CH2."
     return "lower the generator amplitude."
+
+
+def _round_down(x):
+    """x rounded down to 3 significant digits: an advised level that is itself accepted."""
+    if not (x > 0 and math.isfinite(x)):
+        return 0.0
+    e = 10.0 ** (math.floor(math.log10(x)) - 2)
+    return math.floor(x / e * (1 + 1e-12)) * e
+
+
+def primary_check(k, amplitude, probe2, head="The primary"):
+    """Output transformer: why `amplitude` V pk from the generator is too much, or None.
+    k is the primary voltage per generator volt. Checked against the ceiling at the HS3
+    input (review BIC7-1) and the absolute limit on the primary (review BIC9-2)."""
+    v_primary = k * amplitude
+    v_hs3 = v_primary / probe2
+    over_hs3 = v_hs3 > TRANSFORMER_CEILING_VPK + 1e-9
+    over_primary = v_primary > PRIMARY_MAX_VPK + 1e-9
+    if not (over_hs3 or over_primary):
+        return None
+    why = []
+    if over_hs3:
+        why.append(f"above the safe ceiling {TRANSFORMER_CEILING_VPK:g} V at the HS3 input "
+                   f"(keeping headroom below the HS3's {TRANSFORMER_MAX_VPK:g} V range, "
+                   f"{HS3_INPUT_MAX_VPK:g} V input rating)")
+    if over_primary:
+        why.append(f"above the {PRIMARY_MAX_VPK:g} V pk limit on the primary (a turns "
+                   "ratio and its resonance need only a few volts)")
+    safe = min(TRANSFORMER_CEILING_VPK * probe2, PRIMARY_MAX_VPK) / k
+    # a bigger CH2 probe does not help once the primary itself is over its limit
+    advice = (f"lower the generator amplitude to {_round_down(safe):.3g} V pk or less."
+              if over_primary else ch2_advice(probe2))
+    return (f"{head} would carry {k:.3g} × {amplitude:g} V pk = {v_primary:.3g} V pk at "
+            f"CH2 ({probe2:g}× probe: {v_hs3:.3g} V at the HS3 input). That is "
+            + ", and ".join(why) + ": " + advice)
 
 
 def point_dead(r):
@@ -343,7 +391,10 @@ class BiasWorker(StepWorker):
                         if abs(float(np.mean(xs[ch]))) >= ZERO_DC_FRACTION * rng[ch]:
                             dc_rng[ch] = rng[ch]
                     out = self._bias_chans(xs, fs, clip, rng)
-                self.reading.emit(dict(run=c.run, t=time.time(), chans=out, zero=zero))
+                # how it was read: a zero applies only to readings taken the same way
+                # (review BIC9-6)
+                self.reading.emit(dict(run=c.run, t=time.time(), chans=out, zero=zero,
+                                       simulate=bool(c.simulate), probes=list(c.probes)))
                 if not zero:
                     have_reading = True
                 if c.simulate:
@@ -433,10 +484,11 @@ class SweepWorker(QThread):
         return False
 
     def _low_level_sweep(self, dev, c, rng, start_amp, probe_amp):
-        """Sweep every frequency once at the low probe level and return the largest turns
-        ratio |H| × probe2 / probe1. The primary at the full level carries n × amplitude
+        """Sweep every frequency once at the low probe level and return the largest primary
+        voltage per generator volt. The primary at the full level carries that × amplitude
         at every frequency, so a resonance anywhere in the sweep is included in the cap
-        (review BIC7-1). A clipped capture at the low level is fatal."""
+        (review BIC7-1). A clipped capture at the low level is fatal, and so is a CH1
+        reading above the generator's level (wrong CH1 probe setting, review BIC9-1)."""
         low_amp = start_amp
         self._low_restart = False
         prng = list(rng)
@@ -492,7 +544,25 @@ class SweepWorker(QThread):
                         raise RuntimeError(
                             f"{NO_CH1} (at {f_act:.4g} Hz, while measuring the turns "
                             "ratio at the low level). Nothing was driven at the full level.")
-                    n_max = max(n_max, abs(h_from_point(r)) * c.probe2 / c.probe1)
+                    # CH1 sits on the generator: read through its probe factor it cannot be
+                    # above the generator's level. A ×10 setting on a 1× tee (kept from
+                    # Push-pull balance) made the ratio, and with it the protection, 10 ×
+                    # too lax: 206 V pk at the HS3 input (review BIC9-1)
+                    v1_tip = r["vin_pk"] * c.probe1
+                    if v1_tip > CH1_GEN_MAX * low_amp:
+                        raise RuntimeError(
+                            f"CH1 reads {v1_tip:.3g} V pk with its {c.probe1:g}× probe "
+                            f"setting, but the generator gives only {low_amp:g} V pk (at "
+                            f"{f_act:.4g} Hz): the CH1 probe setting does not match. CH1 "
+                            "sits on the generator (the secondary): for a direct "
+                            "connection set the CH1 probe to 1×. Nothing was driven at the "
+                            "full level.")
+                    # the primary per generator volt from the raw CH2 reading does not
+                    # depend on the CH1 probe setting (review BIC9-1); the ratio CH2 / CH1
+                    # is kept as well: it is the larger one when the secondary loads the
+                    # generator (CH1 below the set level)
+                    n_max = max(n_max, abs(h_from_point(r)) * c.probe2 / c.probe1,
+                                r["vout_pk"] * c.probe2 / low_amp)
                     break
         finally:
             for ch in (0, 1):
@@ -540,23 +610,16 @@ class SweepWorker(QThread):
                 # the device ranges afterwards
                 n_max = self._low_level_sweep(dev, c, rng, start_amp, probe_amp)
                 dev.should_stop = lambda: self._abort_check(dev)
-                safe = (TRANSFORMER_CEILING_VPK * c.probe2 / n_max
+                # the HS3-input ceiling and the absolute limit on the primary (BIC9-2)
+                safe = (min(TRANSFORMER_CEILING_VPK * c.probe2, PRIMARY_MAX_VPK) / n_max
                         if n_max > 0 else math.inf)
                 # adopt a pending limit into cfg only: the generator is set after the
                 # ceiling check, never before it (review BIC8-6)
                 self._take_pending()
                 c.amplitude = self._cap(c.amplitude)
-                v_primary = n_max * c.amplitude
-                v_hs3 = v_primary / c.probe2
-                if c.amplitude > safe + 1e-12 or v_hs3 > TRANSFORMER_CEILING_VPK + 1e-9:
-                    raise RuntimeError(
-                        f"The primary would carry {n_max:.3g} × {c.amplitude:g} V pk = "
-                        f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe: "
-                        f"{v_hs3:.3g} V at the HS3 input). That is above the safe ceiling "
-                        f"{TRANSFORMER_CEILING_VPK:g} V at the HS3 input (keeping headroom "
-                        f"below the HS3's {TRANSFORMER_MAX_VPK:g} V range, "
-                        f"{HS3_INPUT_MAX_VPK:g} V input rating): "
-                        + ch2_advice(c.probe2))
+                msg = primary_check(n_max, c.amplitude, c.probe2) if n_max > 0 else None
+                if msg is not None:
+                    raise RuntimeError(msg)
                 if self._stop:
                     raise Aborted
                 self._mode3_ceiling = safe
@@ -606,6 +669,20 @@ class SweepWorker(QThread):
                                         "CH1 the voltage on the primary cannot be checked.")
                                 dead = True
                                 break
+                            if c.mode == 3:
+                                # every capture: the primary per generator volt from the
+                                # raw CH2 reading (independent of the CH1 probe setting,
+                                # review BIC9-1) and from the ratio, against the HS3
+                                # ceiling and the limit on the primary (review BIC9-2)
+                                n_cap = max(abs(h_from_point(r)) * k,
+                                            r["vout_pk"] * c.probe2 / c.amplitude
+                                            if c.amplitude > 0 else 0.0)
+                                msg = primary_check(n_cap, c.amplitude, c.probe2,
+                                                    f"At {f_act:.4g} Hz the primary")
+                                if msg is not None:
+                                    raise RuntimeError(
+                                        msg + " The sweep was stopped and the generator "
+                                        "switched off.")
                             H += h_from_point(r)
                             v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
                     except Aborted:
@@ -636,18 +713,7 @@ class SweepWorker(QThread):
                             f"The primary clipped at {f_act:.4g} Hz ({c.amplitude:g} V "
                             f"pk from the generator, {c.probe2:g}× probe): "
                             + ch2_advice(c.probe2))
-                    n = abs(H)
-                    v_primary = n * c.amplitude
-                    v_hs3 = v_primary / c.probe2
-                    if v_hs3 > TRANSFORMER_CEILING_VPK + 1e-9:
-                        raise RuntimeError(
-                            f"The primary would carry {n:.3g} × {c.amplitude:g} V pk = "
-                            f"{v_primary:.3g} V pk at CH2 ({c.probe2:g}× probe: "
-                            f"{v_hs3:.3g} V at the HS3 input). That is above the safe "
-                            f"ceiling {TRANSFORMER_CEILING_VPK:g} V at the HS3 input "
-                            f"(keeping headroom below the HS3's {TRANSFORMER_MAX_VPK:g} V "
-                            f"range, {HS3_INPUT_MAX_VPK:g} V input rating): "
-                            + ch2_advice(c.probe2))
+                    # the primary is checked on every capture above (review BIC9-1/2)
                 if c.mode == 2:
                     zn = node_impedance(H, c.rs)
                     p["y_open"] = (1 / zn) if zn else None
@@ -705,6 +771,10 @@ class BalanceTab(QWidget):
         self.last = None
         self.avg = {0: deque(maxlen=20), 1: deque(maxlen=20)}
         self.zero = {0: {}, 1: {}}        # channel -> {range (V tip): offset (V)}
+        # channel -> (Simulate, probe factor) the zeros were taken with: a simulated zero
+        # was taken off real readings, a 1× zero off a 10× reading on the same tip range
+        # (review BIC9-6)
+        self.zero_tag = {0: None, 1: None}
         self._zero_next = False
         self.open_timeout = 15.0
         self.cfg = None
@@ -825,7 +895,8 @@ class BalanceTab(QWidget):
                                  "taken off every later reading on those ranges (the HS3 reads\n"
                                  "a few mV at 0 V; each range has its own offset).\n"
                                  "Read once across the resistors before zeroing. It is kept\n"
-                                 "until you zero again.")
+                                 "until you zero again, and applies only with the probe factor\n"
+                                 "and Simulate setting it was taken with.")
         self.zero_btn.setEnabled(False)
         self.zero_btn.clicked.connect(self._zero_clicked)
         self.cal_btn.setToolTip("Input impedance: sweep with the series resistor's far end and\n"
@@ -994,8 +1065,10 @@ class BalanceTab(QWidget):
             "<b>Wiring</b>: amplifier <b>off and unplugged</b>. Generator to the secondary "
             "(the tap for the nominal load) and CH1; CH2 across the <b>whole primary</b> "
             "(plate to plate: one plate end to the ground clip, the other to the probe tip - "
-            "never half of the winding), through a <b>×10 probe</b>. The primary carries "
-            "n × the generator voltage (25 × 0.5 V = 12.5 V pk)."][mode])
+            "never half of the winding), through a <b>×10 probe</b>; CH1 at 1× (it sits on "
+            "the generator). The primary carries n × the generator voltage (25 × 0.5 V = "
+            f"12.5 V pk); a level that would put more than {PRIMARY_MAX_VPK:g} V pk on it is "
+            "refused."][mode])
         self._redraw()
 
     # ------------------------------------------------------------------ run
@@ -1181,6 +1254,28 @@ class BalanceTab(QWidget):
         return [f"CH{ch + 1} {fmt_v(v)}" + (f" on ±{rng:g} V" if rng else "")
                 for ch in sorted(self.zero) for rng, v in sorted(self.zero[ch].items()) if v]
 
+    def _reading_tag(self, r, ch):
+        """(Simulate, probe factor) channel ch of bias reading r was taken with: from the
+        reading, else from the run's settings (review BIC9-6)."""
+        c = self.cfg
+        sim = r.get("simulate", getattr(c, "simulate", False))
+        probes = r.get("probes", getattr(c, "probes", None))
+        probe = probes[ch] if probes is not None and ch < len(probes) else 1
+        return bool(sim), float(probe)
+
+    def _zero_mismatch(self, ch, tag):
+        """Why the stored zero of channel ch does not apply to a reading taken as tag
+        ('' when it does, or there is none): it was taken in (or out of) Simulate, or with
+        another probe factor (review BIC9-6, as the Hum tab's floor, HIS8-2)."""
+        zt = self.zero_tag.get(ch)
+        if zt is None or zt == tag or not any(self.zero.get(ch, {}).values()):
+            return ""
+        if zt[0] != tag[0]:
+            return ("zero not applied: it was taken in Simulate" if zt[0] else
+                    "zero not applied: it was taken on the HS3, not in Simulate")
+        return (f"zero not applied: it was taken with the {zt[1]:g}× probe setting "
+                f"(now {tag[1]:g}×)")
+
     def _zero_clicked(self):
         self._zero_next = True
         if isinstance(self.worker, BiasWorker):
@@ -1204,6 +1299,12 @@ class BalanceTab(QWidget):
                 # per range: an offset taken on one HS3 range must not be applied on another;
                 # the worker zeroes the resistor reading's range and its neighbours (BIC8-4)
                 zs = d.get("zeros") or {d.get("range", 0.0): d["dc"]}
+                # zeros taken in (or out of) Simulate or with another probe factor are
+                # replaced, not merged with these (review BIC9-6)
+                tag = self._reading_tag(r, ch)
+                if self.zero_tag.get(ch) != tag:
+                    self.zero[ch] = {}
+                self.zero_tag[ch] = tag
                 self.zero.setdefault(ch, {}).update(zs)
             self.status.setText("Zeroed: offset " + ", ".join(self._zero_text()) +
                                 ". Reading…")
@@ -1214,7 +1315,9 @@ class BalanceTab(QWidget):
             self._redraw()
             return
         for ch, d in r["chans"].items():
-            d["dc"] -= self.zero.get(ch, {}).get(d.get("range"), 0.0)
+            # not a zero taken in Simulate or with another probe factor (review BIC9-6)
+            if not self._zero_mismatch(ch, self._reading_tag(r, ch)):
+                d["dc"] -= self.zero.get(ch, {}).get(d.get("range"), 0.0)
             r_ohm = self.cfg.r_ohm[ch]
             d["i"] = d["dc"] / r_ohm if r_ohm else None
         self.history.append(r)
@@ -1346,17 +1449,22 @@ class BalanceTab(QWidget):
             z = self._zero_text()
             # a zero applies only on the range it was taken on: say so when the reading
             # in hand runs on another one (review BIC8-4)
-            off = []
+            off, other = [], []
             if self.history:
-                for ch, d in sorted(self.history[-1]["chans"].items()):
+                last = self.history[-1]
+                for ch, d in sorted(last["chans"].items()):
                     zs = self.zero.get(ch, {})
-                    if any(zs.values()) and d.get("range") not in zs:
+                    why = self._zero_mismatch(ch, self._reading_tag(last, ch))
+                    if why:                                       # (review BIC9-6)
+                        other.append(f"CH{ch + 1} {why}")
+                    elif any(zs.values()) and d.get("range") not in zs:
                         off.append(f"CH{ch + 1} now on ±{d.get('range', 0):g} V")
             self.key.setText("Live: one reading every ~0.7 s (16 bit, DC coupled); trend of the "
                              "last few minutes above" + (" · zero offset " + ", ".join(z)
                                                          + " (taken off readings on that range)"
                                                          if z else " · not zeroed")
-                             + (" · " + ", ".join(off) + ": not zeroed there" if off else ""))
+                             + (" · " + ", ".join(off) + ": not zeroed there" if off else "")
+                             + ("".join(f" · <b>{w}</b>" for w in other)))
             return
         labels = {1: (("Imbalance |CH2| / |CH1| − 1 (%)", None), ("Phase error from 180° (°)", None)),
                   2: (("|Zin|", "Ω"), ("Phase of Zin (°)", None)),

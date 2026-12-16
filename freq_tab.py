@@ -37,8 +37,8 @@ from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
 from power_tab import (CHANNEL_CHOICES, MAX_STEP, PROBE_VRMS, check_probe_gain, QUANTITIES, LogAxis, PowerSweepWorker,
-                       SimAmp, check_band, check_band_low, finite_max, fmt_pct_axis, fmt_w,
-                       no_thd_stop, power_at_thd)
+                       SimAmp, check_band, check_band_low, dead_channels, finite_max,
+                       fmt_pct_axis, fmt_w, no_signal_reason, no_thd_stop, power_at_thd)
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, NOMINAL_RATES, Hs3Backend
 
@@ -113,7 +113,10 @@ def run_powers(c):
     return p, p
 
 
-def fmt_run_powers(lo, hi):
+def fmt_run_powers(lo, hi, fmt=None):
+    """'1 W' or '0.97–1 W'; with fmt (e.g. fmt_w) each end formatted by it."""
+    if fmt is not None:
+        return fmt(lo) if math.isclose(lo, hi, rel_tol=1e-9) else f"{fmt(lo)}–{fmt(hi)}"
     return f"{lo:g} W" if math.isclose(lo, hi, rel_tol=1e-9) else f"{lo:g}–{hi:g} W"
 
 
@@ -253,6 +256,11 @@ class FreqSweepWorker(PowerSweepWorker):
                 # p["vin"] is the drive the captures were really taken at; never relabel
                 # them with a limit lowered after the capture (review LIM6-4)
                 vin = p["vin"]
+                # one channel far below the other: no signal there; its noise read as THD
+                # 200 % and the run ended "lower the power" (review FFT9-2)
+                dead = dead_channels(p, chs)
+                if dead:
+                    return f"{fmt_freq(f_act)}: {no_signal_reason(dead)}"
                 gain = max(p["v1"][ch] for ch in chs) / vin
                 check_probe_gain(gain)
                 self._gain = gain
@@ -275,6 +283,12 @@ class FreqSweepWorker(PowerSweepWorker):
                 if self._load_error:
                     return self._load_error
                 vin = p["vin"]
+                # no signal on a channel: far below the other one or below what this drive
+                # gives at the last gain (both outputs dead read as THD 180 %, "lower the
+                # power"); the point is not plotted and the run ends (review FFT9-2)
+                dead = dead_channels(p, chs, gain * vin)
+                if dead:
+                    return f"{fmt_freq(f_act)}: {no_signal_reason(dead)}"
                 g = max(p["v1"][ch] for ch in chs) / vin
                 if g > 0:
                     gain = g
@@ -359,6 +373,9 @@ class FreqSweepWorker(PowerSweepWorker):
                 elif self._gen_clamps > g0:
                     limited = True              # lowered during the capture (restarted)
                 vin = p["vin"]
+                dead = dead_channels(p, chs, gain * vin)      # (review FFT9-2)
+                if dead:
+                    return f"{fmt_freq(f_act)}: {no_signal_reason(dead)}"
                 pw = max(p["power"][ch] for ch in chs)
                 target_p = min(c.power, c.max_power)
                 if target_p <= 0:
@@ -411,7 +428,9 @@ class FreqSweepWorker(PowerSweepWorker):
             if finite_max(p["thd"][ch] for ch in chs) > c.max_thd:
                 return (f"{fmt_freq(f_act)}: THD above the {c.max_thd:g} % limit (Amplifier "
                         "tab): lower the power")
-        msg = f"{len(c.freqs)} frequencies at {fmt_w(min(c.power, c.max_power))}"
+        # the powers the points were levelled to, as the CSV header and the reference key:
+        # the last target alone hid a part of the run at another power (review FFT9-4)
+        msg = f"{len(c.freqs)} frequencies at {fmt_run_powers(*run_powers(c), fmt=fmt_w)}"
         notes = []
         if off:
             notes.append(f"{off} of them more than {100 * LEVEL_TOL:g} % off it")
@@ -487,9 +506,13 @@ class FreqSweepWorker(PowerSweepWorker):
                     # below the lowest one measured, not "not reached" (review DPF-3)
                     below[ch] = first["power"][ch]
             last = self._ramp[-1] if self._ramp else None
+            # no_signal: the channels without signal that ended the ramp; finite_max: a
+            # step that lost such a channel holds NaN for it (review FFT9-2)
             self.point.emit(dict(freq=last["freq"] if last else f, pmax=pmax, below=below,
                                  chs=chs, reason=reason, ramp=self._ramp,
-                                 reached=[max((q["power"][ch] for q in self._ramp), default=0)
+                                 no_signal=list(self.dead_chs),
+                                 reached=[finite_max((q["power"][ch] for q in self._ramp),
+                                                     default=0)
                                           if ch in chs else None for ch in (0, 1)]))
             reasons.append(reason)
             if reason.startswith("load changed"):
@@ -497,8 +520,10 @@ class FreqSweepWorker(PowerSweepWorker):
             if self._limit_lowered and reason.startswith("generator limit"):
                 return f"⚠ {fmt_freq(f)}: {reason}"
             # a ramp stopped by a limit warns in the final status too, also when the limit
-            # was already in force at Start (review FFT7-3)
-            if reason.startswith(("generator limit", "power limit", "THD limit")):
+            # was already in force at Start (review FFT7-3), and so does one stopped by a
+            # channel without signal or an output that no longer follows (FFT9-2, FFT9-5)
+            if reason.startswith(("generator limit", "power limit", "THD limit", "No signal",
+                                  "output no longer")):
                 warns.append(f"{fmt_freq(f)}: {reason}")
         if warns:
             return f"⚠ {len(c.freqs)} frequencies, " + "; ".join(warns)
@@ -1080,12 +1105,19 @@ class FreqTab(QWidget):
                                  + ", ".join(f"{fmt_freq(p['freq'])} &lt; {fmt_w(_below(p, ch))}"
                                              for p in low[:4]) + (" …" if len(low) > 4 else "")
                                  + "): lower the ramp start power")
+                # a ramp ended by a channel without signal is not "not reached" for either
+                # channel: the Result box says so below (review FFT9-2)
                 miss = [p for p in self.points if p["pmax"][ch] is None
-                        and not _below(p, ch) and p.get("reason") != "stopped"]
+                        and not _below(p, ch) and p.get("reason") != "stopped"
+                        and not str(p.get("reason", "")).startswith("No signal")]
                 if miss:
                     top = max(p["reached"][ch] or 0 for p in miss)
+                    why = "power or generator limit"
+                    if any(str(p.get("reason", "")).startswith("output no longer")
+                           for p in miss):
+                        why += ", or the output no longer followed the drive"   # (FFT9-5)
                     lines.append(f"&nbsp;&nbsp;⚠ {c_level:g} % not reached at {len(miss)} "
-                                 f"frequencies (up to {fmt_w(top)}: power or generator limit)")
+                                 f"frequencies (up to {fmt_w(top)}: {why})")
         if mode == 0 and any(p.get("gen_limited") for p in self.points):
             lines.append("⚠ generator limit: some frequencies below the set power")
         if mode == 0 and self.cfg is not None:
@@ -1105,6 +1137,15 @@ class FreqTab(QWidget):
             if nothd:
                 lines.append(f"⚠ no THD at {len(nothd)} frequencies (no harmonic in the band): "
                              "ramp stopped there")
+            nosig = [p for p in self.points if str(p.get("reason", "")).startswith("No signal")]
+            if nosig:
+                dead = sorted({ch for p in nosig for ch in p.get("no_signal", ())})
+                lines.append(
+                    f"⚠ no signal on {' and '.join(f'CH{ch + 1}' for ch in dead) or 'a channel'}"
+                    f" at {len(nosig)} frequencies ("
+                    + ", ".join(fmt_freq(p["freq"]) for p in nosig[:4])
+                    + (" …" if len(nosig) > 4 else "") + "): ramp stopped there, check the "
+                    "wiring")
         off = [p for p in self.points if p.get("off_target")] if mode == 0 else []
         if off:
             lines.append(f"⚠ not levelled to within {100 * LEVEL_TOL:g} % of the set power: "
@@ -1132,7 +1173,9 @@ class FreqTab(QWidget):
             else:
                 v, b = p["pmax"][ch], _below(p, ch)
                 parts.append(f"CH{ch + 1} " + (fmt_w(v) if v else f"< {fmt_w(b)}" if b else
-                                               f"> {fmt_w(p['reached'][ch] or 0)}"))
+                                               "no signal" if ch in p.get("no_signal", ())
+                                               else "–" if p.get("no_signal")
+                                               else f"> {fmt_w(p['reached'][ch] or 0)}"))
         text = "   ".join(parts)
         self.cursor.setText(text)               # kept for compatibility, not shown
         self._hovering = True                   # the nearest-point readout takes the key line

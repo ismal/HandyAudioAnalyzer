@@ -40,7 +40,7 @@ import theme
 from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error
-from power_tab import LogAxis
+from power_tab import LogAxis, fmt_w
 from scope_tab import CH_COLORS
 from si_units import fmt_freq, parse_freq
 
@@ -131,6 +131,35 @@ def relevel_amplitude(amp, err, v1, amp_avg, c):
         gain_f = v1 / amp_avg
         new = min(new, math.sqrt(2 * max_w * c.load) / gain_f)
     return new
+
+
+POWER_MARGIN = 1.05     # a capture above 1.05 × Max. output power is re-levelled (BIC9-4),
+                        # the allowance THD vs power and THD vs frequency use
+POWER_TRIES = 3         # re-levels down after captures above it, per point, then stop
+
+
+def over_max_power(vpk, c):
+    """True when a capture's driven output (V pk on CH1) is above Max. output power,
+    v1² / 2R > POWER_MARGIN × Max. (review BIC9-4: the tab never checked it)."""
+    max_w = getattr(c, "max_power", None)
+    return bool(max_w) and vpk * vpk / 2 / c.load > POWER_MARGIN * max_w
+
+
+def over_power_message(f, vpk, c):
+    return (f"{fmt_freq(f)}: output {fmt_w(vpk * vpk / 2 / c.load)} above the max. output "
+            f"power {fmt_w(c.max_power)} (Amplifier tab) after re-levelling: sweep stopped, "
+            "generator off.")
+
+
+def start_level(amp, gain_hi, c):
+    """Generator V pk to start a new frequency at (review BIC9-4): the level of the
+    frequency before, but never above the level that gives Max. output power (the target
+    power without one) at the highest gain seen so far. A level raised out of a roll-off
+    was carried on to where the gain rises again: 2.9 W at 29 Hz with Max. 1.5 W."""
+    max_w = getattr(c, "max_power", None) or c.power
+    if gain_hi and gain_hi > 0 and max_w > 0:
+        return min(amp, math.sqrt(2 * max_w * c.load) / gain_hi)
+    return amp
 
 
 def interp_db(points, f):
@@ -351,21 +380,34 @@ class CrosstalkWorker(QThread):
             self._amp = probe
             self._amp_seq += 1
             wait_here(0.03 if c.simulate else 0.3)
-            gain = None
+            gain = over_v = None
             r = {"vin_pk": 0.0}
             for _ in range(GAIN_RETRIES):
                 adopt()
                 if self._stop or self._load_error:
                     raise Aborted
                 seq0 = self._amp_seq
+                over_v = None
                 r = bode_hs3.measure_point(dev, LEVEL_F, c, rng)
                 if self._amp_seq != seq0:
                     # the generator level changed during the capture: its vin_pk belongs
                     # to another (or a mixed) level; measure the gain again there (BIC7-11)
                     wait_here(0.03 if c.simulate else 0.3)
                     continue
+                if over_max_power(r["vin_pk"], c):
+                    # the 50 mV probe already drove the output above Max. output power (a
+                    # high gain, a low limit): lower the generator to the output power at
+                    # this gain and measure the gain again within the limit (BIC9-4)
+                    over_v = r["vin_pk"]
+                    vpk, _ = generator_level(min(c.power, c.max_power), c.load,
+                                             r["vin_pk"] / self._amp, c.gen_limit)
+                    self._set_amp(dev, min(vpk, self._amp))
+                    wait_here(0.03 if c.simulate else 0.3)
+                    continue
                 gain = r["vin_pk"] / self._amp
                 break
+            if gain is None and over_v is not None:
+                raise RuntimeError(over_power_message(LEVEL_F, over_v, c))
             if gain is None:
                 raise RuntimeError(
                     "The generator level kept changing while measuring the gain; start "
@@ -381,6 +423,7 @@ class CrosstalkWorker(QThread):
             vpk, _ = generator_level(c.power, c.load, gain, c.gen_limit)
             vpk = self._set_amp(dev, min(vpk, c.gen_limit))
             state["gain"] = gain
+            state["g_hi"] = gain                  # highest gain seen: bounds each start (BIC9-4)
             state["target"] = vpk * gain          # V pk at the driven output to hold
             p_act = (vpk * gain) ** 2 / 2 / c.load
             self.level.emit(vpk, gain, p_act)
@@ -389,6 +432,7 @@ class CrosstalkWorker(QThread):
                 """Average the complex readings, discarding a partial average if the applied
                 amplitude changed in the middle (review LIM6-9): all captures of one point
                 are then at one generator level. Returns (hs, v1, clip, caps, amp)."""
+                overs = 0
                 while True:
                     hs, v1, clip, caps = [], 0.0, False, 0
                     amp_avg = None
@@ -414,6 +458,20 @@ class CrosstalkWorker(QThread):
                             # nothing on CH1: no ratio, and the re-level would drive
                             # the generator to its limit (review BIC8-2)
                             raise RuntimeError(no_signal_message(f_act, r["vin_pk"]))
+                        if over_max_power(r["vin_pk"], c):
+                            # above Max. output power (the gain here is above any seen
+                            # before, e.g. a resonance): lower the generator to the target
+                            # at the gain just measured and measure the point again there;
+                            # still above after POWER_TRIES: stop (review BIC9-4)
+                            overs += 1
+                            if overs > POWER_TRIES:
+                                raise RuntimeError(over_power_message(f_act, r["vin_pk"], c))
+                            v = r["vin_pk"]
+                            err = v / state["target"] if state["target"] > 0 else RELEVEL_STEP
+                            self._set_amp(dev, relevel_amplitude(a0, err, v, a0, c))
+                            wait_here(0.03 if c.simulate else 0.05 + 3.0 / f_act)
+                            restart = True
+                            break
                         hs.append(10 ** (r["gain_db"] / 20)
                                   * cmath.exp(1j * math.radians(r["phase_deg"])))
                         v1 += r["vin_pk"]
@@ -429,6 +487,11 @@ class CrosstalkWorker(QThread):
                     raise Aborted
                 if self._stop:
                     break
+                # a level raised out of a roll-off is not carried on to where the gain may
+                # be higher: lower it first, at the old frequency (review BIC9-4)
+                start = start_level(self._amp, state["g_hi"], c)
+                if start < self._amp:
+                    self._set_amp(dev, start)
                 f_act = dev.set_frequency(f)
                 wait_here(0.03 if c.simulate else 0.05 + 5.0 / f_act)
                 # the gain falls at the band edges: re-level each frequency to the same
@@ -440,6 +503,8 @@ class CrosstalkWorker(QThread):
                         raise Aborted
                     target_before = state["target"]
                     hs, v1, clip, caps, amp_avg = measure(f_act)
+                    if amp_avg:
+                        state["g_hi"] = max(state["g_hi"], v1 / amp_avg)
                     adopt()
                     if self._load_error:
                         raise Aborted

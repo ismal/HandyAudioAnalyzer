@@ -24,8 +24,8 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
-from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, generator_off, hw_range, probe_factors,
-                        real_limits)
+from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, driver_error, generator_off, hw_range,
+                        probe_factors, ramp_down, real_limits)
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
 import theme
@@ -477,7 +477,10 @@ class HwScope:
         st = getattr(lt, dict((w, c) for w, c, _ in WAVEFORMS)[s.gen_wave])
         if gen.signal_type != st:
             if gen.is_running:
-                gen.stop()                              # type change: stop, set, restart
+                # type change: stop, set, restart; ramped down first, as when switching
+                # off, so the stop is no click into the amplifier (review BOD9-8)
+                ramp_down(gen)
+                gen.stop()
             gen.signal_type = st
         # (noise reports has_frequency but frequency_max = 0 on the HS3: leave it alone)
         if gen.has_frequency and s.gen_wave not in ("DC", "Noise"):
@@ -655,7 +658,9 @@ class ScopeWorker(QThread):
                     break
         except Exception as e:                          # report to GUI instead of dying
             traceback.print_exc()                       # full trace on the console
-            self.failed.emit(f"{type(e).__name__}: {e}")
+            # a missing python-libtiepie / driver: the friendly text the other tabs show
+            # instead of a raw "ImportError: ..." (review BOD9-8)
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
         finally:
             if dev is not None:
                 dev.close()
@@ -1634,6 +1639,10 @@ class ScopeTab(QWidget):
 
     def _on_failed(self, msg):
         if self._stale_sender():
+            # an error of a worker stopped synchronously (a tab change) is not lost: shown
+            # in the status line, no dialog, as long as no new worker runs (review BOD9-9)
+            if self.worker is None:
+                self._set_status(f"Error: {msg}", error=True)
             return
         self._set_status(f"Error: {msg}", error=True)
         QMessageBox.critical(self, "Oscilloscope error", msg)

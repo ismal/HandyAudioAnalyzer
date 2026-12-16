@@ -562,9 +562,12 @@ class DistortionTab(QWidget):
         self._stale = False
         self._clear_display(s.reference)
         self._sent = s                          # last valid settings given to the worker
+        # keep the previous worker alive: its signals still queued then carry it as sender()
+        # and are dropped (review AMP9-7, as BOD8-3)
+        self._old_worker = self.worker
         self.worker = DianaWorker(s, sim)
         self.worker.update.connect(self._on_update)
-        self.worker.status.connect(self.status.setText)
+        self.worker.status.connect(self._on_status)
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_finished)
         self._set_running(True)
@@ -591,7 +594,20 @@ class DistortionTab(QWidget):
             self.busy.release(OWNER)
         self._holding = False
 
+    def _stale_sender(self):
+        """A signal from a worker that is no longer self.worker: the previous run's
+        `finished`, still queued when Start made a new worker, released the new run's HS3
+        guard (review AMP9-7, the BOD8-3 pattern). A direct call (no sender) counts."""
+        w = self.sender()
+        return w is not None and w is not self.worker
+
+    def _on_status(self, text):
+        if not self._stale_sender():
+            self.status.setText(text)
+
     def _on_finished(self):
+        if self._stale_sender():
+            return
         self._set_running(False)
         self._release()
         if self.status.text() == "Stopping…":
@@ -602,6 +618,8 @@ class DistortionTab(QWidget):
             self._mark_stale()
 
     def _on_failed(self, msg):
+        if self._stale_sender():
+            return
         self.status.setText("Error")
         QMessageBox.critical(self, "Distortion analyzer", msg)
 
@@ -613,6 +631,8 @@ class DistortionTab(QWidget):
         self.save_btn.setEnabled(self.latest is not None)
 
     def _on_update(self, r):
+        if self._stale_sender():
+            return
         self.latest = r
         self._stale = False
         self._dirty = True

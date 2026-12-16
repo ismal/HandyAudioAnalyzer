@@ -37,15 +37,23 @@ REPORT_FONT_SCALE = 1.35          # result table and notes: larger than the setu
 F_MIN, F_MAX = 10.0, 100e3         # gain test frequency range
 RES16_F_MAX = 5e3                  # 16 bit up to here, 14 bit above (review AMP-1)
 # gain test, 1 W stage (review AMP8-1/-3): the point is accepted within TARGET_TOL of the
-# target (or ≥ (1 - LIMIT_TOL) of it when _measure lowered it for the power limit); at
-# most MAX_RELEVELS corrections, each raising the drive by at most RAISE_MAX; a gain more
-# than COMPRESS_DROP below the small-signal gain means the output compresses or clips.
+# target (or from (1 - LIMIT_TOL) to (1 + TARGET_TOL) of it when _measure lowered it for
+# the power limit, AMP9-2); at most MAX_RELEVELS corrections, each raising the drive by at
+# most RAISE_MAX; a gain more than COMPRESS_DROP below the small-signal gain, or the power
+# rising less than linearly with the drive over a step of more than K_MIN_STEP (ln of the
+# drive ratio, AMP9-3), means the output compresses or clips. The first attempt at the
+# target is predicted to give at most LIMIT_AIM × Max. output power (AMP9-5).
 TARGET_TOL = 0.02
 LIMIT_TOL = 0.03
 MAX_RELEVELS = 3
 RAISE_MAX = 1.25
 COMPRESS_DROP = 0.10
+K_MIN_STEP = 0.1
+LIMIT_AIM = 0.95
 INVALID_RETRIES = 3                # invalid (NaN) captures in a row before stopping (AMP8-2)
+# below this gain at the small level no amplifier answers (off, standby, volume at zero, a
+# lead off): the same threshold as power_tab.MIN_GAIN (review AMP9-1)
+MIN_GAIN = 0.1
 
 
 def gain_resolution(freq):
@@ -273,6 +281,10 @@ class GainWorker(QThread):
             target_vin = c.level_rms
             vin = min(target_vin, SAFE_FIRST_RMS, c.gen_limit / math.sqrt(2))
             requested_pk = vin * math.sqrt(2)
+            if self._stop:
+                # Stop pressed while the instrument was opening: never start the
+                # generator (review AMP9-6, as FFT8-3)
+                raise Aborted
             c.f_act = dev.start_generator(c.freq, requested_pk)
             self._applied_pk = requested_pk
             self.status.emit(f"Measuring at {fmt_v(vin)} rms input…")
@@ -288,6 +300,18 @@ class GainWorker(QThread):
                 if self._too_much(res):
                     if max(res["power"]) <= c.max_power * 1.05:
                         self.step.emit(res)
+                    return
+                # lead off, volume at zero, standby: a noise gain of ~0.02 put the 1 W
+                # stage at "needs 200 V pk" (a mere 'check'), and the sequence then ran
+                # Bode at the generator limit. Stop before any raise, with the words the
+                # sequence halts on (review AMP9-1, as power_tab.check_probe_gain)
+                g = max(res["gain"])
+                if not g >= MIN_GAIN:
+                    self.step.emit(res)
+                    self.status.emit(
+                        f"Hardly any signal at the output (gain {g:.3g} at {fmt_v(vin)} rms "
+                        "input): is the amplifier on (not on standby), warmed up, with the "
+                        "volume up? Check the wiring.")
                     return
                 if vin >= target_vin:
                     break
@@ -372,16 +396,26 @@ class GainWorker(QThread):
                     if target <= 0:
                         return
                     k = None                        # local power-vs-drive exponent
-                    if prev and prev[0] > 0 and prev[1] > 0 and \
-                            abs(math.log(vin / prev[0])) > 0.01:
-                        k = math.log(p / prev[1]) / math.log(vin / prev[0])
+                    dlog = 0.0                      # |ln| of the drive ratio behind k
+                    if prev and prev[0] > 0 and prev[1] > 0:
+                        dlog = abs(math.log(vin / prev[0]))
+                        if dlog > 0.01:
+                            k = math.log(p / prev[1]) / math.log(vin / prev[0])
+                    # over a step of a few % the exponent is mostly gain noise: ±1 %
+                    # jitter read as k < 1 stopped a linear amplifier with "compresses/
+                    # clips" in ~20 % of runs (review AMP9-3)
+                    k_wide = k is not None and dlog > K_MIN_STEP
                     # a point _measure lowered for the power limit is the target point
                     # when the gain rises with level (k > 2): driving to the target again
-                    # only overshoots and is lowered again, for ever (AMP8-3)
+                    # only overshoots and is lowered again, for ever (AMP8-3). Not above
+                    # the target's tolerance: with Max. 1.3 W a point lowered to 1.27 W
+                    # was labelled "1 W" (review AMP9-2); it is re-levelled instead
                     rising = k is None or k > 2.04 or relevels > 0
                     if p <= lim * (1 + 1e-6) and (
                             (not lowered and abs(p / target - 1) <= TARGET_TOL)
-                            or (lowered and rising and p >= target * (1 - LIMIT_TOL))):
+                            or (lowered and rising
+                                and target * (1 - LIMIT_TOL) <= p
+                                <= target * (1 + TARGET_TOL))):
                         # at the (current) target: keep it as the target point, also when
                         # Max. output power changed meanwhile (AMP7-2)
                         self.step.emit(dict(res, label=fmt_w(target)))
@@ -403,11 +437,19 @@ class GainWorker(QThread):
                                 stage = 1
                                 continue
                         else:
-                            v = vin1
+                            # the first attempt at the target is not capped like a
+                            # re-level: a gain still rising overshot Max. output power
+                            # 1.3-1.4x (up to 2x) for one capture when the target is at
+                            # or near it (Max. <= 1 W, review AMP9-5). Predict the power
+                            # from the trend since the small-signal point (never below
+                            # constant gain) and aim at most LIMIT_AIM x Max.; the
+                            # re-levels then close in on the target from below
+                            kp = min(k, 4.0) if (k_wide and k > 2.0) else 2.0
+                            v = min(vin1, vin * (LIMIT_AIM * lim / p) ** (1.0 / kp))
                     else:
                         if p < target * (1 - TARGET_TOL) and (
                                 g < g_small * (1 - COMPRESS_DROP)
-                                or (k is not None and vin > prev[0] and k < 1.0)):
+                                or (k_wide and vin > prev[0] and k < 1.0)):
                             self.step.emit(dict(res, label=fmt_w(p)))
                             self.status.emit(f"Output compresses/clips at {fmt_w(p)}: no "
                                              f"{fmt_w(target)} point (gain "
@@ -501,6 +543,7 @@ class AmpTab(QWidget):
         super().__init__()
         self.busy = busy
         self.worker = None
+        self._old_worker = None           # the previous run's worker (review AMP9-7)
         self._holding = False
         self.results = []
 
@@ -509,6 +552,8 @@ class AmpTab(QWidget):
         self.load.setEditable(True)
         self.load.addItems(["4", "8", "16"])
         self.load.setCurrentText("8")
+        self._load_text = "8"             # the Load text in use (review FFT9-1)
+        self._load_typing = False         # Load text typed, not yet confirmed
         self.load.setToolTip("Load resistor on each output (Ω): the speaker impedance the\n"
                              "output transformer tap is meant for. Never run a tube amplifier\n"
                              "without a load.")
@@ -710,17 +755,46 @@ class AmpTab(QWidget):
         layout.addWidget(scroll)
         layout.addLayout(right, 1)
 
+        # the limits reach every tab (and running measurements) as they change: typing "20"
+        # over 15 W sent 2 W, which clamped other tabs' values for good and ended running
+        # ramps. A typed number takes effect on Enter or leaving the field; the arrows and
+        # setValue() still act at once (review FFT9-1, as AMP8-5)
+        for w in (self.gen_limit, self.max_power, self.max_thd):
+            w.setKeyboardTracking(False)
         for w in (self.rated, self.gen_limit, self.max_power, self.max_thd, self.ramp, *self.probe):
             w.valueChanged.connect(self._changed)
         self.level_unit.currentIndexChanged.connect(self._changed)
-        self.load.currentTextChanged.connect(self._changed)
+        # Load likewise: typed text (and the completer's inline completion of it, "1" ->
+        # "16") on Enter, leaving the field or a choice from the list; a value set from code
+        # (setCurrentText, settings load) at once (review FFT9-1)
+        le = self.load.lineEdit()
+        le.textEdited.connect(self._load_edited)
+        le.editingFinished.connect(self._load_commit)
+        self.load.activated.connect(self._load_commit)
+        self.load.currentTextChanged.connect(self._load_text_changed)
         self.mains.currentIndexChanged.connect(self._changed)
         self._changed()
 
     # ------------------------------------------------------------------ setup getters
     def load_ohm(self):
-        r = parse_load(self.load.currentText())
+        # the confirmed text, not a half-typed one (review FFT9-1)
+        r = parse_load(self._load_text)
         return r if r is not None else 8.0
+
+    def _load_edited(self, *_):
+        """The user typed in the Load box (textEdited comes before currentTextChanged)."""
+        self._load_typing = True
+
+    def _load_text_changed(self, *_):
+        if not self._load_typing:          # set from code: apply at once
+            self._load_commit()
+
+    def _load_commit(self, *_):
+        """Load confirmed (Enter, focus out, chosen from the list) or set from code."""
+        self._load_typing = False
+        if self.load.currentText() != self._load_text:
+            self._load_text = self.load.currentText()
+            self._changed()
 
     def rated_w(self):
         return self.rated.value()
@@ -764,11 +838,11 @@ class AmpTab(QWidget):
             w.set_limits(self.gen_limit_vpk(), self.max_power_w())
         r = self.load_ohm()
         v1, vr = math.sqrt(r), math.sqrt(self.rated_w() * r)
-        bad = parse_load(self.load.currentText()) is None
+        bad = parse_load(self._load_text) is None
         top = 80 * min(self.probe_factors())            # largest range, V at the tip
         self.load.setStyleSheet("QComboBox { color: #d62728; }" if bad else "")
         self.summary.setText(
-            (f"⚠ Load “{self.load.currentText()}” is not a resistance: 8 Ω is used. "
+            (f"⚠ Load “{self._load_text}” is not a resistance: 8 Ω is used. "
              if bad else "") +
             f"Into {r:g} Ω: 1 W = {v1:.3g} V rms ({v1 * math.sqrt(2):.3g} V pk); "
             f"rated {self.rated_w():g} W = {vr:.3g} V rms ({vr * math.sqrt(2):.3g} V pk). "
@@ -810,6 +884,9 @@ class AmpTab(QWidget):
                               gen_limit=self.gen_limit_vpk(), mains=self.mains_hz(),
                               simulate=self.simulate.isChecked(), sim_gain=20.0, f_act=freq,
                               resolution=res)
+        # a previous run whose `finished` is still queued (dropped as stale, below): its
+        # worker is done, so its hold on the HS3 ends here (review AMP9-7)
+        self._release()
         if not cfg.simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
                 msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
@@ -820,9 +897,12 @@ class AmpTab(QWidget):
         self.results = []
         self.table.setRowCount(0)
         self.note.setText("")
+        # keep the previous worker alive: its signals still queued then carry it as sender()
+        # and are dropped (review AMP9-7, as BOD8-3)
+        self._old_worker = self.worker
         self.worker = GainWorker(cfg)
         self.worker.step.connect(self._on_step)
-        self.worker.status.connect(self.status.setText)
+        self.worker.status.connect(self._on_status)
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_finished)
         self._set_running(True)
@@ -853,17 +933,35 @@ class AmpTab(QWidget):
         for w in (self.freq, self.level, self.at_1w, self.simulate, self.load, self.mains):
             w.setEnabled(not running)
 
+    def _stale_sender(self):
+        """A signal from a worker that is no longer self.worker: the previous run's
+        `finished`, still queued when Start made a new worker, released the new run's HS3
+        guard and enabled its controls (review AMP9-7, the BOD8-3 pattern). A direct call
+        (no sender) counts."""
+        w = self.sender()
+        return w is not None and w is not self.worker
+
+    def _on_status(self, text):
+        if not self._stale_sender():
+            self.status.setText(text)
+
     def _on_failed(self, msg):
+        if self._stale_sender():
+            return
         self.status.setText(f"Error: {msg}")
         QMessageBox.critical(self, "Gain test failed", msg)
 
     def _on_finished(self):
+        if self._stale_sender():
+            return
         self._release()
         self._set_running(False)
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
 
     def _on_step(self, res):
+        if self._stale_sender():
+            return
         self.results.append(res)
         self._fill_table()
 

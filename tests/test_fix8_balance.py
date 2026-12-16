@@ -280,7 +280,9 @@ def test_bic8_6_pending_limit_not_written_before_ceiling_check(monkeypatch):
 # --------------------------------------------------------------------------- BIC8-7
 def test_bic8_7_advice_depends_on_ch2_probe():
     assert "×10 probe" in bt.ch2_advice(1)
-    assert "×10 probe" not in bt.ch2_advice(10) and "×100" in bt.ch2_advice(10)
+    # no ×100 advice either: through ×10 the primary is already far above its 100 V pk
+    # limit when the HS3 input is at its ceiling (updated for review BIC9-2)
+    assert "×10 probe" not in bt.ch2_advice(10) and "×100" not in bt.ch2_advice(10)
     assert "probe" not in bt.ch2_advice(100)
 
 
@@ -292,4 +294,6 @@ def test_bic8_7_transformer_error_with_x10_does_not_advise_x10(monkeypatch):
     out = _run(_cfg(3, amplitude=12.0, freqs=[20.0, 100.0]))
     assert out["failed"]
     assert "×10 probe on CH2" not in out["failed"][0]
-    assert "×100 probe" in out["failed"][0]
+    # 900 V pk on the primary: a ×100 probe would not help (updated for review BIC9-2)
+    assert "×100 probe" not in out["failed"][0]
+    assert "lower the generator amplitude" in out["failed"][0]

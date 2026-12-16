@@ -32,11 +32,49 @@ _GAIN_COLS = ("gain_db", "gain", "magnitude_db", "mag_db", "magnitude", "mag", "
 _PHASE_COLS = ("phase_deg", "phase", "phase_degrees", "deg")
 
 
-def _number(s, comma_decimal):
+# '.' between groups of three digits, the first digit 1-9 as in si_units._GROUPED: '1.000',
+# '20.000', '-1.234.567' (never '0.125' or '-0.512')
+_DOT_GROUPED = re.compile(r"[-+]?[1-9]\d{0,2}(?:\.\d{3})+")
+_NUMERIC = re.compile(r"[-+]?(?=[\d.,]*\d)[\d.,]+(?:[eE][-+]?\d+)?")
+
+
+def _clean(s):
+    return s.strip().replace("\u2212", "-").replace(" ", "").replace("\u00a0", "")
+
+
+def uses_decimal_comma(cells):
+    """True when a file's number cells really use decimal commas: some cell has a comma
+    between digits ('-0,5', '1.000,5') and none has a shape only a decimal point gives
+    ('-0.512', '20.5', '1000.000', '1,000.5', '2.5e3'). Decided per file: only then is
+    '1.000' thousands-grouped. A tab or ';' Bode file or a .zma written with '%.3f'
+    ('20.000  45.125') was read 1000x too large (review SH9-1)."""
+    comma = False
+    for c in cells:
+        s = _clean(c)
+        if not _NUMERIC.fullmatch(s):
+            continue                              # a header or text cell
+        if "," in s and "." in s:
+            if s.rfind(".") > s.rfind(","):
+                return False                      # '1,000.5'
+            comma = True                          # '1.000,5'
+        elif "." in s:
+            if not _DOT_GROUPED.fullmatch(s):
+                return False                      # '-0.512', '20.5', '1000.000'
+        elif re.search(r"\d,\d", s):
+            comma = True
+    return comma
+
+
+def _number(s, comma_decimal, dot_groups=None):
     """A number as written in a CSV cell. With `comma_decimal` (a ';' or tab separated file)
-    a comma is the decimal mark; when a cell has both '.' and ',' the later one is the
-    decimal mark and the other a thousands separator ('1.000,5' and '1,000.5')."""
-    s = s.strip().replace("\u2212", "-").replace(" ", "").replace("\u00a0", "")
+    a lone comma is the decimal mark; when a cell has both '.' and ',' the later one is the
+    decimal mark and the other a thousands separator ('1.000,5' and '1,000.5').
+    `dot_groups`: '1.000' / '20.000' are thousands-grouped (1000 / 20000), not 1 / 20 \u2014 only
+    in a file that really uses decimal commas (uses_decimal_comma; review SH8-1, SH9-1).
+    None: as `comma_decimal` (a cell known to come from a decimal-comma file)."""
+    s = _clean(s)
+    if dot_groups is None:
+        dot_groups = comma_decimal
     if "," in s and "." in s:
         if s.rfind(",") > s.rfind("."):
             s = s.replace(".", "").replace(",", ".")
@@ -44,7 +82,7 @@ def _number(s, comma_decimal):
             s = s.replace(",", "")
     elif "," in s and comma_decimal:
         s = s.replace(",", ".")
-    elif comma_decimal and re.fullmatch(r"[-+]?\d{1,3}(?:\.\d{3})+", s):
+    elif dot_groups and _DOT_GROUPED.fullmatch(s):
         # decimal-comma file: '1.000' / '20.000' are thousands-grouped, not 1 / 20 (review SH8-1)
         s = s.replace(".", "")
     v = float(s)
@@ -84,10 +122,16 @@ def load_bode_csv(path):
     if not rows:
         raise ValueError("File is empty.")
     comma_decimal = delim != ","
+    # '.' as a thousands separator only in a file that really uses decimal commas: a tab or
+    # ';' file written with '%.3f' ('20.000\t-0.512') is dot-decimal (review SH9-1)
+    dot_groups = comma_decimal and uses_decimal_comma(c for r in rows for c in r)
+
+    def num(s):
+        return _number(s, comma_decimal, dot_groups)
 
     def is_num(s):
         try:
-            _number(s, comma_decimal)
+            num(s)
             return True
         except ValueError:
             return False
@@ -130,11 +174,10 @@ def load_bode_csv(path):
     out = []
     for r in data:
         try:
-            d = {"freq_hz": _number(r[fi], comma_decimal), "gain_db": _number(r[gi], comma_decimal),
-                 "phase_deg": None}
+            d = {"freq_hz": num(r[fi]), "gain_db": num(r[gi]), "phase_deg": None}
             if pi is not None:
                 try:
-                    d["phase_deg"] = _number(r[pi], comma_decimal)
+                    d["phase_deg"] = num(r[pi])
                 except (ValueError, IndexError):
                     pass
             if mi is not None:
@@ -146,11 +189,11 @@ def load_bode_csv(path):
                     d["mode"] = mode
             if g2 is not None and p2 is not None:
                 try:                              # a bad CH2 cell keeps the CH1 point
-                    d["gain2_db"] = _number(r[g2], comma_decimal)
+                    d["gain2_db"] = num(r[g2])
                 except (ValueError, IndexError):
                     pass
                 try:
-                    d["phase2_deg"] = _number(r[p2], comma_decimal)
+                    d["phase2_deg"] = num(r[p2])
                 except (ValueError, IndexError):
                     pass
             if d["freq_hz"] > 0:
@@ -163,14 +206,27 @@ def load_bode_csv(path):
     return out
 
 
+def _finite(v):
+    try:
+        return math.isfinite(float(v))
+    except (TypeError, ValueError):
+        return False
+
+
 def save_bode_csv(points, path):
+    """A reference's points as CSV. A stored reference keeps the NaN points of a dead CH1 or
+    a failed trigger (a gap in its curve); like the Bode tab's Save CSV they are left out
+    here, and any other non-finite cell is written empty, not "nan" (review BOD9-5)."""
+    rows = [{k: ("" if isinstance(v, float) and not math.isfinite(v) else v)
+             for k, v in p.items()} for p in points
+            if not p.get("dead_ch1") and _finite(p.get("freq_hz")) and _finite(p.get("gain_db"))]
     keys = []
-    for p in points:
+    for p in rows or points:
         keys += [k for k in p if k not in keys]
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=keys, restval="")
         w.writeheader()
-        w.writerows(points)
+        w.writerows(rows)
 
 
 class RefSlot(QFrame):
