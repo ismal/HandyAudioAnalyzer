@@ -18,7 +18,7 @@ numbers in them are examples, not measurements.
 2. [Equipment](#2-equipment)
 3. [Before you start](#3-before-you-start) (3.5: bias of the output tubes, 3.6: test sequence and report)
 4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing)
-5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio)
+5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio) (5.1: microphonic tubes, the tap test)
 6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor, 6.6: input impedance, 6.7: output transformer)
 7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD, 7.6: THD vs frequency and power bandwidth, 7.7: transfer curve, 7.8: dynamic headroom and the power supply)
 8. [Low-level distortion without the generator's distortion](#8-low-level-distortion-without-the-generators-distortion)
@@ -559,9 +559,41 @@ speaker gives about 15 dB(A) at 1 m: inaudible in a normal room. With 105 dB/W h
 amplifier gives 25 dB(A): just audible near the speaker in a quiet room.
 
 **Hunting crackle and noisy parts.** Run **Continuous** (Averages 1) and watch the *Noise without
-hum* tile: a noisy input tube or carbon-composition plate resistor makes it jump around. Tap the
-tubes gently with an insulated stick: a microphonic tube shows up as a burst. The oscilloscope
-shows such bursts better ([section 10](#10-oscillation-and-instability)).
+hum* tile: a noisy input tube or carbon-composition plate resistor makes it jump around. To find
+a microphonic tube, use the tap test ([5.1](#51-microphonic-tubes-the-tap-test)).
+
+### 5.1 Microphonic tubes: the tap test
+
+A microphonic tube rings like a bell when knocked: a *ping* or *bong* in the speaker when you
+tap it, a howl with loud bass or with the speaker close by. The preamplifier tubes are the
+usual suspects (the highest gain). The **Hum & noise** tab's *Microphonics tap test* records
+every tap and shows which one rings.
+
+1. Wiring as for hum ([4.1](#41-wiring)): inputs shorted, generator disconnected, the output of
+   the channel you test on its load to **CH1** (the other channel to CH2 if you like). Volume
+   as in use.
+2. **Mode → Microphonics tap test**, Channels **CH1** (or CH1 + CH2), Range **Auto**,
+   Trigger **5 × idle rms**.
+3. Click **Arm** and keep your hands off for 3 seconds (the idle noise). When the status says
+   *Armed*, tap each tube once with a pencil or a wooden stick (insulated: B+ is near), the
+   same way each time, about every two seconds, in a fixed order. Tap the chassis between
+   them too, for comparison.
+4. **Stop**. Double-click each tap's name and type the tube (V1a, V1b, V2 …).
+
+Reading the result:
+- **★ rings at 2.3 kHz for 180 ms**: a microphonic tube. A horizontal line in the spectrogram
+  that fades out slowly. Swap it with the same type from the other channel: the ring moves
+  with the tube. Replace it, or try a tube damper.
+- **Quiet** with a short thump: normal; every tap couples some knock through the socket.
+  Compare tubes of the same type: one that rings much longer than its neighbours is the bad one.
+- **Crackle (7 bursts …)**: separate broadband bursts, vertical streaks in the spectrogram: a
+  cracked solder joint, a loose socket contact, a tube with a loose electrode. Wiggle the tube
+  and the wiring around it, clean or re-tension the socket pins, reflow the joints.
+- **Decays slowly (no clear tone)**: a loose part near the tube (a shield, a capacitor, a wire)
+  or a tube on the edge of microphony; tap the parts around it.
+- **Before and after**: *Store as reference*, swap the tube, *Clear taps*, Arm and tap in the
+  same order (or give the taps the same names): the *Reference* column shows the old verdict
+  next to the new one.
 
 ---
 
@@ -1279,7 +1311,8 @@ Reading it:
 | 100 Hz rose after adding heater elevation | Elevation divider not bypassed | [4.6](#46-heater-elevation) |
 | Strong 50 Hz and 100 Hz, pot has no effect | One half of the rectifier weak (unbalanced ripple) | [4.3](#43-which-hum-is-it-reading-the-hum-lines); check the rectifier |
 | Hum or hiss in one channel only | A tube in that channel (heater–cathode leakage, noisy) | Swap tubes L↔R, [4.3](#43-which-hum-is-it-reading-the-hum-lines), [5](#5-noise-and-signal-to-noise-ratio) |
-| Hiss, crackle, popping | Noisy or microphonic tube, carbon-composition resistor | [5](#5-noise-and-signal-to-noise-ratio) Continuous, tap test; [10.1](#101-oscillation-check-idle-and-driven) |
+| Hiss, crackle, popping | Noisy or microphonic tube, carbon-composition resistor | [5](#5-noise-and-signal-to-noise-ratio) Continuous, [5.1](#51-microphonic-tubes-the-tap-test) tap test; [10.1](#101-oscillation-check-idle-and-driven) |
+| Ringing or howl when a tube is tapped, with loud bass or with the speaker close | Microphonic tube (a loose grid or plate); crackle when tapped: a cracked joint or a loose socket | [5.1](#51-microphonic-tubes-the-tap-test) tap test, swap tubes L↔R |
 | Noise tile shows ⚠ | The amplifier is quieter than the HS3 floor | [3.3](#33-measure-the-hs3s-own-noise-floor-once-per-session); the result is an upper limit |
 | Output tubes red-plating, warm load at idle | Parasitic or ultrasonic oscillation | [10.1](#101-oscillation-check-idle-and-driven) |
 | Fuzz on one half of the sine wave | Parasitic oscillation in one output tube | [10.1](#101-oscillation-check-idle-and-driven) driven, grid stoppers |

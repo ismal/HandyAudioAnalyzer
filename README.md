@@ -86,7 +86,11 @@ light and dark themes.
 - **Hum & noise** — the residual hum and noise of an amplifier at rest, both channels: hum lines
   at 50/100/150 Hz … (mains frequency measured) with their likely causes, noise without the
   hum lines, A-weighted (IEC 61672) and unweighted, S/N re a power into the load, live hum bars
-  for adjusting a hum-balance pot, and a stored instrument floor.
+  for adjusting a hum-balance pot, and a stored instrument floor. A second mode is a
+  **microphonics tap test**: armed on a level trigger, it records every tap on a tube (100 ms
+  before the trigger, 1.3 s in all) and shows its waveform and spectrogram, peak, ring
+  frequency and decay time, with a verdict (*quiet*, *rings at 2.3 kHz for 180 ms*,
+  *crackle*), the worst tap marked, renamable taps and a reference to compare after a tube swap.
 - **Light / dark theme** (Settings → Theme, follows Windows by default) and a chosen
   **start-up tab** (Settings → Start-up tab).
 - **Settings files** (File menu): every parameter saved as XML; the last settings are restored
@@ -177,6 +181,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `crosstalk_tab.py` | Crosstalk tab |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab and analysis |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
+| `tap_test.py`, `tap_analysis.py` | Microphonics tap test (Hum & noise) and its analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 65 tests) |
 | `tests/` | Tests of the hum & noise analysis, the THD-vs-power and THD-vs-frequency helpers, the Bode summary, the output impedance, the crosstalk, the IMD, the square-wave / stability analysis, the XY transfer and the bias / balance maths |
 | `theme.py` | Light/dark themes |
