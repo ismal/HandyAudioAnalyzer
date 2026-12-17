@@ -6,7 +6,12 @@ analyzer), THD meter, a high-resolution averaging distortion analyzer and a hum 
 for (tube) amplifiers — in one window, with
 light and dark themes.
 
-![Distortion analyzer, dark theme](docs/screenshots/distortion.png)
+<p>
+  <img src="docs/screenshots/hs3.jpg" alt="TiePie Handyscope HS3: CH1, CH2 and the generator output (OUT)" height="280">
+  <img src="docs/screenshots/thd.png" alt="FFT tab, dark theme" height="280">
+</p>
+
+*The Handyscope HS3 (CH1, CH2 and the generator output) and the FFT tab.*
 
 ## Features
 
@@ -99,8 +104,8 @@ light and dark themes.
 
 ## Screenshots
 
-| Oscilloscope | Bode plot |
-|---|---|
+| **Oscilloscope** | **Bode plot** |
+|:---|:---|
 | ![Oscilloscope](docs/screenshots/oscilloscope.png) | ![Bode](docs/screenshots/bode.png) |
 | **FFT** | **Distortion** |
 | ![THD](docs/screenshots/thd.png) | ![Distortion](docs/screenshots/distortion.png) |
@@ -114,7 +119,7 @@ light and dark themes.
 | ![THD vs frequency](docs/screenshots/thd_vs_frequency.png) | ![Square & stability](docs/screenshots/square_stability.png) |
 | **XY transfer** (simulated push-pull amplifier, 6 W) | **Bias & balance** (cathode currents, simulated) |
 | ![XY transfer](docs/screenshots/xy_transfer.png) | ![Bias & balance](docs/screenshots/bias_balance.png) |
-| **Test sequence** (simulated, all steps done) | |
+| **Test sequence** (simulated, all steps done) | **Feedback loop** (loop gain, simulated, what-if Cfb 100 pF) |
 | ![Test sequence](docs/screenshots/sequence.png) | ![Feedback loop](docs/screenshots/feedback_loop.png) |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
