@@ -39,7 +39,8 @@ light and dark themes.
   polarity and the **CH1 − CH2 balance** (normalised and difference views, ±0.5 dB band); and
   **4 reference traces** (store, show/hide, recolour, CSV import/export).
 - **Feedback loop** — the loop gain of the global feedback loop, measured with the loop opened
-  at the Rfb end: phase and gain margin at high and low frequencies, the amount and polarity of
+  at the Rfb end, or with the loop closed (series injection through a transformer, or at the
+  foot of the cathode resistor without one): phase and gain margin at high and low frequencies, the amount and polarity of
   the feedback, Nyquist and Nichols plots, a live trim mode for adjusting the lead capacitor, and
   a what-if that predicts a new Cfb, Rfb, step network or load (capacitive loads, speakers) before
   soldering, with a suggested Cfb.

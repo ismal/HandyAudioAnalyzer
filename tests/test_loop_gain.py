@@ -580,3 +580,46 @@ def test_interp_t():
     assert v[0] == 1.0 and v[-1] == 1.0
     assert v[1] == pytest.approx(t_an([1e3])[0], rel=1e-3)
     assert v[2] == pytest.approx(t_an([3.3e4])[0], rel=2e-3)
+
+
+# ---- closed-loop wirings: series injection and the divider foot ----
+@pytest.mark.parametrize("name", ["default", "unstable", "open", "model2"])
+def test_closed_loop_wirings_read_the_true_t(name):
+    """Series injection (−Vy/Vx) and the divider foot (X = −H·Zk/Zfb, T = X/(1 − X)) read the
+    true T with the loop closed: within 0.05 dB / 0.5° wherever |T| is above −15 dB. Further
+    below, towards the OPT resonance, series injection drifts (0.13 dB / 1° at −19 dB, the
+    rising Zs against Rfb's input) and both meet the passive path through Rfb into Zs."""
+    m = lg.LoopModel.variant(name)
+    T = m.T(F)
+    band = np.abs(T) > 10 ** (-15 / 20)
+    for t in (m.series_t(F), lg.t_from_foot(m.foot_h(F), m.rk, lg.z_fb(F, m.rfb, m.cfb))):
+        e = t[band] / T[band]
+        assert np.max(np.abs(20 * np.log10(np.abs(e)))) < 0.05, name
+        assert np.max(np.abs(np.degrees(np.angle(e)))) < 0.5, name
+    # the margins are the same as from the true T
+    mt, ms = lg.margins(F, T), lg.margins(F, m.series_t(F))
+    for side in ("hf", "lf"):
+        if mt[side]["pm_deg"] is not None:
+            assert ms[side]["pm_deg"] == pytest.approx(mt[side]["pm_deg"], abs=0.2)
+
+
+def test_series_injection_voltages():
+    """Vx − Vy is the injected 1 V; with |T| ≫ 1 nearly all of it appears at the output
+    (Vy ≈ −Vinj·T/(1 + T)) and Vx ≈ Vinj/(1 + T) is small."""
+    m = lg.LoopModel()
+    vx, vy = m.series_xy([1e3])
+    assert complex(vx[0] - vy[0]) == pytest.approx(1.0)
+    T = m.T([1e3])[0]
+    assert abs(vy[0]) == pytest.approx(abs(T / (1 + T)), rel=1e-3)
+    assert abs(vx[0]) == pytest.approx(abs(1 / (1 + T)), rel=1e-2)
+
+
+def test_t_from_foot_formula_and_its_sensitivity():
+    """t_from_foot inverts H = −(Zfb/Zk)·T/(1 + T); an error e in Zk/Zfb moves T by about
+    |1 + T|·e: small at the crossover, large where |T| ≫ 1."""
+    zk, zfb = 220.0, 4700.0
+    for T in (10.0, 1.0 * np.exp(-1j * 2.0), 0.1j):
+        H = -(zfb / zk) * T / (1 + T)
+        assert complex(lg.t_from_foot(H, zk, zfb)) == pytest.approx(T)
+        t1 = complex(lg.t_from_foot(H, zk * 1.01, zfb))
+        assert abs(t1 / T - 1) == pytest.approx(abs(1 + T) * 0.01, rel=0.15)

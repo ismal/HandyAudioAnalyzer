@@ -780,17 +780,77 @@ polarity after an output transformer has been replaced.
 the polarity was *positive*), and confirm with the Square wave and the Oscillation check
 (Square & stability tab).
 
+### Wirings that keep the loop closed
+
+The **Wiring** selector above the sketch offers two more wirings. Both leave the loop closed, so
+the amplifier works at its normal operating point, Rfb loads the secondary as in use (no
+loading correction is needed) and the result is the true loop gain. Both need an amplifier
+that is **stable with the loop closed**: an oscillating amplifier stops the run at the idle
+check (measure it with the loop opened instead, which shows why). The sketch, the wiring text
+and the *Wiring checked* list follow the choice; the run is levelled on the injected level,
+so the output stays near the Vy target as before.
+
+**Series injection (transformer)**, after Middlebrook:
+
+```
+ V1 cathode ──┬──[Rfb || Cfb]──┬── X ──────────────► CH1  Vx
+             [Rk]              │
+             gnd          )|(  transformer secondary (in series)
+ HS3 generator ──► primary )|(
+                           │
+ secondary tap ────────────┴── Y ─────────────────► CH2  Vy
+           [dummy load]
+ secondary common ── gnd = HS3 ground
+```
+
+Lift Rfb's secondary end (with Cfb) as above, but instead of driving it put the **secondary of
+a small 1:1 audio or line transformer** in series between it (X) and the secondary tap it came
+from (Y); the generator drives the transformer's primary (the other primary end on ground).
+CH1 on X, CH2 on Y. The injected voltage is Vx − Vy, and **T = −Vy/Vx**, as with the opened
+loop. The transformer must be flat over the sweep (a line transformer covers about 20 Hz to
+100 kHz; outside its range the signal falls and the points get noisier, T itself stays
+right). Exact in Simulate to 0.05 dB and 0.5° wherever |T| is above −15 dB; further down,
+towards the output transformer's resonance, the rising source impedance at the secondary
+against Rfb's input shows (0.13 dB at −19 dB).
+
+**Divider foot (no transformer)**:
+
+```
+ V1 cathode ──┬──[Rfb || Cfb]──┬── secondary tap ──► CH2  Vy
+             [Rk]           [dummy load]
+              │                │
+              F (foot, lifted) gnd
+              ├──◄── HS3 generator
+              ├──────► CH1  Vf
+          [R_keep 47 Ω]
+             gnd
+```
+
+Lift the end of Rk away from V1's cathode (the **foot**, F) from ground and fit R_keep 47 Ω from
+F to ground: it carries the cathode current (a 2 mA cathode moves by 0.1 V). The generator
+drives F, CH1 measures it, CH2 the secondary tap; Rfb stays where it is. On a split cathode
+resistor inject at the junction above the bypassed part. The cathode sums the foot through Zk
+and the secondary through Zfb, whatever the valve does, so H = Vy/Vf = −(Zfb/Zk)·T/(1 + T)
+exactly, and the tab computes **X = −H·Zk/Zfb, T = X/(1 − X)**. Rk (the resistance from the
+cathode to F), Rfb and Cfb now must therefore be the **values fitted** (measure them): an error
+e in Rk/Rfb moves T by about |1 + T|·e, 0.1 dB near the crossover for 1 %, where the margins are
+read, but 0.9 dB at |T| = 20 dB. Each point keeps its H, so correcting Rk, Rfb or Cfb after the
+run recomputes the sweep shown. The output is Zfb/Zk times the foot level (about 21 times in
+Simulate), so the foot is driven at a few millivolts. Live trim is not offered with this wiring
+(T could not follow a trimmer).
+
 ### Settings
 
 | Setting | Meaning |
 |---|---|
-| Wiring checked | Tick after going through its list (tooltip). Needed for a run on the HS3, not in Simulate; not saved with the settings |
+| Wiring | *Loop opened at the Rfb end* (above), *Series injection (transformer)* or *Divider foot (no transformer)* (both keep the loop closed) |
+| Wiring checked | Tick after going through its list (tooltip, one per wiring). Needed for a run on the HS3, not in Simulate; not saved with the settings |
 | Mode | *Full sweep*, or *Live trim* (see below) |
 | Start / Stop frequency | Default 1 Hz – 2 MHz. The low-frequency crossover of a valve amplifier can lie near or below 1 Hz: start low |
 | Points / decade | Default 12, log spaced; the crossings are refined afterwards |
 | Vy target | Output level the injection is set for at every point, default 0.3 V rms (11 mW into 8 Ω): small signal |
 | Vy max | The run stops when the output exceeds this, or Max. output power into the load (Amplifier tab), whichever is lower. Must be at least twice the target |
-| Vx max | Highest injected level at X, default 1 V pk (where |T| is small). The generator stays within the Amplifier tab's generator limit |
+| Vx max (Injection max, Vf max) | Highest injected level, default 1 V pk (where |T| is small): at X, across the transformer's secondary, or at the foot. The generator stays within the Amplifier tab's generator limit |
 | Load (run), C across load | The dummy load during the run (0 = open: Vy target at most 0.5 V rms) and a capacitor across it. Recorded with the sweep for the load what-if |
 | Feedback network: Rk, Rfb, Cfb now | V1's unbypassed cathode resistor, the feedback resistor and the lead capacitor now fitted. Used by the what-if, the loading correction and Simulate |
 | Correct for the opened loop, Zs | With Rfb lifted it no longer loads the secondary, so T reads high by 1 + Zs∥ZL / (Zfb + Zk) (well under 0.1 dB in most amplifiers). The correction needs Zs: from two runs (What-if → Zs from) or typed |
@@ -2726,7 +2786,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2046 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2056 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -2741,8 +2801,10 @@ oscillation on half the cycle found with its sidebands, the burst buffer, gain r
 known time constant, and grid blocking at a simulated output-tube grid: bias, clamp, shift,
 τ and the grid-current onset, with hum and with cathode bias); the loop-gain analysis (phase and gain
 margins of loops with known margins, polarity, conditional stability, refinement of the
-crossings, the compensation and load what-if against a model amplifier, Suggest Cfb) and the
-Feedback loop tab in Simulate; the output stage under drive (a gm mismatch hidden at idle
+crossings, the compensation and load what-if against a model amplifier, Suggest Cfb, the
+closed-loop wirings against the true T and the divider foot's sensitivity to Rk/Rfb) and the
+Feedback loop tab in Simulate (all three wirings, the foot's T following a corrected Rk, the
+wiring texts and sketches); the output stage under drive (a gm mismatch hidden at idle
 shown under drive, the conduction angle and class-A limit against a two-tube model, a known
 bias shift, the power estimates, the refusals and stops of the steps, Live trim, CSV and
 settings); the quick wins of the feature proposals (the least-damped pole's Q and decay

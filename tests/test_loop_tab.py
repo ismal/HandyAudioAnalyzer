@@ -141,6 +141,69 @@ def test_wiring_sketch_draws_in_the_theme_colours(app):
         theme.apply("light")
 
 
+@pytest.mark.parametrize("wiring", [loop_tab.SERIES_W, loop_tab.FOOT_W])
+def test_closed_loop_wirings_match_the_opened_loop(app, wiring):
+    """Series injection and the divider foot (the loop closed) give the margins of the true
+    T; the run is levelled on the injected level (Vy near the target), the points record the
+    wiring, the injected level and H, and the loading correction is not applied."""
+    t = make_tab()
+    t.wiring_sel.setCurrentIndex(wiring)
+    t.correct.setChecked(True)
+    run(app, t)
+    assert t.status.text().startswith("Done"), t.status.text()
+    m = lg.LoopModel()
+    close_margins(t.margins, lg.margins(F_DENSE, m.T(F_DENSE)), pm=1.0, gm=0.3)
+    assert t.margins["verdict"] == "good"
+    assert {p["wiring"] for p in t.points} == {wiring}
+    target = t.vy_target.value() * math.sqrt(2)
+    mid = [p for p in t.points if 100 <= p["freq_hz"] <= 10e3 and p["kind"] != "first"]
+    assert all(0.6 * target < p["vy_pk"] < 1.5 * target for p in mid)
+    assert all(p["drive_pk"] <= t.vx_max.value() * 1.01 for p in t.points)
+    assert "No loading correction" in t._base_note
+    if wiring == loop_tab.SERIES_W:
+        # Vinj = Vx − Vy: about the output level where |T| ≫ 1, Vx much smaller
+        p = t.points[0]
+        assert p["drive_pk"] > 5 * p["vx_pk"]
+    else:
+        assert "Divider foot" in t._base_note
+
+
+def test_divider_foot_follows_the_entered_network(app):
+    """The divider-foot T comes from each point's H with Rk, Rfb and Cfb as entered: a
+    corrected Rk changes the sweep shown at once (|T| high by about |1 + T|·e); the original
+    value gives the original margins back. Live trim is refused with this wiring."""
+    t = make_tab()
+    t.wiring_sel.setCurrentIndex(loop_tab.FOOT_W)
+    run(app, t)
+    pm0 = t.margins["hf"]["pm_deg"]
+    mag0 = t.margins["mag_db"].copy()
+    t.rk.setValue(t.rk.value() * 1.1)
+    i = int(np.argmin(np.abs(t.margins["f"] - 1e3)))
+    assert t.margins["mag_db"][i] > mag0[i] + 0.5           # |T| ≈ 19 dB: +10 % → +1 dB
+    t.rk.setValue(220.0)
+    assert t.margins["hf"]["pm_deg"] == pytest.approx(pm0, abs=1e-9)
+    t.mode.setCurrentIndex(1)
+    t.start()
+    assert not t.is_running() and "Live trim" in t.status.text()
+
+
+def test_wiring_selector_texts_and_sketch(app):
+    """The wiring text, sketch, checklist and level label follow the selector; each wiring
+    is drawn differently."""
+    t = make_tab()
+    imgs = []
+    for w in range(3):
+        t.wiring_sel.setCurrentIndex(w)
+        assert t.sketch.kind == w
+        assert t.wiring.text() == loop_tab.WIRING_TEXTS[w]
+        assert t._wired.toolTip() == loop_tab.WIRING_CHECKS[w]
+        assert t.sweep_form.labelForField(t.vx_max).text() == loop_tab.DRIVE_LABELS[w]
+        assert t.sketch.accessibleDescription() == loop_tab.WiringSketch.TEXTS[w]
+        imgs.append(t.sketch.grab().toImage())
+    assert imgs[0] != imgs[1] and imgs[1] != imgs[2] and imgs[0] != imgs[2]
+    assert "transformer" in loop_tab.WIRING_TEXTS[1] and "foot" in loop_tab.WIRING_TEXTS[2]
+
+
 def test_positive_feedback_says_swap(app):
     t = make_tab(positive=True)
     run(app, t)

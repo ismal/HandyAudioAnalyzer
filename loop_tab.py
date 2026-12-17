@@ -1,7 +1,16 @@
 """
 Feedback loop tab: the loop gain T(f) of an amplifier's global feedback loop and its stability
-margins, measured with the loop opened at the feedback resistor's secondary end, and the
-compensation / load what-if computed from the measured T (analysis in loop_gain.py).
+margins, measured with the loop opened at the feedback resistor's secondary end or with the
+loop closed (series injection, divider foot; Wiring selector), and the compensation / load
+what-if computed from the measured T (analysis in loop_gain.py).
+
+Closed-loop wirings (see loop_gain's docstring for the maths): series injection, a 1:1
+transformer's secondary between the secondary tap (Y, CH2) and Rfb's end (X, CH1), the
+generator on its primary, T = −Vy/Vx; the divider foot, the end of Rk away from the cathode
+lifted from ground with R_keep 47 Ω to ground, the generator and CH1 on it, CH2 on the
+secondary tap, T = X/(1 − X) with X = −H·Zk/Zfb from Rk, Rfb and Cfb as entered (recomputed
+from each point's H when they change). The levelling works on the injected level (X, Vx − Vy,
+the foot) with |Vy/injected| = |T|, |T/(1 + T)|, |Zfb/Zk|·|T/(1 + T)| (drive_gain).
 
 Wiring (power off and the capacitors discharged before rewiring; only for amplifiers with an
 output transformer - an OTL or a DC-coupled global loop must not be opened this way):
@@ -109,6 +118,47 @@ WHATIF_PPD = 48             # what-if grid: the measured T interpolated onto thi
                             # resonance is sharper than the sweep's grid)
 
 MODES = ["Full sweep", "Live trim"]
+WIRINGS = ["Loop opened at the Rfb end", "Series injection (transformer)",
+           "Divider foot (no transformer)"]
+OPEN_W, SERIES_W, FOOT_W = range(3)
+KDIV_GUESSES = (KDIV_GUESS, 0.9, KDIV_GUESS)   # injected level / generator before the 1st point
+DRIVE_NAMES = ("at X", "injected", "at the foot")
+DRIVE_LABELS = ("Vx max", "Injection max", "Vf max")
+FIRST_VY = 10 * FIRST_VX    # V pk: the first point aims at this output (|T| taken as 10)
+T_GUESS = 10.0
+SIM_KTR = 1.0               # Simulate, series injection: injected voltage / generator
+WIRING_TEXTS = (
+    "<b>Wiring</b> (power off to rewire): lift the secondary end of Rfb (with Cfb) = X; "
+    "R_keep 47 Ω from X to ground; generator → X and CH1; CH2 → the secondary tap Rfb came "
+    "from; dummy load on; amplifier input shorted. Both 1:1, DC.",
+    "<b>Wiring</b> (power off to rewire): the loop stays closed. Lift the secondary end of "
+    "Rfb (with Cfb) and put an injection transformer's secondary between it (X) and the "
+    "secondary tap it came from (Y); generator → the transformer's primary; CH1 → X, "
+    "CH2 → Y; dummy load on; amplifier input shorted. Both 1:1, DC.",
+    "<b>Wiring</b> (power off to rewire): the loop stays closed, no transformer. Lift the "
+    "end of Rk away from V1's cathode (the foot, F) from ground; R_keep 47 Ω from F to "
+    "ground; generator → F and CH1; CH2 → the secondary tap (Rfb stays); dummy load on; "
+    "amplifier input shorted. Rk below is the resistance from the cathode to F. Both 1:1, DC.",
+)
+_CHECK_HEAD = ("Needed before a run on the HS3 (not in Simulate):\n"
+               "• an amplifier with an output transformer (not an OTL or a DC-coupled loop)\n"
+               "• the wiring was changed with the power off and the capacitors discharged\n")
+_CHECK_TAIL = ("• the dummy load is connected (or 'open' set: small signal only)\n"
+               "• the amplifier input is shorted (or has its normal source impedance)\n")
+WIRING_CHECKS = (
+    _CHECK_HEAD + "• R_keep (47 Ω) from X to ground is fitted\n" + _CHECK_TAIL +
+    "After the test reconnect Rfb (swapped if the polarity was positive) and check\n"
+    "with the Square wave and the Oscillation check.",
+    _CHECK_HEAD + "• the injection transformer (1:1 audio or line transformer, flat over the\n"
+    "  sweep; its primary on the generator, its secondary in series with Rfb) is fitted\n"
+    "• the amplifier is stable with the loop closed (it stays closed for the test)\n"
+    + _CHECK_TAIL + "After the test reconnect Rfb to the secondary tap directly.",
+    _CHECK_HEAD + "• R_keep (47 Ω) from the foot of Rk to ground is fitted (it carries the\n"
+    "  cathode current)\n"
+    "• Rk, Rfb and Cfb (Feedback network) are the values fitted, measured if possible\n"
+    "• the amplifier is stable with the loop closed (it stays closed for the test)\n"
+    + _CHECK_TAIL + "After the test reconnect the foot of Rk to ground.",
+)
 VIEWS = ["Nyquist (compressed)", "Nichols", "Closed-loop change", "Square wave"]
 LOAD_KINDS = ["As measured", "Resistor", "R ∥ C", "C alone", "Open (no load)",
               "R + Zobel", "Speaker (typical 2-way model)", "Speaker file…"]
@@ -146,6 +196,40 @@ def sweep_grid(fstart, fstop, ppd, f_ref=F_REF):
     first = f_ref if fstart <= f_ref <= fstop else fstart
     grid = sorted(f for f in grid if abs(f / first - 1) > 1e-9)
     return first, [f for f in grid if f > first], [f for f in grid if f < first][::-1]
+
+
+def drive_gain(wiring, T, zr=1.0):
+    """|Vy / injected level| for a loop gain T: |T| with the loop opened, |T/(1 + T)| for
+    series injection (Vinj = Vx − Vy), |Zfb/Zk|·|T/(1 + T)| at the divider foot (zr =
+    |Zfb/Zk|)."""
+    T = complex(T)
+    if wiring == OPEN_W:
+        return abs(T)
+    g = abs(T / (1 + T)) if T != -1 else math.inf
+    return g * zr if wiring == FOOT_W else g
+
+
+def drive_of(wiring, vx, H):
+    """The injected level of a point from CH1 (vx, V pk) and H = CH2/CH1: X for the opened
+    loop, the foot for the divider foot, |Vx − Vy| = vx·|1 − H| for series injection."""
+    if wiring == SERIES_W and H is not None and cmath.isfinite(H):
+        return vx * abs(1 - H)
+    return vx
+
+
+def t_of(wiring, H, f, rk, rfb, cfb):
+    """T from H = CH2/CH1 of a point: −H (opened loop, series injection), from Zk and Zfb at
+    the divider foot (loop_gain.t_from_foot)."""
+    if wiring == FOOT_W:
+        return complex(lg.t_from_foot(H, rk, lg.z_fb(f, rfb, cfb)))
+    return -H
+
+
+def _h_of(r):
+    """H = CH2/CH1 of a measure_point result, None without a valid gain and phase."""
+    if not _finite(r.get("gain_db"), r.get("phase_deg")):
+        return None
+    return 10 ** (r["gain_db"] / 20) * cmath.exp(1j * math.radians(r["phase_deg"]))
 
 
 def _finite(*v):
@@ -227,7 +311,8 @@ def write_sweep_csv(points, path, comments=()):
     the flags of every point; NaN cells empty."""
     cols = ["freq_hz", "t_db", "t_deg", "vx_pk", "vy_pk", "gen_pk", "bits", "range_ch1",
             "range_ch2", "captures", "clip_ch1", "clip_ch2", "dead_ch1", "dead_ch2",
-            "distortion", "relevels", "kind", "load_r", "load_c"]
+            "distortion", "relevels", "kind", "load_r", "load_c", "wiring", "drive_pk",
+            "h_db", "h_deg"]
 
     def cell(v):
         if isinstance(v, float) and not math.isfinite(v):
@@ -316,15 +401,19 @@ class LoopHS3(bode_hs3.HS3):
 
 
 class SimLoop(bode_hs3.Simulated):
-    """The loop wiring on a loop_gain.LoopModel amplifier: CH1 = X (the generator through its
-    50 Ω into R_keep ∥ (Rfb + Rk)), CH2 = the open secondary, hard-clipped at the model's
-    vy_clip. Faults for the tests: no signal at CH1 or CH2, an idle oscillation (osc_v V rms
-    at 1.3 MHz on CH2)."""
+    """A wiring (WIRINGS) on a loop_gain.LoopModel amplifier, CH2 hard-clipped at the model's
+    vy_clip. Opened loop: CH1 = X (the generator through its 50 Ω into R_keep ∥ (Rfb + Rk)),
+    CH2 = the open secondary. Series injection: the generator through an ideal 1:1
+    transformer (SIM_KTR) in series with Rfb, CH1 = X, CH2 = the secondary. Divider foot: the
+    generator through its 50 Ω into R_keep at the foot, CH1 = the foot, CH2 = the secondary.
+    Faults for the tests: no signal at CH1 or CH2, an idle oscillation (osc_v V rms at
+    1.3 MHz on CH2)."""
 
     def __init__(self, model, resolution=16, dead_ch1=False, dead_ch2=False, osc_v=0.0,
-                 noise=3e-4, hum=0.0, mains=50.0):
+                 noise=3e-4, hum=0.0, mains=50.0, wiring=OPEN_W):
         super().__init__(noise=noise, hum=hum, mains=mains, resolution=resolution)
         self.model = model
+        self.wiring = wiring
         self.dead_ch1, self.dead_ch2, self.osc_v = dead_ch1, dead_ch2, osc_v
         self.amp = 0.0
         self.running = False
@@ -336,6 +425,11 @@ class SimLoop(bode_hs3.Simulated):
         self._h = {}
 
     def kdiv(self):
+        """Injected level / generator amplitude."""
+        if self.wiring == SERIES_W:
+            return SIM_KTR
+        if self.wiring == FOOT_W:
+            return R_KEEP / (GEN_R + R_KEEP)
         rx = 1 / (1 / R_KEEP + 1 / (self.model.rfb + self.model.rk))
         return rx / (GEN_R + rx)
 
@@ -348,11 +442,24 @@ class SimLoop(bode_hs3.Simulated):
         self.running = True
         return super().start_generator(f, amplitude)
 
+    def response(self, f):
+        """(CH1, CH2) per volt injected, complex."""
+        r = self._h.get(f)
+        if r is None:
+            m = self.model
+            if self.wiring == SERIES_W:
+                vx, vy = m.series_xy([f])
+                r = (complex(vx[0]), complex(vy[0]))
+            elif self.wiring == FOOT_W:
+                r = (1.0 + 0j, complex(m.foot_h([f])[0]))
+            else:
+                r = (1.0 + 0j, -complex(m.measured_t([f])[0]))
+            self._h[f] = r
+        return r
+
     def transfer_h(self, f):
-        h = self._h.get(f)
-        if h is None:
-            h = self._h[f] = -complex(self.model.measured_t([f])[0])
-        return h
+        c1, c2 = self.response(f)
+        return c2 / c1
 
     def acquire(self, fs, n):
         if self.should_stop is not None and self.should_stop():
@@ -360,11 +467,12 @@ class SimLoop(bode_hs3.Simulated):
         fs = min(fs, self.sample_rate_max)
         t = np.arange(n) / fs + self.rng.uniform(0, 1)
         w = 2 * np.pi * self.f * t
-        vx = self.amp * self.kdiv() if self.running else 0.0
-        x1 = np.zeros(n) if self.dead_ch1 else vx * np.cos(w)
-        if vx > 0 and not self.dead_ch2:
-            h = self.transfer_h(self.f)
-            x2 = np.clip(vx * abs(h) * np.cos(w + cmath.phase(h)), -self.model.vy_clip,
+        vd = self.amp * self.kdiv() if self.running else 0.0
+        c1, c2 = self.response(self.f) if vd > 0 else (0j, 0j)
+        x1 = (np.zeros(n) if self.dead_ch1 or vd <= 0 else
+              vd * abs(c1) * np.cos(w + cmath.phase(c1)))
+        if vd > 0 and not self.dead_ch2:
+            x2 = np.clip(vd * abs(c2) * np.cos(w + cmath.phase(c2)), -self.model.vy_clip,
                          self.model.vy_clip)
         else:
             x2 = np.zeros(n)
@@ -407,7 +515,9 @@ class LoopWorker(QThread):
         self._amp = None
         self._bits = None
         self._dead_row = 0
-        self.kdiv = KDIV_GUESS
+        self.wiring = getattr(cfg, "wiring", OPEN_W)
+        self.kdiv = KDIV_GUESSES[self.wiring]
+        self.at = DRIVE_NAMES[self.wiring]
         self.dev = None
         self.notes = []
 
@@ -468,12 +578,27 @@ class LoopWorker(QThread):
         c = self.cfg
         return min(max(vx / self.kdiv, GEN_MIN_VPK), GEN_MAX_VPK, c.gen_limit)
 
-    def _vx_for(self, t_abs):
-        """Injected level for a point where |T| is about t_abs."""
+    def _zr(self, f):
+        """|Zfb/Zk| at f (the divider foot's step-up from the foot to the secondary)."""
         c = self.cfg
-        if not _finite(t_abs) or t_abs <= 0:
+        return float(abs(lg.z_fb(f, c.rfb, c.cfb)) / c.rk)
+
+    def _drive_for(self, T, f):
+        """Injected level for a point where the loop gain is about T (complex)."""
+        c = self.cfg
+        T = complex(T)
+        if not cmath.isfinite(T) or T == 0:
             return c.vx_max
-        return min(max(c.vy_target_pk / t_abs, VX_MIN), c.vx_max)
+        g = drive_gain(self.wiring, T, self._zr(f) if self.wiring == FOOT_W else 1.0)
+        if not g > 0:
+            return c.vx_max
+        return min(max(c.vy_target_pk / g, VX_MIN), c.vx_max)
+
+    def _hint(self):
+        """Where the channels belong, for the messages."""
+        return ("CH1 on X, CH2 on the secondary tap", "CH1 on X (Rfb's end), CH2 on the "
+                "secondary tap (the transformer between them)",
+                "CH1 on the foot of Rk, CH2 on the secondary tap")[self.wiring]
 
     # ---- one point ----
     def _distortion(self, dev, f):
@@ -488,6 +613,7 @@ class LoopWorker(QThread):
         return sigma / a if a > 0 else 0.0
 
     def _measure(self, dev, f, vx_want, kind, rng, first=False):
+        """One point with the injected level vx_want (X, the injection or the foot)."""
         c = self.cfg
         target = c.vy_target_pk
         down, up, relevels = 0, False, 0
@@ -518,16 +644,16 @@ class LoopWorker(QThread):
                 continue
             if r.get("dead_ch1"):
                 return self._point(r, f_act, amp, kind, relevels, dead1=True)
-            vx, vy = float(r["vin_pk"]), float(r["vout_pk"])
+            vy = float(r["vout_pk"])
+            vx = drive_of(self.wiring, float(r["vin_pk"]), _h_of(r))
             if amp > 0 and vx > 0 and math.isfinite(vx):
                 self.kdiv = vx / amp
             if vy > c.vy_cap_pk:
                 raise RuntimeError(
                     f"Stopped: the amplifier output reached {vy / math.sqrt(2):.3g} V rms at "
-                    f"{fmt_freq(f_act)} ({vx * 1e3:.3g} mV pk at X), above the limit of "
+                    f"{fmt_freq(f_act)} ({vx * 1e3:.3g} mV pk {self.at}), above the limit of "
                     f"{c.vy_cap_pk / math.sqrt(2):.3g} V rms (Vy max, and Max. output power "
-                    "into the load on the Amplifier tab). Check the wiring: CH2 must be on the "
-                    "secondary tap Rfb came from, with the loop open.")
+                    f"into the load on the Amplifier tab). Check the wiring: {self._hint()}.")
             dist = self._distortion(dev, f_act) if vy >= DIST_MIN_V else 0.0
             clip = bool(r["clip_ch1"] or r["clip_ch2"])
             if clip or dist > DIST_MAX or vy > VY_HIGH * target:
@@ -537,17 +663,16 @@ class LoopWorker(QThread):
                 if first:
                     raise RuntimeError(
                         f"The output at {fmt_freq(f_act)} is {why} already at "
-                        f"{vx * 1e3:.3g} mV pk at X. The amplifier may be overloaded or "
-                        "oscillating, or a channel is on the wrong node (CH1 on X, CH2 on the "
-                        "secondary tap). Check the wiring and the Oscillation check (Square & "
-                        "stability tab).")
+                        f"{vx * 1e3:.3g} mV pk {self.at}. The amplifier may be overloaded or "
+                        f"oscillating, or a channel is on the wrong node ({self._hint()}). "
+                        "Check the wiring and the Oscillation check (Square & stability tab).")
                 down += 1
                 relevels += 1
                 if down > RELEVEL_TRIES:
                     raise RuntimeError(
                         f"Stopped: the output at {fmt_freq(f_act)} was still {why} after "
                         f"lowering the injected level {RELEVEL_TRIES} times "
-                        f"({vx * 1e3:.3g} mV pk at X). Is the amplifier clipping or "
+                        f"({vx * 1e3:.3g} mV pk {self.at}). Is the amplifier clipping or "
                         "oscillating? Lower the Vy target.")
                 factor = 0.3 if clip else 0.5 if dist > DIST_MAX else 0.9 * target / vy
                 vx_want = max(VX_MIN_RELEVEL, vx * factor)
@@ -562,31 +687,40 @@ class LoopWorker(QThread):
             return self._point(r, f_act, amp, kind, relevels, dist=dist)
 
     def _point(self, r, f, amp, kind, relevels, dead1=False, dist=0.0):
+        c = self.cfg
         vx, vy = float(r["vin_pk"]), float(r["vout_pk"])
+        H = _h_of(r)
         dead2 = (not dead1) and not (vy >= max(CH2_FLOOR_V, CH2_MIN * vx))
         ok = not (dead1 or dead2 or r["clip_ch1"] or r["clip_ch2"])
         t_db = t_deg = float("nan")
-        if ok and _finite(r.get("gain_db"), r.get("phase_deg")):
-            T = -10 ** (r["gain_db"] / 20) * cmath.exp(1j * math.radians(r["phase_deg"]))
-            t_db = 20 * math.log10(max(abs(T), 1e-12))
-            t_deg = math.degrees(cmath.phase(T))
+        if ok and H is not None:
+            T = t_of(self.wiring, H, f, getattr(c, "rk", 1.0), getattr(c, "rfb", 1.0),
+                     getattr(c, "cfb", 0.0))
+            if cmath.isfinite(T):
+                t_db = 20 * math.log10(max(abs(T), 1e-12))
+                t_deg = math.degrees(cmath.phase(T))
         self._dead_row = self._dead_row + 1 if dead1 else 0
         if self._dead_row >= DEAD_IN_ROW:
             raise RuntimeError(
                 f"No signal at CH1 at {DEAD_IN_ROW} points in a row (last {fmt_freq(f)}): "
-                "check the generator connection to X and the CH1 probe and ground.")
+                f"check the generator connection and the CH1 probe and ground "
+                f"({self._hint()}).")
         return dict(freq_hz=float(f), gain_db=t_db, phase_deg=t_deg, vx_pk=vx, vy_pk=vy,
                     gen_pk=float(amp), bits=self._bits, range_ch1=r["range_ch1"],
                     range_ch2=r["range_ch2"], captures=r["captures"],
                     clip_ch1=bool(r["clip_ch1"]), clip_ch2=bool(r["clip_ch2"]),
                     dead_ch1=bool(dead1), dead_ch2=bool(dead2), distortion=float(dist),
                     relevels=relevels, kind=kind, aliased=bool(r.get("aliased")),
-                    load_r=self.cfg.load_r, load_c=self.cfg.load_c)
+                    load_r=self.cfg.load_r, load_c=self.cfg.load_c, wiring=self.wiring,
+                    drive_pk=float(drive_of(self.wiring, vx, H)),
+                    h_db=float(r["gain_db"]) if H is not None else float("nan"),
+                    h_deg=float(r["phase_deg"]) if H is not None else float("nan"))
 
     # ---- the run ----
     def _idle_check(self, dev, rng):
-        """Generator off (X held at ground by R_keep): an amplifier that oscillates on its own
-        with the loop open (an unstable local loop) stops the run."""
+        """Generator off (X or the foot held at ground by R_keep, the transformer's primary
+        at the generator's 50 Ω): an amplifier that oscillates on its own (with the loop
+        opened: an unstable local loop; closed: the whole amplifier) stops the run."""
         self.status.emit("Idle check: generator off, looking for an oscillation at CH2…")
         fs_max = dev.set_resolution(12)
         self._bits = 12
@@ -598,27 +732,49 @@ class LoopWorker(QThread):
         if clipped or osc["verdict"] == "oscillation":
             what = ("CH2 clipped on its range" if clipped else
                     f"{osc['level'] * 1e3:.3g} mV rms near {fmt_freq(osc['line_f'])}")
+            if self.wiring == OPEN_W:
+                raise RuntimeError(
+                    f"The amplifier oscillates on its own with the loop open and no signal "
+                    f"({what}): a local loop is unstable. Fix that first (Square & stability → "
+                    "Oscillation check); the loop gain cannot be measured while it "
+                    "oscillates.")
             raise RuntimeError(
-                f"The amplifier oscillates on its own with the loop open and no signal "
-                f"({what}): a local loop is unstable. Fix that first (Square & stability → "
-                "Oscillation check); the loop gain cannot be measured while it oscillates.")
+                f"The amplifier oscillates on its own with no signal ({what}): with the loop "
+                "closed the loop gain cannot be measured while it oscillates. Measure it "
+                "with the loop opened at the Rfb end (it shows why), or fix it first "
+                "(Square & stability → Oscillation check).")
         if osc["verdict"] == "note":
             self.notes.append(f"idle: {osc['level'] * 1e3:.2g} mV rms near "
                               f"{fmt_freq(osc['line_f'])} at CH2 (RF pickup?)")
 
+    def _first_drive(self, f):
+        """The first point's injected level: the output near FIRST_VY with |T| = 10."""
+        zr = self._zr(f) if self.wiring == FOOT_W else 1.0
+        return min(max(FIRST_VY / drive_gain(self.wiring, T_GUESS, zr), VX_MIN / 10),
+                   self.cfg.vx_max)
+
     def _check_first(self, p):
         if p["dead_ch1"]:
+            where = ("X (the lifted end of Rfb, with R_keep to ground) and that CH1 is on X",
+                     "the injection transformer's primary and that CH1 is on X (the end of "
+                     "Rfb at the transformer)",
+                     "the foot of Rk (lifted from ground, R_keep to ground) and that CH1 is on "
+                     "the foot")[self.wiring]
             raise RuntimeError(
                 f"No signal at CH1 at {fmt_freq(p['freq_hz'])}: check that the generator "
-                "drives X (the lifted end of Rfb, with R_keep to ground) and that CH1 is on X "
-                "with its ground on the amplifier ground.")
+                f"drives {where}, with its ground on the amplifier ground.")
         if p["dead_ch2"] or not _finite(p["gain_db"]) or p["gain_db"] < MIN_T_FIRST_DB:
             g = _fmt(p["gain_db"], ".1f", " dB", "no signal")
             raise RuntimeError(
                 f"Hardly any loop gain at CH2: |T| at {fmt_freq(p['freq_hz'])} is {g} "
-                f"(Vy {p['vy_pk'] * 1e3:.3g} mV pk for Vx {p['vx_pk'] * 1e3:.3g} mV pk). "
-                "Check that CH2 is on the secondary tap Rfb came from, that the amplifier is "
-                "on and warmed up, and that X feeds the cathode through Rfb.")
+                f"(Vy {p['vy_pk'] * 1e3:.3g} mV pk for CH1 {p['vx_pk'] * 1e3:.3g} mV pk). "
+                + ("Check that CH2 is on the secondary tap Rfb came from, that the amplifier "
+                   "is on and warmed up, and that X feeds the cathode through Rfb."
+                   if self.wiring == OPEN_W else
+                   "Check that CH2 is on the secondary tap, that the amplifier is on and "
+                   "warmed up, and that Rfb still connects the secondary to the cathode."
+                   + (" Rk and Rfb (Feedback network) must be the values fitted."
+                      if self.wiring == FOOT_W else "")))
 
     def _emit(self, p, done, total):
         self.point.emit(p)
@@ -632,11 +788,13 @@ class LoopWorker(QThread):
         if self._stop:
             raise Aborted
         self._adopt(dev)
-        amp0 = self._gen_for(FIRST_VX)
+        d0 = self._first_drive(c.first)
+        amp0 = self._gen_for(d0)
         dev.start_generator(c.first, amp0)
         self._amp = amp0
-        self.status.emit(f"First point: {fmt_freq(c.first)} at {FIRST_VX * 1e3:g} mV pk at X…")
-        p = self._measure(dev, c.first, FIRST_VX, "first", rng, first=True)
+        self.status.emit(f"First point: {fmt_freq(c.first)} at {d0 * 1e3:.3g} mV pk "
+                         f"{self.at}…")
+        p = self._measure(dev, c.first, d0, "first", rng, first=True)
         self._check_first(p)
         pts = [p]
         done = 1
@@ -646,8 +804,9 @@ class LoopWorker(QThread):
             if seq:
                 self.status.emit(f"Sweeping {what} {fmt_freq(seq[-1])}…")
             for f in seq:
-                q = self._measure(dev, f, self._vx_for(10 ** (prev["gain_db"] / 20)),
-                                  "sweep", rng)
+                tp = 10 ** (prev["gain_db"] / 20) * cmath.exp(1j * math.radians(
+                    prev["phase_deg"])) if _finite(prev["gain_db"], prev["phase_deg"]) else T_GUESS
+                q = self._measure(dev, f, self._drive_for(tp, f), "sweep", rng)
                 pts.append(q)
                 done += 1
                 self._emit(q, done, total)
@@ -664,7 +823,7 @@ class LoopWorker(QThread):
             self.status.emit(f"Refining the crossings (pass {k + 1}, {len(new)} points)…")
             for fn in new:
                 tn = lg.interp_t(f, T, [fn])[0]
-                q = self._measure(dev, float(fn), self._vx_for(abs(tn)), "refine", rng)
+                q = self._measure(dev, float(fn), self._drive_for(tn, fn), "refine", rng)
                 pts.append(q)
                 done += 1
                 self._emit(q, done, total)
@@ -678,7 +837,7 @@ class LoopWorker(QThread):
             raise Aborted
         self._adopt(dev)
         t0 = lg.interp_t(lf_, lT, [freqs[0]])[0]
-        amp0 = self._gen_for(self._vx_for(abs(t0)))
+        amp0 = self._gen_for(self._drive_for(t0, freqs[0]))
         dev.start_generator(freqs[0], amp0)
         self._amp = amp0
         k = 0
@@ -687,7 +846,7 @@ class LoopWorker(QThread):
             pts = []
             for i, f in enumerate(freqs):
                 tn = lg.interp_t(lf_, lT, [f])[0]
-                pts.append(self._measure(dev, f, self._vx_for(abs(tn)), "trim", rng))
+                pts.append(self._measure(dev, f, self._drive_for(tn, f), "trim", rng))
                 self.progress.emit(i + 1, len(freqs))
             self.trim_pass.emit(dict(n=k, points=pts))
             self.status.emit(f"Live trim: pass {k} done (Stop ends it)…")
@@ -708,7 +867,7 @@ class LoopWorker(QThread):
             self.status.emit("Opening instrument…")
             if c.simulate:
                 sim = dict(getattr(c, "sim_faults", {}) or {})
-                dev = SimLoop(c.model, **sim)
+                dev = SimLoop(c.model, wiring=self.wiring, **sim)
             else:
                 dev = LoopHS3(12, probes=c.probes)
             self.dev = dev
@@ -737,23 +896,37 @@ class LoopWorker(QThread):
 # Wiring sketch
 # --------------------------------------------------------------------------- #
 class WiringSketch(QWidget):
-    """The loop-opening wiring drawn as a small schematic (QPainter, the theme's colours):
-    amplifier parts in the text colour, the HS3's connections (generator, CH1, CH2, ground)
-    in the accent colour. Replaces a box-drawing <pre> sketch that did not line up: '∥' is
-    in no monospace font (Qt drew it from a fallback font, 12 px against 7 px per character
-    at 9 pt, shifting the rest of the line), and its columns did not meet (the branches off
-    the wire stood under neither R_keep nor X, Rk hung from nothing)."""
+    """The wiring drawn as a small schematic (QPainter, the theme's colours): amplifier parts
+    in the text colour, the HS3's connections (generator, CH1, CH2, ground) in the accent
+    colour; one drawing per wiring (WIRINGS, set_kind). Replaces a box-drawing <pre> sketch
+    that did not line up: '∥' is in no monospace font (Qt drew it from a fallback font)."""
     W, H = 248, 186                    # drawing size in logical pixels (the panel is 300 wide)
-    TEXT = ("V1 cathode ─ Rfb ∥ Cfb ─ X; Rk from the cathode to ground; R_keep 47 Ω from X to "
-            "ground; HS3 generator → X; X → CH1 (Vx). Secondary tap (Rfb lifted) → CH2 (Vy), "
-            "the dummy load (∥ C under test, or open) from it to the secondary common = HS3 "
-            "ground.")
+    TEXTS = (
+        "V1 cathode ─ Rfb ∥ Cfb ─ X; Rk from the cathode to ground; R_keep 47 Ω from X to "
+        "ground; HS3 generator → X; X → CH1 (Vx). Secondary tap (Rfb lifted) → CH2 (Vy), the "
+        "dummy load (∥ C under test, or open) from it to the secondary common = HS3 ground.",
+        "V1 cathode ─ Rfb ∥ Cfb ─ X; Rk from the cathode to ground; X → CH1 (Vx); the "
+        "injection transformer's secondary from X to Y, the secondary tap; Y → CH2 (Vy); the "
+        "HS3 generator on the transformer's primary; the dummy load from Y to the secondary "
+        "common = HS3 ground.",
+        "V1 cathode ─ Rfb ∥ Cfb ─ the secondary tap; tap → CH2 (Vy) and the dummy load to "
+        "ground; Rk from the cathode to the foot F (lifted from ground); R_keep 47 Ω from F to "
+        "ground; HS3 generator → F; F → CH1 (Vf).",
+    )
+    TEXT = TEXTS[0]
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.kind = 0
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.setAccessibleName("Wiring sketch")
         self.setAccessibleDescription(self.TEXT)
+
+    def set_kind(self, kind):
+        """Draw wiring `kind` (an index into WIRINGS)."""
+        self.kind = int(kind)
+        self.setAccessibleDescription(self.TEXTS[self.kind])
+        self.update()
 
     def sizeHint(self):
         return QSize(self.W, self.H)
@@ -761,112 +934,202 @@ class WiringSketch(QWidget):
     def minimumSizeHint(self):
         return QSize(self.W, self.H)
 
+    # ---- drawing helpers (valid inside paintEvent) ----
+    def _pen(self, col):
+        self._p.setPen(QPen(col, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        self._p.setBrush(Qt.NoBrush)
+
+    def _line(self, *pts):
+        for a, b in zip(pts, pts[1:]):
+            self._p.drawLine(QPointF(*a), QPointF(*b))
+
+    def _dot(self, x, y):
+        p = self._p
+        p.setBrush(p.pen().color())
+        p.drawEllipse(QPointF(x, y), 2.6, 2.6)
+        p.setBrush(Qt.NoBrush)
+
+    def _resistor(self, x, y0, y1):       # vertical, IEC box between y0 and y1
+        self._p.drawRect(QRectF(x - 5, y0, 10, y1 - y0))
+
+    def _ground(self, x, y):
+        for i, half in enumerate((7, 4.5, 2)):
+            self._line((x - half, y + 3 * i), (x + half, y + 3 * i))
+
+    def _arrow(self, x0, y, x1):          # a wire from x0 to x1 with the head at x1
+        p = self._p
+        d = 1 if x1 > x0 else -1
+        self._line((x0, y), (x1 - d * 6, y))
+        p.setBrush(p.pen().color())
+        p.drawPolygon(QPolygonF([QPointF(x1, y), QPointF(x1 - d * 7, y - 3.5),
+                                 QPointF(x1 - d * 7, y + 3.5)]))
+        p.setBrush(Qt.NoBrush)
+
+    def _coil(self, x, y0, n, left):
+        """A winding of n turns from y0 down (10 px each), bulging left or right."""
+        for i in range(n):
+            self._p.drawArc(QRectF(x - 5, y0 + 10 * i, 10, 10), 90 * 16,
+                            (180 if left else -180) * 16)
+
+    def _text(self, x, y, s, align=Qt.AlignLeft, bold=False, col=None):
+        """s with its left edge / centre / right edge (align) at x, vertical centre at y."""
+        p = self._p
+        f = QFont(self.font())
+        f.setBold(bold)
+        p.setFont(f)
+        if col is not None:
+            p.setPen(col)
+        fm = p.fontMetrics()
+        w = fm.horizontalAdvance(s) + 2
+        left = {Qt.AlignLeft: x, Qt.AlignHCenter: x - w / 2, Qt.AlignRight: x - w}[align]
+        p.drawText(QRectF(left, y - fm.height() / 2, w, fm.height()),
+                   int(align | Qt.AlignVCenter), s)
+        p.setFont(self.font())
+
+    def _feedback(self, y1, cx, s1, s2, xm, x_end):
+        """V1 cathode ─ Rfb ∥ Cfb ─ x_end on row y1 (ink)."""
+        self._line((6, y1), (s1, y1))
+        self._line((s2, y1), (x_end, y1))
+        for y in (y1 - 9, y1 + 9):            # the two branches of Rfb ∥ Cfb
+            self._line((s1, y1), (s1, y), (xm - 14 if y < y1 else xm - 3, y))
+            self._line((xm + 14 if y < y1 else xm + 3, y), (s2, y), (s2, y1))
+        self._p.drawRect(QRectF(xm - 14, y1 - 13.5, 28, 9))
+        self._line((xm - 3, y1 + 3), (xm - 3, y1 + 15))
+        self._line((xm + 3, y1 + 3), (xm + 3, y1 + 15))
+        for x in (cx, s1, s2):
+            self._dot(x, y1)
+        self._text(4, y1 - 15, "V1 cathode", col=self.ink)
+        self._text(xm, y1 - 23, "Rfb", Qt.AlignHCenter)
+        self._text(xm, y1 + 25, "Cfb", Qt.AlignHCenter)
+
+    def _rk_to_ground(self, cx, y1):
+        self._line((cx, y1), (cx, y1 + 16))
+        self._resistor(cx, y1 + 16, y1 + 40)
+        self._line((cx, y1 + 40), (cx, y1 + 50))
+        self._ground(cx, y1 + 50)
+        self._text(cx + 9, y1 + 28, "Rk")
+
+    def _secondary_row(self, y2, cx, xx, label):
+        """The secondary tap row with the dummy load to the common (HS3 ground)."""
+        self._pen(self.ink)
+        self._line((6, y2), (xx, y2))
+        self._line((cx, y2), (cx, y2 + 10))
+        self._resistor(cx, y2 + 10, y2 + 34)
+        self._line((cx, y2 + 34), (cx, y2 + 42))
+        self._dot(cx, y2)
+        self._text(4, y2 - 14, label, col=self.ink)
+        self._text(cx + 9, y2 + 16, "dummy load (C under test")
+        self._text(cx + 9, y2 + 29, "across it), or open")
+        self._pen(self.hs3)
+        self._ground(cx, y2 + 42)
+        self._text(cx + 12, y2 + 45, "secondary common = HS3 ground", col=self.hs3)
+
     def paintEvent(self, _ev):
         pal = self.palette()
-        ink, hs3 = pal.color(QPalette.WindowText), pal.color(QPalette.Link)
-        p = QPainter(self)
+        self.ink, self.hs3 = pal.color(QPalette.WindowText), pal.color(QPalette.Link)
+        self._p = p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.translate(max(0.0, (self.width() - self.W) / 2), 0.5)
-        fm = p.fontMetrics()
-        bold = QFont(self.font())
-        bold.setBold(True)
+        try:
+            (self._draw_open, self._draw_series, self._draw_foot)[self.kind]()
+        finally:
+            p.end()
+            self._p = None
 
-        def pen(col):
-            p.setPen(QPen(col, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.setBrush(Qt.NoBrush)
-
-        def line(*pts):
-            for a, b in zip(pts, pts[1:]):
-                p.drawLine(QPointF(*a), QPointF(*b))
-
-        def dot(x, y):
-            p.setBrush(p.pen().color())
-            p.drawEllipse(QPointF(x, y), 2.6, 2.6)
-            p.setBrush(Qt.NoBrush)
-
-        def resistor(x, y0, y1):       # vertical, IEC box between y0 and y1
-            p.drawRect(QRectF(x - 5, y0, 10, y1 - y0))
-
-        def ground(x, y):
-            for i, half in enumerate((7, 4.5, 2)):
-                line((x - half, y + 3 * i), (x + half, y + 3 * i))
-
-        def arrow(x0, y, x1):          # a wire from x0 to x1 with the head at x1
-            d = 1 if x1 > x0 else -1
-            line((x0, y), (x1 - d * 6, y))
-            p.setBrush(p.pen().color())
-            p.drawPolygon(QPolygonF([QPointF(x1, y), QPointF(x1 - d * 7, y - 3.5),
-                                     QPointF(x1 - d * 7, y + 3.5)]))
-            p.setBrush(Qt.NoBrush)
-
-        def text(x, y, s, align=Qt.AlignLeft, font=None, col=None):
-            """s with its left edge (AlignLeft), centre (AlignHCenter) or right edge
-            (AlignRight) at x and its vertical centre at y."""
-            if font is not None:
-                p.setFont(font)
-            if col is not None:
-                p.setPen(col)
-            w = p.fontMetrics().horizontalAdvance(s) + 2
-            left = {Qt.AlignLeft: x, Qt.AlignHCenter: x - w / 2, Qt.AlignRight: x - w}[align]
-            p.drawText(QRectF(left, y - fm.height() / 2, w, fm.height()),
-                       int(align | Qt.AlignVCenter), s)
-            p.setFont(self.font())
-
+    def _draw_open(self):
+        ink, hs3 = self.ink, self.hs3
         cx, xx, xa, xl = 30, 152, 186, 191   # cathode / X / arrow tips / HS3 labels
         s1, s2, xm = 74, 126, 100             # Rfb ∥ Cfb: its two ends, its middle
         y1, y2 = 36, 130                      # the cathode row, the secondary row
+        self._pen(ink)
+        self._feedback(y1, cx, s1, s2, xm, xx)
+        self._line((xx, y1), (xx, y1 + 28))
+        self._rk_to_ground(cx, y1)
+        self._resistor(xx, y1 + 28, y1 + 52)
+        self._line((xx, y1 + 52), (xx, y1 + 60))
+        self._ground(xx, y1 + 60)
+        self._dot(xx, y1)
+        self._text(xx - 4, y1 - 14, "X", Qt.AlignHCenter, bold=True)
+        self._text(xx + 9, y1 + 34, "R_keep")
+        self._text(xx + 9, y1 + 47, "47 Ω")
+        self._pen(hs3)                        # the HS3 at X: generator in, CH1 out
+        self._arrow(xa, y1, xx + 3)
+        self._arrow(xx, y1 + 14, xa)
+        self._dot(xx, y1 + 14)
+        self._text(xl, y1, "GEN", bold=True, col=hs3)
+        self._text(xl, y1 + 14, "CH1  Vx", bold=True, col=hs3)
+        self._secondary_row(y2, cx, xx, "secondary tap (Rfb lifted)")
+        self._pen(hs3)
+        self._arrow(xx, y2, xa)
+        self._text(xl, y2, "CH2  Vy", bold=True, col=hs3)
 
-        # ---- the cathode side: V1 cathode ─ Rfb ∥ Cfb ─ X, Rk and R_keep to ground ----
-        pen(ink)
-        line((6, y1), (s1, y1))
-        line((s2, y1), (xx, y1), (xx, y1 + 28))
-        for y in (y1 - 9, y1 + 9):            # the two branches of Rfb ∥ Cfb
-            line((s1, y1), (s1, y), (xm - 14 if y < y1 else xm - 3, y))
-            line((xm + 14 if y < y1 else xm + 3, y), (s2, y), (s2, y1))
-        p.drawRect(QRectF(xm - 14, y1 - 13.5, 28, 9))
-        line((xm - 3, y1 + 3), (xm - 3, y1 + 15))
-        line((xm + 3, y1 + 3), (xm + 3, y1 + 15))
-        line((cx, y1), (cx, y1 + 16))
-        resistor(cx, y1 + 16, y1 + 40)
-        line((cx, y1 + 40), (cx, y1 + 50))
-        ground(cx, y1 + 50)
-        resistor(xx, y1 + 28, y1 + 52)
-        line((xx, y1 + 52), (xx, y1 + 60))
-        ground(xx, y1 + 60)
-        for x in (cx, s1, s2, xx):
-            dot(x, y1)
-        text(4, y1 - 15, "V1 cathode", col=ink)
-        text(xm, y1 - 23, "Rfb", Qt.AlignHCenter)
-        text(xm, y1 + 25, "Cfb", Qt.AlignHCenter)
-        text(xx - 4, y1 - 14, "X", Qt.AlignHCenter, bold)
-        text(cx + 9, y1 + 28, "Rk")
-        text(xx + 9, y1 + 34, "R_keep")
-        text(xx + 9, y1 + 47, "47 Ω")
+    def _draw_series(self):
+        ink, hs3 = self.ink, self.hs3
+        cx, xx, xa, xl = 30, 152, 186, 191
+        s1, s2, xm = 74, 126, 100
+        y1, y2 = 36, 130
+        yc0, n = 76, 3                        # the windings: from yc0, n turns of 10 px
+        xp = xx - 22                          # the primary winding
+        self._pen(ink)
+        self._feedback(y1, cx, s1, s2, xm, xx)
+        self._rk_to_ground(cx, y1)
+        self._line((xx, y1), (xx, yc0))       # X down to the secondary winding …
+        self._coil(xx, yc0, n, left=True)
+        self._line((xx, yc0 + 10 * n), (xx, y2))   # … and on to Y, the secondary tap
+        for dx in (-9, -13):                  # the core
+            self._line((xx + dx, yc0 - 2), (xx + dx, yc0 + 10 * n + 2))
+        self._dot(xx, y1)
+        self._text(xx - 4, y1 - 14, "X", Qt.AlignHCenter, bold=True)
+        self._text(xx + 8, y2 - 12, "Y", bold=True)
+        self._pen(hs3)                        # the primary on the generator
+        self._coil(xp, yc0, n, left=False)
+        self._arrow(xp - 30, yc0, xp)
+        self._text(xp - 32, yc0, "GEN", Qt.AlignRight, bold=True, col=hs3)
+        self._line((xp, yc0 + 10 * n), (xp, yc0 + 10 * n + 6))
+        self._ground(xp, yc0 + 10 * n + 6)
+        self._arrow(xx, y1, xa)
+        self._text(xl, y1, "CH1  Vx", bold=True, col=hs3)
+        self._secondary_row(y2, cx, xx, "secondary tap")
+        self._pen(ink)
+        self._dot(xx, y2)
+        self._pen(hs3)
+        self._arrow(xx, y2, xa)
+        self._text(xl, y2, "CH2  Vy", bold=True, col=hs3)
 
-        # ---- the HS3 at X: generator in, CH1 out ----
-        pen(hs3)
-        arrow(xa, y1, xx + 3)
-        arrow(xx, y1 + 14, xa)
-        dot(xx, y1 + 14)
-        text(xl, y1, "GEN", font=bold, col=hs3)
-        text(xl, y1 + 14, "CH1  Vx", font=bold, col=hs3)
-
-        # ---- the secondary: tap (Rfb lifted) → CH2, dummy load to the common ----
-        pen(ink)
-        line((6, y2), (xx, y2))
-        line((cx, y2), (cx, y2 + 10))
-        resistor(cx, y2 + 10, y2 + 34)
-        line((cx, y2 + 34), (cx, y2 + 42))
-        dot(cx, y2)
-        text(4, y2 - 14, "secondary tap (Rfb lifted)", col=ink)
-        text(cx + 9, y2 + 16, "dummy load (C under test")
-        text(cx + 9, y2 + 29, "across it), or open")
-        pen(hs3)
-        arrow(xx, y2, xa)
-        ground(cx, y2 + 42)
-        text(cx + 12, y2 + 45, "secondary common = HS3 ground", col=hs3)
-        text(xl, y2, "CH2  Vy", font=bold, col=hs3)
-        p.end()
+    def _draw_foot(self):
+        ink, hs3 = self.ink, self.hs3
+        cx, xx, xa, xl = 30, 152, 186, 191
+        s1, s2, xm = 74, 126, 100
+        y1, yf = 36, 104                      # the feedback row, the foot
+        self._pen(ink)
+        self._feedback(y1, cx, s1, s2, xm, xx)
+        self._dot(xx, y1)
+        self._text(xx - 6, y1 - 14, "tap", Qt.AlignHCenter)
+        self._line((xx, y1), (xx, y1 + 10))   # the dummy load at the tap
+        self._resistor(xx, y1 + 10, y1 + 34)
+        self._line((xx, y1 + 34), (xx, y1 + 40))
+        self._text(xx - 8, y1 + 22, "load", Qt.AlignRight)
+        self._line((cx, y1), (cx, y1 + 18))   # Rk from the cathode down to the foot
+        self._resistor(cx, y1 + 18, y1 + 46)
+        self._line((cx, y1 + 46), (cx, yf + 28))
+        self._resistor(cx, yf + 28, yf + 52)  # R_keep
+        self._line((cx, yf + 52), (cx, yf + 60))
+        self._text(cx + 9, y1 + 32, "Rk")
+        self._dot(cx, yf)
+        self._text(cx - 8, yf, "F", Qt.AlignRight, bold=True)
+        self._text(cx + 9, yf + 34, "R_keep")
+        self._text(cx + 9, yf + 47, "47 Ω")
+        self._text(cx + 9, yf - 12, "foot, lifted from ground", col=ink)
+        self._pen(hs3)
+        self._ground(xx, y1 + 40)
+        self._ground(cx, yf + 60)
+        self._arrow(xa, yf, cx + 3)           # the HS3 at the foot: generator in, CH1 out
+        self._arrow(cx, yf + 14, xa)
+        self._dot(cx, yf + 14)
+        self._text(xl, yf, "GEN", bold=True, col=hs3)
+        self._text(xl, yf + 14, "CH1  Vf", bold=True, col=hs3)
+        self._arrow(xx, y1, xa)
+        self._text(xl, y1, "CH2  Vy", bold=True, col=hs3)
 
 
 # --------------------------------------------------------------------------- #
@@ -910,27 +1173,27 @@ class LoopTab(QWidget):
         self._sim_kw = {}                 # Simulate: LoopModel changes and faults (tests)
 
         # ---- wiring ----
-        self.wiring = QLabel(
-            "<b>Wiring</b> (power off to rewire): lift the secondary end of Rfb (with Cfb) "
-            "= X; R_keep 47 Ω from X to ground; generator → X and CH1; CH2 → the secondary "
-            "tap Rfb came from; dummy load on; amplifier input shorted. Both 1:1, DC.")
+        self.wiring_sel = QComboBox()
+        self.wiring_sel.addItems(WIRINGS)
+        self.wiring_sel.setToolTip(
+            "Loop opened at the Rfb end: Rfb's secondary end lifted and driven (no extra\n"
+            "parts; T reads a little high, see Correct for the opened loop).\n"
+            "Series injection: the loop stays closed; a 1:1 transformer's secondary in\n"
+            "series between the secondary tap and Rfb (Middlebrook). Exact, needs a\n"
+            "transformer flat over the sweep.\n"
+            "Divider foot: the loop stays closed, no transformer; Rk's ground end driven.\n"
+            "T is computed from Rk, Rfb and Cfb as entered: exact near the crossover, less\n"
+            "so where |T| is large (|T| = 20 dB: 1 % in Rk/Rfb → 0.9 dB).")
+        self.wiring = QLabel()
         self.wiring.setWordWrap(True)
         self.sketch = WiringSketch()
         self._wired = QCheckBox("Wiring checked (see tooltip)")
-        self._wired.setToolTip(
-            "Needed before a run on the HS3 (not in Simulate):\n"
-            "• an amplifier with an output transformer (not an OTL or a DC-coupled loop)\n"
-            "• the wiring was changed with the power off and the capacitors discharged\n"
-            "• R_keep (47 Ω) from X to ground is fitted\n"
-            "• the dummy load is connected (or 'open' set: small signal only)\n"
-            "• the amplifier input is shorted (or has its normal source impedance)\n"
-            "After the test reconnect Rfb (swapped if the polarity was positive) and check\n"
-            "with the Square wave and the Oscillation check.")
         w_lay = QVBoxLayout()
+        w_lay.addWidget(self.wiring_sel)
         w_lay.addWidget(self.wiring)
         w_lay.addWidget(self.sketch)
         w_lay.addWidget(self._wired)
-        w_box = QGroupBox("Loop opened at the Rfb end")
+        w_box = QGroupBox("Wiring")
         w_box.setLayout(w_lay)
 
         # ---- sweep ----
@@ -969,7 +1232,7 @@ class LoopTab(QWidget):
             "resonance, three LF poles) with the Rk, Rfb, Cfb, step network and load set here.")
         self.limits = QLabel()
         self.limits.setWordWrap(True)
-        form = QFormLayout()
+        self.sweep_form = form = QFormLayout()
         form.addRow("Mode", self.mode)
         form.addRow("Start frequency", self.fstart)
         form.addRow("Stop frequency", self.fstop)
@@ -1351,6 +1614,8 @@ class LoopTab(QWidget):
         layout.addLayout(right, 1)
 
         self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.wiring_sel.currentIndexChanged.connect(self._wiring_changed)
+        self._wiring_changed()
         for w in (self.vy_max, self.load_r):
             w.valueChanged.connect(lambda *_: self.update_from_setup())
         for w in (self.correct, ):
@@ -1433,12 +1698,20 @@ class LoopTab(QWidget):
         target, vmax = self.vy_target.value(), self.vy_max.value()
         cap = self._vy_cap_rms()
         r_run, c_run = self.load_r.value(), self.load_c.value() * 1e-6
+        wiring = self.wiring_sel.currentIndex()
         if not simulate and not self._wired.isChecked():
             self._refuse("Check the wiring first",
                          "Tick 'Wiring checked' after going through its list (the tooltip): "
                          "an amplifier with an output transformer, the wiring changed with the "
-                         "power off, R_keep fitted, the dummy load on (or 'open' set) and the "
-                         "input shorted.")
+                         "power off, " + ("the injection transformer fitted"
+                                          if wiring == SERIES_W else "R_keep fitted") +
+                         ", the dummy load on (or 'open' set) and the input shorted.")
+            return
+        if trim and wiring == FOOT_W:
+            self._refuse("Live trim needs another wiring",
+                         "With the divider-foot wiring T is computed from Rfb and Cfb as "
+                         "entered, so it cannot follow a trimmer being turned. Use the loop "
+                         "opened at the Rfb end or series injection for Live trim.")
             return
         if target * VY_HIGH > cap + 1e-9:
             self._refuse("Level above the limits",
@@ -1453,10 +1726,14 @@ class LoopTab(QWidget):
                          f"With the load open only a small signal is allowed: lower the Vy "
                          f"target to {OPEN_VY_MAX:g} V rms or less, or connect the dummy load.")
             return
-        if min(GEN_MAX_VPK, gen_lim) < FIRST_VX / KDIV_GUESS:
+        zr = abs(complex(lg.z_fb(F_REF, self.rfb.value(), self.cfb.value() * 1e-12))) \
+            / self.rk.value()
+        gen0 = (min(FIRST_VY / drive_gain(wiring, T_GUESS, zr), self.vx_max.value())
+                / KDIV_GUESSES[wiring])
+        if min(GEN_MAX_VPK, gen_lim) < gen0:
             self._refuse("Level above the limits",
                          f"The generator limit ({gen_lim:g} V pk, Amplifier tab) is below the "
-                         f"first point's level ({FIRST_VX / KDIV_GUESS * 1e3:.3g} mV pk).")
+                         f"first point's level ({gen0 * 1e3:.3g} mV pk).")
             return
         first, up, down = sweep_grid(f0, f1, self.ppd.value())
         cfg = SimpleNamespace(
@@ -1465,7 +1742,9 @@ class LoopTab(QWidget):
             vx_max=self.vx_max.value(), gen_limit=gen_lim, max_power=pmax,
             r_power=r_run if r_run > 0 else amp_load, load_r=r_run, load_c=c_run,
             mains=self.setup.mains_hz() if self.setup is not None else 50.0,
-            probes=None if simulate else probe_factors(), fstart=f0, fstop=f1)
+            probes=None if simulate else probe_factors(), fstart=f0, fstop=f1,
+            wiring=wiring, rk=self.rk.value(), rfb=self.rfb.value(),
+            cfb=self.cfb.value() * 1e-12)
         cfg.vy_cap_pk = vy_cap_pk(cfg)
         if simulate:
             cfg.model = self._sim_model()
@@ -1540,7 +1819,8 @@ class LoopTab(QWidget):
         self._holding = False
 
     def _controls(self):
-        return (self.mode, self.fstart, self.fstop, self.ppd, self.vy_target, self.vy_max,
+        return (self.wiring_sel, self.mode, self.fstart, self.fstop, self.ppd, self.vy_target,
+                self.vy_max,
                 self.vx_max, self.load_r, self.load_c, self.simulate, self._wired, self.rk,
                 self.rfb, self.cfb, self.correct, self.zs_ohm, self.rfb_new, self.cfb_new,
                 self.node_r, self.node_c, self.rs_now, self.cs_now, self.rs_new, self.cs_new,
@@ -1589,6 +1869,24 @@ class LoopTab(QWidget):
             if notes and not self.status.text().startswith("Error"):
                 self.status.setText(self.status.text() + "  ⚠ " + "; ".join(notes) + ".")
 
+    def _wiring_changed(self, *_):
+        """The wiring text, sketch, checklist and level label follow the Wiring choice."""
+        w = self.wiring_sel.currentIndex()
+        self.wiring.setText(WIRING_TEXTS[w])
+        self.sketch.set_kind(w)
+        self._wired.setToolTip(WIRING_CHECKS[w])
+        lb = self.sweep_form.labelForField(self.vx_max)
+        if lb is not None:
+            lb.setText(DRIVE_LABELS[w])
+        self.vx_max.setToolTip((
+            "Highest injected level at X (where |T| is small).",
+            "Highest injected level, across the transformer's secondary (Vx − Vy).",
+            "Highest level at the foot of Rk (where |T| is small).")[w] +
+            "\nThe generator itself stays within the Amplifier tab's generator limit.")
+        self.rk.setToolTip("Cathode resistor (unbypassed) of V1." if w != FOOT_W else
+                           "The resistance from V1's cathode to the foot (the lifted end): T\n"
+                           "is computed from it, Rfb and Cfb, so enter the measured values.")
+
     def _mode_changed(self, *_):
         self.start_btn.setText("Start live trim" if self.mode.currentIndex() == 1 else
                                "Start sweep")
@@ -1597,7 +1895,7 @@ class LoopTab(QWidget):
         if self.live() and self.cfg.simulate and self.sender() is self.cfb:
             self.worker.set_sim_model(self.cfg.model.with_(cfb=self.cfb.value() * 1e-12))
             return
-        if self.correct.isChecked():
+        if self.correct.isChecked() or (self.points and self._points_wiring() == FOOT_W):
             self._analyse()
 
     # ------------------------------------------------------------------ results
@@ -1707,7 +2005,16 @@ class LoopTab(QWidget):
             return
         f, T = points_t(self.points)
         note = ""
-        if self.correct.isChecked():
+        wiring = self._points_wiring()
+        if wiring == FOOT_W:
+            T = self._foot_t(f, T)
+            note = ("Divider foot: T computed from Rk, Rfb and Cfb as entered (an error of 1 % "
+                    "in Rk/Rfb shifts |T| by about |1 + T| %: 0.1 dB near the crossover, "
+                    "0.9 dB at 20 dB). ")
+        if self.correct.isChecked() and wiring != OPEN_W:
+            note += ("No loading correction: measured with the loop closed, Rfb loading the "
+                     "secondary as in use.")
+        elif self.correct.isChecked():
             zs, why = self._zs(f)
             if zs is None:
                 note = f"Loading correction not applied: {why}."
@@ -1723,6 +2030,26 @@ class LoopTab(QWidget):
         self._redraw()
         self._show_result()
         self.results_btn.setEnabled(not self.is_running())
+
+    def _foot_t(self, f, T):
+        """Divider foot: T again from each point's H (CH2/CH1) with Rk, Rfb and Cfb as now
+        entered, so a corrected value applies to the sweep shown; points without H keep T."""
+        out = np.array(T, complex)
+        for i, p in enumerate(self.points):
+            if np.isfinite(out[i]) and _finite(p.get("h_db"), p.get("h_deg")):
+                H = 10 ** (p["h_db"] / 20) * cmath.exp(1j * math.radians(p["h_deg"]))
+                out[i] = t_of(FOOT_W, H, f[i], self.rk.value(), self.rfb.value(),
+                              self.cfb.value() * 1e-12)
+        return out
+
+    def _points_wiring(self):
+        """The wiring the shown sweep was measured with (OPEN_W for a sweep from the Bode tab
+        or a file without it)."""
+        for p in self.points:
+            w = p.get("wiring")
+            if w in (OPEN_W, SERIES_W, FOOT_W):
+                return int(w)
+        return OPEN_W
 
     def _side_html(self, name, s):
         def v(x, spec, unit):
@@ -2335,6 +2662,8 @@ class LoopTab(QWidget):
             rows.append(["# Load", load_text(self._run_load())])
         rows.append(["# Feedback network", f"Rk {self.rk.value():g} ohm, Rfb "
                      f"{self.rfb.value():g} ohm, Cfb {self.cfb.value():g} pF"])
+        if self.points:
+            rows.append(["# Wiring", WIRINGS[self._points_wiring()]])
         if self.cfg is not None and self.cfg.simulate:
             rows.append(["# Simulated", "loop_gain.LoopModel"])
         return rows

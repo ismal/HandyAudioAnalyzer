@@ -6,8 +6,21 @@ impedances in Ω (complex), capacitances in F.
 
 Convention
   T(f) is the return ratio: closed loop = A / (1 + T). For negative feedback T is real and
-  positive at mid-band. With the loop opened at the secondary end of Rfb (X, driven by the
-  generator, CH1 = X, CH2 = the secondary tap) T = −CH2/CH1 = −H (t_from_points).
+  positive at mid-band. Three wirings measure it:
+  - the loop opened at the secondary end of Rfb (X, driven by the generator, CH1 = X, CH2 =
+    the secondary tap): T = −CH2/CH1 = −H (t_from_points). Rfb no longer loads the secondary,
+    so T reads high by (1 + Zs∥ZL/Zin) (correct_loading).
+  - series injection (Middlebrook), the loop closed: a transformer's secondary in series
+    between the secondary tap (Y, CH2) and the end of Rfb (X, CH1); Vx = Vy + Vinj and
+    T = −Vy/Vx = −H as above. Exact but for Zs∥ZL/Zin (the impedance ratio at the injection
+    point), and Rfb still loads the secondary: no correction needed.
+  - injection at the divider foot, the loop closed, no transformer: the end of Rk away from
+    the cathode (the foot, F) lifted from ground and driven, CH1 = F, CH2 = the secondary tap.
+    The cathode node sums the foot through Zk and the secondary through Zfb, whatever the
+    valve does, so H = −(Zfb/Zk)·T/(1 + T) exactly: X = −H·Zk/Zfb = T/(1 + T) and
+    T = X/(1 − X) (t_from_foot). Zk (Rk, from the cathode to the foot) and Zfb must be known:
+    a relative error e in Zk/Zfb puts an error of about |1 + T|·e on T, small at the
+    crossover (|1 + T| ~ 1) and large where |T| ≫ 1 (|T| = 20 dB: 1 % → 0.9 dB).
 
 Margins (margins)
   The phase of T is unwrapped from the point nearest f_ref (1 kHz), where it is wrapped into
@@ -138,6 +151,16 @@ def t_from_points(points):
         T.append(complex(math.nan, math.nan) if bad else
                  -10 ** (g / 20) * complex(math.cos(math.radians(ph)), math.sin(math.radians(ph))))
     return np.array(f), np.array(T, complex)
+
+
+def t_from_foot(H, zk, zfb):
+    """T from the divider-foot wiring: H = CH2/CH1 (secondary over foot), zk the impedance
+    from the cathode to the foot, zfb = Rfb ∥ Cfb (scalars or one per point):
+    X = −H·Zk/Zfb = T/(1 + T), T = X/(1 − X)."""
+    H = np.asarray(H, complex)
+    X = -H * np.asarray(zk, complex) / np.asarray(zfb, complex)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return X / (1 - X)
 
 
 def interp_t(f, T, f_new, outside=np.nan):
@@ -1124,8 +1147,11 @@ class LoopModel:
             h = h * (1 + s / (w * fz)) / (1 + s / (w * fp))
         return (1 if self.positive else -1) * self.k * h
 
-    def _solve(self, f, closed, vg=0.0, vx=0.0, inject=False, i_out=0.0, loaded=True):
-        """Node voltages (plate, cathode, secondary), one row per f."""
+    def _solve(self, f, closed, vg=0.0, vx=0.0, inject=False, i_out=0.0, loaded=True,
+               vinj=0.0, vf=0.0):
+        """Node voltages (plate, cathode, secondary), one row per f. vinj: a source in series
+        between the secondary and Rfb (closed loop, + towards Rfb); vf: the foot of Rk driven
+        instead of grounded."""
         f = np.atleast_1d(np.asarray(f, float))
         s = 2j * np.pi * f
         n = len(f)
@@ -1146,11 +1172,13 @@ class LoopModel:
         b[:, 0] = -self.gm * vg
         A[:, 1, 0] = 1 / self.rp
         A[:, 1, 1] = -self.gm - 1 / self.rp - 1 / zk - 1 / zfb
-        b[:, 1] = -self.gm * vg
+        b[:, 1] = -self.gm * vg - vf / zk
         if closed:
             A[:, 1, 2] = 1 / zfb
             A[:, 2, 1] = -1 / zfb
             A[:, 2, 2] = 1 / zfb
+            b[:, 1] -= vinj / zfb
+            b[:, 2] -= vinj / zfb
         else:
             b[:, 1] -= vx / zfb
         A[:, 2, 2] += 1 / zs + yl
@@ -1170,6 +1198,21 @@ class LoopModel:
         """What the open-at-Rfb-end wiring measures: −Vy/Vx with X driven (Rfb no longer loads
         the secondary: T·(1 + Zs∥ZL/Zin))."""
         return -self._solve(f, False, vx=1.0)[:, 2]
+
+    def series_xy(self, f):
+        """Series injection (1 V between the secondary and Rfb, loop closed): (Vx at the Rfb
+        end, Vy at the secondary)."""
+        vy = self._solve(f, True, vinj=1.0)[:, 2]
+        return vy + 1.0, vy
+
+    def series_t(self, f):
+        """What the series-injection wiring measures: −Vy/Vx."""
+        vx, vy = self.series_xy(f)
+        return -vy / vx
+
+    def foot_h(self, f):
+        """The divider-foot wiring (loop closed): secondary / foot, H = CH2/CH1."""
+        return self._solve(f, True, vf=1.0)[:, 2]
 
     def closed_loop(self, f):
         """Closed-loop gain Vout/Vgrid (complex)."""
