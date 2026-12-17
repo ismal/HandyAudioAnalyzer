@@ -232,9 +232,11 @@ def settle_time(t, v, tol_db=SETTLE_DB):
     return float(t[i])
 
 
-def summarize(records, events, channels, elapsed=None):
+def summarize(records, events, channels, elapsed=None, series=None):
     """records: dicts t, dur, ch {ch: stats}; events: all events. Returns per channel counts,
-    rates, the biggest event, hum settle time, DC drift; coverage; both-channel count."""
+    rates, the biggest event, hum settle time, DC drift; coverage; both-channel count.
+    series: optional {ch: dict(t, hum, noise, dc)} already collected from the records (the
+    page keeps them), so an hours-long log is not walked again on every redraw."""
     covered = sum(r["dur"] for r in records)
     if elapsed is None:
         elapsed = (records[-1]["t"] + records[-1]["dur"]) if records else 0.0
@@ -246,10 +248,14 @@ def summarize(records, events, channels, elapsed=None):
     for ch in channels:
         ev = [e for e in events if e["ch"] == ch]
         only = [e for e in ev if not e["both"]]
-        t = [r["t"] for r in records if ch in r["ch"]]
-        hum = [r["ch"][ch]["hum"] for r in records if ch in r["ch"]]
-        noise = [r["ch"][ch]["noise"] for r in records if ch in r["ch"]]
-        dc = [r["ch"][ch]["dc"] for r in records if ch in r["ch"]]
+        if series is not None:
+            sr = series[ch]
+            t, hum, noise, dc = sr["t"], sr["hum"], sr["noise"], sr["dc"]
+        else:
+            t = [r["t"] for r in records if ch in r["ch"]]
+            hum = [r["ch"][ch]["hum"] for r in records if ch in r["ch"]]
+            noise = [r["ch"][ch]["noise"] for r in records if ch in r["ch"]]
+            dc = [r["ch"][ch]["dc"] for r in records if ch in r["ch"]]
         biggest = max(ev, key=lambda e: e["peak"]) if ev else None
         out["ch"][ch] = dict(
             n=len(ev), n_only=len(only), n_click=sum(1 for e in ev if e["kind"] == "click"),

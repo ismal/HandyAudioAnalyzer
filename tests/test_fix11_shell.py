@@ -178,3 +178,52 @@ def test_sh11_2_probe_change_keeps_the_shown_values(app):
     t.set_probe_factors((10.0, 1.0))
     assert t.meas.text() == shown
     t.deleteLater()
+
+
+def test_sh11_2_wide_window_keeps_the_readout_at_its_base_height(app, win):
+    """A wide window: the readout is as high as a header and three rows (80 px, as before
+    SH11-2), not the 140 px a wrapped label's sizeHint gives, which left a large gap between
+    the channel table and the status bar."""
+    win.show()
+    t = win.scope
+    win.tabs.setCurrentWidget(t)
+    for w in (1700, 1920):
+        win.resize(w, 900)
+        pump(app, 0.3)
+        assert t.cursor_info.height() == t._cursor_min_h, (w, t.cursor_info.height())
+    win.resize(1300, 900)
+    pump(app, 0.3)
+    ci = t.cursor_info
+    assert t._cursor_min_h < ci.height() == t._cursor_probe.heightForWidth(ci.width())
+
+
+def _cell_chars(t, m, k=1.0):
+    import re
+    row = re.findall(r"<tr>(.*?)</tr>", t._meas_table(m, m, k))[1]
+    return [len(re.sub("&nbsp;", " ", re.sub("<[^>]+>", "", c)))
+            for c in re.findall(r"<td[^>]*>(.*?)</td>", row)]
+
+
+@pytest.mark.parametrize("k", [1.0, 10.0])
+def test_channel_table_columns_keep_their_width(app, k):
+    """999.99 Hz → 1 kHz, 9.99 → 10.01 V, a '*' for too few periods, no values: every column
+    keeps its width (in a monospaced font), so the columns never jump."""
+    t = scope_tab.ScopeTab()
+    base = dict(vpp=2.0273, vrms=0.7053, mean=0.0096, freq=999.99, over=False,
+                partial=False)
+    cases = [base, dict(base, freq=1000.0), dict(base, vpp=12.5 * k, mean=-9.99 * k),
+             dict(base, freq=None, partial=True), dict(base, freq=1.234e6)]
+    widths = {tuple(_cell_chars(t, m, k)[:5]) for m in cases}
+    assert len(widths) == 1, widths
+    t.deleteLater()
+
+
+def test_cursor_readout_rows_follow_the_channel_table(app):
+    """The time pair on the header row, each channel's pair on its own row: as many rows as
+    the channel table, so no empty row under it."""
+    t = scope_tab.ScopeTab()
+    html = t._cursor_table(["X", "CH1", "CH2"])
+    assert html.count("<tr>") == 3 and "<th>" not in html
+    assert html.index("X") < html.index("CH1") < html.index("CH2")
+    assert t._widest_cursor_lines()[0].startswith("<b>X</b>")
+    t.deleteLater()

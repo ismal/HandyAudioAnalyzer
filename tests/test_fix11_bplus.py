@@ -512,3 +512,37 @@ def test_xc11_1_sag_starts_on_the_hs3_with_the_guard(app, monkeypatch):
     assert len(_Dummy.made) == 1 and t.worker is _Dummy.made[0]
     assert g.owner == power_tab.OWNER
     assert pump(app, 5, lambda: not t.is_running() and g.owner is None)
+
+
+# ------------------------------------------------------------------------ follow-up
+def test_b_plus_lead_off_mid_run_stops_without_a_point(monkeypatch):
+    """The B+ probe comes off after a few levels: CH2 reads about 0 V. That was stored as a
+    sag of nearly 100 % with "check the rectifier"; now the run stops with the reason, that
+    level is not stored and the levels before stay."""
+    n = {"c": 0}
+
+    class LeadOff(bplus.SimSag):
+        def capture(self, should_stop=None):
+            x1, x2 = super().capture(should_stop)
+            n["c"] += 1
+            if n["c"] > 9:
+                x2 = self.rng.normal(0, 5e-3, len(x2))
+            return [x1, x2]
+
+    monkeypatch.setattr(bplus, "SimSag", LeadOff)
+    pts, st, fl = _run(bplus.SagWorker(_cfg()))
+    assert fl and fl[0].startswith("No B+ at CH2"), fl
+    idle, steps = bplus.SagPage.split(pts)
+    assert steps
+    b0 = idle["b_plus"]
+    assert all(p["b_plus"] > bplus.B_LOST * b0 for p in steps)
+    assert not any(s.startswith("Done") for s in st)
+
+
+def test_b_plus_normal_sag_is_not_taken_for_a_lead_off():
+    """A whole run on the simulated supply (sag well under 30 %) ends normally."""
+    pts, st, fl = _run(bplus.SagWorker(_cfg()))
+    assert not fl, fl
+    idle, steps = bplus.SagPage.split(pts)
+    assert len(steps) >= 3
+    assert min(p["b_plus"] for p in steps) > bplus.B_LOST * idle["b_plus"]

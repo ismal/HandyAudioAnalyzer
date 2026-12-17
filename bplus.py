@@ -46,6 +46,8 @@ import theme
 # was refused (review BP11-6); 9.5 still keeps 400 V well inside the HS3's ±200 V
 MIN_PROBE = 9.5
 MIN_DC = 1.0                # V: less is no B+ at the probe
+B_LOST = 0.3                # B+ sag: a level below this × the idle B+ is a lead off (or a
+                            # supply that collapsed): stop, never a "sag" of 70 % or more
 CLIP = 0.98                 # of the range: clipped
 SIM_TIME = 1.0              # tests set 0: simulated waits take no time
 SIM_PROBE = 10.0
@@ -1132,6 +1134,16 @@ class SagWorker(QThread):
             p_w = v_rms ** 2 / c.load
             thdn = 100 * res / v_rms if v_rms > 0 else float("nan")
             sp = ba.supply_point(x2, fs, c.mains, f)
+            # B+ lead off mid-run (or the supply collapsed): CH2 reads about 0 V, which
+            # would be stored as a sag of nearly 100 % and judged "check the rectifier"
+            b0 = idle["b_plus"]
+            if not (sp["b_plus"] * b0 > 0 and abs(sp["b_plus"]) >= B_LOST * abs(b0)):
+                raise SettingsError(
+                    f"No B+ at CH2: it reads {fmt_dc(sp['b_plus'])} where it was "
+                    f"{fmt_dc(b0)} with no signal. Is the CH2 probe still on B+, its ground "
+                    "on the chassis? If it is, the supply collapsed under load: switch off and "
+                    "check the rectifier and the fuse. B+ sag stopped; the levels before are "
+                    "kept.")
             clipped = thdn > c.max_thd
             sp.update(kind="step", p_w=p_w, v_rms=v_rms, vin=a, thdn_pct=thdn,
                       clipped=clipped, capped=capped, max_power=c.max_power, **tags)

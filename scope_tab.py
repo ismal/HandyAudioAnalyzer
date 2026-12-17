@@ -1081,12 +1081,13 @@ class ScopeTab(QWidget):
                         "1/Δt (the frequency of one period between the lines).\n"
                         "Click the button again to remove the lines.", [self.xcursor])
         self.cur_btns = self.cset.buttons
-        # the readout: right of the channel table, each channel's pair on that channel's row
-        # and the time pair under them, in a space that is always there (a cursor switched on
-        # never moves the plot)
+        # the readout: right of the channel table, the time pair on its header row and each
+        # channel's pair on that channel's row, in a space that is always there (a cursor
+        # switched on never moves the plot) and no higher than the table
         self.cursor_info = info_label()
         self.cursor_info.setText(self._cursor_table(["x"] * 3))
         self.cursor_info.setFixedHeight(self.cursor_info.sizeHint().height())
+        self._cursor_min_h = self.cursor_info.height()        # the table's header and rows
         # its height follows its width: the widest readout (both Y pairs and the X pair, not
         # yet fixed) wrapped as it would be, so a narrow window never cuts off 1/Δt, and
         # placing a pair still never moves the plot (review SH11-2)
@@ -1491,10 +1492,10 @@ class ScopeTab(QWidget):
 
     @staticmethod
     def _cursor_table(lines):
-        """The readout as a table spaced like the channel table: an empty header row, then
-        the lines (one per channel row, then the time pair)."""
+        """The readout as a table spaced like the channel table: the first line (the time
+        pair) on its header row, then one line per channel row."""
         rows = "".join(f"<tr><td>{s or '&nbsp;'}</td></tr>" for s in lines)
-        return f"<table cellspacing=4><tr><th>&nbsp;</th></tr>{rows}</table>"
+        return f"<table cellspacing=4>{rows}</table>"
 
     @staticmethod
     def _widest_cursor_lines():
@@ -1505,14 +1506,16 @@ class ScopeTab(QWidget):
         y = [f"<b>CH{i + 1}</b> Y1 {v} · Y2 {v} · <b>ΔV {v}</b>{fix}" for i in range(2)]
         t = fmt_dt(-888.888e-3)
         x = (f"<b>X</b> T1 {t} · T2 {t} · <b>Δt {t}</b> · 1/Δt {fmt_freq(888.888)}{fix}")
-        return y + [x]
+        return [x] + y
 
     def eventFilter(self, obj, ev):
         if obj is getattr(self, "cursor_info", None) and ev.type() == QEvent.Resize:
             w = ev.size().width()
             if w > 0:
-                need = max(self._cursor_probe.heightForWidth(w),
-                           self._cursor_probe.sizeHint().height())
+                # not the template's sizeHint: for a wrapped label Qt takes that at a
+                # narrow width of its own, 140 px, a gap under the channel table at any
+                # window width
+                need = max(self._cursor_probe.heightForWidth(w), self._cursor_min_h)
                 if need != obj.height():
                     obj.setFixedHeight(need)
         return super().eventFilter(obj, ev)
@@ -1525,7 +1528,7 @@ class ScopeTab(QWidget):
         m = dict(MEAS_WIDEST, vpp=MEAS_WIDEST["vpp"] * f, vrms=MEAS_WIDEST["vrms"] * f,
                  mean=MEAS_WIDEST["mean"] * f)
         shown = self.meas.text()
-        self.meas.setText(self._meas_table(m, m))
+        self.meas.setText(self._meas_table(m, m, f))
         self.meas.setFixedWidth(self.meas.sizeHint().width() + 4)
         if shown:
             self.meas.setText(shown)           # the values shown stay; only the width moves
@@ -1535,9 +1538,9 @@ class ScopeTab(QWidget):
             return
         line = self.cset.line
         on = [i for i in range(2) if self.ch_en[i].isChecked()]
-        lines = [line(self.ycursors[i]) for i in on]             # beside the channel's row
+        lines = [line(self.xcursor)]                             # beside the table's header
+        lines += [line(self.ycursors[i]) for i in on]            # beside the channel's row
         lines += [s for s in (line(self.ycursors[i]) for i in range(2) if i not in on) if s]
-        lines.append(line(self.xcursor))
         self.cursor_info.setText(self._cursor_table(lines))
 
     def _sync_vb2(self):
@@ -1770,7 +1773,7 @@ class ScopeTab(QWidget):
     def _show_meas(self, fr):
         self.meas.setText(self._meas_table(*(
             [(fr["meas"][i] if fr and fr["meas"][i] else None) if self.ch_en[i].isChecked()
-             else False for i in range(2)])))
+             else False for i in range(2)]), max(self._probe_k)))
         partial = any(fr and m and m.get("partial") for m in (fr or {}).get("meas", ()))
         self.meas.setToolTip(
             "Vrms (AC) and mean (DC) are taken over whole periods (first to last rising "
@@ -1781,9 +1784,25 @@ class ScopeTab(QWidget):
             self._set_cursor_text()               # its rows follow the channels shown
 
     @staticmethod
-    def _meas_table(m1, m2):
+    def _meas_widths(k=1.0):
+        """Characters per value column (the font is monospaced): those of the widest values
+        at probe factor k (±80 V × k, a '*' or a space after Vrms and the mean), so a value
+        that changes length (999.99 Hz → 1 kHz, 9.9 → 10.1 V) never moves the columns."""
+        f = max(1.0, abs(float(k)))
+        w = MEAS_WIDEST
+        return (len(f"{w['vpp'] * f:.4f} V"), len(f"{w['vrms'] * f:.4f} V") + 1,
+                len(f"{w['mean'] * f:+.4f} V") + 1,
+                max(len("* too few periods"), len(fmt_freq(999.999e3))))
+
+    @staticmethod
+    def _meas_table(m1, m2, k=1.0):
         """The channel table: m = a channel's measurements, None (no values yet) or False
-        (channel off, no row)."""
+        (channel off, no row); k: the largest probe factor, for the column widths."""
+        wv, wr, wm, wf = ScopeTab._meas_widths(k)
+
+        def cell(html, shown, n):
+            # right-aligned: the padding goes in front (review: columns no longer jump)
+            return f"<td align=right>&nbsp;&nbsp;{'&nbsp;' * max(0, n - shown)}{html}</td>"
         head = ("<tr><th></th><th align=right>&nbsp;Vpp</th><th align=right>&nbsp;Vrms (AC)</th>"
                 "<th align=right>&nbsp;Mean (DC)</th><th align=right>&nbsp;Frequency</th>"
                 "<th></th></tr>")
@@ -1793,9 +1812,10 @@ class ScopeTab(QWidget):
                 continue
             name = f"<td style='color:{CH_COLORS[i]}'><b>CH{i + 1}</b></td>"
             if m is None:
-                cells = "<td align=right>&nbsp;–</td>" * 4 + "<td></td>"
+                cells = "".join(cell("–", 1, n) for n in (wv, wr, wm, wf)) + "<td></td>"
             else:
                 f = fmt_freq(m["freq"]) if m["freq"] else "–"
+                nf = len(f)
                 warn = "<td style='color:#c00'>&nbsp;&nbsp;OVER RANGE</td>" if m["over"] \
                     else "<td></td>"
                 # less than one period on screen: Vrms / mean over the whole trace, greyed
@@ -1804,11 +1824,14 @@ class ScopeTab(QWidget):
                     pa, pz = "<span style='color:#999'>", "*</span>"
                     if not m["freq"]:
                         f = "<span style='color:#999'>* too few periods</span>"
+                        nf = len("* too few periods")
                 else:
                     pa, pz = "", "&nbsp;"
-                cells = (f"<td align=right>&nbsp;&nbsp;{m['vpp']:.4f} V</td>"
-                         f"<td align=right>&nbsp;&nbsp;{pa}{m['vrms']:.4f} V{pz}</td>"
-                         f"<td align=right>&nbsp;&nbsp;{pa}{m['mean']:+.4f} V{pz}</td>"
-                         f"<td align=right>&nbsp;&nbsp;{f}</td>{warn}")
+                vpp, vrms, mean = (f"{m['vpp']:.4f} V", f"{m['vrms']:.4f} V",
+                                   f"{m['mean']:+.4f} V")
+                cells = (cell(vpp, len(vpp), wv)
+                         + cell(f"{pa}{vrms}{pz}", len(vrms) + 1, wr)
+                         + cell(f"{pa}{mean}{pz}", len(mean) + 1, wm)
+                         + cell(f, nf, wf) + warn)
             rows.append(f"<tr>{name}{cells}</tr>")
         return f"<table cellspacing=4>{head}{''.join(rows)}</table>"

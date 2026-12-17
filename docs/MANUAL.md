@@ -455,8 +455,9 @@ has its own scale, so each has its own pair of lines):
 4. Click again: both lines stay. Instead of click, move, click you can also press, drag and
    release.
 
-The levels are written on the lines, ΔV beside the arrow, and all of them again in a line
-below the plot. Afterwards drag either line to move it; a
+The levels are written on the lines, ΔV beside the arrow, and all of them again to the right
+of the channel table, each channel's pair on that channel's row (the X-cursor's on the
+table's header row). Afterwards drag either line to move it; a
 click elsewhere in the plot starts a new pair. With both buttons on, both pairs stay visible
 and clicks place the pair of the button pressed last. Click the button again to remove its
 lines. While a cursor is on, dragging in the plot draws cursors instead of moving the time
@@ -2230,7 +2231,9 @@ before and held, then read: the output power from a sine fit of CH1 (THD+N from 
 left), B+ as the mean of CH2, its ripple lines (hum analysis, below the tone). It stops when
 THD+N exceeds Max. THD (Amplifier tab), at Max. output power, or at the generator limit. When
 CH1 reads less than 1 % of what the drive and the gain give (a lead come off), it stops with
-*No signal on CH1 (check the wiring)*; that level is not stored, the ones before are kept. A
+*No signal on CH1 (check the wiring)*; that level is not stored, the ones before are kept.
+Likewise a B+ below 30 % of its value with no signal (the CH2 probe come off, or a supply that
+collapsed under load) stops it with *No B+ at CH2*. A
 generator limit or Max. output power lowered on the Amplifier tab during the run lowers the
 drive at once, also during the hold; the level is then held and read again. A changed Load
 stops the run. B+
@@ -3110,7 +3113,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2194 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2203 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3191,9 +3194,11 @@ method, in the text and accent colours of both themes); and the fixes of the ele
 past the limits, the divider foot's polarity range, Live trim never above its power, limits
 lowered mid-step, the Simulate tags of the gain, the turns ratio, the transformer model, the
 B+ map and the tap reference, a shorted turn and a Zobel flagged in the transformer model, a
-slow device close, the crackle threshold following a rise in the noise, B+ sag starting with
+slow device close, the crackle threshold following a rise in the noise (and the page's update
+of an hours-long log), a B+ lead off mid-sag, B+ sag starting with
 the device guard, the B+ node table in the settings, a missing settings file at start-up, and
-the scope readouts in a narrow window and with ×10 probes.
+the scope readouts in a narrow window and with ×10 probes (the time pair on the channel
+table's header row, columns that keep their width).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

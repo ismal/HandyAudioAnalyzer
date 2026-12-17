@@ -264,3 +264,73 @@ def test_HN11_4_selection_survives_a_sliding_table(app, monkeypatch):
     texts = [page.table.item(r, 0).text() for r in range(10)]
     assert texts == [crackle.fmt_clock(e["t"]) + f".{int((e['t'] % 1) * 1000):03d}"
                      for e in page.events[7:]]
+
+
+# ------------------------------------------------------------------------ follow-up
+def _vary(i):
+    st0 = dict(dc=1e-3 * i, hum=1e-3 * (1 + 0.01 * i), noise=1e-4 if i % 5 else 0.0,
+               sigma=1e-4, held=False, clipped=False, mains=50.0)
+    st1 = dict(st0, dc=-1e-3 * i, hum=2e-3)
+    ev = [dict(_ev(i * 0.69 + 0.1, i % 2), both=(i % 3 == 0))] if i % 4 == 0 else []
+    return dict(run=1, t=i * 0.69, dur=0.67, ch={0: st0, 1: st1}, events=ev)
+
+
+def test_crackle_page_refresh_updates_the_same_items_with_all_data(app):
+    """While logging, the timer updates the existing plot items (no rebuild of every record)
+    and their data are exactly what a full rebuild from the records gives."""
+    page = crackle.CracklePage()
+    page.clear([0, 1], 600.0)
+    for i in range(20):
+        page.add_record(_vary(i))
+    page.flush()
+    items = dict(page._items)
+    for i in range(20, 60):
+        page.add_record(_vary(i))
+    page._timer.stop()
+    page._refresh()
+    assert page._items == items                       # the same objects: only setData
+    recs = page.records
+    for ch in (0, 1):
+        t = np.array([r["t"] / 60 for r in recs])
+        for key in ("hum", "noise"):
+            v = np.array([r["ch"][ch][key] for r in recs])
+            x, y = page._items[(ch, key)].getOriginalDataset()
+            assert np.allclose(x, t[v > 0]) and np.allclose(y, v[v > 0])
+        x, y = page._items[(ch, "dc")].getOriginalDataset()
+        assert np.allclose(y, [r["ch"][ch]["dc"] for r in recs])
+        for both in (False, True):
+            ev = [e for e in page.events if e["ch"] == ch and e["both"] == both]
+            x, y = page._items[(ch, both)].getOriginalDataset()
+            x = [] if x is None else list(x)              # an empty set reads as None
+            y = [] if y is None else list(y)
+            assert y == [e["peak"] for e in ev]
+            assert np.allclose(x, [e["t"] / 60 for e in ev])
+    assert any(len(xs) for xs, _ in page._ev_pts.values())
+
+
+def test_crackle_summary_from_the_series_equals_the_one_from_the_records(app):
+    page = crackle.CracklePage()
+    page.clear([0, 1], 600.0)
+    for i in range(60):
+        page.add_record(_vary(i))
+    page._timer.stop()
+    a = ca.summarize(page.records, page.events, [0, 1])
+    b = ca.summarize(page.records, page.events, [0, 1], series=page.series)
+    assert a == b
+    assert (crackle.summary_html(page.records, page.events, [0, 1], 600.0)
+            == crackle.summary_html(page.records, page.events, [0, 1], 600.0, page.series))
+
+
+def test_crackle_clear_empties_the_series(app):
+    page = crackle.CracklePage()
+    page.clear([0, 1], 600.0)
+    for i in range(8):
+        page.add_record(_vary(i))
+    page.flush()
+    page.clear([0], 60.0)
+    assert all(not page.series[ch]["t"] for ch in (0, 1))
+    assert all(not xs for xs, _ in page._ev_pts.values())
+    page.add_record(_vary(1))
+    page.flush()
+    x, _ = page._items[(0, "dc")].getOriginalDataset()
+    assert len(x) == 1 and (1, "dc") not in page._items

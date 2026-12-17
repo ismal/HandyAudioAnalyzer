@@ -308,13 +308,14 @@ class CracklePage(QWidget):
         lay.addWidget(split)
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.redraw)
+        self._timer.timeout.connect(self._refresh)
 
     def clear(self, channels=None, duration=None):
         if channels is not None:
             self.channels = list(channels)
         self.records = []
         self.events = []
+        self._reset_series()
         self.duration = duration
         self.elapsed = 0.0
         self._offset = 0
@@ -324,9 +325,25 @@ class CracklePage(QWidget):
             self.snip_label.setText(SNIP_HINT)
             self.redraw()
 
+    def _reset_series(self):
+        """Per channel the trend values and the events' points, grown record by record, so
+        a redraw of an 8-hour log does not walk all its records again."""
+        self.series = {ch: dict(t=[], hum=[], noise=[], dc=[]) for ch in (0, 1)}
+        self._ev_pts = {(ch, both): ([], []) for ch in (0, 1) for both in (False, True)}
+        self._items = None
+
     def add_record(self, rec):
         self.records.append(rec)
         self.events += rec["events"]
+        for ch, st in rec["ch"].items():
+            ser = self.series[ch]
+            ser["t"].append(rec["t"])
+            for key in ("hum", "noise", "dc"):
+                ser[key].append(st[key])
+        for e in rec["events"]:        # "both" is set by the worker before the record comes
+            xs, ys = self._ev_pts[(e["ch"], e["both"])]
+            xs.append(e["t"] / 60)
+            ys.append(e["peak"])
         self.elapsed = rec["t"] + rec["dur"]
         if not self._timer.isActive():
             self._timer.start(REDRAW_MS)
@@ -336,34 +353,56 @@ class CracklePage(QWidget):
         self.redraw()
 
     def redraw(self):
+        """Everything anew: the plot items (in the current theme's colours), their data,
+        the table and the summary."""
         for p in (self.ev_plot, self.hn_plot, self.dc_plot):
             p.clear()
-        recs = self.records
+        self._items = {}
         keys = []
         for ch in self.channels:
             col = CH_COLORS[ch]
             keys.append(f"<span style='color:{col}'>■ CH{ch + 1}</span>")
-            t = np.array([r["t"] / 60 for r in recs if ch in r["ch"]])
-            if t.size:
-                for key, style in (("hum", Qt.SolidLine), ("noise", Qt.DashLine)):
-                    v = np.array([r["ch"][ch][key] for r in recs if ch in r["ch"]])
-                    ok = v > 0
-                    if ok.any():
-                        self.hn_plot.plot(t[ok], v[ok], pen=pg.mkPen(col, width=1.5,
-                                                                     style=style))
-                self.dc_plot.plot(t, [r["ch"][ch]["dc"] for r in recs if ch in r["ch"]],
-                                  pen=pg.mkPen(col, width=1.5))
+            for key, style in (("hum", Qt.SolidLine), ("noise", Qt.DashLine)):
+                self._items[(ch, key)] = self._curve(
+                    self.hn_plot, pen=pg.mkPen(col, width=1.5, style=style))
+            self._items[(ch, "dc")] = self._curve(self.dc_plot, pen=pg.mkPen(col, width=1.5))
             for both, sym, size in ((False, "o", 6), (True, "star", 11)):
-                ev = [e for e in self.events if e["ch"] == ch and e["both"] == both]
-                if ev:
-                    self.ev_plot.plot([e["t"] / 60 for e in ev], [e["peak"] for e in ev],
-                                      pen=None, symbol=sym, symbolSize=size, symbolBrush=col,
-                                      symbolPen=col)
+                self._items[(ch, both)] = self.ev_plot.plot(
+                    [], [], pen=None, symbol=sym, symbolSize=size, symbolBrush=col,
+                    symbolPen=col)
         keys += ["● one channel", "★ both channels at once", "— hum", "- - noise"]
         self.key.setText(" &nbsp; ".join(keys))
+        self._refresh()
+
+    @staticmethod
+    def _curve(plot, pen):
+        """A trend line that draws only what is in view and, over hours, one min/max pair
+        per pixel instead of every record (the same picture, a fraction of the time)."""
+        c = plot.plot([], [], pen=pen)
+        c.setClipToView(True)
+        c.setDownsampling(auto=True, method="peak")
+        return c
+
+    def _refresh(self):
+        """New records in: only the data of the existing items, the table and the summary
+        (the timer's redraw while logging)."""
+        if self._items is None:
+            self.redraw()
+            return
+        for ch in self.channels:
+            ser = self.series[ch]
+            t = np.asarray(ser["t"], float) / 60
+            for key in ("hum", "noise"):
+                v = np.asarray(ser[key], float)
+                ok = v > 0                               # a log axis: no zeros
+                self._items[(ch, key)].setData(t[ok], v[ok])
+            self._items[(ch, "dc")].setData(t, np.asarray(ser["dc"], float))
+            for both in (False, True):
+                xs, ys = self._ev_pts[(ch, both)]
+                self._items[(ch, both)].setData(xs, ys)
         self._fill_table()
         self.summary.setText(summary_html(self.records, self.events, self.channels,
-                                          self.duration))
+                                          self.duration, self.series))
 
     def _ch_cols(self):
         return [QColor(theme_color(c)) for c in CH_COLORS[:2]]
@@ -448,10 +487,10 @@ class CracklePage(QWidget):
                                 "above 1 kHz (what is detected)</span>")
 
 
-def summary_html(records, events, channels, duration=None):
+def summary_html(records, events, channels, duration=None, series=None):
     if not records:
         return "Start the log: the result appears here."
-    s = ca.summarize(records, events, channels)
+    s = ca.summarize(records, events, channels, series=series)
     lines = [f"<b>Logged {ca.fmt_minutes(s['elapsed'])}</b>"
              + ("" if duration is None else f" of {ca.fmt_minutes(duration)}")
              + (f" · {100 * s['coverage']:.0f} % recorded" if s["coverage"] else "")]
