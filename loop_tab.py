@@ -6,12 +6,13 @@ compensation / load what-if computed from the measured T (analysis in loop_gain.
 Wiring (power off and the capacitors discharged before rewiring; only for amplifiers with an
 output transformer - an OTL or a DC-coupled global loop must not be opened this way):
 
-    V1 cathode ──┬──[Rfb ∥ Cfb]──┬── X ◄── HS3 generator (offset 0 V)
-                [Rk]        [R_keep 47 Ω]  └──► CH1  Vx
-                 │               │
-                gnd             gnd
-    secondary tap (Rfb lifted) ──┬─────────► CH2  Vy
-                    [dummy load (∥ C under test), or open]
+    V1 cathode ──┬──[Rfb || Cfb]──┬── X ◄── HS3 generator (offset 0 V)
+                 │                ├──────► CH1  Vx
+                [Rk]        [R_keep 47 Ω]
+                 │                │
+                gnd              gnd
+    secondary tap (Rfb lifted) ──┬──────────► CH2  Vy
+              [dummy load (|| C under test), or open]
     secondary common ────────────┴── gnd = HS3 ground
     amplifier input shorted (or its normal source impedance)
 
@@ -51,13 +52,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, Qt, QThread, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QThread, Signal
+from PySide6.QtGui import QFont, QPainter, QPalette, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
-    QScrollArea, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
-    QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 import bode_hs3
@@ -733,6 +734,142 @@ class LoopWorker(QThread):
 
 
 # --------------------------------------------------------------------------- #
+# Wiring sketch
+# --------------------------------------------------------------------------- #
+class WiringSketch(QWidget):
+    """The loop-opening wiring drawn as a small schematic (QPainter, the theme's colours):
+    amplifier parts in the text colour, the HS3's connections (generator, CH1, CH2, ground)
+    in the accent colour. Replaces a box-drawing <pre> sketch that did not line up: '∥' is
+    in no monospace font (Qt drew it from a fallback font, 12 px against 7 px per character
+    at 9 pt, shifting the rest of the line), and its columns did not meet (the branches off
+    the wire stood under neither R_keep nor X, Rk hung from nothing)."""
+    W, H = 248, 186                    # drawing size in logical pixels (the panel is 300 wide)
+    TEXT = ("V1 cathode ─ Rfb ∥ Cfb ─ X; Rk from the cathode to ground; R_keep 47 Ω from X to "
+            "ground; HS3 generator → X; X → CH1 (Vx). Secondary tap (Rfb lifted) → CH2 (Vy), "
+            "the dummy load (∥ C under test, or open) from it to the secondary common = HS3 "
+            "ground.")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setAccessibleName("Wiring sketch")
+        self.setAccessibleDescription(self.TEXT)
+
+    def sizeHint(self):
+        return QSize(self.W, self.H)
+
+    def minimumSizeHint(self):
+        return QSize(self.W, self.H)
+
+    def paintEvent(self, _ev):
+        pal = self.palette()
+        ink, hs3 = pal.color(QPalette.WindowText), pal.color(QPalette.Link)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate(max(0.0, (self.width() - self.W) / 2), 0.5)
+        fm = p.fontMetrics()
+        bold = QFont(self.font())
+        bold.setBold(True)
+
+        def pen(col):
+            p.setPen(QPen(col, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.NoBrush)
+
+        def line(*pts):
+            for a, b in zip(pts, pts[1:]):
+                p.drawLine(QPointF(*a), QPointF(*b))
+
+        def dot(x, y):
+            p.setBrush(p.pen().color())
+            p.drawEllipse(QPointF(x, y), 2.6, 2.6)
+            p.setBrush(Qt.NoBrush)
+
+        def resistor(x, y0, y1):       # vertical, IEC box between y0 and y1
+            p.drawRect(QRectF(x - 5, y0, 10, y1 - y0))
+
+        def ground(x, y):
+            for i, half in enumerate((7, 4.5, 2)):
+                line((x - half, y + 3 * i), (x + half, y + 3 * i))
+
+        def arrow(x0, y, x1):          # a wire from x0 to x1 with the head at x1
+            d = 1 if x1 > x0 else -1
+            line((x0, y), (x1 - d * 6, y))
+            p.setBrush(p.pen().color())
+            p.drawPolygon(QPolygonF([QPointF(x1, y), QPointF(x1 - d * 7, y - 3.5),
+                                     QPointF(x1 - d * 7, y + 3.5)]))
+            p.setBrush(Qt.NoBrush)
+
+        def text(x, y, s, align=Qt.AlignLeft, font=None, col=None):
+            """s with its left edge (AlignLeft), centre (AlignHCenter) or right edge
+            (AlignRight) at x and its vertical centre at y."""
+            if font is not None:
+                p.setFont(font)
+            if col is not None:
+                p.setPen(col)
+            w = p.fontMetrics().horizontalAdvance(s) + 2
+            left = {Qt.AlignLeft: x, Qt.AlignHCenter: x - w / 2, Qt.AlignRight: x - w}[align]
+            p.drawText(QRectF(left, y - fm.height() / 2, w, fm.height()),
+                       int(align | Qt.AlignVCenter), s)
+            p.setFont(self.font())
+
+        cx, xx, xa, xl = 30, 152, 186, 191   # cathode / X / arrow tips / HS3 labels
+        s1, s2, xm = 74, 126, 100             # Rfb ∥ Cfb: its two ends, its middle
+        y1, y2 = 36, 130                      # the cathode row, the secondary row
+
+        # ---- the cathode side: V1 cathode ─ Rfb ∥ Cfb ─ X, Rk and R_keep to ground ----
+        pen(ink)
+        line((6, y1), (s1, y1))
+        line((s2, y1), (xx, y1), (xx, y1 + 28))
+        for y in (y1 - 9, y1 + 9):            # the two branches of Rfb ∥ Cfb
+            line((s1, y1), (s1, y), (xm - 14 if y < y1 else xm - 3, y))
+            line((xm + 14 if y < y1 else xm + 3, y), (s2, y), (s2, y1))
+        p.drawRect(QRectF(xm - 14, y1 - 13.5, 28, 9))
+        line((xm - 3, y1 + 3), (xm - 3, y1 + 15))
+        line((xm + 3, y1 + 3), (xm + 3, y1 + 15))
+        line((cx, y1), (cx, y1 + 16))
+        resistor(cx, y1 + 16, y1 + 40)
+        line((cx, y1 + 40), (cx, y1 + 50))
+        ground(cx, y1 + 50)
+        resistor(xx, y1 + 28, y1 + 52)
+        line((xx, y1 + 52), (xx, y1 + 60))
+        ground(xx, y1 + 60)
+        for x in (cx, s1, s2, xx):
+            dot(x, y1)
+        text(4, y1 - 15, "V1 cathode", col=ink)
+        text(xm, y1 - 23, "Rfb", Qt.AlignHCenter)
+        text(xm, y1 + 25, "Cfb", Qt.AlignHCenter)
+        text(xx - 4, y1 - 14, "X", Qt.AlignHCenter, bold)
+        text(cx + 9, y1 + 28, "Rk")
+        text(xx + 9, y1 + 34, "R_keep")
+        text(xx + 9, y1 + 47, "47 Ω")
+
+        # ---- the HS3 at X: generator in, CH1 out ----
+        pen(hs3)
+        arrow(xa, y1, xx + 3)
+        arrow(xx, y1 + 14, xa)
+        dot(xx, y1 + 14)
+        text(xl, y1, "GEN", font=bold, col=hs3)
+        text(xl, y1 + 14, "CH1  Vx", font=bold, col=hs3)
+
+        # ---- the secondary: tap (Rfb lifted) → CH2, dummy load to the common ----
+        pen(ink)
+        line((6, y2), (xx, y2))
+        line((cx, y2), (cx, y2 + 10))
+        resistor(cx, y2 + 10, y2 + 34)
+        line((cx, y2 + 34), (cx, y2 + 42))
+        dot(cx, y2)
+        text(4, y2 - 14, "secondary tap (Rfb lifted)", col=ink)
+        text(cx + 9, y2 + 16, "dummy load (C under test")
+        text(cx + 9, y2 + 29, "across it), or open")
+        pen(hs3)
+        arrow(xx, y2, xa)
+        ground(cx, y2 + 42)
+        text(cx + 12, y2 + 45, "secondary common = HS3 ground", col=hs3)
+        text(xl, y2, "CH2  Vy", font=bold, col=hs3)
+        p.end()
+
+
+# --------------------------------------------------------------------------- #
 # Tab
 # --------------------------------------------------------------------------- #
 def _spin(lo, hi, value, decimals, suffix, step=None, special=None, tip=""):
@@ -778,12 +915,7 @@ class LoopTab(QWidget):
             "= X; R_keep 47 Ω from X to ground; generator → X and CH1; CH2 → the secondary "
             "tap Rfb came from; dummy load on; amplifier input shorted. Both 1:1, DC.")
         self.wiring.setWordWrap(True)
-        self.sketch = QLabel(
-            "<pre style='font-family: Consolas, monospace;'>"
-            "cathode ─[Rfb∥Cfb]─┬─ X ◄ GEN\n"
-            "   [Rk]       [47 Ω] └► CH1\n"
-            "secondary tap ─┬────► CH2\n"
-            "           [load]  (Rfb lifted)</pre>")
+        self.sketch = WiringSketch()
         self._wired = QCheckBox("Wiring checked (see tooltip)")
         self._wired.setToolTip(
             "Needed before a run on the HS3 (not in Simulate):\n"
