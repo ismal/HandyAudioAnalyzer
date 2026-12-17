@@ -956,6 +956,7 @@ takes the pairs away. The values are read below the plots.
 | Averages | Square wave: records averaged (every period of each record is averaged as well). Overload recovery: bursts averaged |
 | CH1 at the output-tube grid | Overload recovery: CH1 on a 1:10 probe at the grid of one output tube (DC coupled), CH2 on that channel's output. Only CH2 is analysed. Needs CH1 probe / divider = 10 on the Amplifier tab |
 | Load | Your note on the load, e.g. `8 Ω ∥ 1 µF`: in the CSV and the reference label |
+| Motorboating check | Oscillation check: before it, 21.5 s at idle for slow motorboating (see below) |
 | Repeat until Stop | Square wave and oscillation check: measure again and again, e.g. while adjusting a compensation capacitor. Leaving the tab stops it |
 
 ### Square wave
@@ -970,7 +971,14 @@ gives sub-sample timing. Per channel:
 - **Overshoot** of the rising and the falling edge, in % of the step, measured against the
   plateau that follows (a tilted plateau does not count as overshoot).
 - **Ringing**: frequency and damping ratio ζ from the decay of the successive swings
-  (logarithmic decrement). ζ below 0.2 is marked: little phase margin, close to oscillation.
+  (logarithmic decrement), shown as the **least-damped closed-loop pole**: ζ, its
+  Q = 1 / (2ζ) and the decay time constant τ = 1 / (ζ·ω<sub>n</sub>) (ω<sub>n</sub> = 2π × the
+  ringing frequency / √(1 − ζ²)). It tells how close the amplifier is to oscillating; it is
+  **not** the phase margin. A loop's ringing depends on more than the margin at one
+  crossover (in the feedback model a phase margin of 68° rang with ζ 0.17), so no phase
+  margin is derived from it; the [Feedback loop tab](#9-feedback-loop-tab) measures that.
+  ζ below 0.2 is marked: little damping, close to oscillation. The CSV has `q=` and
+  `decay_tau_s=` next to `zeta=`.
   Heavy ringing (overshoot up to about 90 %) is still measured correctly. When the ringing has
   not died away by the next edge, the Result box says *⚠ still ringing at the next edge (x % of
   the step)*: overshoot and ζ are then approximate; measure at a lower square-wave frequency.
@@ -1056,6 +1064,30 @@ and the run ends *Done · ⚠ Hardly any signal at CHn (check the wiring)*.
 | < 2 mV rms | none |
 
 At 20–50 Hz the level of a part-cycle oscillation still varies by about ±25 % between rounds.
+
+**Motorboating check** (option). Motorboating is a slow oscillation, a "putt-putt" of a few Hz
+through the supply, usually from dried-out decoupling capacitors. It lies far below the 20 kHz …
+5 MHz band. With the option on, the check first records 21.5 s at idle (generator off), DC
+coupled, 16 bit at 6.1 kSa/s (131 072 samples). A 1.3 s record sets the ranges first. Per
+channel it reports:
+- the largest line between 0.2 and 20 Hz, in V rms with its window lobe. The record's offset
+  and linear drift are taken out first, so slow drift does not count;
+- the **envelope pumping**: the level of what lies above 30 Hz (hum and noise), as rms over
+  50 ms blocks, and its largest variation between 0.2 and 8 Hz, as a peak modulation in % of
+  the mean. A supply that motorboats makes the hum pump in level. An envelope below 0.5 mV rms
+  is too quiet to judge.
+
+| Largest line 0.2–20 Hz, or envelope pumping | Verdict |
+|---|---|
+| ≥ 10 mV rms, or ≥ 20 % | ⚠ motorboating |
+| 2 … 10 mV rms, or 5 … 20 % | check |
+| below | none |
+
+An idle output that exceeds the range is reported as motorboating. The output transformer
+passes little below a few Hz, so a slow swing at the output is smaller than at the plates. The
+Result box has one *motorboating:* line per channel, and the CSV a table with the line, its
+frequency, the pumping and its frequency. In Simulate, CH2 motorboats at 2.7 Hz (25 mV rms)
+with its hum pumping 30 %.
 
 The upper plot shows both spectra (dotted: idle, solid: driven) with the two levels; the lower plot
 shows what is left above 20 kHz once the tone and its harmonics are removed, over up to 2.5
@@ -1701,6 +1733,11 @@ and Export CSV disabled. A result that arrives after Stop does not replace "Stop
   tile shows one line per channel, in the channel's colour. A clipped channel shows **⚠** in
   the tiles ("CLIPPED: not valid") and a warning in the status line. The status line also
   warns when a channel's output power or THD is above the Amplifier tab's limits.
+- **H2 (lowest held)** tile: the second harmonic in % (and dBc) with the **lowest** H2 of each
+  channel since Start (min-hold), for trimming a push-pull amplifier's AC balance, or a DC
+  balance pot, to minimum H2 in Continuous mode. **Reset H2 min** (next to *Mark mains
+  lines*) holds again from the result shown, e.g. after changing the level. A clipped capture
+  is not counted; an H2 below the noise is held as an upper limit (*lowest &lt; …*).
 - **Hum & supply** tile: the hum lines found above the noise in total (V rms and dBc), the two
   strongest of them (dBV), and the strongest supply sideband pair (dBc). The tooltip lists every
   line and the mains frequency (see [Mains lines](#mains-lines-in-the-spectrum) below).
@@ -2509,7 +2546,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-1969 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+1984 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -2528,7 +2565,9 @@ crossings, the compensation and load what-if against a model amplifier, Suggest 
 Feedback loop tab in Simulate; the output stage under drive (a gm mismatch hidden at idle
 shown under drive, the conduction angle and class-A limit against a two-tube model, a known
 bias shift, the power estimates, the refusals and stops of the steps, Live trim, CSV and
-settings); the XY transfer analysis (gain and delay taken out, a crossover kink,
+settings); the quick wins of the feature proposals (the least-damped pole's Q and decay
+time in the Square wave result, the motorboating check's slow line and envelope pumping with
+drift left out, and the FFT tab's H2 min-hold); the XY transfer analysis (gain and delay taken out, a crossover kink,
 asymmetric clipping of an inverting amplifier, self-referenced against the output's own
 fundamental); the bias and balance maths (imbalance and phase error, input impedance with the
 HS3's input taken out, the open calibration, ripple of a cathode current); the Bode response summary

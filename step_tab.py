@@ -76,6 +76,9 @@ GRID_ONSET = 1.1          # simulated grid: the grid reaches its clamp at this �
 GAIN_PERIODS = 10        # oscillation check: periods in the gain capture
 OSC_PERIODS = 16         # periods of the tone covered by the driven records
 OSC_MAX_RECORDS = 32     # … with at most this many records (20 Hz: 8 periods)
+MB_FS = 195312.5 / 32    # motorboating check: 16 bit at 6.1 kSa/s …
+MB_N = 131072            # … 131 072 samples = 21.5 s at idle
+MB_RANGE_N = 8192        # a 1.3 s record first, to set the ranges
 REF_COLOR = "#7f7f7f"
 
 
@@ -99,6 +102,23 @@ def unsettled_edge(m, half_s):
     settled; behind a faster edge a rising plateau is a real LF boost."""
     rises = [v for v in (m.get("rise"), m.get("fall")) if v]
     return not rises or float(np.mean(rises)) > SLOW_RISE * half_s
+
+
+def motorboat_text(mb):
+    """One line of the motorboating check's result for the Result box."""
+    if mb.get("clip"):
+        return ("<b style='color:#d62728'>⚠ motorboating</b>: the idle output exceeded the "
+                "range (a large slow swing)")
+    line = (f"{fmt_v(mb['line_v'])} at {fmt_freq(mb['line_f'])}" if mb["line_f"] else "–")
+    if mb["pump"] is None:
+        pump = "envelope too quiet to judge pumping"
+    else:
+        pump = f"envelope pumping {mb['pump'] * 100:.1f} % at {fmt_freq(mb['pump_f'])}"
+    if mb["verdict"] == "motorboating":
+        return f"<b style='color:#d62728'>⚠ motorboating</b>: line {line}, {pump}"
+    if mb["verdict"] == "note":
+        return f"check: line {line}, {pump}"
+    return f"none (largest line {line}, {pump})"
 
 
 def grid_probe_problem(k1):
@@ -181,6 +201,10 @@ class SimStep:
     CH = [dict(gain=20.0, vmax=12.0, f_l=3.0, f0=70e3, zeta=0.5, block=0.6, tau=0.08, osc=0.0),
           dict(gain=18.5, vmax=11.0, f_l=5.0, f0=45e3, zeta=0.2, block=1.5, tau=0.2, osc=0.12)]
     GRID = dict(bias=-40.0, clamp=0.0, tau=0.05)
+    # at idle before any tone (the motorboating check): CH2 motorboats at 2.7 Hz (25 mV rms)
+    # with its 100 Hz hum pumping 30 %; CH1 has a steady 1 mV of hum
+    MOTORBOAT = [dict(v=0.0, f=2.7, hum=1e-3, pump=0.0),
+                 dict(v=0.025, f=2.7, hum=2e-3, pump=0.3)]
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -227,6 +251,11 @@ class SimStep:
     def _channel(self, ch, fs, n, t0):
         p = self.CH[ch]
         t = t0 + np.arange(n) / fs
+        if self.kind is None and not self.grid:             # idle before any tone
+            mb = self.MOTORBOAT[ch]
+            w = 2 * np.pi * mb["f"] * t
+            return (mb["v"] * math.sqrt(2) * np.sin(w) + mb["hum"] * math.sqrt(2)
+                    * (1 + mb["pump"] * np.sin(w)) * np.sin(2 * np.pi * 100.0 * t))
         if self.kind == "Square":
             h = lambda fr: sa.amp_response(fr, p["f_l"], p["f0"], p["zeta"], p["gain"])  # noqa
             y = self.amp * sa.periodic_square(h, self.f, fs, n, t0)
@@ -780,8 +809,33 @@ class StepWorker(QThread):
                 break
 
     # ---- oscillation check
+    def _motorboating(self, dev):
+        """21.5 s at idle (generator off), DC coupled, 16 bit at 6.1 kSa/s: the slow line
+        and the envelope pumping per channel (step_analysis.motorboating). A short record
+        sets the ranges first (an autorange step on the long one would cost 21 s each)."""
+        c = self.cfg
+        dev.set_resolution(16)
+        rng = [dev.set_range(ch, 8) for ch in (0, 1)]
+        self.status.emit("Motorboating check: setting the ranges…")
+        self._capture(dev, MB_FS, MB_RANGE_N, rng)
+        self.status.emit(f"Motorboating check: {MB_N / MB_FS:.1f} s at idle…")
+        fs, xs, clip = self._capture(dev, MB_FS, MB_N, rng, autorange=False)
+        out = {}
+        for ch in c.channels:
+            d = sa.motorboating(xs[ch], fs)
+            d.update(clip=bool(clip[ch]), range=rng[ch])
+            if clip[ch]:
+                d["verdict"] = "motorboating"         # more than the range: far too much
+            out[ch] = d
+        return out
+
     def _oscillation(self, dev):
         c = self.cfg
+        mb = None
+        if getattr(c, "motorboat", False):
+            if self._stop:
+                raise Aborted
+            mb = self._motorboating(dev)              # before anything is driven
         fs_max = dev.set_resolution(12)
         rng_idle = [dev.set_range(ch, 8) for ch in (0, 1)]
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
@@ -918,7 +972,7 @@ class StepWorker(QThread):
             self._note_limited(amp, gain)
             self.result.emit(dict(run=c.run, mode=1, f=f_act, fs=fs, chans=chans, amp=amp,
                                   gain=gain, round=rnd, load=c.load_note,
-                                  dead=list(self._dead)))
+                                  dead=list(self._dead), motorboat=mb))
             if not c.repeat:
                 break
 
@@ -1312,6 +1366,13 @@ class StepTab(QWidget):
             "negative afterwards and how fast it recovers (τ ≈ C·Rg). Only CH2's output is\n"
             "analysed. Needs CH1 probe / divider = 10 on the Amplifier tab.")
         self.grid_mode.toggled.connect(self._mode_changed)
+        self.motorboat = QCheckBox("Motorboating check (21 s idle first)")
+        self.motorboat.setToolTip(
+            "Before the check: 21.5 s at idle, DC coupled, 16 bit at 6.1 kSa/s. Reports the\n"
+            "largest line between 0.2 and 20 Hz (motorboating: a slow 'putt-putt' from dried-\n"
+            "out decoupling capacitors) and whether the hum and noise pump in level\n"
+            "(0.2–8 Hz), with the same 10 mV / 2 mV thresholds as the oscillation check\n"
+            "(pumping: 20 % / 5 %).")
         self.channel = QComboBox()
         for name, chs in CHANNEL_CHOICES:
             self.channel.addItem(name, chs)
@@ -1336,6 +1397,7 @@ class StepTab(QWidget):
         form.addRow("Burst", self.burst)
         form.addRow("Overdrive", self.overdrive)
         form.addRow(self.grid_mode)
+        form.addRow(self.motorboat)
         form.addRow("Channels", self.channel)
         form.addRow("Averages", self.averages)
         form.addRow("Load", self.load_note)
@@ -1524,6 +1586,7 @@ class StepTab(QWidget):
             self.form.labelForField(w).setVisible(on)
         self.repeat.setVisible(mode in (0, 1))
         self.grid_mode.setVisible(mode == 2)
+        self.motorboat.setVisible(mode == 1)
         self.pages.setCurrentIndex(mode)
         if hasattr(self, "cset"):
             self.cset.clear_all()                  # the cursors belong to the plots left
@@ -1588,7 +1651,7 @@ class StepTab(QWidget):
             averages=self.averages.value(),
             repeat=self.repeat.isChecked() and mode in (0, 1), load_note=self.load_note.text(),
             load=load, max_power=max_p, gen_limit=gen_lim, simulate=self.simulate.isChecked(),
-            grid=grid, probes=probes)
+            grid=grid, probes=probes, motorboat=mode == 1 and self.motorboat.isChecked())
         if not cfg.simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
                 msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
@@ -1644,8 +1707,8 @@ class StepTab(QWidget):
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         for w in (self.mode, self.freq, self.level, self.osc_freq, self.rec_freq, self.burst,
-                  self.overdrive, self.grid_mode, self.channel, self.averages, self.repeat,
-                  self.load_note, self.simulate):
+                  self.overdrive, self.grid_mode, self.motorboat, self.channel, self.averages,
+                  self.repeat, self.load_note, self.simulate):
             w.setEnabled(not running)
 
     def _stale_sender(self):
@@ -1919,8 +1982,13 @@ class StepTab(QWidget):
             left = m.get("ring_left", 0.0) > sa.RING_LEFT_WARN
             if m["ring_hz"]:
                 warn = " ⚠ little damping" if m["zeta"] < 0.2 or left else ""
-                lines.append(f"&nbsp;&nbsp;ringing {fmt_freq(m['ring_hz'])}, ζ {m['zeta']:.2f}"
-                             f"{warn}")
+                q, tau = sa.pole_figures(m["ring_hz"], m["zeta"])
+                extra = f", Q {q:.2g}, decay τ {fmt_t(tau)}" if q is not None else ""
+                lines.append(f"&nbsp;&nbsp;ringing {fmt_freq(m['ring_hz'])}: least-damped "
+                             f"closed-loop pole ζ {m['zeta']:.2f}{extra}{warn}")
+                lines.append("&nbsp;&nbsp;<span style='color:gray'>(how close the amplifier "
+                             "is to oscillating, not its phase margin: the Feedback loop tab "
+                             "measures that)</span>")
             elif not left:
                 lines.append("&nbsp;&nbsp;no ringing")
             if left:
@@ -2002,6 +2070,12 @@ class StepTab(QWidget):
             lines.append(f"&nbsp;&nbsp;driven: {verdict(d['driven'])}")
             lines.append(f"&nbsp;&nbsp;band rms idle {fmt_v(d['idle']['band_rms'])}, driven "
                          f"{fmt_v(d['driven']['band_rms'])}")
+            mb = (r.get("motorboat") or {}).get(ch)
+            if mb is not None:
+                lines.append(f"&nbsp;&nbsp;motorboating: {motorboat_text(mb)}")
+        if r.get("motorboat"):
+            lines.append("<span style='color:gray'>motorboating: 21.5 s at idle before the "
+                         "check, 0.2–20 Hz line and envelope pumping 0.2–8 Hz</span>")
         if r["round"] > 1:
             lines.append(f"<span style='color:gray'>round {r['round']}</span>")
         self.summary.setText("<br>".join(lines))
@@ -2157,7 +2231,9 @@ class StepTab(QWidget):
                             w.writerow([f"# CH{ch + 1}", "no signal"])
                             continue
                         m = r["chans"][ch]["metrics"] or {}
-                        w.writerow([f"# CH{ch + 1}"] + [f"{k}={m.get(k)}" for k in keys])
+                        q, tau = sa.pole_figures(m.get("ring_hz"), m.get("zeta"))
+                        w.writerow([f"# CH{ch + 1}"] + [f"{k}={m.get(k)}" for k in keys]
+                                   + [f"q={q}", f"decay_tau_s={tau}"])
                     w.writerow(["time_s"] + [f"CH{ch + 1}_V" for ch in chs])
                     y0 = r["chans"][chs[0]]["y"]
                     t = (np.arange(len(y0)) / len(y0) - sa.EDGE_AT) * r["period"]
@@ -2172,6 +2248,17 @@ class StepTab(QWidget):
                             o = r["chans"][ch][st]
                             w.writerow([f"CH{ch + 1}", st, o["verdict"], o["line_v"],
                                         o["line_f"], o["band_rms"]])
+                    mbs = r.get("motorboat") or {}
+                    if mbs:
+                        w.writerow(["channel", "motorboating_verdict", "line_0p2_20hz_v_rms",
+                                    "line_freq_hz", "envelope_pumping", "pumping_freq_hz",
+                                    "envelope_v_rms", "clipped"])
+                        for ch in chs:
+                            mb = mbs.get(ch)
+                            if mb is not None:
+                                w.writerow([f"CH{ch + 1}", mb["verdict"], mb["line_v"],
+                                            mb["line_f"], mb["pump"], mb["pump_f"],
+                                            mb["env_rms"], "yes" if mb["clip"] else "no"])
                 else:
                     for ch in chs:
                         d = r["chans"][ch]

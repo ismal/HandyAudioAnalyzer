@@ -41,7 +41,8 @@ light and dark themes.
 - **FFT** (THD analysis) — one or both channels (two independent level axes, a reference spectrum per
   channel); THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
   averaging, automatic resolution/sample-rate choice, spectrum, harmonics table and bar chart;
-  hum lines (k × mains) and supply sidebands (f0 ± k × mains) marked and measured.
+  hum lines (k × mains) and supply sidebands (f0 ± k × mains) marked and measured; an H2 tile
+  with min-hold for trimming a push-pull amplifier's balance.
 - **Distortion analyzer** — the DiAna method: harmonics averaged as complex numbers over many
   captures, so noise falls by √N while distortion stays; coherent sampling (the HS3's generator
   and sampling share one clock); a statistical test so noise is never reported as distortion;
@@ -54,8 +55,9 @@ light and dark themes.
   output power, re-levelled per frequency; or the **power bandwidth**: the power at a THD level
   per frequency, with its half-power points.
 - **Square & stability** — square-wave response at 40 Hz … 10 kHz (rise time, overshoot, ringing
-  and its damping, LF tilt; resistive vs capacitive load); a 10 MSa/s check for ultrasonic and
-  parasitic oscillation, idle and driven; and tone-burst overload recovery (grid blocking, optionally seen at the output-tube grid).
+  and its damping as the least-damped closed-loop pole, LF tilt; resistive vs capacitive load); a
+  10 MSa/s check for ultrasonic and parasitic oscillation, idle and driven, with an optional
+  motorboating check (0.2–20 Hz, hum pumping); and tone-burst overload recovery (grid blocking, optionally seen at the output-tube grid).
 - **XY transfer** — the transfer curve (output against input) with the straight line taken out:
   crossover kinks (bias too cold), soft and hard clipping, asymmetric clipping; incremental gain
   at the peaks and around zero; repeat mode for adjusting the bias.

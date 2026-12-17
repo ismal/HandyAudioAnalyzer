@@ -692,6 +692,7 @@ class ThdTab(QWidget):
         self.worker = None
         self.last = None              # last result dict
         self.last_cfg = None
+        self.h2_min = {}              # channel -> (lowest H2 %, upper limit) since Start
         self._holding = False
         self._stopping = False        # Stop pressed: a late result must not change the status
         self.open_timeout = 15.0      # s to keep retrying if the instrument is busy
@@ -890,7 +891,8 @@ class ThdTab(QWidget):
         self.tiles = {}
         for i, (key, title) in enumerate((("thd", "THD"), ("thdn", "THD+N"),
                                           ("sinad", "SINAD"), ("snr", "SNR"),
-                                          ("f0", "Fundamental"), ("mains", "Hum & supply"))):
+                                          ("f0", "Fundamental"), ("mains", "Hum & supply"),
+                                          ("h2", "H2 (lowest held)"))):
             tiles.addWidget(self._make_tile(key, title), 0, i)
 
         # ---- spectrum ----
@@ -912,6 +914,13 @@ class ThdTab(QWidget):
         opts.addWidget(self.units)
         opts.addWidget(self.logx)
         opts.addWidget(self.show_mains)
+        self.h2_reset_btn = QPushButton("Reset H2 min")
+        self.h2_reset_btn.setToolTip(
+            "The H2 tile holds the lowest H2 of each channel since Start (min-hold), for\n"
+            "trimming a push-pull amplifier's AC balance (or a DC balance pot) to minimum H2\n"
+            "in Continuous mode. Click to start holding again, e.g. after changing the level.")
+        self.h2_reset_btn.clicked.connect(self._reset_h2_min)
+        opts.addWidget(self.h2_reset_btn)
         opts.addStretch()
         opts.addWidget(self.info_label)
 
@@ -1290,6 +1299,7 @@ class ThdTab(QWidget):
         # exportable (review FFT4-1).
         self._stopping = False
         self._clear_results()
+        self.h2_min = {}                      # min-hold of H2 per channel, from this Start
         self.last_cfg = cfg
         self.worker = ThdWorker(cfg)
         self.worker.result.connect(self._on_result)
@@ -1422,8 +1432,13 @@ class ThdTab(QWidget):
                 tile[key][0].append((ch, v))
                 tile[key][1].append((ch, sb))
         for key, (v, sb) in tile.items():
+            if key == "h2":
+                continue
             self._set_tile(key, v, sb)
             self.tiles[key][0].setToolTip("\n".join(tips[key]))
+        for c in chans:
+            self._hold_h2(c)
+        self._show_h2(chans)
 
         # table: channels interleaved per order (CH1 fund., CH2 fund., CH1 H2, CH2 H2 …)
         rows = []
@@ -1501,6 +1516,42 @@ class ThdTab(QWidget):
         super().changeEvent(e)
 
     # ------------------------------------------------------------------ plotting
+    def _reset_h2_min(self):
+        """Hold the lowest H2 again from the next result (the shown one stays)."""
+        self.h2_min = {}
+        for c in (self.last or {}).get("chans", ()):
+            self._hold_h2(c)
+        if self.last:
+            self._show_h2(self.last["chans"])
+
+    def _hold_h2(self, c):
+        """Take one channel's H2 into the min-hold: (pct, upper limit). A clipped capture
+        is not counted."""
+        h = h2_of(c["res"])
+        if h is None or c["clipped"] or not math.isfinite(h.pct):
+            return
+        held = self.h2_min.get(c["ch"])
+        if held is None or h.pct < held[0]:
+            self.h2_min[c["ch"]] = (h.pct, bool(h.upper_limit))
+
+    def _show_h2(self, chans):
+        vals, subs = [], []
+        held = self.h2_min
+        for c in chans:
+            h = h2_of(c["res"])
+            ch = c["ch"]
+            if h is None:
+                vals.append((ch, "–"))
+                subs.append((ch, "H2 not in the band"))
+                continue
+            v = ("⚠ " if c["clipped"] else "") + _limit(fmt_pct(h.pct), "<", h.upper_limit)
+            low = held.get(ch)
+            low_txt = (f"lowest {'&lt;' if low[1] else ''}{fmt_pct(low[0])}" if low
+                       else "lowest –")
+            subs.append((ch, f"{'&lt;' if h.upper_limit else ''}{h.dbc:.1f} dBc · {low_txt}"))
+            vals.append((ch, v))
+        self._set_tile("h2", vals, subs)
+
     def _clear_results(self):
         """Nothing measured is shown or exportable: a new start, a failed one or a Stop
         before the first result must not leave the previous run on screen (review FFT4-1)."""
@@ -1909,6 +1960,13 @@ def _db(v):
 def _shown_v(h):
     """Level of a component as it shows in the spectrum (raw lobe power)."""
     return h.vrms_raw if h.vrms_raw == h.vrms_raw else h.vrms
+
+
+def h2_of(res):
+    """The second harmonic of a result, or None when it is not measured (above the band or
+    Nyquist)."""
+    h = next((h for h in res.harmonics if h.order == 2), None)
+    return h if h is not None and h.available else None
 
 
 def mains_tile(res):

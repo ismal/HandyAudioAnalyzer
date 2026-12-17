@@ -971,6 +971,71 @@ def oscillation(x, fs, f0=None, band=OSC_BAND, clipped=False):
                 floor=float(np.median(spec[sel_nh])) if np.any(sel_nh) else 0.0)
 
 
+MB_BAND = (0.2, 20.0)      # motorboating: the band of the slow line, Hz
+MB_PUMP_BAND = (0.2, 8.0)  # … and of the envelope's pumping (the envelope is read at 20 Hz)
+MB_BLOCK_S = 0.05          # envelope: rms of the record above MB_HP_HZ over 50 ms blocks
+MB_HP_HZ = 30.0            # the envelope is that of what lies above the slow band (hum, noise)
+MB_PUMP_WARN = 0.20        # envelope pumping (peak modulation) of 20 % or more: motorboating
+MB_PUMP_NOTE = 0.05        # 5 %: worth a look
+MB_PUMP_MIN_V = 0.5e-3     # an envelope below 0.5 mV rms is too quiet to judge pumping
+
+
+def motorboating(x, fs):
+    """Motorboating check of one channel from a long idle record (DC coupled, ~21 s): the
+    largest line between 0.2 and 20 Hz (V rms, with its window lobe; the record is
+    detrended first so slow drift does not leak into the band), and the pumping of the
+    envelope of what lies above 30 Hz (hum and noise; a supply that motorboats modulates
+    them): the rms over 50 ms blocks, whose largest component between 0.2 and 8 Hz is given
+    as the peak modulation (a fraction of the mean). Verdict "motorboating" from OSC_WARN or
+    MB_PUMP_WARN, "note" from OSC_NOTE or MB_PUMP_NOTE, else "ok"; pumping is not judged
+    (None) on an envelope below MB_PUMP_MIN_V."""
+    x = np.asarray(x, float)
+    n = len(x)
+    t = np.arange(n) / fs
+    x = x - np.polyval(np.polyfit(t, x, 1), t)              # offset and drift
+    w = bh4(n)
+    spec = np.abs(np.fft.rfft(x * w)) * 2 / w.sum() / math.sqrt(2)     # V rms of a line
+    fr = np.fft.rfftfreq(n, 1 / fs)
+    df = fs / n
+    sel = (fr >= MB_BAND[0]) & (fr <= MB_BAND[1])
+    line_v, line_f = 0.0, None
+    if np.any(sel):
+        i = int(np.argmax(np.where(sel, spec, -1.0)))
+        lo, hi = max(0, i - 2), min(len(spec), i + 3)       # the BH4 lobe (±2 bins)
+        line_v = float(math.sqrt(np.sum(spec[lo:hi] ** 2) / 2.004))
+        line_f = float(fr[i])
+    # envelope of the content above the slow band
+    xf = np.fft.rfft(x)
+    xf[fr < MB_HP_HZ] = 0
+    hp = np.fft.irfft(xf, n)
+    blk = max(1, int(round(MB_BLOCK_S * fs)))
+    m = n // blk
+    env = np.sqrt(np.mean(hp[:m * blk].reshape(m, blk) ** 2, axis=1))
+    env_mean = float(np.mean(env)) if m else 0.0
+    pump, pump_f = None, None
+    if m >= 16 and env_mean >= MB_PUMP_MIN_V:
+        fe = 1 / (blk / fs)
+        we = np.hanning(m)
+        es = np.abs(np.fft.rfft((env - env_mean) * we)) * 2 / we.sum()     # peak amplitude
+        fre = np.fft.rfftfreq(m, 1 / fe)
+        sel_e = (fre >= MB_PUMP_BAND[0]) & (fre <= min(MB_PUMP_BAND[1], 0.45 * fe))
+        if np.any(sel_e):
+            k = int(np.argmax(np.where(sel_e, es, -1.0)))
+            lobe = es[max(0, k - 1):k + 2]                      # Hann: ±1 bin, ENBW 1.5
+            pump_f = float(fre[k])
+            # the 50 ms blocks average the envelope: their sinc droop taken out
+            pump = float(math.sqrt(np.sum(lobe ** 2) / 1.5) / env_mean
+                         / np.sinc(pump_f * blk / fs))
+    if line_v >= OSC_WARN or (pump is not None and pump >= MB_PUMP_WARN):
+        verdict = "motorboating"
+    elif line_v >= OSC_NOTE or (pump is not None and pump >= MB_PUMP_NOTE):
+        verdict = "note"
+    else:
+        verdict = "ok"
+    return dict(line_v=line_v, line_f=line_f, pump=pump, pump_f=pump_f, env_rms=env_mean,
+                verdict=verdict, df=df, seconds=n / fs)
+
+
 def log_decimate(freqs, spec, f_lo, f_hi, n_out=1500):
     """Max-hold onto log-spaced bins (keeps narrow lines visible in a plot)."""
     edges_ = np.geomspace(f_lo, f_hi, n_out + 1)
@@ -1108,6 +1173,18 @@ def recovery_metrics(grid, g, d, burst_s, quiet_rel=1.0, guard_s=GUARD_S):
 # --------------------------------------------------------------------------- #
 # Synthesis (tests and the simulated amplifier)
 # --------------------------------------------------------------------------- #
+def pole_figures(ring_hz, zeta):
+    """(Q, decay time constant in s) of the least-damped closed-loop pole read from the
+    ringing: Q = 1 / (2ζ), τ = 1 / (ζ·ω_n) with ω_n = 2π·f_ring / √(1 − ζ²) (the ringing is
+    the damped frequency). (None, None) without a ringing or ζ. How close the amplifier is
+    to oscillating - not its phase margin: a loop's ringing depends on more than the
+    margin at one crossover (in the feedback toy a PM of 68° rang with ζ 0.17)."""
+    if not ring_hz or zeta is None or not 0 < zeta < 1:
+        return None, None
+    wn = 2 * math.pi * ring_hz / math.sqrt(1 - zeta * zeta)
+    return 1 / (2 * zeta), 1 / (zeta * wn)
+
+
 def amp_response(f, f_l=None, f0=None, zeta=0.7, gain=1.0):
     """Transfer function: first-order high-pass at f_l (an output transformer's LF end) and a
     second-order low-pass at f0 with damping zeta (its HF resonance with the load)."""

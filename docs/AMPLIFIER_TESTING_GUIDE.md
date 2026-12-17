@@ -1134,6 +1134,10 @@ passes on, so this is the balance the speaker hears. It is not the same as equal
 so set the DC balance first ([3.5](#35-check-the-bias-cathode-currents)), then trim the AC
 balance under drive, then check the idle currents again.
 
+Without sense resistors, trim from the output instead: the **FFT** tab in Continuous mode with
+the output on CH1, at the same power. Its *H2 (lowest held)* tile keeps the lowest H2 reached
+while you turn the pot; *Reset H2 min* starts again.
+
 ---
 
 ## 10. Oscillation and instability
@@ -1249,7 +1253,7 @@ Reading it:
 | Noise tile shows ⚠ | The amplifier is quieter than the HS3 floor | [3.3](#33-measure-the-hs3s-own-noise-floor-once-per-session); the result is an upper limit |
 | Output tubes red-plating, warm load at idle | Parasitic or ultrasonic oscillation | [10.1](#101-oscillation-check-idle-and-driven) |
 | Fuzz on one half of the sine wave | Parasitic oscillation in one output tube | [10.1](#101-oscillation-check-idle-and-driven) driven, grid stoppers |
-| Slow "putt-putt" | Motorboating: dried-out decoupling capacitors | [10.1](#101-oscillation-check-idle-and-driven) (Oscilloscope, 1–2 s span) |
+| Slow "putt-putt" | Motorboating: dried-out decoupling capacitors | [10.1](#101-oscillation-check-idle-and-driven) with *Motorboating check* (0.2–20 Hz line, hum pumping) |
 | Loud thump in the speakers at switch-on | Leaky coupling capacitor, no grid-leak or bleeder path, DC imbalance in the output stage | [3.6](#36-the-whole-amplifier-in-one-run-test-sequence-and-report) power-up thump |
 | HF peak in the Bode plot (△, *HF peak* in the summary), ringing on square waves | Small stability margin in the feedback loop | [6.4](#64-reading-the-response), [10.2](#102-square-wave-and-capacitive-load-stability-margin) |
 | Bode *CH1 − CH2* outside ±0.5 dB at the ends only | Different output transformers, coupling capacitors or feedback compensation | [9](#9-channel-balance) difference view |
