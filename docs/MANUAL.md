@@ -15,7 +15,7 @@ arbitrary waveform generator (AWG) into a small audio and analog measurement lab
 | **THD vs power** | THD, THD+N, H2 and H3 of both channels against output power, stepped up to the THD or power limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies (output-transformer saturation). Second mode: **dynamic headroom** with the IHF tone burst (burst power against continuous power, supply time constant) |
 | **IMD** | Two-tone intermodulation distortion: SMPTE (60 Hz + 7 kHz), DIN (250 Hz + 8 kHz) and CCIF / DFD (19 + 20 kHz), both channels, per order and total; reference mode cancels the generator's own IMD |
 | **Distortion** | DiAna-style averaging distortion analyzer: measures far below one capture's noise floor, cancels the generator's own distortion in two-channel mode |
-| **Hum & noise** | Residual hum and noise of an amplifier at rest: hum lines at 50/100/150 Hz … with likely causes, noise unweighted and A-weighted, S/N re a power into the load, live hum bars |
+| **Hum & noise** | Residual hum and noise of an amplifier at rest: hum lines at 50/100/150 Hz … with likely causes, noise unweighted and A-weighted, S/N re a power into the load, live hum bars. Second mode: **microphonics tap test** (a triggered record of every tap on a tube: waveform, spectrogram, ring frequency and decay time, crackle, a reference to compare) |
 
 All numbers quoted in this manual were measured on an HS3-10 (10 MSa/s model) unless stated
 otherwise. For step-by-step procedures (safety, hum balancing, noise, frequency response, THD,
@@ -2410,6 +2410,7 @@ The generator is switched off at the start of each measurement.
 ### Settings
 | Setting | Meaning |
 |---|---|
+| Mode | **Hum & noise** (this section) or **Microphonics tap test** ([below](#microphonics-tap-test)) |
 | Channels | CH1 + CH2 (both amplifier channels), CH1 or CH2 |
 | Range | **Auto** picks the smallest range that does not clip. In **Continuous** a range raised by a clipping peak (a switch-on thump) comes back down one step after 3 results in a row that would fit the next lower range with twice the usual headroom. The ±0.2 … ±0.8 V ranges have the least noise: from ±2 V the attenuator adds about 12 dB. A fixed value is an HS3 hardware range: with ×10 probes ±80 V is the 80 V range, i.e. ±800 V at the tip |
 | Coupling | AC (default) removes a DC offset at the output, so the small ranges can be used |
@@ -2478,6 +2479,98 @@ On the HS3-10 with open inputs (range ±0.2 V, 20 Hz – 20 kHz, 4 averages): no
 an amplifier whose noise is close to it needs the instrument floor subtracted, or a low-noise
 preamplifier in front of the HS3. A quiet tube power amplifier gives 0.1 … 1 mV hum + noise
 at its output (≈ 90 … 70 dB S/N re 1 W into 8 Ω).
+
+### Microphonics tap test
+
+![Microphonics tap test](screenshots/microphonics_tap.png)
+
+*Screenshot: Simulate, seven taps renamed after their tubes. V2a rings at 2.3 kHz for about
+180 ms (★), V3 crackles; the others are short thumps.*
+
+A microphonic tube turns vibration into signal: a loose grid or plate rings on at its
+mechanical resonance (often 1 … 5 kHz) after a knock, and with a loud speaker nearby it can
+howl. A cracked solder joint, a loose socket contact or a tube with a loose electrode
+crackles instead. This mode finds the culprit: tap each tube in turn with a pencil (or a
+wooden stick) and see which tap rings or crackles at the output.
+
+Choose **Mode → Microphonics tap test**. The wiring is that of hum & noise: generator off
+(it is switched off when arming), the amplifier's input shorted or terminated, the output on
+its load → **CH1**; CH2 optionally on the other channel's output. Turn the volume up as in
+use: the preamplifier tubes are the usual suspects.
+
+| Setting | Meaning |
+|---|---|
+| Channels | **CH1** or **CH1 + CH2**. CH1 is the trigger: connect the channel whose tubes you tap. CH2 is recorded alongside |
+| Range | **Auto** (default): the idle noise on ±0.8 V, then the smallest range with room for taps 40 × the trigger level (at least ±0.2 V); a tap that clips raises it for the next taps. Or a fixed range ±0.2 … ±8 V |
+| Trigger | The trigger level as a multiple of the idle noise rms on CH1 (default **5 ×**), but at least 1.25 × the idle record's peak, so hum peaks and noise spikes do not trigger. Higher: only firm taps; lower: light taps too |
+| Hold-off | Wait after each tap before re-arming (default 0.3 s), so a long ring does not trigger again |
+| Frequency axis | Of the spectrogram: **Log** (20 Hz … 20 kHz by octaves) or **Linear** (spreads out the kHz range where tubes ring) |
+| Clear taps | Empty the list (numbering starts again at 1) |
+| Store as reference / Clear reference | Keep the taps to compare with, e.g. before swapping a tube (see *Results*) |
+
+**How it measures.** **Arm** measures the idle noise (two records of 1.34 s; keep your hands
+off the amplifier), sets the trigger level and then waits in a triggered capture on CH1: the
+record holds **100 ms before the trigger** and 1.24 s after it (131 072 samples at
+97.7 kSa/s, 16 bit). Each tap that leaves ±level fills one record, becomes a numbered event
+in the table, and the capture re-arms after the hold-off, until **Stop**. Tap about every
+two seconds. The HS3's own trigger does the waiting (a window trigger at ±level where the
+driver offers one, else a rising edge at +level), so no tap falls into a gap between
+records. A tap that arrives right after re-arming, before the 100 ms of pre-trigger are
+filled, gives a record with a shorter pre-trigger part; its analysis is unaffected. The list
+holds 50 taps.
+
+Each tap is analysed in 20 Hz … 20 kHz (gentle filter slopes, so the filter adds no ringing
+and the coupling capacitors' slow recovery after a thump is not counted):
+- **Peak**: the highest level after the trigger, in V and in dB above the idle noise rms.
+- **Decay (−20 dB)**: how long the envelope (rms over 10 ms, every 1 ms) stays within 20 dB
+  of its maximum. For a tap that rises at once and dies away, this is the time to fall by
+  20 dB. A tap less than 26 dB above the noise is followed until it is within 6 dB of the
+  noise. *> 1.24 s*: still ringing at the end of the record.
+- **Ring freq**: the strongest line of the tail (from 10 ms after the rise until the decay),
+  and the share of the tail's energy within ±6 % of it.
+- **Verdict**: *rings at 2.3 kHz for 180 ms* (decays in 50 ms or more, with at least half its
+  energy in that line), *crackle (7 bursts in 220 ms)* (three or more separate broadband
+  bursts, 1 ms blocks within 20 dB of the loudest, at least 5 ms apart), *decays slowly
+  (no clear tone)* (50 ms or more, broadband: a loose part near the tube, a tube on the edge
+  of microphony) or *quiet*. A tap that stays within 12 dB of the idle noise is quiet.
+
+**Results.**
+- **Top**: the selected tap's waveform (CH1 and CH2 in their colours), the trigger level
+  dotted, the matching reference tap dashed and grey.
+- **Middle**: its **spectrogram**, time against frequency, colour = level in dBV per 24 Hz bin
+  (4096-point FFTs every 5 ms; a tone of 1 V rms reads 0 dBV), the top 70 dB in colour. A
+  microphonic tube is a horizontal line at its ring frequency, fading out to the right;
+  crackle is a row of vertical streaks; a plain thump a short smudge at low frequencies.
+- **Table**: per tap its number, **name**, the channel judged (the worse of CH1 and CH2),
+  peak, ring frequency, decay, verdict and the reference. The worst tap (a ringing one
+  before a crackle before a slow one, then the longest) is marked **★** and bold, the
+  loudest peak bold. A ⚠ at the peak: the range clipped (the peak is higher, the decay
+  longer). **Double-click a name** to rename the tap after its tube (e.g. *V2a*); typing
+  *Tap N* again makes it unnamed. Selecting a row shows that tap above; a new tap is shown
+  as it comes.
+- **Result box**: the idle noise, trigger level and ranges; the worst tap with its verdict
+  and what to do about it; the other taps that are not quiet; the loudest one; and, with a
+  reference, each tap against its reference tap.
+- **Reference**: *Store as reference*, swap the suspect tube, *Clear taps*, arm and tap again.
+  A named tap is compared with the reference tap of the same name, an unnamed one with the
+  reference tap of the same number (tap in the same order). The *Reference* column and the
+  Result box show the reference's verdict next to the new one.
+- **Export CSV…**: one row per tap and channel (peak, dB re the noise, ring frequency, tonal
+  share, decay and whether it was still above the target at the record's end, bursts and
+  their span, verdict, range clipped, the ★ and loudest marks, and the reference tap's
+  name, verdict, ring frequency, decay and peak), after the trigger level and the idle noise.
+
+Tap every tube the same way, not too hard, and the chassis between the tubes for comparison:
+every tap gives some thump through the sockets and the wiring. A tube that rings only when
+tapped hard, much like its neighbours, is usually fine; one that rings for 100 ms or more, or
+much longer than the same type in the other channel, is microphonic. Swapping it with its
+partner in the other channel moves a microphonic tube's ring to that channel. Leaving the
+tab or **Stop all** stops an armed test.
+
+In Simulate a tap comes every 2 s of simulated time (the waits are shortened): six taps in
+turn, most of them quiet thumps of 9 … 23 mV, one tube ringing at 2.3 kHz for about 180 ms
+and one crackle, repeating; CH2 picks up a little of each thump. The sequence always runs
+hum & noise, not this mode.
 
 ## 21. Settings files (File menu)
 
@@ -2614,6 +2707,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `crosstalk_tab.py` | Crosstalk tab (synchronous detection, noise-limit detection, simulated amplifier) |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab (arbitrary two-tone buffer, simulated amplifier) and its analysis (phase-aligned averaging, SMPTE / DIN / CCIF figures, reference subtraction) |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and its analysis (hum lines, noise without hum, A-weighting) |
+| `tap_test.py`, `tap_analysis.py` | Hum & noise, Microphonics tap test: the HS3 level trigger with pre-trigger, the worker (idle noise, re-arming after each tap), the simulated amplifier with taps, the page (waveform, spectrogram, table, reference, CSV), and the analysis of a tap (peak, decay, ring frequency, crackle bursts, verdict, spectrogram) |
 | `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |
 | `theme.py` | Light/dark themes and the Settings menu (Theme; `tiepie_gui.py` adds Start-up tab) |
 | `settings_store.py` | Settings files (XML) for the File menu |
@@ -2632,7 +2726,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2015 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2046 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -2656,7 +2750,14 @@ time in the Square wave result, the motorboating check's slow line and envelope 
 drift left out, and the FFT tab's H2 min-hold); dynamic headroom (the burst timing, the harmonic fit, finding
 the burst and its droop, the power at the threshold, the supply time constant, the stepping
 against a simulated sagging supply, the power and generator caps, a dead channel, Stop, CSV,
-the reference, the settings, and the sequence keeping the sweep); the XY transfer analysis (gain and delay taken out, a crossover kink,
+the reference, the settings, and the sequence keeping the sweep); the microphonics tap test
+(ring frequency and decay time of known rings, a ring longer than the record, crackle, quiet
+and slow taps, the trigger level, the spectrogram's calibration, the HS3 trigger set-up
+against a fake scope with fewer pre-samples, the simulated taps through the worker with Stop,
+a full list, Auto range and a level that does not fit, and the tab: mode switch, Arm and
+Stop, the table, renaming, the reference, CSV, the busy guard, settings, the sequence keeping
+hum & noise, a late `finished` of the other mode, and Stop all and leaving the tab);
+the XY transfer analysis (gain and delay taken out, a crossover kink,
 asymmetric clipping of an inverting amplifier, self-referenced against the output's own
 fundamental); the bias and balance maths (imbalance and phase error, input impedance with the
 HS3's input taken out, the open calibration, ripple of a cathode current); the Bode response summary

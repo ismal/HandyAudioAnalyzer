@@ -903,6 +903,8 @@ class SequenceTab(QWidget):
             self._set(tab.power, P)
         elif key == "thd_p":
             self._set(tab.mode, 0)                     # the sweep, not the burst mode
+        elif key == "hum":
+            self._set(tab.mode, 0)                     # hum & noise, not the tap test
         elif key in ("zout_l", "zout_r"):
             tab.clear()
             self._set(tab.method, 0)                   # injection: no load swapping
