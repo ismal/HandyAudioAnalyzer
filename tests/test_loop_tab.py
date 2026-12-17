@@ -122,6 +122,25 @@ def test_sweep_margins_match_model(app):
     assert t.save_btn.isEnabled() and t.results_btn.isEnabled()
 
 
+def test_wiring_sketch_draws_in_the_theme_colours(app):
+    """The wiring is drawn (not a box-drawing <pre>, which could not line up): it fits the
+    300-pixel left panel, and repaints in the theme's text and accent colours."""
+    import theme
+    t = make_tab()
+    assert isinstance(t.sketch, loop_tab.WiringSketch)
+    assert t.sketch.sizeHint().width() <= 260
+    try:
+        for name in ("light", "dark"):
+            theme.apply(name)
+            img = t.sketch.grab().toImage()
+            seen = {img.pixelColor(x, y).name() for x in range(img.width())
+                    for y in range(img.height())}
+            th = theme.THEMES[name]
+            assert th["text"].lower() in seen and th["accent"].lower() in seen, name
+    finally:
+        theme.apply("light")
+
+
 def test_positive_feedback_says_swap(app):
     t = make_tab(positive=True)
     run(app, t)

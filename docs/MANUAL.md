@@ -751,12 +751,13 @@ loop does not move the operating point). Do **not** use it on an OTL or any DC-c
 loop.
 
 ```
- V1 cathode ──┬──[Rfb ∥ Cfb]──┬── X ◄── HS3 generator (offset 0 V)
-             [Rk]        [R_keep 47 Ω]   └──► CH1  Vx
-              │               │
-             gnd             gnd
+ V1 cathode ──┬──[Rfb || Cfb]──┬── X ◄── HS3 generator (offset 0 V)
+              │                ├──────► CH1  Vx
+             [Rk]        [R_keep 47 Ω]
+              │                │
+             gnd              gnd
  secondary tap (Rfb lifted) ──┬──────────► CH2  Vy
-                  [dummy load (∥ C under test), or open]
+           [dummy load (|| C under test), or open]
  secondary common ────────────┴── gnd = HS3 ground
  amplifier input: shorted, or its normal source impedance
 ```
