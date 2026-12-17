@@ -58,8 +58,11 @@ FOLLOW_MIN = 1.2      # ... of at least 1.2x the power, twice in a row: output s
 NAN = float("nan")
 
 
-MODES = ["THD vs power sweep", "Dynamic headroom (IHF tone burst)"]
-HEADROOM = 1
+MODES = ["THD vs power sweep", "Dynamic headroom (IHF tone burst)",
+         "B+ sag (supply under load)"]
+SWEEP, HEADROOM, SAG = 0, 1, 2
+WIRING = ("<b>Wiring</b>: generator to both amplifier inputs (T-piece); each output on its "
+          "load to CH1 / CH2 — as for the gain test.")
 
 
 def check_probe_gain(gain):
@@ -997,7 +1000,9 @@ class PowerTab(QWidget):
             "THD vs power sweep: distortion against output power with a continuous sine.\n"
             "Dynamic headroom: the power at clipping with the IHF tone burst (20 ms of the\n"
             "tone, 480 ms at -20 dB) against a continuous sine; optionally longer bursts\n"
-            "for the supply's time constant. For rectifier and supply changes.")
+            "for the supply's time constant. For rectifier and supply changes.\n"
+            "B+ sag: B+ (CH2, 1:10 probe) and its ripple against the output power of a\n"
+            "continuous sine, both channels driven.")
         top_form = QFormLayout()
         top_form.addRow("Mode", self.mode)
         top_form.addRow("Channels", self.channel)
@@ -1053,6 +1058,10 @@ class PowerTab(QWidget):
         self.hr_last = None
         self.hr_ref = None
 
+        # ---- B+ sag ----
+        import bplus                  # here: bplus imports this module
+        self.sag = bplus.SagMode(self)            # its controls: sag_* attributes
+
         self.limits = QLabel()
         self.limits.setWordWrap(True)
         lim_box = QGroupBox("Limits (Amplifier tab)")
@@ -1093,12 +1102,12 @@ class PowerTab(QWidget):
         self.status.setWordWrap(True)
         self.acq_label = QLabel("")
         self.acq_label.setWordWrap(True)
-        wiring = QLabel("<b>Wiring</b>: generator to both amplifier inputs (T-piece); each "
-                        "output on its load to CH1 / CH2 — as for the gain test.")
+        wiring = QLabel(WIRING)
         wiring.setWordWrap(True)
+        self.wiring_label = wiring
 
         left = QVBoxLayout()
-        for w in (wiring, top_box, box, self.hr_box, lim_box, disp_box):
+        for w in (wiring, top_box, box, self.hr_box, self.sag.box, lim_box, disp_box):
             left.addWidget(w)
         self.disp_box = disp_box
         left.addLayout(brow)
@@ -1156,6 +1165,7 @@ class PowerTab(QWidget):
         self.pages = QStackedWidget()
         self.pages.addWidget(vs)
         self.pages.addWidget(self.hr_page)
+        self.pages.addWidget(self.sag.page)
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
         layout.addWidget(self.pages, 1)
@@ -1165,15 +1175,26 @@ class PowerTab(QWidget):
         self._update_key([])
 
     def _mode_changed(self, *_):
-        hr_mode = self.mode.currentIndex() == HEADROOM
-        self.sweep_box.setVisible(not hr_mode)
-        self.disp_box.setVisible(not hr_mode)
-        self.hr_box.setVisible(hr_mode)
-        self.pages.setCurrentIndex(1 if hr_mode else 0)
-        self.start_btn.setText("Start" if hr_mode else "Start sweep")
-        self.export_btn.setEnabled(bool(self.hr_last if hr_mode else self.points)
-                                   and not self.is_running())
+        import bplus
+        mode = self.mode.currentIndex()
+        self.sweep_box.setVisible(mode == SWEEP)
+        self.disp_box.setVisible(mode == SWEEP)
+        self.hr_box.setVisible(mode == HEADROOM)
+        self.sag.box.setVisible(mode == SAG)
+        self.pages.setCurrentIndex(mode)
+        self.start_btn.setText("Start sweep" if mode == SWEEP else "Start")
+        self.wiring_label.setText(bplus.SAG_WIRING if mode == SAG else WIRING)
+        # the sag's channels are fixed: CH1 the output, CH2 B+
+        self.channel.setEnabled(mode != SAG and not self.is_running())
+        self.export_btn.setEnabled(self._have_result(mode) and not self.is_running())
         self.update_from_setup()
+
+    def _have_result(self, mode):
+        if mode == HEADROOM:
+            return bool(self.hr_last)
+        if mode == SAG:
+            return self.sag.has_result()
+        return bool(self.points)
 
     # ------------------------------------------------------------------ setup
     def update_from_setup(self):
@@ -1182,11 +1203,16 @@ class PowerTab(QWidget):
             self.limits.setText(
                 "Load 8 Ω · continuous up to 15 W, bursts up to 30 W · generator ≤ 12 V pk"
                 if self.mode.currentIndex() == HEADROOM
+                else "Load 8 Ω · up to 15 W or 10 % THD+N · generator ≤ 12 V pk"
+                if self.mode.currentIndex() == SAG
                 else "Load 8 Ω · max. 15 W · max. THD 10 % · generator ≤ 12 V pk")
             return
         lim = s.gen_limit_vpk()
         load = s.load_ohm()
-        if self.mode.currentIndex() == HEADROOM:
+        if self.mode.currentIndex() == SAG:
+            self.limits.setText(f"Load {load:g} Ω · up to {s.max_power_w():g} W or "
+                                f"{s.max_thd_pct():g} % THD+N · generator ≤ {lim:g} V pk")
+        elif self.mode.currentIndex() == HEADROOM:
             self.limits.setText(f"Load {load:g} Ω · continuous up to {s.max_power_w():g} W, "
                                 f"bursts up to {2 * s.max_power_w():g} W · generator ≤ "
                                 f"{lim:g} V pk")
@@ -1228,6 +1254,9 @@ class PowerTab(QWidget):
             return
         if self.mode.currentIndex() == HEADROOM:
             self._start_headroom()
+            return
+        if self.mode.currentIndex() == SAG:
+            self.sag.start()
             return
         try:
             freqs = parse_freqs(self.freqs.text())
@@ -1350,18 +1379,24 @@ class PowerTab(QWidget):
                   self.hr_lengths):
             w.setEnabled(not running)
         self.hr_ref_btn.setEnabled(not running and self.hr_last is not None)
+        self.sag.set_running(running)
+        if self.mode.currentIndex() == SAG:
+            self.channel.setEnabled(False)
 
     def _on_failed(self, msg):
         self.status.setText(f"Error: {msg}")
         title = ("THD vs power sweep failed" if isinstance(self.worker, PowerSweepWorker)
+                 else "B+ sag failed" if self.sag.is_worker(self.worker)
                  else "Dynamic headroom failed")
         QMessageBox.critical(self, title, msg)
 
     def _on_finished(self):
         self._release()
         self._set_running(False)
-        hr_mode = not isinstance(self.worker, PowerSweepWorker)
-        self.export_btn.setEnabled(bool(self.hr_last if hr_mode else self.points))
+        mode = (SWEEP if isinstance(self.worker, PowerSweepWorker)
+                else SAG if self.sag.is_worker(self.worker) else HEADROOM)
+        self.export_btn.setEnabled(self._have_result(mode)
+                                   and self.mode.currentIndex() == mode)
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
 
@@ -1485,6 +1520,8 @@ class PowerTab(QWidget):
     def changeEvent(self, e):
         if e.type() == QEvent.PaletteChange and hasattr(self, "key_label"):
             self._update_key()
+        if e.type() == QEvent.PaletteChange and hasattr(self, "sag"):
+            self.sag.page.redraw()
         if e.type() == QEvent.PaletteChange and self.points:
             self.table.setRowCount(0)
             for p in self.points:
@@ -1496,6 +1533,9 @@ class PowerTab(QWidget):
     def export_csv(self):
         if self.mode.currentIndex() == HEADROOM:
             self._export_headroom()
+            return
+        if self.mode.currentIndex() == SAG:
+            self.sag.export_csv()
             return
         if not self.points:
             return

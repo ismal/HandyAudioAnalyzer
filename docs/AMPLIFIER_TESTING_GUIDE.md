@@ -17,7 +17,7 @@ numbers in them are examples, not measurements.
 1. [Safety first](#1-safety-first)
 2. [Equipment](#2-equipment)
 3. [Before you start](#3-before-you-start) (3.5: bias of the output tubes, 3.6: test sequence and report)
-4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing)
+4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing) (4.10: the B+ supply, ripple map and sag)
 5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio) (5.1: microphonic tubes, the tap test)
 6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor, 6.6: input impedance, 6.7: output transformer)
 7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD, 7.6: THD vs frequency and power bandwidth, 7.7: transfer curve, 7.8: dynamic headroom and the power supply)
@@ -520,6 +520,29 @@ Every change should be checked with the same measurement:
   `myamp_hum_1_before.csv`, `myamp_hum_2_pot.csv`, `myamp_hum_3_elevation.csv`.
 - The CSV holds the summary per channel (hum, noise, A-weighted, S/N, measured mains frequency)
   and the hum-line table with the likely causes. Keep a note of what you changed next to it.
+
+### 4.10 The B+ supply: ripple map and sag
+
+When the hum is mostly 100 Hz (4.3), follow the ripple along the B+ chain to the stage that
+lets it through. **Hum & noise → Mode → B+ ripple map**; the HS3 on CH1 through a **1:10
+probe** (factor 10 in Settings → Probes). With the amplifier off and the capacitors
+discharged, clip the probe ground to the chassis; switch on, input shorted, and let it warm
+up. Keep one hand away from the chassis while you move the probe.
+
+1. Enter the chain in the table: the reservoir, then each stage with its filter (RC: the
+   series resistor and the node's capacitor; LC: the choke and the capacitor), from the
+   schematic or the parts.
+2. Probe the reservoir, **Measure node**; then the next node, and so on.
+3. Read **C works as** for each stage: a capacitor working as less than half its marking is
+   dried out or open; replace it and measure that node again. A stage with no values shows
+   only its attenuation; under 6 dB it hardly filters.
+4. At the reservoir, a mains component above 20 % of the 100 Hz ripple means the rectifier's
+   halves differ: try another rectifier tube, check the diodes.
+
+**Sag under load**: **THD vs power → Mode → B+ sag** with CH2 on B+ through the 1:10 probe and
+CH1 on one output (both channels driven): B+ against output power. 5–15 % is normal with a
+tube rectifier; more points at a tired rectifier, a weak winding or a small reservoir. Store
+it as a reference before a rectifier or capacitor change, and compare.
 
 ---
 
@@ -1306,10 +1329,10 @@ Reading it:
 | 50 Hz that ignores the pot but changes with the charger or cables | Ground loop in the measurement setup | [4.7](#47-ground-loops), laptop on battery |
 | 50 Hz hum that changes with the volume control | Hum enters before the volume pot: input wiring, input ground | [4.7](#47-ground-loops) volume-pot test |
 | Strong 150 / 250 Hz with the 50 Hz | Stray field of the power transformer or a choke | [4.8](#48-heater-wiring-and-transformer-orientation) orientation, search coil |
-| 100 Hz largest, then 200, 300 Hz | B+ ripple: aged or small filter capacitors, missing choke | [4.3](#43-which-hum-is-it-reading-the-hum-lines); compare with the filter capacitors replaced |
+| 100 Hz largest, then 200, 300 Hz | B+ ripple: aged or small filter capacitors, missing choke | [4.3](#43-which-hum-is-it-reading-the-hum-lines), [4.10](#410-the-b-supply-ripple-map-and-sag) ripple map (which stage) |
 | 100 Hz in a push-pull amplifier | Output stage unbalanced (bias, tubes), ripple via the driver supply | [4.3](#43-which-hum-is-it-reading-the-hum-lines), bias check, [7](#7-thd-at-a-fixed-level) (H2) |
 | 100 Hz rose after adding heater elevation | Elevation divider not bypassed | [4.6](#46-heater-elevation) |
-| Strong 50 Hz and 100 Hz, pot has no effect | One half of the rectifier weak (unbalanced ripple) | [4.3](#43-which-hum-is-it-reading-the-hum-lines); check the rectifier |
+| Strong 50 Hz and 100 Hz, pot has no effect | One half of the rectifier weak (unbalanced ripple) | [4.3](#43-which-hum-is-it-reading-the-hum-lines); [4.10](#410-the-b-supply-ripple-map-and-sag) ripple map at the reservoir; check the rectifier |
 | Hum or hiss in one channel only | A tube in that channel (heater–cathode leakage, noisy) | Swap tubes L↔R, [4.3](#43-which-hum-is-it-reading-the-hum-lines), [5](#5-noise-and-signal-to-noise-ratio) |
 | Hiss, crackle, popping | Noisy or microphonic tube, carbon-composition resistor | [5](#5-noise-and-signal-to-noise-ratio) Continuous, [5.1](#51-microphonic-tubes-the-tap-test) tap test; [10.1](#101-oscillation-check-idle-and-driven) |
 | Ringing or howl when a tube is tapped, with loud bass or with the speaker close | Microphonic tube (a loose grid or plate); crackle when tapped: a cracked joint or a loose socket | [5.1](#51-microphonic-tubes-the-tap-test) tap test, swap tubes L↔R |

@@ -13,6 +13,8 @@ Analysis in hum_analysis.py.
 
 A second mode, "Microphonics tap test", waits for taps on the tubes (a triggered capture)
 and shows each tap's waveform, spectrogram and verdict: tap_test.py, tap_analysis.py.
+A third, "B+ ripple map", measures the DC and the ripple of one B+ node after another
+through a 1:10 probe and judges each filter stage: bplus.py, bplus_analysis.py.
 """
 
 import csv
@@ -38,13 +40,14 @@ from hs3_common import driver_error, generator_off, probe_factors
 from si_units import fmt_freq, parse_freq
 from thd_tab import (CLIP_FRACTION, CH_COLORS, HEADROOM, HS3_RANGES, NOMINAL_RATES,
                      Hs3Backend, HzAxis, fmt_volt, pick_range, range_list, theme_color)
+import bplus
 import tap_test
 import theme
 from levels import PowerSpin
 
 OWNER = "Hum & noise"
-MODES = ["Hum & noise", "Microphonics tap test"]
-TAP = 1
+MODES = ["Hum & noise", "Microphonics tap test", "B+ ripple map"]
+HUM, TAP, RIPPLE = 0, 1, 2
 CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 # Frequency resolution: the full 16-bit record (128 k) at 195.3, 97.7 or 48.8 kSa/s. The hum
 # lines must be resolved (0.6 s of signal at least), so a shorter record would not be faster.
@@ -322,10 +325,13 @@ class HumTab(QWidget):
         self.mode.setToolTip(
             "Hum & noise: hum lines and noise at the outputs with no signal.\n"
             "Microphonics tap test: waits for taps on the tubes (a pencil) and shows which\n"
-            "tap rings or crackles at the output: a microphonic tube, a cracked joint.")
+            "tap rings or crackles at the output: a microphonic tube, a cracked joint.\n"
+            "B+ ripple map: DC and ripple of each B+ node (1:10 probe), each filter stage's\n"
+            "attenuation, its capacitor's working value and the rectifier's balance.")
         mode_form = QFormLayout()
         mode_form.addRow("Mode", self.mode)
         self.tap = tap_test.TapMode(self)          # its controls: tap_* attributes of the tab
+        self.ripple = bplus.RippleMode(self)       # its controls: rip_* attributes
 
         # ---- input ----
         self.channel = QComboBox()
@@ -443,10 +449,12 @@ class HumTab(QWidget):
         self.acq_label.setStyleSheet("color: #444;")
 
         row1.addWidget(self.tap_arm_btn)
+        row1.addWidget(self.rip_measure_btn)
         self.hum_boxes = (in_box, an_box, ref_box, fl_box)
         left = QVBoxLayout()
         left.addLayout(mode_form)
-        for w in (in_box, an_box, ref_box, fl_box, self.tap.box, self.simulate):
+        for w in (in_box, an_box, ref_box, fl_box, self.tap.box, self.ripple.box,
+                  self.simulate):
             left.addWidget(w)
         left.addLayout(row1)
         left.addLayout(row2)
@@ -548,6 +556,7 @@ class HumTab(QWidget):
         self.pages = QStackedWidget()
         self.pages.addWidget(hum_page)
         self.pages.addWidget(self.tap.page)
+        self.pages.addWidget(self.ripple.page)
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
         layout.addWidget(self.pages, 1)
@@ -557,17 +566,28 @@ class HumTab(QWidget):
     def is_tap_mode(self):
         return self.mode.currentIndex() == TAP
 
+    def is_ripple_mode(self):
+        return self.mode.currentIndex() == RIPPLE
+
+    def is_hum_mode(self):
+        return self.mode.currentIndex() == HUM
+
     def _mode_changed(self, *_):
-        tap = self.is_tap_mode()
+        mode = self.mode.currentIndex()
+        hum, tap, rip = mode == HUM, mode == TAP, mode == RIPPLE
         for w in self.hum_boxes:
-            w.setVisible(not tap)
+            w.setVisible(hum)
         self.tap.box.setVisible(tap)
-        self.measure_btn.setVisible(not tap)
-        self.cont_btn.setVisible(not tap)
+        self.ripple.box.setVisible(rip)
+        self.measure_btn.setVisible(hum)
+        self.cont_btn.setVisible(hum)
         self.tap_arm_btn.setVisible(tap)
-        self.pages.setCurrentIndex(TAP if tap else 0)
+        self.rip_measure_btn.setVisible(rip)
+        self.pages.setCurrentIndex(mode)
         if tap:
             self.tap.update_buttons()
+        elif rip:
+            self.ripple.update_buttons()
         else:
             self.export_btn.setEnabled(self.last is not None and not self._running())
 
@@ -643,7 +663,7 @@ class HumTab(QWidget):
         return self.worker is not None and self.worker.isRunning()
 
     def is_running(self):
-        return self._running() or self.tap.is_running()
+        return self._running() or self.tap.is_running() or self.ripple.is_running()
 
     def start(self, continuous=False, floor=False):
         if self.is_running():
@@ -719,13 +739,14 @@ class HumTab(QWidget):
             self.worker.stop()
             self.status.setText("Stopping…")
         self.tap.stop()                 # the tap test, if armed
+        self.ripple.stop()              # a B+ node, if measuring
 
     def shutdown(self):
         if self._running():
             self.worker.stop()
             if not self.worker.wait(15000):
                 return              # still holds the HS3: don't hand the guard out
-        if not self.tap.shutdown():
+        if not self.tap.shutdown() or not self.ripple.shutdown():
             return
         self._release()
 
@@ -739,6 +760,7 @@ class HumTab(QWidget):
         self.cont_btn.setEnabled(not running)
         self.floor_btn.setEnabled(not running)
         self.tap_arm_btn.setEnabled(not running)
+        self.rip_measure_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         for w in (self.channel, self.range, self.coupling, self.f_low, self.f_high,
                   self.n_lines, self.resolution, self.n_avg, self.simulate, self.mode):
@@ -774,14 +796,14 @@ class HumTab(QWidget):
     def _on_finished(self):
         if self._stale_sender():
             return
-        if self.tap.is_running():
-            # queued from a run that ended just before the tap test was armed: the HS3 and
-            # the controls are the tap test's now
+        if self.tap.is_running() or self.ripple.is_running():
+            # queued from a run that ended just before the tap test was armed (or a B+ node
+            # measured): the HS3 and the controls are theirs now
             self._stopping = False
             return
         self._release()
         self._set_running(False)
-        self.export_btn.setEnabled(self.last is not None and not self.is_tap_mode())
+        self.export_btn.setEnabled(self.last is not None and self.is_hum_mode())
         st = self.status.text()
         if self._stopping and not st.startswith("Error"):
             self.status.setText("Stopped")       # Stop during analysis was overwritten (FHI6-4)
@@ -860,7 +882,7 @@ class HumTab(QWidget):
         chans = d["chans"]
         vref = math.sqrt(c.ref_power * c.load)
         rngs = ", ".join(f"CH{x['ch'] + 1} ±{x['range']:g} V" for x in chans)
-        if not self.is_tap_mode():          # a recolour in the tap mode: not its labels
+        if self.is_hum_mode():              # a recolour in another mode: not its labels
             self.acq_label.setText(f"{d['bits']} bit · {d['fs'] / 1e3:.4g} kSa/s · "
                                    f"{d['n']} pts · bin {d['fs'] / d['n']:.3g} Hz · "
                                    f"range {rngs}")
@@ -1027,12 +1049,18 @@ class HumTab(QWidget):
         tap = getattr(self, "tap", None)
         if e.type() == QEvent.PaletteChange and tap is not None and tap.page.taps:
             tap.page.recolour()
+        rip = getattr(self, "ripple", None)
+        if e.type() == QEvent.PaletteChange and rip is not None:
+            rip.page.recolour()
         super().changeEvent(e)
 
     # ------------------------------------------------------------------ export
     def export_csv(self):
         if self.is_tap_mode():
             self.tap.export_csv()
+            return
+        if self.is_ripple_mode():
+            self.ripple.export_csv()
             return
         d = self.last
         if d is None:

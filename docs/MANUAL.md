@@ -1921,7 +1921,7 @@ to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier
 ### Settings
 | Setting | Meaning |
 |---|---|
-| Mode | **THD vs power sweep** (this section) or **Dynamic headroom (IHF tone burst)** ([below](#dynamic-headroom-ihf-tone-burst)) |
+| Mode | **THD vs power sweep** (this section), **Dynamic headroom (IHF tone burst)** ([below](#dynamic-headroom-ihf-tone-burst)) or **B+ sag (supply under load)** ([below](#b-sag-supply-under-load)) |
 | Frequencies | One or more test frequencies, comma separated: `997`, or `997, 43, 23` for output-transformer saturation at low frequency. 997 / 43 / 23 Hz rather than 1000 / 40 / 20 Hz: their harmonics miss the mains hum lines |
 | Channels | CH1 + CH2, CH1 or CH2 |
 | Start power | First output power (default 10 mW); the sweep levels the generator to it first (smaller generator steps on the way are not shown, unless the sweep ends on one) |
@@ -2068,6 +2068,56 @@ In Simulate the run takes about 10 s and reads about +0.8 dB of headroom and τ 
 model's supply: 80 ms; the fit simplifies how the sag sets the clipping). With the HS3 it should
 take about 2–3 minutes with all four burst lengths, most of it in the settling. The sequence always runs the sweep, not this
 mode.
+
+### B+ sag (supply under load)
+
+![B+ sag](screenshots/bplus_sag.png)
+
+*Screenshot: Simulate. The simulated amplifier's B+ falls from 432 V to 402 V (6.9 %) by
+10.7 W, where its THD+N passes 10 %; the ripple at 100 Hz nearly doubles.*
+
+In class AB the supply current rises with the output, and B+ falls by the drop across the
+rectifier, the HT winding and the choke. This mode reads B+ against the output power of a
+continuous sine: how stiff the supply is, and, with *Store as reference*, what a rectifier
+swap or a new reservoir capacitor changed.
+
+**Wiring**: amplifier off and the capacitors discharged, **B+ is lethal**. Generator to both
+amplifier inputs (T-piece), both outputs on their loads (they share the supply), **CH1** on
+one output, **CH2 through a 1:10 probe** on B+: the reservoir, or the node after the choke,
+probe ground on the chassis. Set CH2's probe factor to 10 (**Settings → Probes**): a run on
+the HS3 is refused with a lower factor, since the HS3's input takes ±200 V at most. Then
+switch on and let the amplifier warm up. The Channels selector is not used (CH1 is the
+output, CH2 B+).
+
+| Setting | Meaning |
+|---|---|
+| Frequency | The tone, 400 Hz … 5 kHz (default 1 kHz): above the ripple lines that are read |
+| Levels | Default 10, log spaced from a hundredth of Max. output power (Amplifier tab) up to it |
+| Hold per level | Default 3 s: each level is held this long before B+ is read (the supply settles in about a second; longer with a large reservoir or a choke-input filter) |
+| Rectifier | Full-wave: the ripple is read at 2 × mains; half-wave: at mains |
+
+**How it measures**: B+ with no signal (CH2 DC coupled, first on its largest range, then on
+the one that holds it); the gain at 50 mV; then the levels, each set from the gain of the step
+before and held, then read: the output power from a sine fit of CH1 (THD+N from what is
+left), B+ as the mean of CH2, its ripple lines (hum analysis, below the tone). It stops when
+THD+N exceeds Max. THD (Amplifier tab), at Max. output power, or at the generator limit. B+
+on CH2 is read to about 25 mV (16 bit on ±800 V through the probe), enough for the sag and
+the reservoir's ripple; the ripple further down the chain is the *B+ ripple map*'s job
+(Hum & noise tab).
+
+**Reading the result**: the top plot shows B+ against the power (dotted: with no signal), the
+bottom one the ripple; the table each level. **Sag** = (B+ idle − B+) / B+ idle at the last
+level:
+
+| Sag | Reading |
+|---|---|
+| under 5 % | A stiff supply: a solid-state rectifier, a large reservoir, a regulated supply, or a class-A amplifier whose current hardly changes |
+| 5 … 15 % | Normal with a tube rectifier |
+| 15 … 25 % | Soft: a tired rectifier tube, a high-resistance HT winding or choke, a small reservoir |
+| over 25 % | Check the rectifier (emission, a diode), the HT winding and the reservoir capacitor |
+
+Low mains makes all of it worse: note the mains voltage with the result. *Export CSV…* writes
+each level (power, output, THD+N, B+, sag, ripple lines) and the summary.
 
 ## 17. THD vs frequency tab
 
@@ -2470,7 +2520,7 @@ The generator is switched off at the start of each measurement.
 ### Settings
 | Setting | Meaning |
 |---|---|
-| Mode | **Hum & noise** (this section) or **Microphonics tap test** ([below](#microphonics-tap-test)) |
+| Mode | **Hum & noise** (this section), **Microphonics tap test** ([below](#microphonics-tap-test)) or **B+ ripple map** ([below](#b-ripple-map)) |
 | Channels | CH1 + CH2 (both amplifier channels), CH1 or CH2 |
 | Range | **Auto** picks the smallest range that does not clip. In **Continuous** a range raised by a clipping peak (a switch-on thump) comes back down one step after 3 results in a row that would fit the next lower range with twice the usual headroom. The ±0.2 … ±0.8 V ranges have the least noise: from ±2 V the attenuator adds about 12 dB. A fixed value is an HS3 hardware range: with ×10 probes ±80 V is the 80 V range, i.e. ±800 V at the tip |
 | Coupling | AC (default) removes a DC offset at the output, so the small ranges can be used |
@@ -2632,6 +2682,57 @@ turn, most of them quiet thumps of 9 … 23 mV, one tube ringing at 2.3 kHz for 
 and one crackle, repeating; CH2 picks up a little of each thump. The sequence always runs
 hum & noise, not this mode.
 
+### B+ ripple map
+
+![B+ ripple map](screenshots/bplus_ripple.png)
+
+*Screenshot: Simulate, the four nodes of the simulated supply measured. The RC stage after the
+choke has a 47 µF capacitor that works as 12 µF (dried out): 31 dB where 43 dB is expected.
+At the input stage the ripple is below the noise.*
+
+Hum at 100 Hz says the B+ filtering lets ripple through, but not where. This mode follows the
+ripple along the B+ chain, node by node: the DC and the ripple at each node, each filter
+stage's attenuation against what its components should give, the capacitance that actually
+works there, and the rectifier's balance at the reservoir.
+
+**Wiring**: amplifier off and the capacitors discharged, **B+ is lethal**. **CH1 through a 1:10
+probe**, its ground on the chassis; CH1's probe factor 10 (**Settings → Probes**: a run on the
+HS3 is refused with a lower factor). Switch on, no signal, the input shorted, warmed up. Hold
+or clip the probe on one node after the other, starting at the reservoir.
+
+**The table of nodes**: four rows to start with (Reservoir, After the choke, Screens / driver,
+Input stage); *Add node* and *Remove node* change them, and the names can be edited. For each
+stage choose its **Filter**: *First node (reservoir)*, *RC* (enter the series resistor, e.g.
+4.7k, and the node's capacitor in µF as marked), *LC (choke)* (the choke in H and the
+capacitor) or *Other* (no values: only the attenuation is shown). Select a row and **Measure
+node** (about 10 s); the next row is selected after it. Values entered or corrected later are
+taken at once. *Rectifier*: full-wave (two anodes, two diodes on a centre tap, a bridge: the
+ripple is at 2 × mains) or half-wave (at mains).
+
+**How it measures**: the DC with DC coupling on the largest range (±800 V through the probe);
+then AC coupling, the range stepped down while the coupling's charge decays (with a 1:10 probe
+it takes a few seconds), and two records of 1.34 s on the smallest range that holds the
+ripple, analysed as on the Hum & noise page (mains measured, lines at 1 … 6 × mains).
+
+**Reading the result** (table, plot and the text on the right):
+
+- **Atten.**: the ripple at the node before over the ripple here, at the ripple frequency.
+  **Expected**: what the stage gives with the values entered: RC |1 + jωRC|, LC |1 − ω²LC|
+  (unloaded; a tube stage's load is small against the capacitor's reactance). **C works as**:
+  the capacitance that gives the measured attenuation. Below 75 % of the marking is *check*,
+  below 50 % a *fault*: a dried-out or open electrolytic. ≥ marks a lower bound: the ripple
+  here is below the HS3's noise (about 10 µV through a 1:10 probe), so the stage attenuates
+  at least that much; with too little left to judge, there is no verdict.
+- **Reservoir**: with a full-wave rectifier the mains component should be small. Over 20 % of
+  the 2 × mains ripple: the rectifier halves differ (a tiring tube section); over 50 %: one
+  half is weak or open, or the HT winding halves differ. Ripple over 5 % of B+: a small or
+  tired reservoir capacitor, or a heavy load.
+- **More ripple than the node before**: the probe order is wrong, the node's capacitor is
+  open, or ripple arrives through a ground return shared with the reservoir.
+
+*Clear values* forgets the measured values (the nodes and components stay); *Export CSV…*
+writes every node.
+
 ## 21. Settings files (File menu)
 
 All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options, the
@@ -2786,7 +2887,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2056 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2077 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -2804,7 +2905,9 @@ margins of loops with known margins, polarity, conditional stability, refinement
 crossings, the compensation and load what-if against a model amplifier, Suggest Cfb, the
 closed-loop wirings against the true T and the divider foot's sensitivity to Rk/Rfb) and the
 Feedback loop tab in Simulate (all three wirings, the foot's T following a corrected Rk, the
-wiring texts and sketches); the output stage under drive (a gm mismatch hidden at idle
+wiring texts and sketches); the B+ supply (the RC and LC stage formulas and their inversion,
+a dried-out capacitor found from synthetic ripple, the rectifier's balance, the sag levels,
+the ripple map and the sag in Simulate, the 1:10 probe refusal); the output stage under drive (a gm mismatch hidden at idle
 shown under drive, the conduction angle and class-A limit against a two-tube model, a known
 bias shift, the power estimates, the refusals and stops of the steps, Live trim, CSV and
 settings); the quick wins of the feature proposals (the least-damped pole's Q and decay

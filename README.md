@@ -58,7 +58,9 @@ light and dark themes.
   limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies to show output-transformer
   saturation. A second mode measures the **dynamic headroom** with the IHF tone burst: the
   power at clipping in a 20 ms burst against a continuous sine, and with longer bursts the
-  supply's time constant (for rectifier and supply changes).
+  supply's time constant (for rectifier and supply changes). A third mode reads the **B+ sag**:
+  B+ (through a 1:10 probe) and its ripple against the output power, with a verdict on how
+  stiff the supply is.
 - **THD vs frequency** — THD, THD+N, H2 and H3 of both channels from 20 Hz to 20 kHz at one
   output power, re-levelled per frequency; or the **power bandwidth**: the power at a THD level
   per frequency, with its half-power points.
@@ -97,6 +99,9 @@ light and dark themes.
   before the trigger, 1.3 s in all) and shows its waveform and spectrogram, peak, ring
   frequency and decay time, with a verdict (*quiet*, *rings at 2.3 kHz for 180 ms*,
   *crackle*), the worst tap marked, renamable taps and a reference to compare after a tube swap.
+  A third mode is the **B+ ripple map**: DC and ripple node by node along the B+ chain (1:10
+  probe), each filter stage's attenuation against its RC or LC values, the capacitance that
+  actually works there (a dried-out capacitor stands out), and the rectifier's balance.
 - **Light / dark theme** (Settings → Theme, follows Windows by default) and a chosen
   **start-up tab** (Settings → Start-up tab).
 - **Settings files** (File menu): every parameter saved as XML; the last settings are restored
@@ -189,6 +194,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `imd_tab.py`, `imd_analysis.py` | IMD tab and analysis |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
 | `tap_test.py`, `tap_analysis.py` | Microphonics tap test (Hum & noise) and its analysis |
+| `bplus.py`, `bplus_analysis.py` | B+ ripple map (Hum & noise) and B+ sag (THD vs power) and their analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 65 tests) |
 | `tests/` | Tests of the hum & noise analysis, the THD-vs-power and THD-vs-frequency helpers, the Bode summary, the output impedance, the crosstalk, the IMD, the square-wave / stability analysis, the XY transfer and the bias / balance maths |
 | `theme.py` | Light/dark themes |
