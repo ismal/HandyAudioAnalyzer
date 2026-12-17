@@ -11,6 +11,7 @@ import math
 import re
 import weakref
 
+import shiboken6
 from PySide6.QtGui import QValidator
 from PySide6.QtWidgets import QDoubleSpinBox
 
@@ -114,7 +115,10 @@ def configure(load=None, unit=None):
     if unit in UNITS:
         _state["unit"] = unit
     for b in list(_boxes):
-        b.refresh()
+        if shiboken6.isValid(b):
+            b.refresh()
+        else:                      # its widget is gone (a closed window), the wrapper not yet
+            _boxes.discard(b)
 
 
 def unit():
