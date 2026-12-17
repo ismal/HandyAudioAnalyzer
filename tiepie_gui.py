@@ -1856,8 +1856,9 @@ class MainWindow(QMainWindow):
         if w is not self.xy and self.xy.is_running():
             self.xy.stop()              # "Repeat until Stop" would otherwise run on unseen
         if (w is not self.balance and self.balance.is_running()
-                and self.balance.cfg.mode == 0):
-            self.balance.stop()         # the live bias readout; sweeps run on
+                and self.balance.cfg.mode in (0, 4)):
+            self.balance.stop()         # the live bias readout, or the output stage driven
+                                        # to power (never unattended); sweeps run on
 
     # ------------------------------------------------------------------ start-up tab
     DEFAULT_START_TAB = "Bode plot"

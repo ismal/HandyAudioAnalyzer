@@ -22,7 +22,7 @@ numbers in them are examples, not measurements.
 6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor, 6.6: input impedance, 6.7: output transformer)
 7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD, 7.6: THD vs frequency and power bandwidth, 7.7: transfer curve)
 8. [Low-level distortion without the generator's distortion](#8-low-level-distortion-without-the-generators-distortion)
-9. [Channel balance](#9-channel-balance) (9.1: push-pull balance of the phase splitter)
+9. [Channel balance](#9-channel-balance) (9.1: push-pull balance of the phase splitter, 9.2: output stage under drive)
 10. [Oscillation and instability](#10-oscillation-and-instability) (square waves, capacitive load, overload recovery)
 11. [Symptom → likely cause → which test](#11-symptom--likely-cause--which-test)
 12. [Typical values for tube amplifiers](#12-typical-values-for-tube-amplifiers)
@@ -1095,6 +1095,45 @@ tab, mode *Push-pull balance*.
   grid resistors.
 - The tab warns when the two signals are in phase: one probe is on the wrong point.
 
+### 9.2 Output stage under drive (tube match and AC balance)
+
+Equal idle currents ([3.5](#35-check-the-bias-cathode-currents)) do not make a matched pair. A
+tube with less transconductance carries less of the signal, which shows only under drive, as H2
+and uneven clipping. **Bias & balance** tab, mode *Output stage under drive*. Details:
+[MANUAL: Output stage under drive](MANUAL.md#output-stage-under-drive).
+
+It needs **fixed bias with an unbypassed 1–10 Ω sense resistor in each output tube's cathode**.
+A cathode-bias resistor, or one shared by both tubes, is refused.
+
+1. Amplifier **off**: CH1 across one sense resistor, CH2 across the other (as for the bias
+   check), the ground clips to the amplifier ground. Dummy load on the output, generator to the
+   input.
+2. Enter both resistors. Give the tab the output power: the output transformer's turns ratio
+   (best, from [6.7](#67-output-transformer-unpowered) or the datasheet: √(Zprimary / Zload)), or
+   the amplifier gain. Left at 0, the tab takes them from the last Output transformer sweep and
+   the Amplifier tab's gain test.
+3. Set Max. output power on the Amplifier tab, switch on, let the bias settle, **Start steps**.
+
+Reading the result:
+- **AC balance** within 5 % is a matched pair; above 10 % the weaker tube is named. Swap the
+  tubes between the sockets: if the imbalance follows the tube, it is the tube; if it stays, it
+  is the drive (phase splitter, grid resistors, coupling capacitors, see
+  [9.1](#91-push-pull-balance-phase-splitter)).
+- A **DC difference** that grows with power puts a DC flux offset in the output transformer
+  (low-frequency distortion, earlier core saturation).
+- **Mean currents** rise under drive in class AB. A mean current that **falls** points to grid
+  current charging the coupling capacitors, or a bias supply that moves (see
+  [10.3](#103-overload-recovery-grid-blocking)).
+- **Conduction angle**: the stage is in class A up to the power where a tube first cuts off. Many
+  class AB designs leave class A at 1–5 W.
+
+**Trimming the AC balance.** Where the amplifier has an AC-balance pot (or a pot that trims the
+splitter), use **Live trim** at a power that matters, for example a third of the rated power.
+Turn the pot for the lowest *H2 of i_d*. The difference current is what the output transformer
+passes on, so this is the balance the speaker hears. It is not the same as equal idle currents,
+so set the DC balance first ([3.5](#35-check-the-bias-cathode-currents)), then trim the AC
+balance under drive, then check the idle currents again.
+
 ---
 
 ## 10. Oscillation and instability
@@ -1216,7 +1255,8 @@ Reading it:
 | Bode *CH1 − CH2* outside ±0.5 dB at the ends only | Different output transformers, coupling capacitors or feedback compensation | [9](#9-channel-balance) difference view |
 | Hum-like bass or a narrow stereo image; one channel audible in the other | Crosstalk: shared B+ decoupling (low frequencies), wiring or ground return (high frequencies) | [9](#9-channel-balance) Crosstalk tab, both directions |
 | Left and right gain differ by more than 1 dB | Aged or mismatched tubes, drifted resistors, volume pot tracking | [9](#9-channel-balance) |
-| High H2 in a push-pull amplifier | Mismatched output tubes or bias, unbalanced phase splitter | [7.3](#73-reading-the-result), [3.5](#35-check-the-bias-cathode-currents) bias, [9.1](#91-push-pull-balance-phase-splitter) splitter |
+| High H2 in a push-pull amplifier | Mismatched output tubes or bias, unbalanced phase splitter | [7.3](#73-reading-the-result), [3.5](#35-check-the-bias-cathode-currents) bias, [9.2](#92-output-stage-under-drive-tube-match-and-ac-balance) under drive, [9.1](#91-push-pull-balance-phase-splitter) splitter |
+| Idle currents match, yet H2 is high or one half clips first | Output tubes with unequal transconductance: matched at idle, not under drive | [9.2](#92-output-stage-under-drive-tube-match-and-ac-balance) AC balance, swap the tubes |
 | One half of the sine clips earlier | Weak output tube, unbalanced splitter, driver grid current | [7.7](#77-transfer-curve-crossover-and-clipping) + / − peaks, [9.1](#91-push-pull-balance-phase-splitter) |
 | Output tubes run hot or wear quickly, or one glows more | Bias too hot or mismatched | [3.5](#35-check-the-bias-cathode-currents) |
 | Preamplifier sounds dull or loses level into this amplifier | Low or strongly capacitive input impedance | [6.6](#66-input-impedance) |

@@ -14,6 +14,11 @@ transformer.
                            its capacitance, or a measured "open" calibration) taken out
   Output transformer       amplifier off: generator on the secondary (CH1), CH2 on the primary:
                            turns ratio, reflected impedance n²·R and its high-frequency resonance
+  Output stage under drive CH1 and CH2 across the two cathode sense resistors while a sine
+                           drives the amplifier in power steps: mean currents and their shift,
+                           AC balance, phase error, H2 of the difference current, conduction
+                           angle and the class-A limit; Live trim repeats one step for the
+                           AC-balance trim (drive_mode.py, drive_analysis.py)
 
 The sweeps use the Bode transfer measurement (bode_hs3.measure_point: sine fit with mains-hum
 terms); probe factors (1×, 10×, 100×) per channel scale the readings.
@@ -39,6 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 import bode_hs3
+import drive_mode as dm
 import theme
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
@@ -50,7 +56,8 @@ from thd_tab import CH_COLORS
 
 OWNER = "Bias & balance"
 MODES = ["Bias (cathode currents)", "Push-pull balance", "Input impedance",
-         "Output transformer (unpowered)"]
+         "Output transformer (unpowered)", "Output stage under drive"]
+DRIVE = 4                 # the mode index of "Output stage under drive"
 PROBES = (1, 10, 100)
 SCOPE_R = 1e6             # HS3 input resistance
 SCOPE_C = 40e-12          # … and capacitance (datasheet); the cable adds to it
@@ -125,7 +132,7 @@ DEFAULTS = {               # per sweep mode: start, stop, generator V pk, CH1 / 
     3: ("20", "200k", 0.5, 1, 10),    # output transformer: ×10 probe on the primary (CH2)
 }
 # probe defaults applied exactly while the user has not chosen probes (BIC7-2)
-DEFAULT_PROBES = {0: (1, 1)}
+DEFAULT_PROBES = {0: (1, 1), DRIVE: (1, 1)}
 DEFAULT_PROBES.update({m: (v[3], v[4]) for m, v in DEFAULTS.items()})
 
 
@@ -1035,6 +1042,12 @@ class BalanceTab(QWidget):
         self.cfg = None
         self._probe_untouched = True      # the user has not chosen probes yet
         self._setting_probes = False
+        # Output stage under drive: the steps, idle reading and run settings shown
+        self.drive_points = []
+        self.drive_idle = None
+        self.drive_cfg = None
+        self.drive_notes = []
+        self.drive_h2_min = None          # Live trim: the lowest H2 of the difference current
 
         self.mode = QComboBox()
         self.mode.addItems(MODES)
@@ -1114,6 +1127,50 @@ class BalanceTab(QWidget):
         self.resolution.setCurrentText("16")
         self.resolution.setToolTip("Resolution of the sweep: 16 bit (up to 195 kSa/s) reaches\n"
                                    "about 20 kHz well; 12 bit (10 MSa/s) for higher frequencies.")
+        # output stage under drive
+        self.drive_freq = QComboBox()
+        for fr in dm.FREQS:
+            self.drive_freq.addItem(fmt_freq(fr), fr)
+        self.drive_freq.setCurrentIndex(1)
+        self.drive_freq.setToolTip("Test frequency. 1 kHz normally; at 40 Hz the output\n"
+                                   "transformer's primary inductance makes the load reactive;\n"
+                                   "10 kHz shows the drive at high frequencies.")
+        self.drive_gain = QDoubleSpinBox()
+        self.drive_gain.setRange(0, 1000)
+        self.drive_gain.setDecimals(2)
+        self.drive_gain.setSpecialValueText("Amplifier tab")
+        self.drive_gain.setToolTip("Amplifier gain V out / V in (×). 'Amplifier tab' = the\n"
+                                   "small-signal gain of its last gain test (the larger channel).\n"
+                                   "Power from the gain is the linear prediction: too high once\n"
+                                   "the stage compresses.")
+        self.drive_turns = QDoubleSpinBox()
+        self.drive_turns.setRange(0, 500)
+        self.drive_turns.setDecimals(2)
+        self.drive_turns.setSpecialValueText("Output transformer")
+        self.drive_turns.setToolTip("Turns ratio of the output transformer, Np : Ns (whole\n"
+                                    "primary to the secondary tap in use). 'Output transformer' =\n"
+                                    "the 1 kHz value of the last Output transformer sweep.\n"
+                                    "With it the power is computed from the difference current:\n"
+                                    "P = ((n/2)·I_d,rms)²·R_L (reads high by the screen current).")
+        self.drive_pstart = QDoubleSpinBox()
+        self.drive_pstart.setRange(0.001, 100)
+        self.drive_pstart.setDecimals(3)
+        self.drive_pstart.setValue(0.1)
+        self.drive_pstart.setSuffix(" W")
+        self.drive_pstart.setToolTip("First power step; the steps go up to Max. output power\n"
+                                     "(Amplifier tab).")
+        self.drive_ppd = QSpinBox()
+        self.drive_ppd.setRange(2, 10)
+        self.drive_ppd.setValue(4)
+        self.drive_ppd.setToolTip("Power steps per decade (4: 0.1, 0.18, 0.32, 0.56, 1 W …).")
+        self.drive_live = QDoubleSpinBox()
+        self.drive_live.setRange(0.01, 500)
+        self.drive_live.setDecimals(2)
+        self.drive_live.setValue(1.0)
+        self.drive_live.setSuffix(" W")
+        self.drive_live.setToolTip("Power of the Live trim (at most Max. output power).\n"
+                                   "Trim the AC balance for minimum H2 of the difference current\n"
+                                   "at a power that matters, e.g. a third of the rated power.")
         self.simulate = QCheckBox("Simulate (no hardware)")
         self.simulate.toggled.connect(self._update_cal_label)
         form = QFormLayout()
@@ -1123,6 +1180,9 @@ class BalanceTab(QWidget):
                 ("Start frequency", self.fstart), ("Stop frequency", self.fstop),
                 ("Points / decade", self.ppd), ("Generator", self.amplitude),
                 ("Series resistor", self.rs), ("CH2 capacitance", self.c_in),
+                ("Test frequency", self.drive_freq), ("Amplifier gain", self.drive_gain),
+                ("Turns ratio", self.drive_turns), ("Start power", self.drive_pstart),
+                ("Steps / decade", self.drive_ppd), ("Live trim at", self.drive_live),
                 ("CH1 probe", self.probe1), ("CH2 probe", self.probe2),
                 ("Averages", self.averages), ("Resolution", self.resolution)]
         for label, w in rows:
@@ -1159,6 +1219,12 @@ class BalanceTab(QWidget):
                                 "CH2 connected to nothing but each other (amplifier input\n"
                                 "unplugged). Stores what the HS3 input and cable load the node\n"
                                 "with, and takes it out of every later measurement.")
+        self.live_btn = QPushButton("Live trim")
+        theme.set_role(self.live_btn, "start")
+        self.live_btn.setToolTip("Drive the amplifier to the Live-trim power and repeat that\n"
+                                 "step until Stop, with H2 of the difference current, the DC\n"
+                                 "imbalance and the AC balance in large figures.")
+        self.live_btn.clicked.connect(lambda: self.start(live=True))
         self.export_btn = QPushButton("Export CSV…")
         self.export_btn.setEnabled(False)
         self.ref_btn = QPushButton("Keep as reference")
@@ -1192,6 +1258,7 @@ class BalanceTab(QWidget):
         left.addWidget(box)
         left.addLayout(r1)
         left.addWidget(self.cal_btn)
+        left.addWidget(self.live_btn)
         left.addWidget(self.zero_btn)
         left.addLayout(r2)
         for w in (self.progress, self.status, self.cal_label, sum_box):
@@ -1238,6 +1305,9 @@ class BalanceTab(QWidget):
         sv.addWidget(self.top, 3)
         sv.addWidget(self.bot, 2)
         self.pages.addWidget(sweep_page)
+        self.drive_page = dm.DrivePage()
+        self.drive_page.choice.currentIndexChanged.connect(self._redraw)
+        self.pages.addWidget(self.drive_page)
         self.items = []
         self.key = QLabel(" ")
         self.key.setTextFormat(Qt.RichText)
@@ -1271,27 +1341,50 @@ class BalanceTab(QWidget):
         return self.setup.load_ohm() if self.setup is not None else 8.0
 
     def update_from_setup(self):
+        w = self.worker
+        if isinstance(w, dm.DriveWorker) and w.isRunning() and self.setup is not None:
+            # a limit changed on the Amplifier tab reaches the running steps at once
+            w.set_gen_limit(self.setup.gen_limit_vpk())
+            w.set_setup(load=self._load(), max_power=self.setup.max_power_w())
         if self.mode.currentIndex() != 0:
             self._redraw()
+
+    def _amp_gain(self):
+        """The Amplifier tab's small-signal gain (V/V, larger channel), or None."""
+        fn = getattr(self.setup, "small_signal_gain", None)
+        return fn() if callable(fn) else None
+
+    def _opt_turns(self):
+        """The turns ratio at 1 kHz of the last Output transformer sweep, or None."""
+        pts = [p for p in self.points[3] if not p.get("calibrating") and not p.get("clip")
+               and finite(p.get("H"))]
+        h = interp_complex(pts, 1e3, "H") if pts else None
+        return abs(h) if h is not None and abs(h) > 0 else None
 
     def _mode_changed(self, *_):
         mode = self.mode.currentIndex()
         bias = mode == 0
-        show = {self.r1: bias, self.r2: bias, self.ua: bias, self.pmax: bias, self.smooth: bias,
-                self.channel: bias, self.fstart: not bias, self.fstop: not bias,
-                self.ppd: not bias, self.amplitude: not bias, self.rs: mode == 2,
+        drive = mode == DRIVE
+        sweep = not bias and not drive
+        show = {self.r1: bias or drive, self.r2: bias or drive, self.ua: bias,
+                self.pmax: bias, self.smooth: bias,
+                self.channel: bias, self.fstart: sweep, self.fstop: sweep,
+                self.ppd: sweep, self.amplitude: sweep, self.rs: mode == 2,
                 self.c_in: mode == 2, self.probe1: True, self.probe2: True,
-                self.averages: not bias, self.resolution: not bias}
+                self.averages: sweep, self.resolution: sweep,
+                self.drive_freq: drive, self.drive_gain: drive, self.drive_turns: drive,
+                self.drive_pstart: drive, self.drive_ppd: drive, self.drive_live: drive}
         for w, on in show.items():
             w.setVisible(on)
             self.form.labelForField(w).setVisible(on)
         self.cal_btn.setVisible(mode == 2)
+        self.live_btn.setVisible(drive)
         self.zero_btn.setVisible(bias)
         self.cal_label.setVisible(mode == 2)
-        self.ref_btn.setVisible(not bias)
-        self.start_btn.setText("Start" if bias else "Start sweep")
+        self.ref_btn.setVisible(sweep)
+        self.start_btn.setText("Start" if bias else "Start steps" if drive else "Start sweep")
         if not self.is_running():
-            if not bias:
+            if sweep:
                 f0, f1, amp = DEFAULTS[mode][:3]
                 self.fstart.setText(f0)
                 self.fstop.setText(f1)
@@ -1302,7 +1395,7 @@ class BalanceTab(QWidget):
             if self._probe_untouched:
                 p1, p2 = DEFAULT_PROBES[mode]
                 self._set_probes(p1, p2)
-        self.pages.setCurrentIndex(0 if bias else 1)
+        self.pages.setCurrentIndex(0 if bias else 2 if drive else 1)
         self.wiring.setText([
             "<b>Wiring</b>: amplifier on, idle (input shorted, load connected). CH1 and CH2 "
             "across the cathode (sense) resistors of the two output tubes; HS3 ground to the "
@@ -1324,6 +1417,12 @@ class BalanceTab(QWidget):
             "never half of the winding), through a <b>×10 probe</b>; CH1 at 1× (it sits on "
             "the generator). The primary carries n × the generator voltage (25 × 0.5 V = "
             f"12.5 V pk); a level that would put more than {PRIMARY_MAX_VPK:g} V pk on it is "
+            "refused.",
+            "<b>Wiring</b>: as Bias - CH1 and CH2 across an <b>unbypassed sense resistor "
+            "(1–10 Ω)</b> in the cathode of each output tube (fixed bias), DC coupled, 1:1; "
+            "HS3 ground to the amplifier ground. Generator to the amplifier input, the "
+            "<b>dummy load</b> on the output. The steps go up to Max. output power (Amplifier "
+            "tab). A cathode-bias resistor (tens of volts) or one shared by both tubes is "
             "refused."][mode])
         self._redraw()
 
@@ -1338,11 +1437,14 @@ class BalanceTab(QWidget):
         n = max(2, int(round(math.log10(f1 / f0) * self.ppd.value())) + 1)
         return list(np.geomspace(f0, f1, n))
 
-    def start(self, calibrate=False):
+    def start(self, calibrate=False, live=False):
         if self.is_running():
             return
         mode = self.mode.currentIndex()
         probes = [self.probe1.currentData(), self.probe2.currentData()]
+        if mode == DRIVE:
+            self._start_drive(probes, live)
+            return
         if mode == 1 and (probes[0] < 10 or probes[1] < 10):
             QMessageBox.warning(
                 self, "Probe needed",
@@ -1433,6 +1535,94 @@ class BalanceTab(QWidget):
         self._set_running(True)
         worker.start()
 
+    def _start_drive(self, probes, live):
+        """Output stage under drive: the power steps, or Live trim at one power."""
+        notes = []
+        gain = self.drive_gain.value() or None
+        if gain is None:
+            gain = self._amp_gain()
+            if gain:
+                notes.append(f"gain ×{gain:.3g} from the Amplifier tab's gain test")
+        turns = self.drive_turns.value() or None
+        if turns is None:
+            turns = self._opt_turns()
+            if turns:
+                notes.append(f"turns ratio {turns:.3g} : 1 from the Output transformer sweep")
+        if not gain and not turns:
+            QMessageBox.warning(
+                self, "Power unknown",
+                "The power steps need the output power: enter the amplifier gain (V out / V "
+                "in, or run the Amplifier tab's gain test) or the output transformer's turns "
+                "ratio (or run the Output transformer sweep first).")
+            return
+        if self.setup is not None:
+            load, max_p, gen_lim = (self._load(), self.setup.max_power_w(),
+                                    self.setup.gen_limit_vpk())
+        else:
+            load, max_p, gen_lim = 8.0, 10.0, 1.0
+        p_start = self.drive_pstart.value()
+        if not live and p_start >= max_p * dm.LIMIT_NEAR:
+            QMessageBox.warning(self, "Start power too high",
+                                f"The start power ({p_start:g} W) must be below Max. output "
+                                f"power ({max_p:g} W, Amplifier tab).")
+            return
+        live_w = min(self.drive_live.value(), max_p) if live else 0.0
+        if live and live_w < self.drive_live.value():
+            notes.append(f"Live trim limited to Max. output power {max_p:g} W")
+        f = self.drive_freq.currentData()
+        cfg = SimpleNamespace(
+            run=self._run + 1, mode=DRIVE, f=f, f_shown=fmt_freq(f), probes=probes,
+            r_ohm=[self.r1.value(), self.r2.value()], load=load, max_power=max_p,
+            gen_limit=gen_lim, gain=gain or 0.0, turns=turns or 0.0, p_start=p_start,
+            ppd=self.drive_ppd.value(), mains=self._mains(),
+            simulate=self.simulate.isChecked(), live_w=live_w)
+        if not cfg.simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding = True
+        self._run += 1
+        self._zero_next = False
+        self.drive_points = []
+        self.drive_idle = None
+        self.drive_cfg = cfg
+        self.drive_notes = notes
+        self.drive_h2_min = None
+        self.cfg = cfg
+        worker = dm.DriveWorker(cfg)
+        worker.idle.connect(self._on_drive_idle)
+        worker.point.connect(self._on_drive_point)
+        self.progress.setRange(0, 0 if live else 1)
+        self.progress.setValue(0)
+        self._redraw()
+        self.worker = worker
+        worker.status.connect(self.status.setText)
+        worker.failed.connect(self._on_failed)
+        worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        worker.start()
+
+    def _on_drive_idle(self, d):
+        if d.get("run") != self._run:
+            return
+        self.drive_idle = d
+        self._redraw()
+
+    def _on_drive_point(self, p):
+        if p.get("run") != self._run:
+            return
+        if p.get("live"):
+            # live trim: the newest reading replaces the previous live one
+            self.drive_points = [q for q in self.drive_points if not q.get("live")]
+            h2 = p.get("h2_pct")
+            if h2 is not None and math.isfinite(h2):
+                self.drive_h2_min = h2 if self.drive_h2_min is None else min(
+                    self.drive_h2_min, h2)
+        self.drive_points.append(p)
+        self._redraw()
+
     def stop(self):
         self._zero_next = False               # a pending zero is dropped with the run
         if isinstance(self.worker, BiasWorker):
@@ -1458,11 +1648,13 @@ class BalanceTab(QWidget):
     def _set_running(self, running):
         self.start_btn.setEnabled(not running)
         self.cal_btn.setEnabled(not running)
+        self.live_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self.zero_btn.setEnabled(running and self.cfg is not None and self.cfg.mode == 0)
         for w in (self.mode, self.r1, self.r2, self.channel, self.fstart, self.fstop, self.ppd,
                   self.amplitude, self.rs, self.c_in, self.probe1, self.probe2, self.averages,
-                  self.resolution, self.simulate):
+                  self.resolution, self.simulate, self.drive_freq, self.drive_gain,
+                  self.drive_turns, self.drive_pstart, self.drive_ppd, self.drive_live):
             w.setEnabled(not running)
 
     def _open_cal_for(self, simulate):
@@ -1531,10 +1723,13 @@ class BalanceTab(QWidget):
                 # tagged: a simulated calibration is not applied to HS3 sweeps (BIC10-6)
                 self.open_cal_simulate = bool(getattr(c, "simulate", False))
                 self._update_cal_label()
+        if c is not None and c.mode == DRIVE:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(1 if self.drive_points else 0)
         self._update_export()
         mode = self.mode.currentIndex()
-        self.ref_btn.setEnabled(mode != 0 and (bool(self.points.get(mode)) or
-                                               self.reference.get(mode) is not None))
+        self.ref_btn.setEnabled(mode not in (0, DRIVE) and (
+            bool(self.points.get(mode)) or self.reference.get(mode) is not None))
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
 
@@ -1715,6 +1910,7 @@ class BalanceTab(QWidget):
         """Export writes the shown mode: only with data of that mode."""
         mode = self.mode.currentIndex()
         self.export_btn.setEnabled(bool(self.history) if mode == 0 else
+                                   bool(self.drive_points) if mode == DRIVE else
                                    bool(self.points.get(mode)))
 
     def _redraw(self, *_):
@@ -1754,6 +1950,21 @@ class BalanceTab(QWidget):
                                                          if z else " · not zeroed")
                              + (" · " + ", ".join(off) + ": not zeroed there" if off else "")
                              + ("".join(f" · <b>{w}</b>" for w in other)))
+            return
+        if mode == DRIVE:
+            live = next((p for p in reversed(self.drive_points) if p.get("live")), None)
+            steps = [p for p in self.drive_points if not p.get("live")]
+            self.drive_page.draw(steps, self.drive_idle, live, self.drive_h2_min)
+            self.key.setText(
+                f"<span style='color:{CH_COLORS[0]}'>■ tube A (CH1)</span> &nbsp; "
+                f"<span style='color:{CH_COLORS[1]}'>■ tube B (CH2)</span> &nbsp; dashed: idle "
+                "current · one period per step (the last eight, the newest strongest) · "
+                "i_d = i_A − i_B is what the output transformer passes on")
+            self.summary.setText(dm.summary_html(self.drive_points, self.drive_idle,
+                                                 self.drive_cfg, self.drive_notes)
+                                 if self.drive_idle else
+                                 "<span style='color:gray'>Start steps (or Live trim): the "
+                                 "idle currents first, then the drive steps</span>")
             return
         labels = {1: (("Imbalance |CH2| / |CH1| − 1 (%)", None), ("Phase error from 180° (°)", None)),
                   2: (("|Zin|", "Ω"), ("Phase of Zin (°)", None)),
@@ -1892,7 +2103,7 @@ class BalanceTab(QWidget):
         import settings_store
         mode = self.mode.currentIndex()
         name = ["bias.csv", "push_pull_balance.csv", "input_impedance.csv",
-                "output_transformer.csv"][mode]
+                "output_transformer.csv", "output_stage_under_drive.csv"][mode]
         path, _ = QFileDialog.getSaveFileName(
             self, "Export", os.path.join(settings_store.default_folder(), name), "CSV (*.csv)")
         if not path:
@@ -1902,7 +2113,10 @@ class BalanceTab(QWidget):
                 w = csv.writer(fh)
                 w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# " + MODES[mode], time.strftime("%Y-%m-%d %H:%M:%S")])
-                if mode == 0:
+                if mode == DRIVE:
+                    w.writerows(dm.csv_rows(self.drive_points, self.drive_idle,
+                                            self.drive_cfg))
+                elif mode == 0:
                     w.writerow(["time_s", "channel", "dc_v", "current_a", "ripple_mains_v_rms",
                                 "ripple_2x_mains_v_rms", "ac_v_rms"])
                     t0 = self.history[0]["t"] if self.history else 0

@@ -62,7 +62,10 @@ light and dark themes.
 - **Bias & balance** — live cathode currents of two output tubes (match, ripple, dissipation);
   push-pull balance of the phase splitter through B+-rated probes (imbalance and phase error
   from 180°); input impedance through a series resistor; the output transformer unpowered
-  (turns ratio, reflected impedance, primary resonance, the balance of its halves).
+  (turns ratio, reflected impedance, primary resonance, the balance of its halves); and the
+  output stage under drive (each tube's current against power: bias shift, AC balance, H2 of the
+  difference current, conduction angle and the class-A limit, with a live trim for the AC
+  balance).
 - **Output impedance** — Zout and damping factor of each channel from 20 Hz to 100 kHz by current
   injection (a series resistor into the output, no load switching) or with two loads (R1, then
   R2 when asked), magnitude and phase, Left vs Right; the predicted response on a real speaker
@@ -164,6 +167,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `grid_block.py` | Grid blocking at the output-tube grid (Overload recovery) |
 | `xy_tab.py`, `xy_analysis.py` | XY transfer tab and analysis |
 | `balance_tab.py` | Bias & balance tab |
+| `drive_mode.py`, `drive_analysis.py` | Output stage under drive (Bias & balance) and its analysis |
 | `impedance_tab.py` | Output impedance tab |
 | `crosstalk_tab.py` | Crosstalk tab |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab and analysis |

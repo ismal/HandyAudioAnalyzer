@@ -1188,6 +1188,7 @@ Measurements inside a push-pull tube amplifier and of its input and output trans
 | **Push-pull balance** | The two phase-splitter outputs (or output-tube grids) against frequency: amplitude imbalance and the phase error from 180°. Also the two halves of an output transformer primary |
 | **Input impedance** | Input impedance against frequency through a series resistor |
 | **Output transformer (unpowered)** | Turns ratio, reflected impedance and the primary's high-frequency resonance, driven from the secondary |
+| **Output stage under drive** | The two cathode currents while a sine drives the amplifier up in power: mean currents and their shift, the DC difference, AC balance, phase error, H2 of the difference current, conduction angle and the class-A limit, plus a Live trim for the AC-balance pot |
 
 Probe factors (1×, 10×, 100×) per channel scale every reading.
 
@@ -1340,6 +1341,112 @@ primary's resonance with its height above the 1 kHz ratio, and the ratio at 20 H
 On the HS3 in loop-back (generator to CH1 and CH2): balance 0.0–0.1 % with the in-phase warning,
 turns ratio 1 : 1, flat; input impedance *open* and the calibration refused, as expected without
 a series resistor.
+
+### Output stage under drive
+
+![Output stage under drive](screenshots/output_stage_drive.png)
+
+*Screenshot: Simulate, two output tubes with nearly equal idle currents (35.2 and 36.0 mA) but
+tube B 20 % lower in transconductance: under drive it gives 13 % less AC current, and the DC
+difference grows. Class A up to about 3 W.*
+
+Bias shows the tubes at idle; this mode shows what they do under drive. Equal idle currents do
+not mean equal tubes: a tube with less transconductance carries less of the signal, which shows
+only when the amplifier is driven.
+
+Wiring: as Bias. CH1 and CH2 across an **unbypassed sense resistor (1–10 Ω)** in the cathode of
+each output tube, so the mode needs **fixed bias**. DC coupled, 1× probes, the HS3 ground on the
+amplifier ground. The generator drives the amplifier input, and the **dummy load** is on the
+output. Tube A is the one on CH1, tube B the one on CH2.
+
+| Setting | Meaning |
+|---|---|
+| CH1 / CH2 resistor | The sense resistor of each tube (measure it: its tolerance goes 1 : 1 into the balance figures) |
+| Test frequency | 1 kHz normally. At 40 Hz the transformer's primary inductance makes the load reactive; 10 kHz shows the drive at high frequencies |
+| Amplifier gain | V out / V in. *Amplifier tab* (0) uses the small-signal gain of the Amplifier tab's last gain test, the larger channel |
+| Turns ratio | Np : Ns of the output transformer, the whole primary to the secondary tap in use. *Output transformer* (0) uses the 1 kHz turns ratio of the last Output transformer sweep in this tab |
+| Start power | The first power step |
+| Steps / decade | Power steps per decade (4: 0.1, 0.18, 0.32, 0.56, 1 W …) |
+| Live trim at | The power of the Live trim |
+
+**Power.** The steps need the output power, but both channels are on the cathodes, so the
+output is not measured. The mode estimates it in two ways:
+
+- **From the turns ratio:** each half of the primary carries one tube's current, so the
+  secondary carries (n/2) × the difference current i_d = i_A − i_B. That gives
+  P = ((n/2)·I_d,rms)²·R_L with R_L the Amplifier tab's load. It follows compression and is the
+  power shown when the turns ratio is known. It reads a little high, because the cathode current
+  includes the screen current.
+- **From the gain:** P = (gain × generator)² / 2R_L. This is the linear prediction, so it reads
+  too high once the stage compresses.
+
+The steps stop on the larger of the two estimates, so Max. output power is never judged on the
+lower one. With neither the gain nor the turns ratio, Start refuses. Without a gain the first
+step is 5 mV pk and the drive rises at most 4× a step until it nears the start power, then at
+most 2× a step.
+
+**Run.**
+1. Start reads the idle currents with the generator off.
+2. It refuses a channel above 2.5 V: that is a cathode-bias resistor (tens of volts) or the
+   wrong node, not a 1–10 Ω sense resistor. It also refuses a channel with under 1 mA.
+3. The sine starts at a low level and rises in log power steps from the start power to Max.
+   output power (Amplifier tab). Each step settles for 1 s, then captures 65 536 samples at 16 bit
+   (97.7 kSa/s, 195 kSa/s at 10 kHz). The test frequency is set to a whole, odd number of periods
+   of the record.
+4. The record is folded onto one period (360 bins) and turned so that tube A peaks near 90° and
+   tube B near 270° at every step.
+
+The steps end on:
+- Max. output power;
+- the generator limit;
+- the output compressing below Max. output power (three steps aimed at it);
+- the difference current no longer rising with the drive twice in a row (the amplifier clips),
+  or no AC current at all from 50 mV pk drive on (bypassed cathode resistors: the AC goes through
+  the capacitor).
+
+Two currents in phase instead of in antiphase stop the run: one shared cathode resistor read
+twice, or a probe on the wrong tube. A clipped input on its largest range stops it too. Limits
+lowered on the Amplifier tab reach the running steps at once. Leaving the tab stops the run.
+
+**Plots.**
+- **One period** of both currents, for the last eight steps (the newest strongest), with the
+  idle currents dashed.
+- **Mean current** of each tube against power. Class AB draws more under drive; a mean that
+  falls points to grid current charging the coupling capacitors, or a bias supply that moves.
+- **Imbalance** against power, in %:
+  - *AC balance* |I_B1| / |I_A1| − 1 (the fundamentals);
+  - *DC difference* Ī_A − Ī_B, in % of the mean idle current. This is the DC flux offset in the
+    output transformer.
+- **Show** chooses the fourth plot:
+  - *H2 / H3 of the difference current*;
+  - *Conduction angle* of each tube, with the class-A limit marked;
+  - *Phase error* 180° − |∠(I_B1 / I_A1)|, from the phase splitter and the coupling.
+
+The conduction angle is 360° × the part of the period a tube carries more than 2 % of its idle
+current (at least 0.5 mA). Both at 358° or more counts as class A; the class-A limit is
+interpolated in log power between the last step in class A and the first below it.
+
+**Result box.**
+- The idle currents, and the values at the top step: mean currents, AC balance, phase error,
+  H2 of i_d and the peak currents.
+- The findings, for example *Tube B (CH2) gives 13 % less AC current at 26 W: a weak or mismatched
+  tube*. AC balance within 5 % reads as a match, 5–10 % as fair, more as a warning.
+- A phase error above 5° is flagged, and so is an H2 of the difference current above 2 % at
+  the middle step.
+- A DC difference above 10 % of the idle current, and a mean current that falls more than 15 %.
+- A rise of the mean currents (normal for class AB), and the class-A limit.
+- The last line says which power estimate was used.
+
+**Live trim** drives the amplifier to the *Live trim at* power (at most Max. output power) and
+repeats that step until Stop. Large figures show H2 of the difference current, with the lowest
+reading of this trim, the DC imbalance and the AC balance. Turn the AC-balance pot for minimum
+H2. The difference current is what the output transformer passes on, so its H2 is the mismatch
+that reaches the load: trim for minimum H2 under drive, not for equal idle currents (Cocking).
+
+**Accuracy.** 16 bit is ample. The CH1/CH2 front-end mismatch of the HS3 (about 0.09 dB and
+0.3°) adds about 1 % and 0.3° to the balance. The sense-resistor tolerance goes 1 : 1 into it,
+and the cathode current includes the screen current. **Export CSV** writes the idle currents,
+the setup and one row per step (the Live-trim reading marked).
 
 ## 13. Output impedance tab
 
@@ -2379,6 +2486,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `step_tab.py`, `step_analysis.py` | Square & stability tab (square wave, oscillation check, overload recovery, simulated amplifier) and its analysis (period folding, rise time / overshoot / ringing / tilt, wideband lines, burst envelope) |
 | `xy_tab.py`, `xy_analysis.py` | XY transfer tab (simulated push-pull amplifier) and its analysis (cycle folding, phase alignment, linear fit, incremental gains) |
 | `balance_tab.py` | Bias & balance tab: cathode-current readout, push-pull balance, input impedance, output transformer (simulated backends) |
+| `drive_mode.py`, `drive_analysis.py` | Bias & balance, Output stage under drive: the power steps and Live trim, the plots, and the analysis of the two cathode currents (fold, AC balance, H2 of the difference current, conduction angle, class-A limit, verdict, two-tube model for Simulate) |
 | `impedance_tab.py` | Output impedance tab (current injection, damping factor, simulated amplifier) |
 | `crosstalk_tab.py` | Crosstalk tab (synchronous detection, noise-limit detection, simulated amplifier) |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab (arbitrary two-tone buffer, simulated amplifier) and its analysis (phase-aligned averaging, SMPTE / DIN / CCIF figures, reference subtraction) |
@@ -2401,7 +2509,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-1940 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+1969 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -2417,7 +2525,10 @@ known time constant, and grid blocking at a simulated output-tube grid: bias, cl
 τ and the grid-current onset, with hum and with cathode bias); the loop-gain analysis (phase and gain
 margins of loops with known margins, polarity, conditional stability, refinement of the
 crossings, the compensation and load what-if against a model amplifier, Suggest Cfb) and the
-Feedback loop tab in Simulate; the XY transfer analysis (gain and delay taken out, a crossover kink,
+Feedback loop tab in Simulate; the output stage under drive (a gm mismatch hidden at idle
+shown under drive, the conduction angle and class-A limit against a two-tube model, a known
+bias shift, the power estimates, the refusals and stops of the steps, Live trim, CSV and
+settings); the XY transfer analysis (gain and delay taken out, a crossover kink,
 asymmetric clipping of an inverting amplifier, self-referenced against the output's own
 fundamental); the bias and balance maths (imbalance and phase error, input impedance with the
 HS3's input taken out, the open calibration, ripple of a cathode current); the Bode response summary

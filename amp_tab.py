@@ -1077,6 +1077,16 @@ class AmpTab(QWidget):
     def max_thd_pct(self):
         return self.max_thd.value()
 
+    def small_signal_gain(self):
+        """The larger channel's gain (V out / V in) at the first level of the last gain
+        test, or None (Bias & balance, Output stage under drive)."""
+        if not self.results:
+            return None
+        res = next((r for r in self.results if r.get("label") == "small signal"),
+                   self.results[0])
+        g = [x for x in res.get("gain", ()) if math.isfinite(x) and x > 0]
+        return max(g) if g else None
+
     def dut_name(self):
         return self.dut.text().strip()
 
