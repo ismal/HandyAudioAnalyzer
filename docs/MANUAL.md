@@ -12,7 +12,7 @@ arbitrary waveform generator (AWG) into a small audio and analog measurement lab
 | **Output impedance** | Output impedance and damping factor of each channel against frequency (20 Hz – 100 kHz by default), by current injection (no load switching) or with two loads |
 | **Crosstalk** | How much of one channel leaks into the other against frequency, both directions, down to about −100 dB, with the HS3's own floor for comparison |
 | **FFT** | Single-shot / continuous harmonic distortion: THD, THD+N, SINAD, SNR, spectrum, harmonics table |
-| **THD vs power** | THD, THD+N, H2 and H3 of both channels against output power, stepped up to the THD or power limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies (output-transformer saturation) |
+| **THD vs power** | THD, THD+N, H2 and H3 of both channels against output power, stepped up to the THD or power limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies (output-transformer saturation). Second mode: **dynamic headroom** with the IHF tone burst (burst power against continuous power, supply time constant) |
 | **IMD** | Two-tone intermodulation distortion: SMPTE (60 Hz + 7 kHz), DIN (250 Hz + 8 kHz) and CCIF / DFD (19 + 20 kHz), both channels, per order and total; reference mode cancels the generator's own IMD |
 | **Distortion** | DiAna-style averaging distortion analyzer: measures far below one capture's noise floor, cancels the generator's own distortion in two-channel mode |
 | **Hum & noise** | Residual hum and noise of an amplifier at rest: hum lines at 50/100/150 Hz … with likely causes, noise unweighted and A-weighted, S/N re a power into the load, live hum bars |
@@ -1860,6 +1860,7 @@ to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier
 ### Settings
 | Setting | Meaning |
 |---|---|
+| Mode | **THD vs power sweep** (this section) or **Dynamic headroom (IHF tone burst)** ([below](#dynamic-headroom-ihf-tone-burst)) |
 | Frequencies | One or more test frequencies, comma separated: `997`, or `997, 43, 23` for output-transformer saturation at low frequency. 997 / 43 / 23 Hz rather than 1000 / 40 / 20 Hz: their harmonics miss the mains hum lines |
 | Channels | CH1 + CH2, CH1 or CH2 |
 | Start power | First output power (default 10 mW); the sweep levels the generator to it first (smaller generator steps on the way are not shown, unless the sweep ends on one) |
@@ -1924,6 +1925,88 @@ On the HS3 in loop-back (generator straight to CH1 / CH2, 8 Ω set) the steps la
 their target and THD reads 0.02–0.05 % from 10 mW to the generator's 12 V pk (≈ 9 W): the
 generator's own H2, the floor of this measurement. A sweep at 997 Hz with 6 steps per decade
 takes about half a minute.
+
+### Dynamic headroom (IHF tone burst)
+
+![Dynamic headroom](screenshots/dynamic_headroom.png)
+
+*Screenshot: Simulate. The simulated amplifier's supply sags with a time constant of 80 ms,
+shared by both channels.*
+
+A tube amplifier gives more power in a short burst than with a continuous sine: the
+reservoir capacitors hold B+ up for a few tens of milliseconds before the rectifier and the
+mains transformer let it sag. The ratio of the burst power to the continuous power, both at
+the same clipping point, is the **dynamic headroom**:
+10·log(P<sub>burst</sub> / P<sub>continuous</sub>) dB. A rectifier swap (a GZ34 for a 5U4,
+or silicon diodes), other reservoir capacitors, or a weak mains transformer changes the two
+powers and the gap between them. A stiff supply gives a high continuous power and little
+headroom; a soft one gives more headroom and less continuous power.
+
+Choose **Mode → Dynamic headroom (IHF tone burst)**. The wiring is that of the sweep:
+generator to both inputs, each output on its load to CH1 / CH2. Both channels are driven at
+once: they share the supply, as they do with music.
+
+| Setting | Meaning |
+|---|---|
+| Channels | CH1 + CH2, CH1 or CH2 (both channels are driven in any case) |
+| Frequency | The tone (default 1 kHz, as IHF; 500 Hz … 5 kHz, so a 20 ms burst holds at least 10 cycles) |
+| Clipping at THD | 1 % (default), 3 % or 10 %: the THD at which the output counts as clipping |
+| Also 50, 100, 200 ms bursts | Besides the IHF burst, longer ones for the supply's time constant (on by default) |
+| Store as reference / Clear reference | Keep a result to compare, shown dashed and grey, with its powers and headroom in the Result box (for example before a rectifier swap) |
+
+**The signal.** The IHF burst is 20 ms of the tone at the test level, then 480 ms of it at
+−20 dB, repeated (the generator plays a 0.503 s buffer; the burst ends at a zero crossing, as
+in the [Overload recovery](#overload-recovery)). The quiet part keeps the supply loaded the
+way music does. The longer bursts run at 10 % duty: 50 ms every 0.5 s, 100 ms every 1 s,
+200 ms every 2 s.
+
+**How it measures.**
+1. The gain, with a 50 mV pk tone.
+2. A **continuous sine**, stepped up in 2 dB steps from a twentieth of Max. output power until
+   THD (H2 … H10) reaches the threshold on every channel, with 2 s to settle at each level
+   (the supply sags within about a second). The crossing is then narrowed by bisection to
+   0.25 dB.
+3. The **bursts**, each stepped up in 1 dB steps from 1 dB below the continuous crossing.
+   Each level settles for three periods (at least 1.5 s), so the supply is in its rhythm of
+   bursts, before a record of 1.34 s (2.68 s for the 200 ms burst) at 16 bit is taken. The
+   record holds at least one whole burst wherever it starts. The burst is found from the
+   peak-to-peak level of each cycle, and its THD and power are taken over its last 5 cycles,
+   ending 2 cycles before its end, where the supply has sagged most. The crossing is narrowed
+   to 0.5 dB.
+
+The power at the threshold is interpolated between the two levels around it, on log THD
+against log power. THD comes from a least-squares fit of the tone and its harmonics over
+whole cycles.
+
+**Limits.** The continuous sine goes up to Max. output power; the bursts up to **twice** it
+(+3 dB): at 4–10 % duty their average power is small. A stage that reaches its cap, or the
+generator limit, without clipping says so: *not reached up to 30 W (2 × Max. output power)*,
+or *not reached: the generator limit came first*. A capture more than 10 % above its cap
+stops the run (a wrong gain). A lowered Max. output power or generator limit is followed at
+once. A channel with hardly any signal at the gain measurement is left out (*CH2: no
+signal*). Leaving the tab stops the run.
+
+**Results.**
+- **Result box**, per channel: the continuous power at the threshold, the 20 ms burst power,
+  the **dynamic headroom** in dB, the **droop** in the clipping burst (how far the
+  fundamental falls from the start of the burst to its last cycles, and the positive and
+  negative peaks apart: a sag of one half points at that half's output tube or its supply),
+  and with the longer bursts their powers and the **supply time constant** τ.
+- **Top plot**: the positive and negative peak of every cycle through one period, at the first
+  level that reaches the threshold; *Envelope of* picks the burst length. A sloping top
+  through the burst is the supply sagging.
+- **Bottom plot**: the power at the threshold against burst length (log axis), the
+  continuous power dotted, and the fitted P(T) = P<sub>continuous</sub> + ΔP·e<sup>−T/τ</sup>
+  dash-dotted. τ is given when at least three bursts lie 2 % or more above the continuous
+  power.
+- **Export CSV…**: a summary per channel (continuous and burst powers, headroom, τ, droops)
+  and every point (stage, burst length, generator level, output, power, THD, H2, H3, droops,
+  range clipped).
+
+In Simulate the run takes about 10 s and reads about +0.8 dB of headroom and τ ≈ 70 ms (the
+model's supply: 80 ms; the fit simplifies how the sag sets the clipping). With the HS3 it should
+take about 2–3 minutes with all four burst lengths, most of it in the settling. The sequence always runs the sweep, not this
+mode.
 
 ## 17. THD vs frequency tab
 
@@ -2518,6 +2601,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `levels.py` | Output-level fields (power in W, shown and typed as W, V rms, dBV or dBu) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and its pure-numpy analysis |
 | `power_tab.py` | THD vs power tab (level-stepping sweep, simulated tube amplifier) |
+| `headroom.py`, `headroom_analysis.py` | THD vs power, Dynamic headroom: the IHF burst worker, the simulated amplifier with a sagging supply, the page, and the analysis (burst finding, harmonic fit, droop, power at the threshold, supply time constant) |
 | `freq_tab.py` | THD vs frequency tab (fixed power or power bandwidth, mains-avoiding frequency grid) |
 | `grid_block.py` | Grid blocking at the output-tube grid (Overload recovery, CH1 at the grid): bias, peak envelopes, recovery fit (shift, τ), grid-current onset, node check, simulated grid |
 | `step_tab.py`, `step_analysis.py` | Square & stability tab (square wave, oscillation check, overload recovery, simulated amplifier) and its analysis (period folding, rise time / overshoot / ringing / tilt, wideband lines, burst envelope) |
@@ -2546,7 +2630,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-1984 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2006 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -2567,7 +2651,10 @@ shown under drive, the conduction angle and class-A limit against a two-tube mod
 bias shift, the power estimates, the refusals and stops of the steps, Live trim, CSV and
 settings); the quick wins of the feature proposals (the least-damped pole's Q and decay
 time in the Square wave result, the motorboating check's slow line and envelope pumping with
-drift left out, and the FFT tab's H2 min-hold); the XY transfer analysis (gain and delay taken out, a crossover kink,
+drift left out, and the FFT tab's H2 min-hold); dynamic headroom (the burst timing, the harmonic fit, finding
+the burst and its droop, the power at the threshold, the supply time constant, the stepping
+against a simulated sagging supply, the power and generator caps, a dead channel, Stop, CSV,
+the reference, the settings, and the sequence keeping the sweep); the XY transfer analysis (gain and delay taken out, a crossover kink,
 asymmetric clipping of an inverting amplifier, self-referenced against the output's own
 fundamental); the bias and balance maths (imbalance and phase error, input impedance with the
 HS3's input taken out, the open calibration, ripple of a cathode current); the Bode response summary

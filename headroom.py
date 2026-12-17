@@ -1,0 +1,588 @@
+"""
+THD vs power, "Dynamic headroom (IHF tone burst)": the worker, the simulated amplifier with a
+sagging supply, and the page of plots. The analysis is in headroom_analysis.py.
+
+Wiring as the THD vs power sweep: the generator to both amplifier inputs, each output on its
+load to CH1 / CH2, both channels driven at once (they share the supply, as with music).
+
+The run measures the gain with a small tone, then steps a continuous sine up until THD
+reaches the chosen threshold (or Max. output power), then the IHF burst (20 ms of the tone,
+480 ms at -20 dB) and optionally 50, 100 and 200 ms bursts (10 % duty), each stepped up from
+the continuous clipping level until the last cycles of the burst reach the threshold (or
+twice Max. output power). Each crossing is refined by bisection and the power at the
+threshold interpolated.
+"""
+
+import math
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+
+import headroom_analysis as ha
+import step_analysis as sa
+from hs3_common import Aborted, driver_error
+from power_tab import LogAxis, fmt_w
+from step_tab import POWER_MARGIN, SimStep, StepHS3, StepWorker
+from thd_tab import CH_COLORS
+
+N_BUF = 262144             # generator buffer: one period of the burst pattern
+N_REC = 131072             # scope record (16 bit): 1.34 s at 97.7 kSa/s, 2.68 s at 48.8 kSa/s
+FS_GAIN = 97656.25
+N_GAIN = 32768
+BURST_CAP = 2.0            # bursts may reach twice Max. output power (+3 dB) …
+LIMIT_AIM = 0.97           # … the ramp aims this far below a cap
+CONT_START = 1 / 20        # continuous: start at a twentieth of Max. output power (−13 dB)
+CONT_STEP_DB = 2.0
+CONT_REFINE = 3            # bisections of the crossing: 0.25 dB
+BURST_START_DB = -1.0      # bursts start 1 dB below the continuous crossing
+BURST_STEP_DB = 1.0
+BURST_REFINE = 2
+DOWN_TRIES = 3             # the first point already above the threshold: step down
+SETTLE_CONT_S = 2.0        # a continuous level: the supply sags in about a second
+SETTLE_PERIODS = 3         # bursts: settle 3 periods (at least 1.5 s)
+MAX_POINTS = 30            # per stage
+FIND_TRIES = 3             # captures to find a complete burst
+THRESHOLDS = (1.0, 3.0, 10.0)
+F_RANGE = (500.0, 5000.0)  # at least 10 cycles in 20 ms; 5 kHz keeps H10 below 50 kHz
+
+# the simulated amplifier: soft-hard clipping at a voltage that sags with the supply. The
+# two channels share it: the sag follows their combined demand with time constant tau.
+SIM = [dict(gain=20.0, v0=13.5), dict(gain=18.5, v0=12.5)]
+SAG = dict(sigma=0.5, tau=0.08)
+
+
+class SimHeadroom(SimStep):
+    """Push-pull amplifier on a supply with a reservoir: the clip voltage falls by up to
+    sigma·(demand) with time constant tau (a valve rectifier, a modest reservoir)."""
+
+    PRE_S = 1.0                # history simulated before the record (12 τ)
+
+    def _sag(self, u, fs):
+        blk = max(1, int(round(fs * 1e-3)))
+        m = len(u) // blk
+        d = np.zeros(m)
+        for q in SIM:
+            x = q["gain"] * u[:m * blk].reshape(m, blk) / q["v0"]
+            d += np.minimum(x ** 2, 1.0).mean(axis=1)
+        d /= len(SIM)
+        a = math.exp(-blk / fs / SAG["tau"])
+        s = np.empty(m)
+        acc = 0.0
+        for i, v in enumerate((SAG["sigma"] * d).tolist()):
+            acc = acc * a + (1 - a) * v
+            s[i] = acc
+        full = np.repeat(s, blk)
+        return np.concatenate([full, np.full(len(u) - len(full), s[-1] if m else 0.0)])
+
+    def _channel(self, ch, fs, n, t0):
+        if self.kind != "arb":
+            return super()._channel(ch, fs, n, t0)
+        n_pre = int(self.PRE_S * fs)
+        tt = t0 - n_pre / fs + np.arange(n + n_pre) / fs
+        u = self.amp * self.buf[(tt * self.fa).astype(np.int64) % len(self.buf)]
+        s = self._sag(u, fs)
+        p = SIM[ch]
+        vc = p["v0"] * (1 - s)
+        x = p["gain"] * u
+        y = x / (1 + np.abs(x / vc) ** 6) ** (1 / 6) + 1e-3 * x ** 2 / p["v0"]
+        return y[n_pre:]
+
+
+class HeadroomWorker(StepWorker):
+    """cfg: run, f, channels, thr (%), lengths (all burst lengths or only the IHF one),
+    load, max_power, gen_limit, simulate, probes."""
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self._cap_factor = None          # the power cap of the stage running (1 or 2)
+        self._gains = {}
+        self._stages = []
+        self._live = []
+        self._f = cfg.f
+
+    # ---- limits pushed by the tab
+    def set_limits(self, gen_limit=None, max_power=None, max_thd=None, load=None):
+        self._push(gen_limit=gen_limit, max_power=max_power, load=load)
+
+    def _vin_cap(self, factor=None):
+        """The highest generator level now: the generator limit, and the level that gives
+        factor × Max. output power on the channel with the highest gain."""
+        c = self.cfg
+        cap = c.gen_limit
+        factor = self._cap_factor if factor is None else factor
+        if factor is not None and self._gains:
+            g = max(self._gains[ch] for ch in self._live) if self._live else None
+            if g:
+                cap = min(cap, math.sqrt(2 * c.load * factor * c.max_power) / g)
+        return cap
+
+    def _drive_cap(self):
+        return self._vin_cap()
+
+    # ---- run
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            self.status.emit("Opening instrument…")
+            dev = SimHeadroom(c) if c.simulate else StepHS3(probes=getattr(c, "probes", None))
+            dev.should_stop = self._stopping
+            if self._stop:
+                raise Aborted
+            self._measure(dev)
+            notes = []
+            if self._dead:
+                notes.append("Hardly any signal at "
+                             + ", ".join(f"CH{ch + 1}" for ch in self._dead)
+                             + " (check the wiring)")
+            self.status.emit("Done" + (" · ⚠ " + "; ".join(notes) if notes else ""))
+        except Aborted:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                try:
+                    if self._driven:
+                        self._tone_off(dev)
+                except Exception:
+                    pass
+                dev.close()
+
+    def _snapshot(self):
+        c = self.cfg
+        return dict(run=c.run, f=self._f, load=c.load, thr=c.thr, max_power=c.max_power,
+                    channels=list(self._live), dead=list(self._dead),
+                    gains=dict(self._gains),
+                    stages=[dict(s, points=list(s["points"]), p_thr=dict(s["p_thr"]),
+                                 capped=dict(s["capped"])) for s in self._stages])
+
+    def _emit(self):
+        self.result.emit(self._snapshot())
+
+    def _measure(self, dev):
+        c = self.cfg
+        dev.set_resolution(16)
+        rng = [dev.set_range(ch, 8) for ch in (0, 1)]
+        self.status.emit("Measuring the gain…")
+        fa_nom = ha.awg_rate(0.0, N_BUF)
+        buf, f_nom = sa.flat_buffer(N_BUF, fa_nom, c.f, 1.0)
+        self._adopt_limit()
+        probe = self._probe()
+        fa = dev.arbitrary(buf, fa_nom, probe) or fa_nom
+        self._driven = probe
+        f_t = f_nom * fa / fa_nom
+        self._f = f_t
+        self._settle(1.0, dev)
+        (fs, xs, _), probe = self._gain_capture(
+            dev, 0.7, lambda: self._capture(dev, FS_GAIN, N_GAIN, rng))
+        amps = [ha.steady_point(x, fs, f_t, 3)["v1"] for x in xs]
+        self._check_gain(amps, probe)
+        self._dead = self._no_signal(amps, probe)
+        self._live = [ch for ch in c.channels if ch not in self._dead]
+        self._gains = {ch: amps[ch] / probe for ch in self._live}
+
+        # ---- continuous
+        st = self._new_stage("cont", None)
+        self._load(dev, st, fa_nom, probe)
+        self._cap_factor = 1.0
+        p0 = CONT_START * c.max_power
+        vin0 = min(math.sqrt(2 * c.load * p0) / max(self._gains.values()), self._vin_cap())
+        self._ramp(dev, st, rng, vin0, CONT_STEP_DB, CONT_REFINE)
+        # ---- bursts, from the continuous crossing
+        start = [ha.bracket(st["points"], ch, c.thr) for ch in self._live]
+        lows = [b[0] for b in start if b is not None]
+        vin_b = (min(lows) if lows else max(p["vin"] for p in st["points"])) \
+            * 10 ** (BURST_START_DB / 20)
+        for ms in (ha.BURSTS_MS if c.lengths else (ha.IHF_MS,)):
+            if self._stop:
+                raise Aborted
+            st = self._new_stage(ms, ms / 1000)
+            self._cap_factor = BURST_CAP
+            self._load(dev, st, ha.awg_rate(ms / 1000, N_BUF), min(vin_b, self._vin_cap()))
+            self._ramp(dev, st, rng, vin_b, BURST_STEP_DB, BURST_REFINE)
+
+    def _new_stage(self, key, burst_s):
+        st = dict(key=key, burst_s=burst_s, burst_ms=None if burst_s is None else key,
+                  points=[], p_thr={}, capped={}, done=False)
+        self._stages.append(st)
+        return st
+
+    def _load(self, dev, st, fa_nom, vin):
+        """Load the stage's buffer (a continuous tone, or the burst pattern) at vin."""
+        c = self.cfg
+        if st["burst_s"] is None:
+            buf, f_nom = sa.flat_buffer(N_BUF, fa_nom, c.f, 1.0)
+            nb = None
+        else:
+            buf, f_nom, nb = sa.burst_buffer(N_BUF, fa_nom, c.f, st["burst_s"], ha.QUIET_REL)
+        if self._stop:
+            raise Aborted
+        fa = dev.arbitrary(buf, fa_nom, vin) or fa_nom
+        self._driven = vin
+        st["f"] = f_nom * fa / fa_nom
+        st["fa"] = fa
+        if nb is not None:
+            st["burst_act"] = nb / fa            # the burst actually played
+        st["fs"] = (FS_GAIN if st["burst_s"] is None
+                    else ha.scope_rate(st["burst_s"], N_REC))
+        self._f = st["f"]
+
+    def _point(self, dev, st, rng, vin):
+        """Drive vin, settle, capture, analyse: one point of the stage."""
+        c = self.cfg
+        burst = st["burst_s"] is not None
+        self._adopt_limit()
+        vin = min(vin, self._vin_cap())
+        self._set_amp(dev, vin)
+        settle = (max(1.5, SETTLE_PERIODS * ha.period_s(st["burst_s"])) if burst
+                  else SETTLE_CONT_S)
+        label = "continuous sine" if not burst else f"{st['key']} ms bursts"
+        for attempt in range(FIND_TRIES):
+            self.status.emit(f"{label}: {vin * 1e3:.0f} mV pk from the generator…")
+            self._settle(settle, dev)
+            fs, xs, clip = self._capture(dev, st["fs"], N_REC, rng)
+            vin = self._sync_after_capture(dev, vin)
+            res, missing = {}, []
+            for ch in self._live:
+                if burst:
+                    d = ha.burst_point(xs[ch], fs, st["f"], st.get("burst_act", st["burst_s"]))
+                else:
+                    d = ha.steady_point(xs[ch], fs, st["f"])
+                if d is None:
+                    missing.append(ch)
+                    continue
+                d["p"] = ha.power_w(d["v1"], c.load)
+                d["clip"] = bool(clip[ch])
+                res[ch] = d
+            if not missing:
+                break
+        else:
+            raise RuntimeError(
+                "No complete burst found in the record of "
+                + ", ".join(f"CH{ch + 1}" for ch in missing)
+                + ". Is the amplifier's output following the generator (volume, standby)?")
+        self._adopt_limit()
+        cap_p = (BURST_CAP if burst else 1.0) * c.max_power
+        for ch, d in res.items():
+            if d["v1"] > 0:
+                self._gains[ch] = d["v1"] / vin
+            if d["p"] > POWER_MARGIN * cap_p:
+                raise RuntimeError(
+                    f"CH{ch + 1} reached {fmt_w(d['p'])} into {c.load:g} Ω, above "
+                    + ("twice " if burst else "")
+                    + f"the power limit of the Amplifier tab ({fmt_w(c.max_power)}). "
+                    "Check the gain, or raise Max. output power.")
+        p = dict(vin=vin, ch=res)
+        st["points"].append(p)
+        st["p_thr"] = {ch: ha.power_at(st["points"], ch, c.thr) for ch in self._live}
+        self._emit()
+        return p
+
+    def _ramp(self, dev, st, rng, vin0, step_db, n_refine):
+        c = self.cfg
+        vin = min(vin0, self._vin_cap())
+        while True:
+            if self._stop:
+                raise Aborted
+            self._point(dev, st, rng, vin)
+            if all(ha.crossed(st["points"], ch, c.thr) for ch in self._live):
+                break
+            cap = self._vin_cap()
+            if vin >= cap * 0.999 or len(st["points"]) >= MAX_POINTS:
+                why = ("generator" if cap >= c.gen_limit * 0.999 else "power")
+                for ch in self._live:
+                    if not ha.crossed(st["points"], ch, c.thr):
+                        st["capped"][ch] = why
+                break
+            vin = min(vin * 10 ** (step_db / 20), cap * LIMIT_AIM
+                      if vin < cap * LIMIT_AIM * 0.999 else cap)
+        # the first point already above the threshold: step down for a point below it
+        for _ in range(DOWN_TRIES):
+            low = min(p["vin"] for p in st["points"])
+            first = next(p for p in st["points"] if p["vin"] == low)
+            if not any(first["ch"][ch]["thd"] >= c.thr for ch in self._live if ch in first["ch"]):
+                break
+            if self._stop:
+                raise Aborted
+            self._point(dev, st, rng, low * 10 ** (-2 * step_db / 20))
+        for _ in range(n_refine):
+            for ch in self._live:
+                br = ha.bracket(st["points"], ch, c.thr)
+                if br is None:
+                    continue
+                mid = math.sqrt(br[0] * br[1])
+                if any(abs(p["vin"] / mid - 1) < 1e-3 for p in st["points"]):
+                    continue
+                if self._stop:
+                    raise Aborted
+                self._point(dev, st, rng, mid)
+        st["done"] = True
+        self._emit()
+
+
+# --------------------------------------------------------------------------- #
+# Results
+# --------------------------------------------------------------------------- #
+def summarize(snap):
+    """Per channel: p_cont, p_burst {ms: W}, headroom_db (IHF), tau_s, droop (env_point of
+    the IHF burst) and capped notes {stage key: why}."""
+    out = {}
+    stages = snap["stages"]
+    for ch in snap["channels"]:
+        r = dict(p_cont=None, p_burst={}, headroom_db=None, tau_s=None, droop=None,
+                 droop_pos=None, droop_neg=None, capped={})
+        for st in stages:
+            p = st["p_thr"].get(ch)
+            if st["capped"].get(ch):
+                r["capped"][st["key"]] = st["capped"][ch]
+            if st["key"] == "cont":
+                r["p_cont"] = p
+            else:
+                r["p_burst"][st["key"]] = p
+                if st["key"] == ha.IHF_MS:
+                    pt = env_point(st, ch, snap["thr"])
+                    if pt is not None:
+                        d = pt["ch"][ch]
+                        r["droop"], r["droop_pos"], r["droop_neg"] = (
+                            d["droop"], d["droop_pos"], d["droop_neg"])
+        r["headroom_db"] = ha.headroom_db(r["p_burst"].get(ha.IHF_MS), r["p_cont"])
+        ms = sorted(r["p_burst"])
+        r["tau_s"], r["dp"] = ha.supply_tau([m / 1000 for m in ms],
+                                            [r["p_burst"][m] for m in ms], r["p_cont"])
+        out[ch] = r
+    return out
+
+
+def env_point(st, ch, thr):
+    """The point of a stage shown in the envelope plot and giving the droop: the lowest drive
+    that reaches the threshold (the burst just clipping, where the supply's sag shows in the
+    output), else the highest drive."""
+    pts = [p for p in st["points"] if ch in p["ch"]]
+    if not pts:
+        return None
+    above = [p for p in pts if p["ch"][ch]["thd"] >= thr]
+    return (min(above, key=lambda p: p["vin"]) if above
+            else max(pts, key=lambda p: p["vin"]))
+
+
+def _capped_text(why, cont, snap):
+    lim = snap["max_power"] * (1 if cont else BURST_CAP)
+    if why == "generator":
+        return "not reached: the generator limit came first"
+    return f"not reached up to {fmt_w(lim)}" + ("" if cont else " (2 × Max. output power)")
+
+
+def summary_html(snap, ref=None):
+    thr = snap["thr"]
+    res = summarize(snap)
+    rres = summarize(ref) if ref else {}
+    lines = []
+    for ch in snap["channels"]:
+        r = res[ch]
+        col = CH_COLORS[ch]
+        lines.append(f"<b style='color:{col}'>CH{ch + 1}</b>")
+        cont = (fmt_w(r["p_cont"]) if r["p_cont"] else
+                _capped_text(r["capped"].get("cont"), True, snap) if "cont" in r["capped"]
+                else "–")
+        lines.append(f"&nbsp;&nbsp;continuous at {thr:g} % THD: <b>{cont}</b>")
+        if ha.IHF_MS in r["p_burst"] or ha.IHF_MS in r["capped"]:
+            pb = r["p_burst"].get(ha.IHF_MS)
+            txt = (fmt_w(pb) if pb else _capped_text(r["capped"].get(ha.IHF_MS), False, snap)
+                   if ha.IHF_MS in r["capped"] else "–")
+            lines.append(f"&nbsp;&nbsp;{ha.IHF_MS} ms burst (IHF): <b>{txt}</b>")
+            if r["headroom_db"] is not None:
+                lines.append(f"&nbsp;&nbsp;dynamic headroom: <b>{ha.fmt_db(r['headroom_db'])}"
+                             "</b>")
+        if r["droop"] is not None and r["droop"] == r["droop"]:
+            lines.append(f"&nbsp;&nbsp;droop in the clipping burst: {100 * r['droop']:.1f} % "
+                         f"(+ peaks {100 * r['droop_pos']:.1f} %, − peaks "
+                         f"{100 * r['droop_neg']:.1f} %)")
+        longer = [m for m in sorted(r["p_burst"]) if m != ha.IHF_MS]
+        if longer:
+            parts = [f"{m} ms {fmt_w(r['p_burst'][m]) if r['p_burst'][m] else '–'}"
+                     for m in longer]
+            tau = (f" → supply τ ≈ {r['tau_s'] * 1e3:.0f} ms" if r["tau_s"] is not None
+                   else "")
+            lines.append("&nbsp;&nbsp;" + " · ".join(parts) + tau)
+        rr = rres.get(ch)
+        if rr is not None:
+            lines.append("&nbsp;&nbsp;<span style='color:gray'>reference: continuous "
+                         f"{fmt_w(rr['p_cont']) if rr['p_cont'] else '–'}, IHF "
+                         f"{fmt_w(rr['p_burst'].get(ha.IHF_MS)) if rr['p_burst'].get(ha.IHF_MS) else '–'}"
+                         f", headroom {ha.fmt_db(rr['headroom_db'])}</span>")
+        if any(d["clip"] for st in snap["stages"] for p in st["points"]
+               for c2, d in p["ch"].items() if c2 == ch):
+            lines.append("&nbsp;&nbsp;<b style='color:#d62728'>⚠ the scope's range clipped "
+                         "on some captures</b>")
+    for ch in snap.get("dead", []):
+        lines.append(f"<b style='color:#d62728'>CH{ch + 1}: no signal</b> (check the wiring)")
+    lines.append("<span style='color:gray'>Burst: 20 ms of the tone, 480 ms at −20 dB "
+                 "(IHF); longer bursts at 10 % duty. Clipping: THD of the last cycles of the "
+                 "burst. A stiff supply (solid-state rectifier, large reservoir) gives little "
+                 "headroom and a high continuous power; a soft one (valve rectifier) more "
+                 "headroom.</span>")
+    return "<br>".join(lines)
+
+
+CSV_SUMMARY = (["channel", "p_continuous_w"] + [f"p_burst_{m}ms_w" for m in ha.BURSTS_MS]
+               + ["dynamic_headroom_db", "supply_tau_s", "droop", "droop_pos", "droop_neg"])
+CSV_POINTS = ["stage", "burst_ms", "gen_vpk", "channel", "out_vpk", "power_w", "thd_pct",
+              "h2_pct", "h3_pct", "droop", "droop_pos", "droop_neg", "range_clipped"]
+
+
+def _v(x):
+    return "" if x is None or (isinstance(x, float) and x != x) else x
+
+
+def csv_rows(snap):
+    """(summary rows, point rows) for the CSV."""
+    res = summarize(snap)
+    summ = []
+    for ch in snap["channels"]:
+        r = res[ch]
+        summ.append([f"CH{ch + 1}", _v(r["p_cont"])]
+                    + [_v(r["p_burst"].get(m)) for m in ha.BURSTS_MS]
+                    + [_v(r["headroom_db"]), _v(r["tau_s"]), _v(r["droop"]),
+                       _v(r["droop_pos"]), _v(r["droop_neg"])])
+    pts = []
+    for st in snap["stages"]:
+        for p in sorted(st["points"], key=lambda q: q["vin"]):
+            for ch, d in sorted(p["ch"].items()):
+                pts.append(["continuous" if st["key"] == "cont" else "burst",
+                            _v(st["burst_ms"]), p["vin"], f"CH{ch + 1}", d["v1"], d["p"],
+                            d["thd"], _v(d["h2"]), _v(d["h3"]), _v(d["droop"]),
+                            _v(d["droop_pos"]), _v(d["droop_neg"]),
+                            "yes" if d["clip"] else "no"])
+    return summ, pts
+
+
+# --------------------------------------------------------------------------- #
+# Page
+# --------------------------------------------------------------------------- #
+class HeadroomPage(QWidget):
+    """Top: the output's peaks per cycle through one burst period, at the first level that
+    reaches the threshold. Bottom: power at the threshold against burst length, the continuous power
+    as a dashed line. Right: the result."""
+
+    def __init__(self):
+        super().__init__()
+        self.snap = None
+        self.ref = None
+        self.env_sel = QComboBox()
+        self.env_sel.setToolTip("The burst length whose envelope is shown.")
+        self.env_sel.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.env_sel.setMinimumContentsLength(12)
+        self.env_sel.currentIndexChanged.connect(lambda *_: self.redraw())
+        self.env_plot = pg.PlotWidget()
+        self.env_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.env_plot.setLabel("bottom", "Time from the burst's start", units="s")
+        self.env_plot.setLabel("left", "Output peaks per cycle", units="V")
+        self.len_plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom",
+                                                                   lambda v: f"{v:g} ms")})
+        self.len_plot.setLogMode(x=True, y=False)
+        self.len_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.len_plot.setLabel("bottom", "Burst length")
+        self.len_plot.setLabel("left", "Power at the THD threshold", units="W")
+        self.key = QLabel()
+        self.key.setWordWrap(True)
+        self.result = QLabel("Start the measurement: the result appears here.")
+        self.result.setWordWrap(True)
+        self.result.setTextFormat(Qt.RichText)
+        self.result.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        f = self.result.font()
+        f.setPointSizeF(f.pointSizeF() * 1.15)
+        self.result.setFont(f)
+        self.result.setMinimumWidth(260)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Envelope of"))
+        top.addWidget(self.env_sel)
+        top.addStretch()
+        plots = QVBoxLayout()
+        plots.addLayout(top)
+        plots.addWidget(self.env_plot, 1)
+        plots.addWidget(self.len_plot, 1)
+        plots.addWidget(self.key)
+        lay = QHBoxLayout(self)
+        lay.addLayout(plots, 3)
+        lay.addWidget(self.result, 1)
+
+    def clear(self):
+        self.snap = None
+        self.env_plot.clear()
+        self.len_plot.clear()
+        self.env_sel.blockSignals(True)
+        self.env_sel.clear()
+        self.env_sel.blockSignals(False)
+        self.key.setText("")
+        self.result.setText("Start the measurement: the result appears here.")
+
+    def set_ref(self, ref):
+        self.ref = ref
+        self.redraw()
+
+    def show_result(self, snap):
+        self.snap = snap
+        keys = [st["key"] for st in snap["stages"] if st["key"] != "cont"]
+        have = [self.env_sel.itemData(i) for i in range(self.env_sel.count())]
+        if keys != have:
+            cur = self.env_sel.currentData()
+            self.env_sel.blockSignals(True)
+            self.env_sel.clear()
+            for k in keys:
+                self.env_sel.addItem(f"{k} ms" + (" (IHF)" if k == ha.IHF_MS else ""), k)
+            i = keys.index(cur) if cur in keys else 0
+            self.env_sel.setCurrentIndex(i)
+            self.env_sel.blockSignals(False)
+        self.redraw()
+
+    def redraw(self):
+        self.env_plot.clear()
+        self.len_plot.clear()
+        snap = self.snap
+        if snap is None:
+            return
+        key = self.env_sel.currentData()
+        for s, style, width in ((self.ref, Qt.DashLine, 1.0), (snap, Qt.SolidLine, 1.5)):
+            if s is None:
+                continue
+            res = summarize(s)
+            for ch in s["channels"]:
+                col = CH_COLORS[ch] if s is snap else "#999"
+                pen = pg.mkPen(col, width=width, style=style)
+                st = next((x for x in s["stages"] if x["key"] == key), None)
+                if st is not None:
+                    pt = env_point(st, ch, s["thr"])
+                    if pt is not None and pt["ch"][ch]["env"] is not None:
+                        t, pos, neg = pt["ch"][ch]["env"]
+                        per = ha.period_s(st["burst_s"])
+                        sel = (t >= -0.1 * per) & (t <= 0.9 * per)
+                        self.env_plot.plot(t[sel], pos[sel], pen=pen)
+                        self.env_plot.plot(t[sel], neg[sel], pen=pen)
+                r = res[ch]
+                ms = sorted(m for m, p in r["p_burst"].items() if p)
+                if ms:
+                    self.len_plot.plot([float(m) for m in ms],
+                                       [r["p_burst"][m] for m in ms], pen=pen, symbol="o",
+                                       symbolBrush=col, symbolPen=col, symbolSize=7)
+                if r["p_cont"]:
+                    line = pg.InfiniteLine(pos=r["p_cont"], angle=0,
+                                           pen=pg.mkPen(col, style=Qt.DotLine))
+                    self.len_plot.addItem(line)
+                if s is snap and r["tau_s"] is not None:
+                    tt = np.linspace(15, 250, 60)
+                    self.len_plot.plot(tt,
+                                       r["p_cont"] + r["dp"] * np.exp(-tt / 1000 / r["tau_s"]),
+                                       pen=pg.mkPen(col, width=1, style=Qt.DashDotLine))
+        self.len_plot.setXRange(math.log10(15), math.log10(250), padding=0.02)
+        key_txt = [f"<span style='color:{CH_COLORS[ch]}'>■ CH{ch + 1}</span>"
+                   for ch in snap["channels"]]
+        key_txt.append("top: + and − peak of each cycle at the first level that reaches "
+                       "the threshold; bottom: ● burst, ····· continuous, −·− fitted supply "
+                       "time constant")
+        if self.ref is not None:
+            key_txt.append("<span style='color:#999'>- - reference</span>")
+        self.key.setText(" &nbsp; ".join(key_txt))
+        self.result.setText(summary_html(snap, self.ref))

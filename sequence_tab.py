@@ -901,6 +901,8 @@ class SequenceTab(QWidget):
             tab.clear()                               # the report holds only this step's sweep
             self._set(tab.direction, 0 if key == "xt_lr" else 1)
             self._set(tab.power, P)
+        elif key == "thd_p":
+            self._set(tab.mode, 0)                     # the sweep, not the burst mode
         elif key in ("zout_l", "zout_r"):
             tab.clear()
             self._set(tab.method, 0)                   # injection: no load swapping

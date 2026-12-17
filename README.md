@@ -50,7 +50,9 @@ light and dark themes.
 - **THD vs power** — THD, THD+N, H2 and H3 of both channels against their output power, stepped
   logarithmically and re-levelled per step (tube amplifiers compress) up to the THD or power
   limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies to show output-transformer
-  saturation.
+  saturation. A second mode measures the **dynamic headroom** with the IHF tone burst: the
+  power at clipping in a 20 ms burst against a continuous sine, and with longer bursts the
+  supply's time constant (for rectifier and supply changes).
 - **THD vs frequency** — THD, THD+N, H2 and H3 of both channels from 20 Hz to 20 kHz at one
   output power, re-levelled per frequency; or the **power bandwidth**: the power at a THD level
   per frequency, with its half-power points.
@@ -164,6 +166,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `levels.py` | Output-level fields in W, V rms, dBV or dBu |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
 | `power_tab.py` | THD vs power tab |
+| `headroom.py`, `headroom_analysis.py` | Dynamic headroom (THD vs power) and its analysis |
 | `freq_tab.py` | THD vs frequency tab |
 | `step_tab.py`, `step_analysis.py` | Square & stability tab and analysis |
 | `grid_block.py` | Grid blocking at the output-tube grid (Overload recovery) |

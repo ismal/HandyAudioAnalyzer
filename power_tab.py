@@ -29,11 +29,11 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
-    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 import thd_analysis as ta
-from hs3_common import driver_error, wait, Aborted
+from hs3_common import driver_error, probe_factors, wait, Aborted
 from si_units import fmt_freq, parse_freq
 from thd_tab import (CH_COLORS, CLIP_FRACTION, HS3_RANGES, NOMINAL_RATES, Hs3Backend,
                      pick_range, range_list, theme_color)
@@ -56,6 +56,10 @@ NO_SIGNAL = 0.01      # a channel below 1 % (−40 dB) of the expected output ha
 FOLLOW_FRAC = 0.1     # a step that gives less than 10 % of the rise asked for (in dB) ...
 FOLLOW_MIN = 1.2      # ... of at least 1.2x the power, twice in a row: output stuck (FFT9-5)
 NAN = float("nan")
+
+
+MODES = ["THD vs power sweep", "Dynamic headroom (IHF tone burst)"]
+HEADROOM = 1
 
 
 def check_probe_gain(gain):
@@ -987,17 +991,67 @@ class PowerTab(QWidget):
         self.bandwidth = QLineEdit("20k")
         self.bandwidth.setToolTip("Upper band edge for THD+N (Hz).")
         self.simulate = QCheckBox("Simulate (tube amplifier, no hardware)")
+        self.mode = QComboBox()
+        self.mode.addItems(MODES)
+        self.mode.setToolTip(
+            "THD vs power sweep: distortion against output power with a continuous sine.\n"
+            "Dynamic headroom: the power at clipping with the IHF tone burst (20 ms of the\n"
+            "tone, 480 ms at -20 dB) against a continuous sine; optionally longer bursts\n"
+            "for the supply's time constant. For rectifier and supply changes.")
+        top_form = QFormLayout()
+        top_form.addRow("Mode", self.mode)
+        top_form.addRow("Channels", self.channel)
+        top_form.addRow(self.simulate)
+        top_box = QGroupBox("Measurement")
+        top_box.setLayout(top_form)
         form = QFormLayout()
         form.addRow("Frequencies", self.freqs)
-        form.addRow("Channels", self.channel)
         form.addRow("Start power", self.p_start)
         form.addRow("Steps / decade", self.ppd)
         form.addRow("Harmonics", self.n_harm)
         form.addRow("Averages", self.n_avg)
         form.addRow("THD+N band high", self.bandwidth)
-        form.addRow(self.simulate)
         box = QGroupBox("Sweep")
         box.setLayout(form)
+        self.sweep_box = box
+
+        # ---- dynamic headroom ----
+        import headroom as hr         # here: headroom imports step_tab, which imports this module
+        self.hr_freq = QLineEdit("1k")
+        self.hr_freq.setToolTip("Tone of the bursts and of the continuous sine (Hz); IHF uses "
+                                "1 kHz. 500 Hz … 5 kHz.")
+        self.hr_thd = QComboBox()
+        for v in hr.THRESHOLDS:
+            self.hr_thd.addItem(f"{v:g} %", v)
+        self.hr_thd.setToolTip("THD at which the output counts as clipping, for the burst "
+                               "(its last cycles)\nand for the continuous sine.")
+        self.hr_lengths = QCheckBox("Also 50, 100, 200 ms bursts")
+        self.hr_lengths.setChecked(True)
+        self.hr_lengths.setToolTip(
+            "Besides the IHF 20 ms burst, 50, 100 and 200 ms bursts (10 % duty): the power at\n"
+            "clipping falls with the burst length towards the continuous power, with the\n"
+            "supply's time constant.")
+        self.hr_ref_btn = QPushButton("Store as reference")
+        self.hr_ref_btn.setToolTip("Keep this result (dashed, grey) to compare, e.g. before a "
+                                   "rectifier swap.")
+        self.hr_ref_btn.setEnabled(False)
+        self.hr_ref_btn.clicked.connect(self._store_hr_ref)
+        self.hr_clear_ref_btn = QPushButton("Clear reference")
+        self.hr_clear_ref_btn.setEnabled(False)
+        self.hr_clear_ref_btn.clicked.connect(self._clear_hr_ref)
+        hform = QFormLayout()
+        hform.addRow("Frequency", self.hr_freq)
+        hform.addRow("Clipping at THD", self.hr_thd)
+        hform.addRow(self.hr_lengths)
+        rrow = QHBoxLayout()
+        rrow.addWidget(self.hr_ref_btn)
+        rrow.addWidget(self.hr_clear_ref_btn)
+        hform.addRow(rrow)
+        self.hr_box = QGroupBox("Tone burst")
+        self.hr_box.setLayout(hform)
+        self.hr_page = hr.HeadroomPage()
+        self.hr_last = None
+        self.hr_ref = None
 
         self.limits = QLabel()
         self.limits.setWordWrap(True)
@@ -1044,8 +1098,9 @@ class PowerTab(QWidget):
         wiring.setWordWrap(True)
 
         left = QVBoxLayout()
-        for w in (wiring, box, lim_box, disp_box):
+        for w in (wiring, top_box, box, self.hr_box, lim_box, disp_box):
             left.addWidget(w)
+        self.disp_box = disp_box
         left.addLayout(brow)
         left.addWidget(self.export_btn)
         left.addWidget(self.status)
@@ -1098,22 +1153,46 @@ class PowerTab(QWidget):
         vs.addWidget(tables)
         vs.setSizes([520, 260])
 
+        self.pages = QStackedWidget()
+        self.pages.addWidget(vs)
+        self.pages.addWidget(self.hr_page)
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
-        layout.addWidget(vs, 1)
+        layout.addWidget(self.pages, 1)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self._mode_changed()
         self.update_from_setup()
         self._update_key([])
+
+    def _mode_changed(self, *_):
+        hr_mode = self.mode.currentIndex() == HEADROOM
+        self.sweep_box.setVisible(not hr_mode)
+        self.disp_box.setVisible(not hr_mode)
+        self.hr_box.setVisible(hr_mode)
+        self.pages.setCurrentIndex(1 if hr_mode else 0)
+        self.start_btn.setText("Start" if hr_mode else "Start sweep")
+        self.export_btn.setEnabled(bool(self.hr_last if hr_mode else self.points)
+                                   and not self.is_running())
+        self.update_from_setup()
 
     # ------------------------------------------------------------------ setup
     def update_from_setup(self):
         s = self.setup
         if s is None:
-            self.limits.setText("Load 8 Ω · max. 15 W · max. THD 10 % · generator ≤ 12 V pk")
+            self.limits.setText(
+                "Load 8 Ω · continuous up to 15 W, bursts up to 30 W · generator ≤ 12 V pk"
+                if self.mode.currentIndex() == HEADROOM
+                else "Load 8 Ω · max. 15 W · max. THD 10 % · generator ≤ 12 V pk")
             return
         lim = s.gen_limit_vpk()
         load = s.load_ohm()
-        self.limits.setText(f"Load {load:g} Ω · stops at {s.max_power_w():g} W or "
-                            f"{s.max_thd_pct():g} % THD · generator ≤ {lim:g} V pk")
+        if self.mode.currentIndex() == HEADROOM:
+            self.limits.setText(f"Load {load:g} Ω · continuous up to {s.max_power_w():g} W, "
+                                f"bursts up to {2 * s.max_power_w():g} W · generator ≤ "
+                                f"{lim:g} V pk")
+        else:
+            self.limits.setText(f"Load {load:g} Ω · stops at {s.max_power_w():g} W or "
+                                f"{s.max_thd_pct():g} % THD · generator ≤ {lim:g} V pk")
         self._push_limits(load=load, max_power=s.max_power_w(), max_thd=s.max_thd_pct(),
                           gen_limit=lim)
 
@@ -1146,6 +1225,9 @@ class PowerTab(QWidget):
 
     def start(self):
         if self.is_running():
+            return
+        if self.mode.currentIndex() == HEADROOM:
+            self._start_headroom()
             return
         try:
             freqs = parse_freqs(self.freqs.text())
@@ -1186,6 +1268,61 @@ class PowerTab(QWidget):
         self._set_running(True)
         self.worker.start()
 
+    def _start_headroom(self):
+        import headroom as hr
+        try:
+            f = parse_freq(self.hr_freq.text())
+            if not hr.F_RANGE[0] <= f <= hr.F_RANGE[1]:
+                raise ValueError("The burst tone must lie between 500 Hz and 5 kHz (at least "
+                                 "10 cycles in a 20 ms burst).")
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid settings", str(e))
+            return
+        load, max_p, _max_thd, gen_lim = self._limits()
+        self._hr_run = getattr(self, "_hr_run", 0) + 1
+        cfg = SimpleNamespace(run=self._hr_run, mode=HEADROOM, f=f,
+                              channels=list(self.channel.currentData()),
+                              thr=self.hr_thd.currentData(),
+                              lengths=self.hr_lengths.isChecked(), load=load, max_power=max_p,
+                              gen_limit=gen_lim, simulate=self.simulate.isChecked(),
+                              probes=probe_factors())
+        if not cfg.simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
+                self.status.setText(msg)
+                QMessageBox.warning(self, "Instrument busy", msg)
+                return
+            self._holding = True
+        self.hr_cfg = cfg
+        self.hr_last = None
+        self.hr_page.clear()
+        self.export_btn.setEnabled(False)
+        self.hr_ref_btn.setEnabled(False)
+        self.worker = hr.HeadroomWorker(cfg)
+        self.worker.result.connect(self._on_hr_result)
+        self.worker.status.connect(self.status.setText)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def _on_hr_result(self, snap):
+        if snap.get("run") != getattr(self, "_hr_run", None):
+            return
+        self.hr_last = snap
+        self.hr_page.show_result(snap)
+
+    def _store_hr_ref(self):
+        if self.hr_last is not None:
+            self.hr_ref = self.hr_last
+            self.hr_page.set_ref(self.hr_ref)
+            self.hr_clear_ref_btn.setEnabled(True)
+
+    def _clear_hr_ref(self):
+        self.hr_ref = None
+        self.hr_page.set_ref(None)
+        self.hr_clear_ref_btn.setEnabled(False)
+
     def stop(self):
         if self.is_running():
             self.worker.stop()
@@ -1209,17 +1346,22 @@ class PowerTab(QWidget):
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         for w in (self.freqs, self.channel, self.p_start, self.ppd, self.n_harm, self.n_avg,
-                  self.bandwidth, self.simulate):
+                  self.bandwidth, self.simulate, self.mode, self.hr_freq, self.hr_thd,
+                  self.hr_lengths):
             w.setEnabled(not running)
+        self.hr_ref_btn.setEnabled(not running and self.hr_last is not None)
 
     def _on_failed(self, msg):
         self.status.setText(f"Error: {msg}")
-        QMessageBox.critical(self, "THD vs power sweep failed", msg)
+        title = ("THD vs power sweep failed" if isinstance(self.worker, PowerSweepWorker)
+                 else "Dynamic headroom failed")
+        QMessageBox.critical(self, title, msg)
 
     def _on_finished(self):
         self._release()
         self._set_running(False)
-        self.export_btn.setEnabled(bool(self.points))
+        hr_mode = not isinstance(self.worker, PowerSweepWorker)
+        self.export_btn.setEnabled(bool(self.hr_last if hr_mode else self.points))
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
 
@@ -1352,6 +1494,9 @@ class PowerTab(QWidget):
 
     # ------------------------------------------------------------------ export
     def export_csv(self):
+        if self.mode.currentIndex() == HEADROOM:
+            self._export_headroom()
+            return
         if not self.points:
             return
         import settings_store
@@ -1389,6 +1534,37 @@ class PowerTab(QWidget):
                     for ch in pts[0]["chs"]:
                         w.writerow([f, ch + 1] + [power_at_thd(pts, ch, lvl) or ""
                                                   for lvl in THD_MARKS])
+        except OSError as e:
+            QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}")
+            return
+        theme.saved_status(self.status, path)
+
+    def _export_headroom(self):
+        import headroom as hr
+        import settings_store
+        snap = self.hr_last
+        if not snap:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export dynamic headroom", os.path.join(settings_store.default_folder(),
+                                                          "dynamic_headroom.csv"),
+            "CSV (*.csv)")
+        if not path:
+            return
+        summ, pts = hr.csv_rows(snap)
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerows(dut_rows(getattr(self, "setup", None)))
+                w.writerow(["# Dynamic headroom (IHF tone burst)",
+                            time.strftime("%Y-%m-%d %H:%M:%S"), f"load {snap['load']:g} ohm",
+                            f"tone {snap['f']:.6g} Hz", f"clipping at {snap['thr']:g} % THD",
+                            "burst 20 ms / 480 ms at -20 dB; longer bursts at 10 % duty"])
+                w.writerow(hr.CSV_SUMMARY)
+                w.writerows(summ)
+                w.writerow([])
+                w.writerow(hr.CSV_POINTS)
+                w.writerows(pts)
         except OSError as e:
             QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}")
             return

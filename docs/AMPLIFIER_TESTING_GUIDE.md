@@ -20,7 +20,7 @@ numbers in them are examples, not measurements.
 4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing)
 5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio)
 6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor, 6.6: input impedance, 6.7: output transformer)
-7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD, 7.6: THD vs frequency and power bandwidth, 7.7: transfer curve)
+7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD, 7.6: THD vs frequency and power bandwidth, 7.7: transfer curve, 7.8: dynamic headroom and the power supply)
 8. [Low-level distortion without the generator's distortion](#8-low-level-distortion-without-the-generators-distortion)
 9. [Channel balance](#9-channel-balance) (9.1: push-pull balance of the phase splitter, 9.2: output stage under drive)
 10. [Oscillation and instability](#10-oscillation-and-instability) (square waves, capacitive load, overload recovery)
@@ -934,6 +934,36 @@ output on CH2 (*Input and output*: shows the real input, polarity and phase too)
    ([9.1](#91-push-pull-balance-phase-splitter)), or the driver running into grid current on
    one side. In a single-ended amplifier some asymmetry is normal (it is the H2).
 
+### 7.8 Dynamic headroom and the power supply
+
+Music has short peaks, and the reservoir capacitors hold B+ up through them: a tube amplifier
+reaches a higher power in a short burst than with a continuous sine. The **THD vs power**
+tab's *Dynamic headroom* mode measures both with the IHF burst (20 ms of 1 kHz, then 480 ms
+at −20 dB) and gives the difference in dB.
+
+1. Wiring as for 7.4: the generator to both inputs, both outputs on their loads to CH1 / CH2.
+   Both channels are driven at once, since they share the supply.
+2. Set Max. output power on the Amplifier tab to the rated power or a little above: the bursts
+   may go to twice it.
+3. **Mode → Dynamic headroom (IHF tone burst)**, keep *Also 50, 100, 200 ms bursts* on,
+   **Start**. It takes 2–3 minutes.
+
+Reading the result:
+- **Continuous power at 1 % THD** is the amplifier's real continuous rating. Compare it with the
+  specifications: well below, with a large headroom, is a supply that sags too much (a weak
+  rectifier tube, dried-out reservoir capacitors, a mains transformer at its limit, low mains).
+- **Dynamic headroom**: a valve rectifier and a modest reservoir give more of it; a stiff supply
+  (silicon rectifier, large reservoir) gives close to 0 dB, with a higher continuous power.
+  Compare the two channels, and the amplifier before and after a change, rather than with a
+  fixed number.
+- **Supply τ** (from the longer bursts): how fast B+ sags. Larger reservoir capacitors make it
+  longer.
+- **Droop** of the burst's peaks that differs between the + and − halves points at one output
+  tube, or at its share of the supply (a screen supply that sags on one side).
+- **Before and after**: *Store as reference* before a rectifier swap, a capacitor change or a
+  new mains transformer, then measure again. Both continuous power and headroom change; the
+  plots show the old result dashed.
+
 ---
 
 ## 8. Low-level distortion without the generator's distortion
@@ -1270,6 +1300,7 @@ Reading it:
 | THD+N much larger than THD | Hum, noise or out-of-band content | [7.3](#73-reading-the-result): low edge 400, bandwidth 20k; [4](#4-hum-measuring-and-hum-balancing), [5](#5-noise-and-signal-to-noise-ratio) |
 | THD at 43 Hz ≫ THD at 997 Hz (high power) | Output transformer saturation | [7.4](#74-thd-vs-output-power), frequencies `997, 43, 23` |
 | Bass boomy or thin on one channel only, both measure flat into the load | Output impedance differs: less feedback on that side, output tube | [6.5](#65-output-impedance-and-damping-factor) Left vs Right |
+| Less power than specified, or less after a rectifier swap | B+ sags: weak rectifier tube, dried-out reservoir capacitors, a soft mains transformer | [7.8](#78-dynamic-headroom-and-the-power-supply) |
 | Bass makes the treble rough; THD fine | Intermodulation: bias shift or B+ sag with the bass, output transformer | [7.5](#75-intermodulation-distortion-imd) SMPTE vs DIN, 2·f1 / 3·f1 |
 | Choked, "farting" sound after loud passages | Grid blocking: coupling capacitors charged by grid current during clipping | [10.3](#103-overload-recovery-grid-blocking) |
 | Oscillates only with a speaker or long cable, fine on the dummy load | Too little phase margin with a capacitive load | [10.2](#102-square-wave-and-capacitive-load-stability-margin) with 0.1–2.2 µF, [10.1](#101-oscillation-check-idle-and-driven) |
