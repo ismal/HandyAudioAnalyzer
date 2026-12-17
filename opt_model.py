@@ -1,0 +1,313 @@
+"""Output transformer model (Bias & balance tab, mode "Output transformer model").
+
+The impedance of the secondary is measured with the primary open (amplifier off): generator →
+series resistor → secondary, CH1 on the generator side, CH2 on the secondary. Referred to the
+secondary, a transformer with its primary open is
+
+    Z = Rw + jω·Ll + (jω·Lm ∥ Rc ∥ 1 / jω·C)
+
+    Rw  the winding resistance (the secondary's plus the primary's / n²)
+    Ll  the leakage inductance
+    Lm  the magnetising (primary) inductance
+    Rc  the core loss
+    C   the winding capacitance (mostly the primary's, × n²)
+
+At low frequencies Z is Rw + jωLm (the primary inductance); Lm and C make a peak (the shunt's
+parallel resonance, a few hundred Hz to a few kHz) and Ll and C a dip (the series resonance,
+the peak of the turns-ratio sweep, tens of kHz). The five values are fitted to the measured Z
+(magnitude and phase, Levenberg-Marquardt on their logarithms) and referred to the primary
+with the turns ratio: L·n², C / n², R·n².
+
+The model then predicts the response of the output stage: the tubes as a source of ra
+(plate to plate) driving the primary, the load on the secondary. The low −3 dB point is set
+by Lm against ra ∥ the reflected load, the high one by Ll and C.
+
+The HS3 drives the primary to only a few volts: the primary inductance is that at a low flux
+(the core's initial permeability), typically 2-5 × below its value at a moderate level and
+far above it near saturation.
+"""
+import math
+
+import numpy as np
+
+KEYS = ("rw", "ll", "lm", "c", "rc")
+NAMES = {"rw": "winding resistance", "ll": "leakage inductance",
+         "lm": "primary inductance", "c": "winding capacitance", "rc": "core loss"}
+MIN_POINTS = 8
+FIT_ITERS = 300
+GOOD_FIT_DB = 1.5          # rms misfit of |Z| above this: the model does not describe it
+RESP_F = (1.0, 1e6)        # the predicted response is computed over this range
+REF_F = 1e3                # … relative to its value here
+SIM = dict(rw=0.54, ll=19.2e-6, lm=40e-3, c=0.65e-6, rc=480.0)   # 25 : 1 on 8 Ω, see SimBalance
+SIM_N = 25.0
+
+
+def z_secondary(f, p):
+    """The model's impedance at the secondary (primary open), complex, for f (Hz)."""
+    s = 2j * np.pi * np.asarray(f, float)
+    ysh = 1 / (s * p["lm"]) + 1 / p["rc"] + s * p["c"]
+    return p["rw"] + s * p["ll"] + 1 / ysh
+
+
+def z_from_h(h, rs, y_scope=0.0):
+    """Impedance at the secondary from H = V2 / V1 and the series resistor, the HS3 input
+    (admittance y_scope) taken out. None when no current flows (H = 1) or the rest is open."""
+    h = complex(h)
+    if not (math.isfinite(h.real) and math.isfinite(h.imag)) or abs(1 - h) < 1e-9:
+        return None
+    zn = rs * h / (1 - h)
+    if zn == 0:
+        return 0j
+    y = 1 / zn - y_scope
+    if abs(y) < 1e-12:
+        return None
+    return 1 / y
+
+
+def resonances(p):
+    """(f_p, f_s): the shunt's parallel resonance (Lm with C) and the series one (Ll with
+    C; the turns-ratio peak)."""
+    fp = 1 / (2 * math.pi * math.sqrt(p["lm"] * p["c"]))
+    lpar = p["ll"] * p["lm"] / (p["ll"] + p["lm"])
+    fs = 1 / (2 * math.pi * math.sqrt(lpar * p["c"]))
+    return fp, fs
+
+
+def _clean(f, z):
+    f = np.asarray(f, float)
+    z = np.asarray([complex(v) if v is not None else complex("nan") for v in z])
+    ok = np.isfinite(f) & np.isfinite(z.real) & np.isfinite(z.imag) & (np.abs(z) > 0)
+    order = np.argsort(f[ok])
+    return f[ok][order], z[ok][order]
+
+
+def initial(f, z):
+    """Starting values from the curve's features: Lm from the low end, the peak (Lm with
+    C, its height Rc), the dip above it (Ll with C)."""
+    w = 2 * np.pi * f
+    k = max(2, len(f) // 10)
+    lm = float(np.median(z.imag[:k] / w[:k]))
+    if not lm > 0:
+        raise ValueError("no inductance at the low end: the secondary does not read as a "
+                         "transformer winding (is CH2 on the secondary, the primary open?)")
+    rw = max(float(np.median(z.real[:k])), 1e-3)
+    mag = np.abs(z)
+    ip = int(np.argmax(mag))
+    rc = max(float(mag[ip]), 2 * rw)
+    fp = f[ip]
+    c = 1 / ((2 * math.pi * fp) ** 2 * lm)
+    ph = np.angle(z)
+    fs = None
+    for i in range(ip, len(f) - 1):
+        if ph[i] < 0 <= ph[i + 1]:
+            a, b = ph[i], ph[i + 1]
+            fs = math.exp(math.log(f[i]) + (math.log(f[i + 1]) - math.log(f[i])) * (-a) / (b - a))
+            break
+    ll = 1 / ((2 * math.pi * (fs or 1.5 * f[-1])) ** 2 * c)
+    return dict(rw=rw, ll=ll, lm=lm, c=c, rc=rc)
+
+
+def _resid(x, f, z):
+    p = dict(zip(KEYS, np.exp(x)))
+    r = np.log(z_secondary(f, p) / z)
+    return np.concatenate([r.real, r.imag])
+
+
+def fit(f, z):
+    """Fit the model to measured impedances. Returns dict(p, rms_db, rms_deg, fp, fs,
+    n_points, f_lo, f_hi, fs_inside) or raises ValueError (too few points, no winding)."""
+    f, z = _clean(f, z)
+    if len(f) < MIN_POINTS:
+        raise ValueError(f"too few points ({len(f)}; at least {MIN_POINTS})")
+    p0 = initial(f, z)
+    x = np.log([p0[k] for k in KEYS])
+    r = _resid(x, f, z)
+    cost = float(r @ r)
+    lam = 1e-2
+    for _ in range(FIT_ITERS):
+        jac = np.empty((len(r), len(x)))
+        for j in range(len(x)):
+            dx = np.zeros_like(x)
+            dx[j] = 1e-6
+            jac[:, j] = (_resid(x + dx, f, z) - r) / 1e-6
+        a = jac.T @ jac
+        g = jac.T @ r
+        improved = False
+        for _ in range(12):
+            step = np.linalg.solve(a + lam * np.diag(np.diag(a)) + 1e-12 * np.eye(len(x)), -g)
+            xn = x + np.clip(step, -3, 3)
+            rn = _resid(xn, f, z)
+            cn = float(rn @ rn)
+            if np.isfinite(cn) and cn < cost:
+                done = cost - cn < 1e-10 * max(cost, 1e-30)
+                x, r, cost = xn, rn, cn
+                lam = max(lam / 3, 1e-9)
+                improved = True
+                break
+            lam *= 4
+        if not improved or done:
+            break
+    p = dict(zip(KEYS, (float(v) for v in np.exp(x))))
+    n = len(f)
+    fp, fs = resonances(p)
+    return dict(p=p, rms_db=20 / math.log(10) * math.sqrt(float(r[:n] @ r[:n]) / n),
+                rms_deg=math.degrees(math.sqrt(float(r[n:] @ r[n:]) / n)),
+                fp=fp, fs=fs, n_points=n, f_lo=float(f[0]), f_hi=float(f[-1]),
+                fs_inside=bool(f[0] <= fs <= f[-1]))
+
+
+def primary(p, n):
+    """The model referred to the primary (n = Np : Ns, whole primary to the tap)."""
+    n2 = n * n
+    return dict(rw=p["rw"] * n2, ll=p["ll"] * n2, lm=p["lm"] * n2, c=p["c"] / n2,
+                rc=p["rc"] * n2)
+
+
+def response(f, p, n, ra, rl):
+    """Output voltage of the stage, complex, for a source of ra (plate to plate) on the
+    primary and rl on the secondary (None: no load), relative to its value at REF_F."""
+    def h(fr):
+        s = 2j * np.pi * np.asarray(fr, float)
+        rsrc = ra / (n * n)
+        ysh = 1 / (s * p["lm"]) + 1 / p["rc"] + s * p["c"]
+        if rl:
+            zl = p["rw"] + s * p["ll"] + rl
+            zp = 1 / (ysh + 1 / zl)
+            return zp / (rsrc + zp) * rl / zl
+        zp = 1 / ysh
+        return zp / (rsrc + zp)
+    return h(f) / h(REF_F)
+
+
+def bandwidth(p, n, ra, rl):
+    """(f_lo, f_hi, peak_db, f_peak): the −3 dB points around REF_F (None outside
+    RESP_F) and the highest point above REF_F if it rises (else 0 dB, None)."""
+    f = np.geomspace(*RESP_F, 3000)
+    db = 20 * np.log10(np.abs(response(f, p, n, ra, rl)))
+    lo = hi = None
+    below = np.where((f < REF_F) & (db < -3))[0]
+    if len(below):
+        i = below[-1]
+        lo = _cross(f, db, i, i + 1)
+    above = np.where((f > REF_F) & (db < -3))[0]
+    if len(above):
+        i = above[0]
+        hi = _cross(f, db, i - 1, i)
+    m = f > REF_F
+    j = int(np.argmax(db[m]))
+    pk = float(db[m][j])
+    return lo, hi, (pk if pk > 0.1 else 0.0), (float(f[m][j]) if pk > 0.1 else None)
+
+
+def _cross(f, db, i, j):
+    a, b = db[i] + 3, db[j] + 3
+    if a == b:
+        return float(f[i])
+    t = a / (a - b)
+    return float(math.exp(math.log(f[i]) + t * (math.log(f[j]) - math.log(f[i]))))
+
+
+# ------------------------------------------------------------------------ report
+def fmt_h(v):
+    if v >= 1:
+        return f"{v:.3g} H"
+    if v >= 1e-3:
+        return f"{v * 1e3:.3g} mH"
+    return f"{v * 1e6:.3g} µH"
+
+
+def fmt_c(v):
+    if v >= 1e-6:
+        return f"{v * 1e6:.3g} µF"
+    if v >= 1e-9:
+        return f"{v * 1e9:.3g} nF"
+    return f"{v * 1e12:.3g} pF"
+
+
+def fmt_r(v):
+    if v >= 1e6:
+        return f"{v / 1e6:.3g} MΩ"
+    if v >= 1e3:
+        return f"{v / 1e3:.3g} kΩ"
+    if v >= 1:
+        return f"{v:.3g} Ω"
+    return f"{v * 1e3:.3g} mΩ"
+
+
+def fmt_f(v):
+    if v is None:
+        return "–"
+    if v >= 1e3:
+        return f"{v / 1e3:.3g} kHz"
+    return f"{v:.3g} Hz"
+
+
+GOOD, WARN, BAD = "#2ca02c", "#b35900", "#cc0000"
+
+
+def summary_html(res, n, n_note, ra, rl):
+    """The Result box: the model (at the primary when n is known), its fit, and the
+    predicted bandwidth for ra and rl."""
+    p = res["p"]
+    lines = []
+    if n:
+        q = primary(p, n)
+        lines.append(f"<b>At the primary</b> (n = {n:.3g} : 1, {n_note}):")
+        lines += [f"&nbsp;&nbsp;primary inductance Lp <b>{fmt_h(q['lm'])}</b>",
+                  f"&nbsp;&nbsp;leakage inductance <b>{fmt_h(q['ll'])}</b>",
+                  f"&nbsp;&nbsp;winding capacitance <b>{fmt_c(q['c'])}</b>",
+                  f"&nbsp;&nbsp;core loss {fmt_r(q['rc'])}, windings {fmt_r(q['rw'])}",
+                  f"&nbsp;&nbsp;Lp / leakage {q['lm'] / q['ll']:,.0f}"]
+    else:
+        lines.append("<b>At the secondary</b> (no turns ratio: enter it, or run "
+                     "<i>Output transformer (unpowered)</i> for the values at the primary):")
+    lines.append(f"<span style='color:gray'>at the secondary: Lm {fmt_h(p['lm'])}, leakage "
+                 f"{fmt_h(p['ll'])}, C {fmt_c(p['c'])}, Rc {fmt_r(p['rc'])}, "
+                 f"Rw {fmt_r(p['rw'])}</span>")
+    fs_txt = fmt_f(res["fs"]) + ("" if res["fs_inside"] else " (above the sweep: estimated)")
+    lines.append(f"resonances: {fmt_f(res['fp'])} (Lp with C), {fs_txt} (leakage with C)")
+    col = GOOD if res["rms_db"] <= GOOD_FIT_DB / 2 else WARN if res["rms_db"] <= GOOD_FIT_DB \
+        else BAD
+    lines.append(f"<span style='color:{col}'>fit: {res['rms_db']:.2f} dB, {res['rms_deg']:.1f}° "
+                 f"rms over {res['n_points']} points</span>")
+    if res["rms_db"] > GOOD_FIT_DB:
+        lines.append(f"<span style='color:{BAD}'>The model does not fit well: a load or a "
+                     "Zobel left on the secondary, a second resonance, or a shorted turn. "
+                     "The values are rough.</span>")
+    if n and ra:
+        lo, hi, pk, fpk = bandwidth(p, n, ra, rl)
+        c_lo = GOOD if lo is not None and lo <= 20 else WARN if lo is not None and lo <= 40 \
+            else BAD
+        c_hi = GOOD if hi is None or hi >= 50e3 else WARN if hi >= 25e3 else BAD
+        lines.append(f"<b>Predicted</b>, {fmt_r(ra)} plate to plate into {rl:g} Ω, without "
+                     "feedback:")
+        lines.append(f"&nbsp;&nbsp;−3 dB <span style='color:{c_lo}'>{fmt_f(lo)}</span> … "
+                     f"<span style='color:{c_hi}'>"
+                     f"{fmt_f(hi) if hi else 'above 1 MHz'}</span>"
+                     + (f", peak +{pk:.1f} dB at {fmt_f(fpk)}" if pk else ""))
+        lo0, hi0, pk0, fpk0 = bandwidth(p, n, ra, None)
+        if pk0 > 1:
+            lines.append(f"&nbsp;&nbsp;without load: +{pk0:.1f} dB at {fmt_f(fpk0)}")
+        if res["fs_inside"] and res["fs"] < 40e3:
+            lines.append(f"<span style='color:{WARN}'>The leakage resonance is low "
+                         f"({fmt_f(res['fs'])}): little room for feedback; the "
+                         "amplifier's compensation must keep the loop gain small "
+                         "there.</span>")
+    lines.append("<span style='color:gray'>Lp is at a low flux (a few volts): at a working "
+                 "level it is usually 2–5 × higher, so the low end reads pessimistic.</span>")
+    return "<br>".join(lines)
+
+
+def csv_rows(res, n):
+    """Rows for the CSV: the fitted model, at the secondary and (with n) the primary."""
+    p = res["p"]
+    rows = [[], ["# model", "at the secondary"] + (["at the primary"] if n else [])]
+    q = primary(p, n) if n else None
+    for k, unit in (("lm", "H"), ("ll", "H"), ("c", "F"), ("rc", "ohm"), ("rw", "ohm")):
+        rows.append([f"{NAMES[k]} ({unit})", f"{p[k]:.6g}"] + ([f"{q[k]:.6g}"] if q else []))
+    rows.append(["turns ratio", f"{n:.6g}" if n else ""])
+    rows.append(["resonance Lp-C (Hz)", f"{res['fp']:.6g}"])
+    rows.append(["resonance leakage-C (Hz)", f"{res['fs']:.6g}"])
+    rows.append(["fit rms (dB)", f"{res['rms_db']:.4g}"])
+    rows.append(["fit rms (deg)", f"{res['rms_deg']:.4g}"])
+    return rows

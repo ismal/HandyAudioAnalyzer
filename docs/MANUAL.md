@@ -173,6 +173,8 @@ charger is unplugged, that is the measurement, not the amplifier.
 - **Stop all** (red button at the top right, or **F12** from every tab; not while a dialog box is open — close it first) stops every running
   measurement on every tab and the test sequence: each ramps the generator down, switches it
   off and releases the HS3.
+- **Status bar** (bottom of the window): on the right **● Ready**, or **● Measuring:** and the
+  tabs whose measurement runs; on the left messages such as Stop all's.
 - **Leaving a tab stops it.** Switching away from the Oscilloscope tab, the Distortion tab, a
   *continuous* FFT or Hum & noise measurement (a single one, however many averages, finishes),
   a gain test, a THD vs power or THD vs frequency
@@ -1281,6 +1283,7 @@ Measurements inside a push-pull tube amplifier and of its input and output trans
 | **Push-pull balance** | The two phase-splitter outputs (or output-tube grids) against frequency: amplitude imbalance and the phase error from 180°. Also the two halves of an output transformer primary |
 | **Input impedance** | Input impedance against frequency through a series resistor |
 | **Output transformer (unpowered)** | Turns ratio, reflected impedance and the primary's high-frequency resonance, driven from the secondary |
+| **Output transformer model** | Primary and leakage inductance, winding capacitance, core loss and winding resistance, fitted to the secondary's impedance; the predicted bandwidth of the output stage |
 | **Output stage under drive** | The two cathode currents while a sine drives the amplifier up in power: mean currents and their shift, the DC difference, AC balance, phase error, H2 of the difference current, conduction angle and the class-A limit, plus a Live trim for the AC-balance pot |
 
 Probe factors (1×, 10×, 100×) per channel scale every reading.
@@ -1434,6 +1437,67 @@ primary's resonance with its height above the 1 kHz ratio, and the ratio at 20 H
 On the HS3 in loop-back (generator to CH1 and CH2): balance 0.0–0.1 % with the in-phase warning,
 turns ratio 1 : 1, flat; input impedance *open* and the calibration refused, as expected without
 a series resistor.
+
+### Output transformer model
+
+![Output transformer model](screenshots/opt_model.png)
+
+*Screenshot: Simulate, a 25 : 1 push-pull transformer on 8 Ω. Top: the secondary's impedance
+with the primary open (dots) and the fitted model (line): the rise of the primary inductance,
+its peak with the winding capacitance near 1 kHz, the leakage dip at 45 kHz. Bottom: the
+predicted response for 4 kΩ plate to plate into 8 Ω (solid) and without the load (dashed).*
+
+The transformer as an equivalent circuit, from one sweep at the secondary. With the primary
+open the secondary's impedance is, referred to the secondary,
+
+```
+ secondary ── Rw ── Ll ──┬──────┬──────┬── (primary side)
+                         Lm     Rc     C
+ common ─────────────────┴──────┴──────┘
+```
+
+Rw the winding resistance (the secondary's, plus the primary's / n²), Ll the leakage
+inductance, Lm the primary (magnetising) inductance, Rc the core loss, C the winding
+capacitance. The five values are fitted to the measured impedance, magnitude and phase, and
+referred to the primary with the turns ratio (L × n², C / n², R × n²).
+
+**Wiring**: amplifier **off and unplugged**, the speaker or dummy load and any Zobel off the
+secondary. Generator to CH1 and to a series resistor (default 100 Ω); its other end to the
+secondary tap of the nominal load and CH2, both 1:1; the secondary's common to ground. The
+primary stays open: the output tubes cold or out. The primary carries up to n × the generator
+voltage (12.5 V pk at 25 : 1 and 0.5 V pk), from a source of about 100 kΩ.
+
+| Setting | Meaning |
+|---|---|
+| Start / Stop frequency | Default 10 Hz … 200 kHz, 12 points per decade: the low end gives the primary inductance, the peak the capacitance, the dip above it the leakage |
+| Generator | Default 0.5 V pk, at most 1 V pk |
+| Series resistor | Between the generator and the secondary, 1 Ω … 100 kΩ, default 100 Ω (a 4–16 Ω secondary reads a few ohms at the low end and hundreds on its peak) |
+| Turns ratio | Np : Ns, whole primary to the tap measured. *Output transformer* (the default) takes the 1 kHz value of the last *Output transformer (unpowered)* sweep. Without either, the values stay at the secondary |
+| Source (ra-a) | The output tubes' plate resistance, plate to plate, for the predicted response (default 4 kΩ; *off* = no prediction). Push-pull triodes or triode-connected about 1.5–4 kΩ, ultralinear 5–15 kΩ, pentodes and beam tetrodes 30–100 kΩ. With feedback, n² × the output impedance from the Output impedance tab |
+
+The model is fitted when the sweep is done. The **Result** box gives:
+
+- at the primary: the **primary inductance** Lp, the **leakage inductance**, the **winding
+  capacitance**, the core loss and the winding resistance, and Lp / leakage (2,000–20,000 is
+  usual; higher is a wider bandwidth);
+- the same values at the secondary;
+- the two resonances: Lp with C (the impedance peak) and the leakage with C (the dip, the
+  peak of the turns-ratio sweep); above the sweep the latter is marked *estimated*;
+- the fit: the rms difference between model and measurement. Above 1.5 dB the model does not
+  describe the transformer (a load or Zobel left on, a second resonance, a shorted turn);
+- the **predicted** −3 dB points of the output stage without feedback: the tubes (ra-a) on the
+  primary, the Amplifier tab's load on the secondary. The low one is set by Lp against ra-a ∥
+  the reflected load, the high one by the leakage and the capacitance. Green: below 20 Hz and
+  above 50 kHz; amber: up to 40 Hz and down to 25 kHz. A leakage resonance below 40 kHz is
+  flagged: the feedback loop must have little gain there.
+
+**Lp is that at a low flux.** The HS3 puts a few volts on the primary, where the core's
+permeability is at its initial value; at a working level Lp is usually 2–5 × higher (and falls
+again close to saturation), so the predicted low end is pessimistic. The leakage inductance and
+the capacitance do not depend on the level.
+
+*Export CSV…* writes the sweep (H, the levels, the impedance) and the model's values at the
+secondary and the primary.
 
 ### Output stage under drive
 
@@ -2949,7 +3013,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2087 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2098 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -2972,7 +3036,11 @@ a dried-out capacitor found from synthetic ripple, the rectifier's balance, the 
 the ripple map and the sag in Simulate, the 1:10 probe refusal); the crackle hunter (no false
 events in quiet records, clicks and bursts with their times, events in both channels, the
 running noise threshold, the settle time, every injected event of the simulated amplifier
-found, a log in Simulate, CSV, Stop, a log that runs on when the tab is left); the output stage under drive (a gm mismatch hidden at idle
+found, a log in Simulate, CSV, Stop, a log that runs on when the tab is left); the output
+transformer model (known transformers fitted back from noisy impedances, the leakage resonance
+above the sweep, what is no winding refused, the values at the primary, the predicted low
+−3 dB point against (ra' ∥ RL) / 2πLm, the mode in Simulate with the turns ratio from the
+transformer sweep, the level limit, CSV, settings); the output stage under drive (a gm mismatch hidden at idle
 shown under drive, the conduction angle and class-A limit against a two-tube model, a known
 bias shift, the power estimates, the refusals and stops of the steps, Live trim, CSV and
 settings); the quick wins of the feature proposals (the least-damped pole's Q and decay

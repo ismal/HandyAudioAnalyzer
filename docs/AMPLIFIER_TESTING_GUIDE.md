@@ -811,6 +811,14 @@ transformer (unpowered)*.
 - **Primary halves**: mode *Push-pull balance* with the centre tap to ground and CH1 / CH2 on the
   two plate ends (the generator still on the secondary). The two halves should match within
   1–2 % and 1–2° up to 20 kHz.
+- **The model**: mode *Output transformer model*, after the sweep above (it takes the turns
+  ratio from it). Generator → 100 Ω → the secondary, CH1 on the generator side, CH2 on the
+  secondary, the primary open. It gives the primary inductance (at a low flux: a few volts),
+  the leakage inductance and the winding capacitance, and the bandwidth the output stage can
+  have without feedback for the tubes' plate resistance. Typical for a push-pull transformer:
+  Lp 10–100 H, leakage 5–30 mH, a few hundred pF to a few nF. A low Lp (or one far below the
+  other channel's) is a weak bass or a shorted turn; a large leakage, a low resonance and
+  little room for feedback.
 
 ---
 

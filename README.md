@@ -7,8 +7,8 @@ for (tube) amplifiers — in one window, with
 light and dark themes.
 
 <p>
-  <img src="docs/screenshots/hs3.jpg" alt="TiePie Handyscope HS3: CH1, CH2 and the generator output (OUT)" height="280">
-  <img src="docs/screenshots/thd.png" alt="FFT tab, dark theme" height="280">
+  <img src="docs/screenshots/hs3.jpg" alt="TiePie Handyscope HS3: CH1, CH2 and the generator output (OUT)" width="43%">
+  <img src="docs/screenshots/thd.png" alt="FFT tab, dark theme" width="55%">
 </p>
 
 *The Handyscope HS3 (CH1, CH2 and the generator output) and the FFT tab.*
@@ -74,8 +74,10 @@ light and dark themes.
 - **Bias & balance** — live cathode currents of two output tubes (match, ripple, dissipation);
   push-pull balance of the phase splitter through B+-rated probes (imbalance and phase error
   from 180°); input impedance through a series resistor; the output transformer unpowered
-  (turns ratio, reflected impedance, primary resonance, the balance of its halves); and the
-  output stage under drive (each tube's current against power: bias shift, AC balance, H2 of the
+  (turns ratio, reflected impedance, primary resonance, the balance of its halves) and its
+  **model** (primary and leakage inductance, winding capacitance, core loss and winding
+  resistance fitted to the secondary's impedance, with the stage's predicted bandwidth for a
+  given plate resistance); and the output stage under drive (each tube's current against power: bias shift, AC balance, H2 of the
   difference current, conduction angle and the class-A limit, with a live trim for the AC
   balance).
 - **Output impedance** — Zout and damping factor of each channel from 20 Hz to 100 kHz by current
@@ -193,6 +195,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `xy_tab.py`, `xy_analysis.py` | XY transfer tab and analysis |
 | `balance_tab.py` | Bias & balance tab |
 | `drive_mode.py`, `drive_analysis.py` | Output stage under drive (Bias & balance) and its analysis |
+| `opt_model.py` | Output transformer model (Bias & balance): the equivalent circuit and its fit |
 | `impedance_tab.py` | Output impedance tab |
 | `crosstalk_tab.py` | Crosstalk tab |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab and analysis |

@@ -1559,6 +1559,11 @@ def _continuous(tab):
     return bool(getattr(cfg, "continuous", True))
 
 
+STATE_MS = 250              # the status bar's Ready / Measuring indicator is updated this often
+STATE_READY = "#2ca02c"
+STATE_BUSY = "#b8860b"
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1626,6 +1631,17 @@ class MainWindow(QMainWindow):
         self._apply_setup()
         self.setCentralWidget(tabs)
         self._close_deadline = None         # set while closing: waiting for workers to stop
+        # the status bar is always there: messages on the left, on the right whether a
+        # measurement runs (and where) or the program is ready
+        self.state_label = QLabel()
+        self.state_label.setTextFormat(Qt.RichText)
+        self.state_label.setContentsMargins(0, 0, 8, 0)
+        self.statusBar().addPermanentWidget(self.state_label)
+        self._state = None
+        self._update_state()
+        self._state_timer = QTimer(self)
+        self._state_timer.timeout.connect(self._update_state)
+        self._state_timer.start(STATE_MS)
 
         # settings files: defaults are what the tabs start with
         self.qsettings = QSettings("HandyAudioAnalyzer", "HS3Analyzer")
@@ -1663,6 +1679,29 @@ class MainWindow(QMainWindow):
 
     def _busy(self):
         return any(t.is_running() for t in self._measuring_tabs())
+
+    def _running_names(self):
+        out = []
+        for t in self._measuring_tabs():
+            try:
+                if t.is_running():
+                    out.append(self.tabs.tabText(self.tabs.indexOf(t)).replace("&&", "&"))
+            except Exception:                   # a tab being torn down: not running
+                pass
+        return out
+
+    def _update_state(self):
+        """The status bar's right-hand side: Ready, or which tabs are measuring."""
+        names = self._running_names()
+        state = tuple(names)
+        if state == self._state:
+            return
+        self._state = state
+        if names:
+            self.state_label.setText(f"<span style='color:{STATE_BUSY}'>● Measuring: "
+                                     f"{', '.join(names)}</span> &nbsp;·&nbsp; F12 stops all")
+        else:
+            self.state_label.setText(f"<span style='color:{STATE_READY}'>● Ready</span>")
 
     def stop_all(self):
         """Stop every measurement; each worker ramps the generator down, switches it off and

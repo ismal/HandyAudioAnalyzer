@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 
 import bode_hs3
 import drive_mode as dm
+import opt_model
 import theme
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
@@ -56,8 +57,15 @@ from thd_tab import CH_COLORS
 
 OWNER = "Bias & balance"
 MODES = ["Bias (cathode currents)", "Push-pull balance", "Input impedance",
-         "Output transformer (unpowered)", "Output stage under drive"]
+         "Output transformer (unpowered)", "Output stage under drive",
+         "Output transformer model"]
 DRIVE = 4                 # the mode index of "Output stage under drive"
+OPTM = 5                  # … and of "Output transformer model"
+SWEEPS = (1, 2, 3, OPTM)  # the sweep modes
+OPT_MODEL_MAX_VPK = 1.0   # Output transformer model: the generator through the series resistor
+                          # on the secondary, the amplifier off. The primary carries at most
+                          # n × this (25 V pk at 25 : 1, on the Lp-C peak), from a source of
+                          # n² × (Rs + 50 Ω), ~100 kΩ: well under a milliamp
 PROBES = (1, 10, 100)
 SCOPE_R = 1e6             # HS3 input resistance
 SCOPE_C = 40e-12          # … and capacitance (datasheet); the cable adds to it
@@ -130,7 +138,10 @@ DEFAULTS = {               # per sweep mode: start, stop, generator V pk, CH1 / 
     1: ("20", "100k", 0.1, 10, 10),   # push-pull balance: 1:10 probes rated for B+
     2: ("20", "100k", 0.2, 1, 1),
     3: ("20", "200k", 0.5, 1, 10),    # output transformer: ×10 probe on the primary (CH2)
+    OPTM: ("10", "200k", 0.5, 1, 1),  # output transformer model: both on the secondary side
 }
+DEFAULT_PPD = {OPTM: 12}   # points per decade on entering a mode (others 6): the model's
+                           # peak and dip need the finer steps
 # probe defaults applied exactly while the user has not chosen probes (BIC7-2)
 DEFAULT_PROBES = {0: (1, 1), DRIVE: (1, 1)}
 DEFAULT_PROBES.update({m: (v[3], v[4]) for m, v in DEFAULTS.items()})
@@ -143,6 +154,8 @@ def mode_max_vpk(mode):
         return BALANCE_MAX_VPK
     if mode == 2:
         return INPUT_IMP_MAX_VPK
+    if mode == OPTM:
+        return OPT_MODEL_MAX_VPK
     return math.inf
 
 
@@ -385,6 +398,10 @@ class SimBalance(bode_hs3.Simulated):
             y_scope = 1 / SCOPE_R + 2j * math.pi * f * 100e-12
             y = y_scope if c.calibrating else y_scope + 1 / 100e3 + 2j * math.pi * f * 120e-12
             zn = 1 / y
+            h = zn / (c.rs + zn)
+        elif c.mode == OPTM:
+            y_scope = 1 / SCOPE_R + 2j * math.pi * f * 100e-12
+            zn = 1 / (1 / complex(opt_model.z_secondary(f, opt_model.SIM)) + y_scope)
             h = zn / (c.rs + zn)
         else:
             u = f / 45e3
@@ -962,6 +979,11 @@ class SweepWorker(QThread):
                         p["z"] = input_impedance(H, c.rs, y_scope)
                         # the open calibration extended by a model here (review BAL-R1)
                         p["outside_cal"] = not open_cal_covers(f_act, c.open_cal)
+                if c.mode == OPTM:
+                    # the HS3 input as its model (1 MΩ × probe ∥ C): tens of kΩ at
+                    # 200 kHz against a secondary of ohms
+                    p["z"] = opt_model.z_from_h(H, c.rs, scope_admittance(
+                        f_act, c.c_in, None, c.probe2))
                 self.point.emit(p)
                 self.progress.emit(i + 1, len(c.freqs))
             if dead_freqs and not (self._stop or stopped) and \
@@ -1021,14 +1043,15 @@ class BalanceTab(QWidget):
         self.worker = None
         self._holding = False
         self._run = 0
-        self.points = {1: [], 2: [], 3: []}
-        self.reference = {1: None, 2: None, 3: None}
+        self.points = {1: [], 2: [], 3: [], OPTM: []}
+        self.reference = {1: None, 2: None, 3: None, OPTM: None}
+        self._opt_cache = (None, None)    # (key of the points, fit or error)
         self.open_cal = None
         self.open_cal_probe = 1.0         # CH2 probe the open calibration was measured with
         self.open_cal_simulate = False    # … and whether in Simulate (review BIC10-6)
         # settings of the run whose points are shown, per sweep mode: the key and the Result
         # box describe those, not the settings changed since (review BIC10-8)
-        self.run_cfg = {1: None, 2: None, 3: None}
+        self.run_cfg = {1: None, 2: None, 3: None, OPTM: None}
         self.history = deque(maxlen=400)
         self.last = None
         self.avg = {0: deque(maxlen=20), 1: deque(maxlen=20)}
@@ -1171,6 +1194,37 @@ class BalanceTab(QWidget):
         self.drive_live.setToolTip("Power of the Live trim (at most Max. output power).\n"
                                    "Trim the AC balance for minimum H2 of the difference current\n"
                                    "at a power that matters, e.g. a third of the rated power.")
+        # output transformer model
+        self.opt_rs = QDoubleSpinBox()
+        self.opt_rs.setRange(1, 100e3)
+        self.opt_rs.setDecimals(1)
+        self.opt_rs.setValue(100.0)
+        self.opt_rs.setSuffix(" Ω")
+        self.opt_rs.setToolTip("Series resistor between the generator and the secondary.\n"
+                               "100 Ω suits a 4–16 Ω secondary (a few ohms at the low end,\n"
+                               "hundreds on the primary-inductance peak).")
+        self.opt_turns = QDoubleSpinBox()
+        self.opt_turns.setRange(0, 500)
+        self.opt_turns.setDecimals(2)
+        self.opt_turns.setSpecialValueText("Output transformer")
+        self.opt_turns.setToolTip("Turns ratio Np : Ns (whole primary to the tap measured),\n"
+                                  "to give the model at the primary. 'Output transformer' =\n"
+                                  "the 1 kHz value of the last Output transformer (unpowered)\n"
+                                  "sweep. Without either the values stay at the secondary.")
+        self.opt_ra = QDoubleSpinBox()
+        self.opt_ra.setRange(0, 1e6)
+        self.opt_ra.setDecimals(0)
+        self.opt_ra.setValue(4000)
+        self.opt_ra.setSuffix(" Ω")
+        self.opt_ra.setSpecialValueText("off")
+        self.opt_ra.setToolTip("Source impedance of the output tubes, plate to plate, for\n"
+                               "the predicted response (the load is the Amplifier tab's).\n"
+                               "Push-pull triodes or triode-connected about 1.5–4 kΩ,\n"
+                               "ultralinear 5–15 kΩ, pentodes and beam tetrodes 30–100 kΩ\n"
+                               "(2 × ra). Feedback lowers it: n² × the output impedance\n"
+                               "measured on the Output impedance tab is the closed-loop value.")
+        for w in (self.opt_turns, self.opt_ra):
+            w.valueChanged.connect(self._redraw)
         self.simulate = QCheckBox("Simulate (no hardware)")
         self.simulate.toggled.connect(self._update_cal_label)
         form = QFormLayout()
@@ -1179,7 +1233,9 @@ class BalanceTab(QWidget):
                 ("Display average", self.smooth), ("Channels", self.channel),
                 ("Start frequency", self.fstart), ("Stop frequency", self.fstop),
                 ("Points / decade", self.ppd), ("Generator", self.amplitude),
-                ("Series resistor", self.rs), ("CH2 capacitance", self.c_in),
+                ("Series resistor", self.rs), ("Series resistor ", self.opt_rs),
+                ("Turns ratio ", self.opt_turns), ("Source (ra-a)", self.opt_ra),
+                ("CH2 capacitance", self.c_in),
                 ("Test frequency", self.drive_freq), ("Amplifier gain", self.drive_gain),
                 ("Turns ratio", self.drive_turns), ("Start power", self.drive_pstart),
                 ("Steps / decade", self.drive_ppd), ("Live trim at", self.drive_live),
@@ -1365,8 +1421,9 @@ class BalanceTab(QWidget):
         mode = self.mode.currentIndex()
         bias = mode == 0
         drive = mode == DRIVE
-        sweep = not bias and not drive
-        show = {self.r1: bias or drive, self.r2: bias or drive, self.ua: bias,
+        sweep = mode in SWEEPS
+        optm = mode == OPTM
+        show = {self.opt_rs: optm, self.opt_turns: optm, self.opt_ra: optm,self.r1: bias or drive, self.r2: bias or drive, self.ua: bias,
                 self.pmax: bias, self.smooth: bias,
                 self.channel: bias, self.fstart: sweep, self.fstop: sweep,
                 self.ppd: sweep, self.amplitude: sweep, self.rs: mode == 2,
@@ -1389,14 +1446,27 @@ class BalanceTab(QWidget):
                 self.fstart.setText(f0)
                 self.fstop.setText(f1)
                 self.amplitude.setValue(amp)
-                self.resolution.setCurrentText("12" if mode == 3 else "16")
+                self.resolution.setCurrentText("12" if mode in (3, OPTM) else "16")
+                self.ppd.setValue(DEFAULT_PPD.get(mode, 6))
             # the mode's own probe defaults apply exactly while the user has not chosen
             # any probe; a user's choice is kept across modes (review BIC6-3, BIC7-2)
             if self._probe_untouched:
                 p1, p2 = DEFAULT_PROBES[mode]
                 self._set_probes(p1, p2)
         self.pages.setCurrentIndex(0 if bias else 2 if drive else 1)
-        self.wiring.setText([
+        self.wiring.setText(self._wiring_text(mode))
+        self._redraw()
+
+    def _wiring_text(self, mode):
+        if mode == OPTM:
+            return (
+                "<b>Wiring</b>: amplifier <b>off and unplugged</b>, the load and any Zobel "
+                "off the secondary. Generator to CH1 and to a series resistor (100 Ω); its "
+                "other end to the secondary (the tap for the nominal load) and CH2, 1:1; the "
+                "secondary's common to ground. The primary stays open (the output tubes cold "
+                "or out). The primary carries up to n × the generator voltage: keep fingers "
+                "off the plate leads.")
+        return [
             "<b>Wiring</b>: amplifier on, idle (input shorted, load connected). CH1 and CH2 "
             "across the cathode (sense) resistors of the two output tubes; HS3 ground to the "
             "amplifier ground. A cathode resistor carries the tube's whole current.",
@@ -1423,8 +1493,7 @@ class BalanceTab(QWidget):
             "HS3 ground to the amplifier ground. Generator to the amplifier input, the "
             "<b>dummy load</b> on the output. The steps go up to Max. output power (Amplifier "
             "tab). A cathode-bias resistor (tens of volts) or one shared by both tubes is "
-            "refused."][mode])
-        self._redraw()
+            "refused."][mode]
 
     # ------------------------------------------------------------------ run
     def is_running(self):
@@ -1466,6 +1535,13 @@ class BalanceTab(QWidget):
                 f"load connected and the generator driving its input: the generator level is "
                 f"limited to {BALANCE_MAX_VPK:g} V pk. Set a lower level, e.g. 0.1 V pk.")
             return
+        if mode == OPTM and self.amplitude.value() > OPT_MODEL_MAX_VPK:
+            QMessageBox.warning(
+                self, "Level too high",
+                f"Output transformer model: the primary carries up to n × the generator "
+                f"voltage; the level is limited to {OPT_MODEL_MAX_VPK:g} V pk (0.5 V pk "
+                f"default), plenty for the impedance of a secondary.")
+            return
         if mode == 2 and self.amplitude.value() > INPUT_IMP_MAX_VPK:
             QMessageBox.warning(
                 self, "Level too high",
@@ -1496,7 +1572,8 @@ class BalanceTab(QWidget):
                 run=self._run, mode=mode, freqs=freqs,
                 amplitude=min(self.amplitude.value(), self.setup.gen_limit_vpk())
                 if self.setup is not None else self.amplitude.value(),
-                rs=self.rs.value(), c_in=self.c_in.value() * 1e-12,
+                rs=self.opt_rs.value() if mode == OPTM else self.rs.value(),
+                c_in=self.c_in.value() * 1e-12,
                 open_cal=open_cal, open_cal_probe=self.open_cal_probe,
                 open_cal_note=cal_note,
                 calibrating=calibrate, probe1=probes[0],
@@ -1652,7 +1729,8 @@ class BalanceTab(QWidget):
         self.stop_btn.setEnabled(running)
         self.zero_btn.setEnabled(running and self.cfg is not None and self.cfg.mode == 0)
         for w in (self.mode, self.r1, self.r2, self.channel, self.fstart, self.fstop, self.ppd,
-                  self.amplitude, self.rs, self.c_in, self.probe1, self.probe2, self.averages,
+                  self.amplitude, self.rs, self.opt_rs, self.c_in, self.probe1, self.probe2,
+                  self.averages,
                   self.resolution, self.simulate, self.drive_freq, self.drive_gain,
                   self.drive_turns, self.drive_pstart, self.drive_ppd, self.drive_live):
             w.setEnabled(not running)
@@ -1888,7 +1966,7 @@ class BalanceTab(QWidget):
         if mode == 1:
             b = [balance(p["H"]) for p in pts]
             return f, np.array([v[2] for v in b]), np.array([v[1] for v in b])
-        if mode == 2:
+        if mode in (2, OPTM):
             z = [p.get("z") for p in pts]
             ok = np.array([v is not None for v in z])
             zz = np.array([v if v is not None else 1 for v in z], dtype=complex)
@@ -1966,6 +2044,9 @@ class BalanceTab(QWidget):
                                  "<span style='color:gray'>Start steps (or Live trim): the "
                                  "idle currents first, then the drive steps</span>")
             return
+        if mode == OPTM:
+            self._redraw_opt()
+            return
         labels = {1: (("Imbalance |CH2| / |CH1| − 1 (%)", None), ("Phase error from 180° (°)", None)),
                   2: (("|Zin|", "Ω"), ("Phase of Zin (°)", None)),
                   3: (("Turns ratio (CH2 / CH1)", None), ("Phase (°)", None))}[mode]
@@ -2008,6 +2089,87 @@ class BalanceTab(QWidget):
             key.append(f"reflected impedance = n² × {self._load():g} Ω (Amplifier tab load)")
         self.key.setText(" &nbsp;&nbsp; ".join(key))
         self.summary.setText(self._sweep_summary(mode))
+
+    def _opt_n(self):
+        """(turns ratio, where it comes from) for the model, or (None, "")."""
+        if self.opt_turns.value() > 0:
+            return self.opt_turns.value(), "entered"
+        n = self._opt_turns()
+        return (n, "from the transformer sweep") if n else (None, "")
+
+    def _opt_fit(self):
+        """The model fitted to the shown sweep (cached), an error text, or None while it
+        runs or without points."""
+        pts = [p for p in self.points[OPTM] if not p.get("clip") and p.get("z") is not None]
+        if not pts or (self.is_running() and self.cfg is not None and self.cfg.mode == OPTM):
+            return None
+        key = (id(self.points[OPTM]), len(pts))
+        if self._opt_cache[0] == key:
+            return self._opt_cache[1]
+        try:
+            res = opt_model.fit([p["freq"] for p in pts], [p["z"] for p in pts])
+        except (ValueError, np.linalg.LinAlgError) as e:
+            res = str(e)
+        self._opt_cache = (key, res)
+        return res
+
+    def _redraw_opt(self):
+        """Output transformer model: |Z| at the secondary with the fitted model (top), the
+        predicted response of the output stage (bottom), the model in the Result box."""
+        self.top.setLabel("left", "|Z| at the secondary", units="Ω")
+        self.bot.setLabel("left", "Predicted response (dB)")
+        self.top.getAxis("left").enableAutoSIPrefix(True)
+        self.bot.getAxis("left").enableAutoSIPrefix(False)
+        self.top.setLogMode(x=True, y=True)
+        col = CH_COLORS[1]
+        ref = self.reference[OPTM]
+        for pts, pen in ((ref, pg.mkPen(REF_COLOR, width=1.5, style=Qt.DashLine)),
+                         (self.points[OPTM], None)):
+            if not pts:
+                continue
+            f, a, _ = self._series(OPTM, pts)
+            if not np.any(np.isfinite(a)):
+                continue
+            if pen is None:
+                self._add(self.top, pg.PlotDataItem(f, a, pen=None, symbol="o", symbolSize=6,
+                                                    symbolBrush=col, symbolPen=col))
+            else:
+                self._add(self.top, pg.PlotDataItem(f, a, pen=pen, connect="finite"))
+        res = self._opt_fit()
+        n, n_note = self._opt_n()
+        load = self._load()
+        ra = self.opt_ra.value()
+        key = [f"<span style='color:{col}'>● measured</span>"]
+        if ref:
+            key.append(f"<span style='color:{REF_COLOR}'>– – reference</span>")
+        if isinstance(res, dict):
+            fm = np.geomspace(res["f_lo"], res["f_hi"], 400)
+            self._add(self.top, pg.PlotDataItem(fm, np.abs(opt_model.z_secondary(fm, res["p"])),
+                                                pen=pg.mkPen("#333333", width=1.5)))
+            key.append("— model")
+            if n and ra:
+                fr = fm                          # the same span as the plot above
+                for rl, pen, label in (
+                        (load, pg.mkPen("#2ca02c", width=2), "loaded"),
+                        (None, pg.mkPen("#ff7f0e", width=1.5, style=Qt.DashLine), "no load")):
+                    db = 20 * np.log10(np.abs(opt_model.response(fr, res["p"], n, ra, rl)))
+                    self._add(self.bot, pg.PlotDataItem(fr, np.clip(db, -40, 40), pen=pen))
+                for v in (0.0, -3.0):
+                    self._add(self.bot, pg.InfiniteLine(pos=v, angle=0, pen=pg.mkPen(
+                        REF_COLOR, width=1, style=Qt.DotLine)))
+                key.append(f"<span style='color:#2ca02c'>— predicted, {opt_model.fmt_r(ra)} "
+                           f"→ {load:g} Ω</span>")
+                key.append("<span style='color:#ff7f0e'>– – no load</span>")
+            self.summary.setText(opt_model.summary_html(res, n, n_note, ra, load))
+        elif isinstance(res, str):
+            self.summary.setText(f"<b style='color:#cc0000'>No model: {res}</b>")
+        else:
+            self.summary.setText("<span style='color:gray'>Start sweep: the model is fitted "
+                                 "when the sweep is done</span>" if not self.points[OPTM]
+                                 else "")
+        self.top.enableAutoRange()
+        self.bot.enableAutoRange()
+        self.key.setText(" &nbsp;&nbsp; ".join(key))
 
     def _hs3_model(self, mode):
         """How the HS3's own input was taken out of the shown sweep: its run's CH2 probe,
@@ -2103,7 +2265,8 @@ class BalanceTab(QWidget):
         import settings_store
         mode = self.mode.currentIndex()
         name = ["bias.csv", "push_pull_balance.csv", "input_impedance.csv",
-                "output_transformer.csv", "output_stage_under_drive.csv"][mode]
+                "output_transformer.csv", "output_stage_under_drive.csv",
+                "output_transformer_model.csv"][mode]
         path, _ = QFileDialog.getSaveFileName(
             self, "Export", os.path.join(settings_store.default_folder(), name), "CSV (*.csv)")
         if not path:
@@ -2126,7 +2289,8 @@ class BalanceTab(QWidget):
                                         d["ripple1"], d["ripple2"], d["ripple"]])
                 else:
                     w.writerow(["freq_hz", "h_re", "h_im", "ch1_v_pk", "ch2_v_pk", "clipped"]
-                               + (["zin_re", "zin_im", "outside_open_cal"] if mode == 2 else []))
+                               + (["zin_re", "zin_im", "outside_open_cal"] if mode == 2 else
+                                  ["zsec_re", "zsec_im"] if mode == OPTM else []))
                     for p in self.points[mode]:
                         row = [p["freq"], p["H"].real, p["H"].imag, p["v1"], p["v2"],
                                "yes" if p["clip"] else "no"]
@@ -2134,7 +2298,13 @@ class BalanceTab(QWidget):
                             z = p.get("z")
                             row += [z.real, z.imag] if z is not None else ["open", ""]
                             row.append("yes" if p.get("outside_cal") else "no")
+                        if mode == OPTM:
+                            z = p.get("z")
+                            row += [z.real, z.imag] if z is not None else ["open", ""]
                         w.writerow(row)
+                    res = self._opt_fit() if mode == OPTM else None
+                    if isinstance(res, dict):
+                        w.writerows(opt_model.csv_rows(res, self._opt_n()[0]))
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return
