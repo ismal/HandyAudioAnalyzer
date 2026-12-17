@@ -3113,7 +3113,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2203 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2210 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3184,7 +3184,8 @@ auto-range records at low frequencies; and the fixes of the second review (Decem
 oscillation check's mask, levels and speed at low tones, the recovery guard, refused starts,
 the THD sweeps' levelling and upper limits, level fields, sequence settings and gain, the
 crosstalk threshold, the speaker choice restored, and the probe-range rounding; and the plot
-layout (vertical axis titles next to their tick labels, the left margin), the progress-bar
+layout (vertical axis titles next to their tick labels, the left and right margins, axes as
+wide as their labels and stacked plots still lined up), the progress-bar
 text colours and the selected tab in the dark theme, and the Qt message filter (the
 harmless "precise timer" start-up warning), the THD vs frequency progress and empty-plot
 range, the cursors on the Oscilloscope, Bode, FFT and Square & stability tabs, and the drawn
@@ -3198,7 +3199,10 @@ slow device close, the crackle threshold following a rise in the noise (and the 
 of an hours-long log), a B+ lead off mid-sag, B+ sag starting with
 the device guard, the B+ node table in the settings, a missing settings file at start-up, and
 the scope readouts in a narrow window and with ×10 probes (the time pair on the channel
-table's header row, columns that keep their width).
+table's header row, columns that keep their width); and garbage collection only in the GUI
+thread (the program's timed collector; during the tests, `tests/conftest.py` switches automatic
+collection off and collects after each test, as a worker thread that collected destroyed
+leftover plots outside the GUI thread and hung).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

@@ -25,10 +25,11 @@ gain, cyan CH2 / phase, as on most bench oscilloscopes.
 """
 
 import re
+import weakref
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QPointF, QRect, QSettings, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QRect, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QBrush, QColor, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QWidget
 
@@ -235,7 +236,78 @@ def _mapped(key, value):
 
 PLOT_TOP_MARGIN = 18         # pixels above every plot's axes
 PLOT_LEFT_MARGIN = 10        # pixels left of every plot's axis title
+PLOT_RIGHT_MARGIN = 16       # pixels right of every plot (or of its right axis)
 Y_LABEL_GAP = 6              # pixels between a vertical axis title and its tick labels
+AXIS_SPARE = 5               # pixels a fixed-width axis keeps beyond its title and labels
+
+# vertical axes given a fixed width (setWidth: 55-70 px, so stacked plots line up). That
+# width is now an upper bound: the axis is as wide as its tick labels and title need plus
+# AXIS_SPARE, the same for all such axes of plots in one panel (so they still line up). It
+# follows pyqtgraph's measure of the tick labels, which changes only by 10 px or more, so a
+# zoom rarely moves the plot. With short labels a 70 px axis left about 30 px empty in front
+# of its title.
+_FIT_AXES = weakref.WeakSet()
+
+
+def _axis_need(ax):
+    st = ax.style
+    need = max(0, st["tickLength"]) + (st["tickTextOffset"][0] + ax.textWidth
+                                       if st["showValues"] else 0)
+    lab = getattr(ax, "label", None)
+    if lab is not None and lab.isVisible():
+        need += Y_LABEL_GAP + lab.boundingRect().height()
+    return need
+
+
+def _axis_panel(ax):
+    try:
+        views = ax.scene().views()
+        return views[0].parentWidget() if views else None
+    except (RuntimeError, AttributeError):
+        return None
+
+
+def _fit_group(ax):
+    """Set the width of ax and of the fitted axes on the same side of the plots in its
+    panel: the widest of their needs (+ AXIS_SPARE), at most what each one asked for."""
+    try:
+        panel = _axis_panel(ax)
+        group = [a for a in list(_FIT_AXES) if a.orientation == ax.orientation
+                 and (a is ax or (panel is not None and _axis_panel(a) is panel))]
+        fits = [min(a._fit_req, a._fit_need + AXIS_SPARE) for a in group if a._fit_need]
+        if not fits:
+            return
+        w = int(round(max(fits)))
+        for a in group:
+            if a.fixedWidth != min(w, a._fit_req):
+                _orig["ax_setWidth"](a, min(w, a._fit_req))
+                _place_y_label(a)
+    except RuntimeError:                       # a plot deleted meanwhile
+        pass
+
+
+def _fit_later(ax):
+    if not getattr(ax, "_fit_pending", False):
+        ax._fit_pending = True
+
+        def run():
+            try:
+                ax._fit_pending = False
+            except RuntimeError:
+                return
+            _fit_group(ax)
+        QTimer.singleShot(0, run)
+
+
+def _fit_update(ax):
+    """The tick labels or the title changed: the axis follows (pyqtgraph changes its
+    measure of the labels only by 10 px or more, so small changes do not move the plot)."""
+    if getattr(ax, "_fit_req", None) is None:
+        return
+    need = _axis_need(ax)
+    if need != ax._fit_need:
+        ax._fit_need = need
+        _fit_later(ax)
 
 
 def _place_y_label(ax):
@@ -397,13 +469,35 @@ def install():
     def pi_init(self, *args, **kw):
         _orig["pi_init"](self, *args, **kw)
         l, t, r, b = self.layout.getContentsMargins()
-        self.layout.setContentsMargins(max(l, PLOT_LEFT_MARGIN), max(t, PLOT_TOP_MARGIN), r, b)
+        self.layout.setContentsMargins(max(l, PLOT_LEFT_MARGIN), max(t, PLOT_TOP_MARGIN),
+                                       max(r, PLOT_RIGHT_MARGIN), b)
 
     pg.PlotItem.__init__ = pi_init
 
     # vertical axis titles next to their tick labels; they follow the tick labels' width
     AX = pg.AxisItem
-    _orig.update(ax_resize=AX.resizeEvent, ax_maxtext=AX._updateMaxTextSize)
+    _orig.update(ax_resize=AX.resizeEvent, ax_maxtext=AX._updateMaxTextSize,
+                 ax_setWidth=AX.setWidth, ax_setLabel=AX.setLabel)
+
+    def ax_setWidth(self, w=None):
+        if w is None or self.orientation not in ("left", "right"):
+            self._fit_req = None
+            return _orig["ax_setWidth"](self, w)
+        self._fit_req = w
+        if not hasattr(self, "_fit_need"):
+            self._fit_need = 0              # until the tick labels are measured: w itself
+        _FIT_AXES.add(self)
+        _orig["ax_setWidth"](self, w)
+        if self._fit_need:
+            _fit_later(self)
+
+    def ax_setLabel(self, *args, **kw):
+        _orig["ax_setLabel"](self, *args, **kw)
+        if getattr(self, "_fit_need", 0):
+            _fit_update(self)
+
+    AX.setWidth = ax_setWidth
+    AX.setLabel = ax_setLabel
 
     def ax_resize(self, ev=None):
         _orig["ax_resize"](self, ev)
@@ -412,8 +506,9 @@ def install():
     def ax_maxtext(self, x):
         before = self.textWidth
         _orig["ax_maxtext"](self, x)
-        if self.textWidth != before:
+        if self.textWidth != before or not getattr(self, "_fit_need", 1):
             _place_y_label(self)
+            _fit_update(self)
 
     AX.resizeEvent = ax_resize
     AX._updateMaxTextSize = ax_maxtext
