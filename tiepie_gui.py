@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pyqtgraph as pg
+from pyqtgraph.util.garbage_collector import GarbageCollector
 from PySide6.QtCore import (QEvent, QSettings, Qt, QThread, QTimer, Signal, QtMsgType,
                             qInstallMessageHandler)
 from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
@@ -2040,6 +2041,11 @@ def main():
     qInstallMessageHandler(_qt_messages)
     pg.setConfigOptions(antialias=True)
     app = QApplication(sys.argv)
+    # Python's cyclic garbage collector runs in whichever thread allocates: in a measurement
+    # worker it could destroy a dropped plot or window outside the GUI thread and deadlock or
+    # crash. pyqtgraph's GarbageCollector switches automatic collection off and collects on
+    # a 1 s timer in the GUI thread instead (kept on the app, so its timer lives as long)
+    app.gc_collector = GarbageCollector(interval=1.0)
     app.setApplicationName(app_info.NAME)
     app.setApplicationVersion(app_info.VERSION)
     themes = theme.ThemeManager(app)        # applies the saved theme (default: follow Windows)
