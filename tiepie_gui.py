@@ -1798,6 +1798,13 @@ class MainWindow(QMainWindow):
         path = self.qsettings.value("settings_file", "", type=str)
         if path and os.path.isfile(path):
             self.load_settings_file(path, quiet=True)
+        elif path:
+            # renamed, deleted or moved (Documents to OneDrive): say so, as for a file that
+            # cannot be read - the limits are back at their defaults (review SH11-1)
+            self._startup_warning = (
+                f"⚠ {os.path.basename(path)} not found ({os.path.dirname(path)}): defaults "
+                "are used, also for the generator limit and Max. output power.")
+            self.statusBar().showMessage(self._startup_warning)
 
     def open_settings(self):
         if self._refuse_if_busy() or not self._offer_save("Open other settings"):

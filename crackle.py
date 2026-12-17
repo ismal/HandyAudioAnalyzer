@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHeaderView, QLabel, QMessageBox, QPushButton, QScrollArea, QSplitter, QTableWidget,
@@ -30,7 +31,7 @@ import hum_analysis as ha
 from dut_info import dut_rows
 from hs3_common import driver_error, generator_off
 from power_tab import LogAxis
-from thd_tab import CH_COLORS, HS3_RANGES, Hs3Backend
+from thd_tab import CH_COLORS, HS3_RANGES, Hs3Backend, theme_color
 import theme
 
 FS, N = 97656.25, 65536             # 16 bit, 0.67 s per record
@@ -64,7 +65,9 @@ def fmt_clock(s):
 
 # --------------------------------------------------------------------------- #
 # Simulated amplifier: warming up from power-on, a crackling plate resistor in CH1, a rare
-# click in CH2, and pops from the mains in both
+# click in CH2, and pops from the mains in both. cfg.on_at (s, default 0): switched on that
+# long after the log started (a warm-up log: before, only the HS3's own noise and no events);
+# cfg.warm_tau: the tubes' warm-up time constant (default SIM_WARM_TAU). Review HN11-1.
 # --------------------------------------------------------------------------- #
 SIM_WARM_TAU = 40.0                 # s: the tubes come up
 SIM_HUM_EXTRA_TAU = 90.0            # s: extra hum while the heaters settle
@@ -80,6 +83,8 @@ class SimCrackle:
         self.t = 0.0
         self.r = {ch: 0.8 for ch in self.chs}
         self.rng = np.random.default_rng(getattr(cfg, "seed", None))
+        self.on_at = float(getattr(cfg, "on_at", 0.0) or 0.0)
+        self.warm_tau = float(getattr(cfg, "warm_tau", None) or SIM_WARM_TAU)
         self.injected = []          # (t, key, amplitude): what was put in (tests)
 
     def configure(self, bits, fs, n, fs_min=None):
@@ -110,10 +115,13 @@ class SimCrackle:
         if stop():
             raise InterruptedError
         t0, n, fs, rng = self.t, self.n, self.fs, self.rng
-        tt = t0 + np.arange(n) / fs
-        g = 1 - math.exp(-t0 / SIM_WARM_TAU)
-        hum_scale = g * (1 + 1.5 * math.exp(-t0 / SIM_HUM_EXTRA_TAU))
-        evs = self._events(n / fs)
+        ta = t0 - self.on_at        # the amplifier's time since power-on (< 0: still off)
+        on = ta >= 0
+        ta = max(ta, 0.0)
+        tt = ta + np.arange(n) / fs
+        g = 1 - math.exp(-ta / self.warm_tau)
+        hum_scale = g * (1 + 1.5 * math.exp(-ta / SIM_HUM_EXTRA_TAU))
+        evs = self._events(n / fs) if on else []
         amps = {}
         for key, te in evs:
             amps[te] = (0.03 * g + 0.004 if key == "both" else 0.003 if key == "ch2"
@@ -221,12 +229,14 @@ class CrackleWorker(QThread):
 # Page
 # --------------------------------------------------------------------------- #
 EV_COLS = ["Time", "Ch", "Peak", "Duration", "Kind"]
+SNIP_HINT = "Click an event for its waveform."
 
 
 class CracklePage(QWidget):
     def __init__(self):
         super().__init__()
         self.channels = [0, 1]
+        self._row_cols = None           # the channel colours the table rows were given
         self.clear()
         self._pending = False
         self.ev_plot = pg.PlotWidget(axisItems={"left": LogAxis("left", fmt_v)})
@@ -265,7 +275,7 @@ class CracklePage(QWidget):
         self.snip_plot.showGrid(x=True, y=True, alpha=0.3)
         self.snip_plot.setLabel("bottom", "Time from the event", units="s")
         self.snip_plot.setLabel("left", "Output", units="V")
-        self.snip_label = QLabel("Click an event for its waveform.")
+        self.snip_label = QLabel(SNIP_HINT)
         self.snip_label.setTextFormat(Qt.RichText)
         plots = QVBoxLayout()
         plots.addWidget(self.ev_plot, 1)
@@ -311,6 +321,7 @@ class CracklePage(QWidget):
         if hasattr(self, "table"):
             self.table.setRowCount(0)
             self.snip_plot.clear()
+            self.snip_label.setText(SNIP_HINT)
             self.redraw()
 
     def add_record(self, rec):
@@ -354,36 +365,72 @@ class CracklePage(QWidget):
         self.summary.setText(summary_html(self.records, self.events, self.channels,
                                           self.duration))
 
+    def _ch_cols(self):
+        return [QColor(theme_color(c)) for c in CH_COLORS[:2]]
+
+    def _selected_event(self):
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return None
+        i = self._offset + rows[0].row()
+        return self.events[i] if i < len(self.events) else None
+
+    def recolour(self):
+        """The theme changed: the Ch column in the theme's channel colours (review HN11-3)."""
+        cols = self._ch_cols()
+        self._row_cols = [c.name() for c in cols]
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 1)
+            i = self._offset + r
+            if it is not None and i < len(self.events):
+                it.setForeground(cols[self.events[i]["ch"]])
+
     def _fill_table(self):
-        """The newest MAX_TABLE events; rows are appended while the window does not slide."""
+        """The newest MAX_TABLE events. New rows are appended; once the window slides, the
+        oldest rows are removed, so a selected event keeps its row and its waveform; when its
+        row goes, the waveform and its label are cleared (review HN11-4). Rows already there
+        are recoloured after a theme change (review HN11-3)."""
         off = max(0, len(self.events) - MAX_TABLE)
         ev = self.events[off:]
-        if off != self._offset or self.table.rowCount() > len(ev):
-            self.table.setRowCount(0)
-        self._offset = off
-        have = self.table.rowCount()
-        self.table.setRowCount(len(ev))
-        for r in range(have, len(ev)):
-            e = ev[r]
-            vals = [fmt_clock(e["t"]) + f".{int((e['t'] % 1) * 1000):03d}",
-                    "both" if e["both"] else f"CH{e['ch'] + 1}", fmt_v(e["peak"]),
-                    f"{e['dur'] * 1e3:.1f} ms",
-                    e["kind"] + (" (clipped)" if e["clipped"] else "")]
-            for c, v in enumerate(vals):
-                it = QTableWidgetItem(v)
-                if c == 1:
-                    it.setForeground(pg.mkColor(CH_COLORS[e["ch"]]))
-                self.table.setItem(r, c, it)
+        t = self.table
+        sel = self._selected_event()
+        t.blockSignals(True)
+        try:
+            drop, have = off - self._offset, t.rowCount()
+            if drop < 0 or drop >= have or have - drop > len(ev):
+                t.setRowCount(0)
+            elif drop:
+                t.model().removeRows(0, drop)
+            self._offset = off
+            cols = self._ch_cols()
+            if [c.name() for c in cols] != self._row_cols:
+                self.recolour()
+            have = t.rowCount()
+            t.setRowCount(len(ev))
+            for r in range(have, len(ev)):
+                e = ev[r]
+                vals = [fmt_clock(e["t"]) + f".{int((e['t'] % 1) * 1000):03d}",
+                        "both" if e["both"] else f"CH{e['ch'] + 1}", fmt_v(e["peak"]),
+                        f"{e['dur'] * 1e3:.1f} ms",
+                        e["kind"] + (" (clipped)" if e["clipped"] else "")]
+                for c, v in enumerate(vals):
+                    it = QTableWidgetItem(v)
+                    if c == 1:
+                        it.setForeground(cols[e["ch"]])
+                    t.setItem(r, c, it)
+            if sel is not None and self._selected_event() is not sel:
+                t.clearSelection()          # Qt moves it to a neighbour: not what was chosen
+        finally:
+            t.blockSignals(False)
+        if sel is not None and self._selected_event() is not sel:
+            self._show_snippet()
 
     def _show_snippet(self):
-        rows = self.table.selectionModel().selectedRows()
         self.snip_plot.clear()
-        if not rows:
+        e = self._selected_event()
+        if e is None:
+            self.snip_label.setText(SNIP_HINT)      # no stale label (review HN11-4)
             return
-        i = self._offset + rows[0].row()
-        if i >= len(self.events):
-            return
-        e = self.events[i]
         if "snippet" not in e:
             self.snip_label.setText(f"{fmt_clock(e['t'])}: no waveform kept (only the first "
                                     f"{MAX_SNIPPETS} events keep theirs).")

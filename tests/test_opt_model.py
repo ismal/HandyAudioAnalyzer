@@ -286,7 +286,7 @@ class _ModelZs:
     def __init__(self, zs_fn, ok=True):
         self.zs_fn, self.ok = zs_fn, ok
 
-    def opt_zs(self, f):
+    def opt_zs(self, f, simulate=None):           # simulate: review XC11-6
         if not self.ok:
             return None, "no transformer model: run Bias & balance → Output transformer model"
         return self.zs_fn(np.asarray(f, float)), "Zs from the transformer model (test)"

@@ -805,6 +805,7 @@ class AmpTab(QWidget):
         self._old_worker = None           # the previous run's worker (review AMP9-7)
         self._holding = False
         self.results = []
+        self.results_simulate = None      # whether the results ran in Simulate (OS11-2)
 
         # ---- amplifier ----
         self.load = QComboBox()
@@ -1080,10 +1081,19 @@ class AmpTab(QWidget):
     def max_thd_pct(self):
         return self.max_thd.value()
 
-    def small_signal_gain(self):
+    def gain_test_simulate(self):
+        """Whether the last gain test ran in Simulate; None without results. A simulated
+        gain of 20 was used for HS3 runs of Output stage under drive (review OS11-2 /
+        XC11-2)."""
+        return bool(self.results_simulate) if self.results else None
+
+    def small_signal_gain(self, simulate=None):
         """The larger channel's gain (V out / V in) at the first level of the last gain
-        test, or None (Bias & balance, Output stage under drive)."""
+        test, or None (Bias & balance, Output stage under drive). With simulate given, None
+        when the test ran with the other Simulate setting (review OS11-2 / XC11-2)."""
         if not self.results:
+            return None
+        if simulate is not None and self.gain_test_simulate() != bool(simulate):
             return None
         res = next((r for r in self.results if r.get("label") == "small signal"),
                    self.results[0])
@@ -1174,6 +1184,7 @@ class AmpTab(QWidget):
                 return
             self._holding = True
         self.results = []
+        self.results_simulate = cfg.simulate      # the tag of this run's results (OS11-2)
         self.table.setRowCount(0)
         self.note.setText("")
         # keep the previous worker alive: its signals still queued then carry it as sender()

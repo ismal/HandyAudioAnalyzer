@@ -104,9 +104,10 @@ def test_clicks_bursts_and_both_channels():
 
 
 def test_running_sigma_holds_the_threshold():
-    """The threshold uses the smaller of the record's sigma and the running one: a lower
-    running sigma (the quiet records before) finds a click the record's own would miss, a
-    higher one changes nothing. The tracker keeps the median of the last records."""
+    """A record of noise with a click is judged by its own noise: a lower running sigma (the
+    quieter records before: the noise rose) does not lower the threshold (review HN11-1), a
+    higher one changes nothing. A record full of crackle does not raise its own threshold.
+    The tracker keeps the median of the last records."""
     rng = np.random.default_rng(11)
     noise = ha.synth(FS, N, rng=rng)
     sigma = ca.robust_sigma(ca.highpass(noise, FS))
@@ -114,11 +115,18 @@ def test_running_sigma_holds_the_threshold():
     p1 = np.max(np.abs(ca.highpass(unit, FS)))
     x = noise + unit * 6.5 * sigma / p1                 # a click of 6.5 sigma: under 8 sigma
     st, own = ca.analyze_record(x, FS, 50.0)
-    assert own == []
-    _, held = ca.analyze_record(x, FS, 50.0, sigma_ref=st["sigma"] * 0.65)   # 5.2 sigma
-    assert len(held) == 1 and abs(held[0]["t"] * FS - 20000) < 5
+    assert own == [] and not st["held"]
+    _, rose = ca.analyze_record(x, FS, 50.0, sigma_ref=st["sigma"] * 0.65)
+    assert rose == []
     _, high = ca.analyze_record(x, FS, 50.0, sigma_ref=st["sigma"] * 3)
     assert high == []
+    dense = noise.copy()                                # a pop of ~20 sigma every 3 ms
+    for i0 in range(1000, N - 1000, 293):
+        dense += ca.synth_click(N, FS, i0, 20 * sigma / p1, rng=rng)
+    st, ev = ca.analyze_record(dense, FS, 50.0, sigma_ref=sigma)
+    assert ca.robust_sigma(ca.highpass(dense, FS)) > 1.3 * sigma
+    assert st["sigma"] < 1.1 * sigma                    # not raised by the crackle
+    assert ev and abs(ev[0]["t"] * FS - 1000) < 30
     tr = ca.SigmaTracker(n=5)
     for s in (1, 2, 3, 100, 4, 5, 6):
         tr.add(0, s)

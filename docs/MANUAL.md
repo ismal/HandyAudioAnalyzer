@@ -12,10 +12,10 @@ arbitrary waveform generator (AWG) into a small audio and analog measurement lab
 | **Output impedance** | Output impedance and damping factor of each channel against frequency (20 Hz – 100 kHz by default), by current injection (no load switching) or with two loads |
 | **Crosstalk** | How much of one channel leaks into the other against frequency, both directions, down to about −100 dB, with the HS3's own floor for comparison |
 | **FFT** | Single-shot / continuous harmonic distortion: THD, THD+N, SINAD, SNR, spectrum, harmonics table |
-| **THD vs power** | THD, THD+N, H2 and H3 of both channels against output power, stepped up to the THD or power limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies (output-transformer saturation). Second mode: **dynamic headroom** with the IHF tone burst (burst power against continuous power, supply time constant) |
+| **THD vs power** | THD, THD+N, H2 and H3 of both channels against output power, stepped up to the THD or power limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies (output-transformer saturation). Other modes: **dynamic headroom** with the IHF tone burst (burst power against continuous power, supply time constant) and **B+ sag** (the supply voltage against output power) |
 | **IMD** | Two-tone intermodulation distortion: SMPTE (60 Hz + 7 kHz), DIN (250 Hz + 8 kHz) and CCIF / DFD (19 + 20 kHz), both channels, per order and total; reference mode cancels the generator's own IMD |
 | **Distortion** | DiAna-style averaging distortion analyzer: measures far below one capture's noise floor, cancels the generator's own distortion in two-channel mode |
-| **Hum & noise** | Residual hum and noise of an amplifier at rest: hum lines at 50/100/150 Hz … with likely causes, noise unweighted and A-weighted, S/N re a power into the load, live hum bars. Second mode: **microphonics tap test** (a triggered record of every tap on a tube: waveform, spectrogram, ring frequency and decay time, crackle, a reference to compare) |
+| **Hum & noise** | Residual hum and noise of an amplifier at rest: hum lines at 50/100/150 Hz … with likely causes, noise unweighted and A-weighted, S/N re a power into the load, live hum bars. Other modes: **microphonics tap test** (a triggered record of every tap on a tube: waveform, spectrogram, ring frequency and decay time, crackle, a reference to compare), **B+ ripple map** (ripple at each supply node, stage by stage, with the filter's attenuation) and **crackle hunter / warm-up log** (every click and pop over minutes or hours, per channel, with the noise and hum as the amplifier warms up) |
 
 All numbers quoted in this manual were measured on an HS3-10 (10 MSa/s model) unless stated
 otherwise. For step-by-step procedures (safety, hum balancing, noise, frequency response, THD,
@@ -177,10 +177,12 @@ charger is unplugged, that is the measurement, not the amplifier.
   tabs whose measurement runs; on the left messages such as Stop all's.
 - **Leaving a tab stops it.** Switching away from the Oscilloscope tab, the Distortion tab, a
   *continuous* FFT or Hum & noise measurement (a single one, however many averages, finishes),
-  a gain test, a THD vs power or THD vs frequency
-  sweep, an IMD measurement, the Square & stability tab, the XY transfer tab or the bias readout
-  stops the measurement and frees the instrument. (Bode, Output impedance, Crosstalk and the Bias
-  & balance tab's sweeps run on.)
+  a gain test, the THD vs power tab (a sweep, dynamic headroom or B+ sag), a THD vs frequency
+  sweep, an IMD measurement, the Square & stability tab, the XY transfer tab, the bias readout,
+  Bias & balance's Output stage under drive, the Feedback loop's live trim or an armed
+  microphonics tap test stops the measurement and frees the instrument. (Bode, Output
+  impedance, Crosstalk, the Bias & balance tab's sweeps, a Feedback loop sweep, the B+ ripple
+  map and a crackle / warm-up log run on.)
 - **The HS3 is released after each measurement**, so other programs (including TiePie's own
   software or a second copy of this program) can use it when this one is idle. While a program
   *is* using the HS3, it is invisible to all others — see [Troubleshooting](#25-troubleshooting).
@@ -836,8 +838,13 @@ and the secondary through Zfb, whatever the valve does, so H = Vy/Vf = −(Zfb/Z
 exactly, and the tab computes **X = −H·Zk/Zfb, T = X/(1 − X)**. Rk (the resistance from the
 cathode to F), Rfb and Cfb now must therefore be the **values fitted** (measure them): an error
 e in Rk/Rfb moves T by about |1 + T|·e, 0.1 dB near the crossover for 1 %, where the margins are
-read, but 0.9 dB at |T| = 20 dB. Each point keeps its H, so correcting Rk, Rfb or Cfb after the
-run recomputes the sweep shown. The output is Zfb/Zk times the foot level (about 21 times in
+read, but 0.9 dB at |T| = 20 dB, and where |T| is large a percent or two can turn the phase of T
+at 1 kHz past ±90°. So the Result gives the feedback amount with its range for ±2 % in Rk/Rfb.
+When ±2 % could turn the phase at 1 kHz past ±90°, or it already reads past it, the polarity is
+*cannot be told reliably*. With the loop closed and the amplifier running stable, this points to
+Rk, Rfb or Cfb not as entered, never to swapped leads: check the values, or measure with the
+loop opened at the Rfb end. Each point keeps its H, so correcting Rk, Rfb or Cfb after the run
+recomputes the sweep, also for Save CSV, Store and Zs from. The output is Zfb/Zk times the foot level (about 21 times in
 Simulate), so the foot is driven at a few millivolts. Live trim is not offered with this wiring
 (T could not follow a trimmer).
 
@@ -862,9 +869,12 @@ Simulate), so the foot is driven at a few millivolts. Live trim is not offered w
 1. **Idle check**, generator off: CH2 is searched for an oscillation (20 kHz – 5 MHz, as the
    Oscillation check). An amplifier that oscillates on its own with the loop open has an
    unstable local loop: the run stops and says so.
-2. **1 kHz at 5 mV pk** at X: no signal at CH1 (generator or CH1 not on X), almost none at CH2
-   (|T| below −26 dB: CH2 on the wrong node, amplifier off, X not feeding the cathode), or a
-   clipped or distorted output stop the run with the reason.
+2. **1 kHz at 5 mV pk** at X. A sweep wholly below or above 1 kHz starts at its end nearest 1
+   kHz, and with a low Vy target the first point aims at no more than half the target. No signal
+   at CH1 (generator or CH1 not on X), almost none at CH2 (|T| below −26 dB: CH2 on the wrong
+   node, amplifier off, X not feeding the cathode), or a clipped or distorted output stop the
+   run with the reason. An output only above twice the target is measured again lower, as at the
+   other points.
 3. **Up to the stop frequency, then down to the start frequency.** At each point the injected
    level is Vx = Vy target / |T| of the neighbouring point (2 mV … Vx max), so the output stays
    near the target where T is large and the signal stays well above the noise where it is
@@ -877,8 +887,11 @@ Simulate), so the foot is driven at a few millivolts. Live trim is not offered w
 
 The generator stays on between points and ramps down at the end, on Stop and on Stop all (F12).
 A lowered generator limit or Max. output power on the Amplifier tab takes effect at once, also
-mid-point. Points without a valid T (no signal at CH1 or CH2) are left out and counted in the
-status line. Leaving the tab does not stop a full sweep; it stops a live trim.
+mid-point. If Max. output power drops below twice the Vy target, the run stops and says so.
+Points without a valid T (no signal at CH1 or CH2) are left out and counted in the status line.
+A point without signal at CH2 is never measured again higher, because its output is not watched.
+Three such points in a row stop the run, as three without CH1 do: a CH2 lead that comes off
+mid-run stops it after three points at the level of the last valid point. Leaving the tab does not stop a full sweep; it stops a live trim.
 
 ### Reading the results
 
@@ -897,13 +910,17 @@ status line. Leaving the tab does not stop a full sweep; it stops a live trim.
   above −10 dB at a sweep end), conditional stability (a ±180° crossing while |T| > 1: a gain
   drop, in overload or warm-up, makes it oscillate), a phase step too large to unwrap.
 - **Positive feedback** (the phase at 1 kHz beyond ±90°): the verdict is *poor* and the result
-  says to swap the feedback leads; the margins after the swap are listed.
+  says to swap the feedback leads; the margins after the swap are listed. Not with the divider
+  foot: there the polarity reads *cannot be told reliably* instead (see Divider foot).
 - **Ref 1 / Ref 2**: *Store* keeps a sweep (with its load) dashed on all plots for comparison,
   e.g. before and after a change, or at 8 Ω and with a capacitor across the load. *⋯* exports
   it as CSV or loads one (also an LTspice loop gain exported as frequency, dB, degrees).
 - **Save CSV…**: the sweep (f, |T| dB, ∠T, Vx, Vy, generator level, resolution, ranges, flags,
   the load); **Save results…**: the margins, verdict, reasons and warnings, the what-if and the
-  Suggest Cfb table.
+  Suggest Cfb table (with the divider foot also the feedback range). The header rows (load,
+  wiring, *Simulated*) are those of the sweep shown. T from the Bode tab is marked with its
+  source and has no load or wiring rows. A new sweep, or T from refs, clears the Suggest Cfb
+  table, and a Predict that cannot be made removes the earlier prediction.
 
 ### Live trim
 
@@ -911,6 +928,8 @@ After a full sweep, set Mode to *Live trim* and Start: 12 points from fc_HF/3 to
 measured again and again until Stop (2–3 s per pass on the HS3). Large PM, GM and Ms figures,
 with their change against the full sweep, follow a trimmer across Rfb or a new Cfb. Only for
 parts at low voltage (Rfb and Cfb sit at the secondary's level); switch off before soldering.
+Live trim needs a full sweep of the same kind (both in Simulate, or both on the HS3). A pass
+without a single valid point (no signal at CH1 or CH2) stops it.
 
 ### What-if (computed only)
 
@@ -934,7 +953,8 @@ after soldering.
   model must be of the tap the feedback is taken from. It is as good as ra-a: the tubes'
   plate resistance changes with the operating point, and the model's Lp is at a low flux (it
   matters only at the low end), so two runs are the more exact way where the load can be
-  changed. When the Feedback loop tab is shown again it uses the model as it is then.
+  changed. When the Feedback loop tab is shown again it uses the model as it is then. A model
+measured in Simulate is not used for a sweep on the HS3, nor the reverse.
 - **Closed-loop change**: A′/A = (A′/A of the forward path)·(1 + T)/(1 + T′), and, when the Bode
   tab holds a sweep, that sweep and its prediction (normalised to 1 kHz).
 - **Square wave**: the last square wave of the Square & stability tab with every harmonic
@@ -1153,7 +1173,9 @@ channel it reports:
 | 2 … 10 mV rms, or 5 … 20 % | check |
 | below | none |
 
-An idle output that exceeds the range is reported as motorboating. The output transformer
+An idle output that exceeds the range is reported as motorboating. A channel with no signal at
+the gain measurement (a lead off, a dead channel) has no motorboating verdict: its line reads *no
+signal*, in the Result box and the CSV. The output transformer
 passes little below a few Hz, so a slow swing at the output is smaller than at the plates. The
 Result box has one *motorboating:* line per channel, and the CSV a table with the line, its
 frequency, the pumping and its frequency. In Simulate, CH2 motorboats at 2.7 Hz (25 mV rms)
@@ -1474,12 +1496,19 @@ secondary tap of the nominal load and CH2, both 1:1; the secondary's common to g
 primary stays open: the output tubes cold or out. The primary carries up to n × the generator
 voltage (12.5 V pk at 25 : 1 and 0.5 V pk), from a source of about 100 kΩ.
 
+The sweep checks the probe settings against this wiring: CH1 (through its probe setting)
+above 1.5 × the generator level, or CH2 above 1.5 × CH1 (a passive secondary reads less than
+the generator), stops it with an error. Set both probes to 1× for direct leads: a ×10 kept from
+*Output transformer (unpowered)* reads the secondary 10 × too high. A CH2 that reads below 1 %
+of CH1 at all but two frequencies is no signal (probe tip or ground clip off the secondary):
+the sweep ends with *No signal on CH2*. In all three cases no model is fitted.
+
 | Setting | Meaning |
 |---|---|
 | Start / Stop frequency | Default 10 Hz … 200 kHz, 12 points per decade: the low end gives the primary inductance, the peak the capacitance, the dip above it the leakage |
 | Generator | Default 0.5 V pk, at most 1 V pk |
 | Series resistor | Between the generator and the secondary, 1 Ω … 100 kΩ, default 100 Ω (a 4–16 Ω secondary reads a few ohms at the low end and hundreds on its peak) |
-| Turns ratio | Np : Ns, whole primary to the tap measured. *Output transformer* (the default) takes the 1 kHz value of the last *Output transformer (unpowered)* sweep. Without either, the values stay at the secondary |
+| Turns ratio | Np : Ns, whole primary to the tap measured. *Output transformer* (the default) takes the 1 kHz value of the last *Output transformer (unpowered)* sweep, if it was measured with the same Simulate setting as the model's sweep (a simulated 25 : 1 is not used for a transformer on the HS3; the Result box says so). Without either, the values stay at the secondary |
 | Source (ra-a) | The output tubes' plate resistance, plate to plate, for the predicted response (default 4 kΩ; *off* = no prediction). Push-pull triodes or triode-connected about 1.5–4 kΩ, ultralinear 5–15 kΩ, pentodes and beam tetrodes 30–100 kΩ. With feedback, n² × the output impedance from the Output impedance tab |
 
 The model is fitted when the sweep is done. The **Result** box gives:
@@ -1490,13 +1519,21 @@ The model is fitted when the sweep is done. The **Result** box gives:
 - the same values at the secondary;
 - the two resonances: Lp with C (the impedance peak) and the leakage with C (the dip, the
   peak of the turns-ratio sweep); above the sweep the latter is marked *estimated*;
-- the fit: the rms difference between model and measurement. Above 1.5 dB the model does not
-  describe the transformer (a load or Zobel left on, a second resonance, a shorted turn);
+- the fit: the rms difference between model and measurement, of |Z| and of the phase. Above
+  1.5 dB or 10° (red) the model does not describe the transformer (a load or Zobel left on, a
+  second resonance); amber above half of either;
+- a red warning when the core loss Rc at the secondary is below 10 × the Amplifier tab's load:
+  a shorted turn, or a load left on the secondary. Both sit across the primary inductance,
+  where Rc is, so they fit perfectly and show only as a low Rc (a healthy transformer reads
+  well above 10 ×, typically 50–100 ×);
 - the **predicted** −3 dB points of the output stage without feedback: the tubes (ra-a) on the
   primary, the Amplifier tab's load on the secondary. The low one is set by Lp against ra-a ∥
-  the reflected load, the high one by the leakage and the capacitance. Green: below 20 Hz and
-  above 50 kHz; amber: up to 40 Hz and down to 25 kHz. A leakage resonance below 40 kHz is
-  flagged: the feedback loop must have little gain there.
+    the reflected load, the high one by the leakage and the capacitance. Green: below 20 Hz and
+  above 50 kHz; amber: up to 40 Hz and down to 25 kHz. A low point under 1 Hz reads *below
+  1 Hz*. A leakage resonance below 40 kHz is flagged: the feedback loop must have little gain
+  there. The loss at 1 kHz is the output against an ideal transformer's (the windings and the
+  core; the −3 dB points are relative to 1 kHz and do not show it): green up to 1 dB, amber up
+  to 2 dB.
 
 **Lp is that at a low flux.** The HS3 puts a few volts on the primary, where the core's
 permeability is at its initial value; at a working level Lp is usually 2–5 × higher (and falls
@@ -1510,7 +1547,9 @@ secondary and the primary.
 amplifier's open-loop source impedance at the secondary, Zs. On the Feedback loop tab, *What-if
 → Zs from → Output transformer model* uses it for the load what-if, Suggest Cfb's set of loads
 and the opened-loop correction, from a single loop-gain run
-([Feedback loop: what-if](#9-feedback-loop-tab)).
+([Feedback loop: what-if](#9-feedback-loop-tab)). A model measured in Simulate is not used for
+a loop-gain sweep on the HS3, nor the other way round; a model that does not fit well is used
+with *⚠ the model does not fit well* in the note.
 
 ### Output stage under drive
 
@@ -1533,8 +1572,8 @@ output. Tube A is the one on CH1, tube B the one on CH2.
 |---|---|
 | CH1 / CH2 resistor | The sense resistor of each tube (measure it: its tolerance goes 1 : 1 into the balance figures) |
 | Test frequency | 1 kHz normally. At 40 Hz the transformer's primary inductance makes the load reactive; 10 kHz shows the drive at high frequencies |
-| Amplifier gain | V out / V in. *Amplifier tab* (0) uses the small-signal gain of the Amplifier tab's last gain test, the larger channel |
-| Turns ratio | Np : Ns of the output transformer, the whole primary to the secondary tap in use. *Output transformer* (0) uses the 1 kHz turns ratio of the last Output transformer sweep in this tab |
+| Amplifier gain | V out / V in. *Amplifier tab* (0) uses the small-signal gain of the Amplifier tab's last gain test, the larger channel, if that test ran with the same Simulate setting as this run |
+| Turns ratio | Np : Ns of the output transformer, the whole primary to the secondary tap in use. *Output transformer* (0) uses the 1 kHz turns ratio of the last Output transformer sweep in this tab, if it ran with the same Simulate setting as this run |
 | Start power | The first power step |
 | Steps / decade | Power steps per decade (4: 0.1, 0.18, 0.32, 0.56, 1 W …) |
 | Live trim at | The power of the Live trim |
@@ -1551,7 +1590,10 @@ output is not measured. The mode estimates it in two ways:
   too high once the stage compresses.
 
 The steps stop on the larger of the two estimates, so Max. output power is never judged on the
-lower one. With neither the gain nor the turns ratio, Start refuses. Without a gain the first
+lower one. With neither the gain nor the turns ratio, Start refuses. A gain or turns ratio
+measured in Simulate is not used for a run on the HS3, nor the other way round: the power
+would be off by the square of their ratio. The refusal, or the run's notes, say so. Without a
+gain the first
 step is 5 mV pk and the drive rises at most 4× a step until it nears the start power, then at
 most 2× a step.
 
@@ -1576,7 +1618,10 @@ The steps end on:
 
 Two currents in phase instead of in antiphase stop the run: one shared cathode resistor read
 twice, or a probe on the wrong tube. A clipped input on its largest range stops it too. Limits
-lowered on the Amplifier tab reach the running steps at once. Leaving the tab stops the run.
+lowered on the Amplifier tab reach the running steps and Live trim at once. The drive is lowered
+within the settle or record in progress, to the level for Max. output power from the gain or from
+the last step's power. A stage that compresses can read up to about 10 % above the new limit once;
+the next step corrects it. Leaving the tab stops the run.
 
 **Plots.**
 - **One period** of both currents, for the last eight steps (the newest strongest), with the
@@ -1600,7 +1645,8 @@ interpolated in log power between the last step in class A and the first below i
 - The idle currents, and the values at the top step: mean currents, AC balance, phase error,
   H2 of i_d and the peak currents.
 - The findings, for example *Tube B (CH2) gives 13 % less AC current at 26 W: a weak or mismatched
-  tube*. AC balance within 5 % reads as a match, 5–10 % as fair, more as a warning.
+  tube*. The figure is how much less AC current the weaker tube gives than the stronger one, the
+same whichever channel holds it. Within 5 % reads as a match, 5–10 % as fair, more as a warning.
 - A phase error above 5° is flagged, and so is an H2 of the difference current above 2 % at
   the middle step.
 - A DC difference above 10 % of the idle current, and a mean current that falls more than 15 %.
@@ -1608,7 +1654,9 @@ interpolated in log power between the last step in class A and the first below i
 - The last line says which power estimate was used.
 
 **Live trim** drives the amplifier to the *Live trim at* power (at most Max. output power) and
-repeats that step until Stop. Large figures show H2 of the difference current, with the lowest
+repeats that step until Stop. It starts at the lower of the start power and the Live-trim power,
+so a start power left high is never driven first. A reading more than 10 % above the Live-trim
+power lowers the drive to it. Large figures show H2 of the difference current, with the lowest
 reading of this trim, the DC imbalance and the AC balance. Turn the AC-balance pot for minimum
 H2. The difference current is what the output transformer passes on, so its H2 is the mismatch
 that reaches the load: trim for minimum H2 under drive, not for equal idle currents (Cocking).
@@ -2161,8 +2209,9 @@ swap or a new reservoir capacitor changed.
 **Wiring**: amplifier off and the capacitors discharged, **B+ is lethal**. Generator to both
 amplifier inputs (T-piece), both outputs on their loads (they share the supply), **CH1** on
 one output, **CH2 through a 1:10 probe** on B+: the reservoir, or the node after the choke,
-probe ground on the chassis. Set CH2's probe factor to 10 (**Settings → Probes**): a run on
-the HS3 is refused with a lower factor, since the HS3's input takes ±200 V at most. Then
+probe ground on the chassis. Set CH2's probe factor to 10 (Amplifier tab, [Probes and
+units](#probes-and-units): *CH2 probe / divider*; the probe's measured ratio, e.g. 9.96, is
+fine): a run on the HS3 is refused below 9.5, since the HS3's input takes ±200 V at most. Then
 switch on and let the amplifier warm up. The Channels selector is not used (CH1 is the
 output, CH2 B+).
 
@@ -2174,10 +2223,17 @@ output, CH2 B+).
 | Rectifier | Full-wave: the ripple is read at 2 × mains; half-wave: at mains |
 
 **How it measures**: B+ with no signal (CH2 DC coupled, first on its largest range, then on
-the one that holds it); the gain at 50 mV; then the levels, each set from the gain of the step
+the one that holds it); the gain at 50 mV pk: below 0.1 (no signal at CH1: the lead not on
+the output, the amplifier off or the volume down) the run stops there, and the drive is never
+raised further to look for a signal; then the levels, each set from the gain of the step
 before and held, then read: the output power from a sine fit of CH1 (THD+N from what is
 left), B+ as the mean of CH2, its ripple lines (hum analysis, below the tone). It stops when
-THD+N exceeds Max. THD (Amplifier tab), at Max. output power, or at the generator limit. B+
+THD+N exceeds Max. THD (Amplifier tab), at Max. output power, or at the generator limit. When
+CH1 reads less than 1 % of what the drive and the gain give (a lead come off), it stops with
+*No signal on CH1 (check the wiring)*; that level is not stored, the ones before are kept. A
+generator limit or Max. output power lowered on the Amplifier tab during the run lowers the
+drive at once, also during the hold; the level is then held and read again. A changed Load
+stops the run. B+
 on CH2 is read to about 25 mV (16 bit on ±800 V through the probe), enough for the sag and
 the reservoir's ripple; the ripple further down the chain is the *B+ ripple map*'s job
 (Hum & noise tab).
@@ -2192,6 +2248,11 @@ level:
 | 5 … 15 % | Normal with a tube rectifier |
 | 15 … 25 % | Soft: a tired rectifier tube, a high-resistance HT winding or choke, a small reservoir |
 | over 25 % | Check the rectifier (emission, a diode), the HT winding and the reservoir capacitor |
+
+These readings are for full power: the verdict is given only when the run ends at the THD
+limit or at 70 % of Max. output power or more. A run cut short (the generator limit, Stop, no
+signal at CH1) shows the sag with *no verdict*, since the sag rises with the power. A run in
+Simulate, and a reference stored from one, are marked *(simulated)*.
 
 Low mains makes all of it worse: note the mains voltage with the result. *Export CSV…* writes
 each level (power, output, THD+N, B+, sag, ripple lines) and the summary.
@@ -2741,7 +2802,9 @@ and the coupling capacitors' slow recovery after a thump is not counted):
 - **Reference**: *Store as reference*, swap the suspect tube, *Clear taps*, arm and tap again.
   A named tap is compared with the reference tap of the same name, an unnamed one with the
   reference tap of the same number (tap in the same order). The *Reference* column and the
-  Result box show the reference's verdict next to the new one.
+    Result box show the reference's verdict next to the new one. Simulated taps are never
+  compared with a reference of real taps, nor real taps with a simulated reference: the
+  Result box says so (⚠); clear the reference and store a new one.
 - **Export CSV…**: one row per tap and channel (peak, dB re the noise, ring frequency, tonal
   share, decay and whether it was still above the target at the record's end, bursts and
   their span, verdict, range clipped, the ★ and loudest marks, and the reference tap's
@@ -2773,8 +2836,10 @@ stage's attenuation against what its components should give, the capacitance tha
 works there, and the rectifier's balance at the reservoir.
 
 **Wiring**: amplifier off and the capacitors discharged, **B+ is lethal**. **CH1 through a 1:10
-probe**, its ground on the chassis; CH1's probe factor 10 (**Settings → Probes**: a run on the
-HS3 is refused with a lower factor). Switch on, no signal, the input shorted, warmed up. Hold
+probe**, its ground on the chassis; CH1's probe factor 10 (Amplifier tab, [Probes and
+units](#probes-and-units): *CH1 probe / divider*; the probe's measured ratio, e.g. 9.96, is
+fine; a run on the HS3 is refused below 9.5). Switch on, no signal, the input shorted, warmed
+up. Hold
 or clip the probe on one node after the other, starting at the reservoir.
 
 **The table of nodes**: four rows to start with (Reservoir, After the choke, Screens / driver,
@@ -2798,14 +2863,23 @@ ripple, analysed as on the Hum & noise page (mains measured, lines at 1 … 6 ×
   (unloaded; a tube stage's load is small against the capacitor's reactance). **C works as**:
   the capacitance that gives the measured attenuation. Below 75 % of the marking is *check*,
   below 50 % a *fault*: a dried-out or open electrolytic. ≥ marks a lower bound: the ripple
-  here is below the HS3's noise (about 10 µV through a 1:10 probe), so the stage attenuates
-  at least that much; with too little left to judge, there is no verdict.
+    here is below the HS3's noise (about 10 µV through a 1:10 probe), so the stage attenuates
+  at least that much. A lower bound under 6 dB (with values entered: one that does not show
+  the capacitor working as at least 75 % of its marking) leaves too little to judge: no
+  verdict.
 - **Reservoir**: with a full-wave rectifier the mains component should be small. Over 20 % of
   the 2 × mains ripple: the rectifier halves differ (a tiring tube section); over 50 %: one
   half is weak or open, or the HT winding halves differ. Ripple over 5 % of B+: a small or
   tired reservoir capacitor, or a heavy load.
 - **More ripple than the node before**: the probe order is wrong, the node's capacitor is
   open, or ripple arrives through a ground return shared with the reservoir.
+
+The table of nodes (names, filters, R or L and C) is stored in the settings files and goes
+back to the four default nodes with *Reset all settings to defaults*; the measured values are
+not stored. A node measured in Simulate shows *(sim.)* after its DC and *(simulated)* in the
+text; between a simulated node and one measured on the HS3 there is no attenuation. The CSV
+is tagged *simulated* (or *partly simulated*) from how the nodes were measured, not from the
+Simulate box at export, and each row has a *simulated* column.
 
 *Clear values* forgets the measured values (the nodes and components stay); *Export CSV…*
 writes every node.
@@ -2839,9 +2913,13 @@ with the amplifier switched off, then switch it on.
 cannot record during its dead time between records (the summary gives the share recorded,
 about 97 %). Per record and channel: the DC (the mean), hum and noise (as on the Hum & noise
 page), and the events: the record high-passed at 1 kHz (above the hum and the rectifier buzz),
-its noise measured robustly (median absolute deviation, so the events themselves do not raise
-it; the lower of this record's and the median of the last 30 records'), and every stretch
-beyond the threshold, joined when less than 5 ms apart. Under 2 ms is a *click*, longer a
+its noise measured robustly in blocks of 5 ms (median absolute deviation; a block with a peak
+beyond 6 × its noise holds an event and does not count), and every stretch beyond the threshold
+times the noise of the clean blocks within about 20 ms, joined when less than 5 ms apart. So the
+threshold follows a real change of the noise at once (the amplifier switched on, standby to
+operate, the volume turned up), and crackle, however dense, does not raise its own threshold. A
+record with no clean block, or with many small pops, uses the lower of its own noise and the
+median of the last 30 records'. Under 2 ms is a *click*, longer a
 *burst*. An event with one in the other channel within 3 ms is marked **both**. The first 400
 events keep their waveform (10 ms before, 40 ms after).
 
@@ -2857,7 +2935,9 @@ it, and it ends by itself at the chosen duration.
   in this channel only), their rate, the biggest, hum and DC from start to end, and the time
   after which the hum stayed within 1 dB of its final value.
 - **Events table**: time, channel (or *both*), peak, duration, kind; click a row for its
-  waveform: grey the output, in colour the part above 1 kHz that the detector sees.
+    waveform: grey the output, in colour the part above 1 kHz that the detector sees. It lists
+  the newest 2000 events; a selected event stays selected while new ones come in, until it
+  leaves the list.
 
 What it tells you:
 
@@ -2875,7 +2955,8 @@ event.
 ## 21. Settings files (File menu)
 
 All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options, the
-device name and notes…) plus the open tab and window size can be stored in an **XML settings
+device name and notes, the B+ ripple map's table of nodes…) plus the open tab and window size
+can be stored in an **XML settings
 file**. The **Simulate** boxes are not stored: a run that starts simulated would give results
 that look real.
 
@@ -2889,8 +2970,8 @@ that look real.
 
 - The window title shows the current settings file.
 - **On start** the program reopens the settings file used last, so it starts as you left it
-  (when you saved). If that file cannot be read, the status bar says so (the file name and the
-  reason), and every setting is at its default, the generator limit and Max. output power
+  (when you saved). If that file cannot be read, or is no longer there (renamed, deleted, or
+  Documents moved), the status bar says so (the file name and the reason or folder), and every setting is at its default, the generator limit and Max. output power
   included: check them before measuring. The message stays until you open or save a settings
   file, or another message replaces it.
 - **On close**, and before opening another file, the program asks whether to save changed
@@ -3001,12 +3082,15 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `grid_block.py` | Grid blocking at the output-tube grid (Overload recovery, CH1 at the grid): bias, peak envelopes, recovery fit (shift, τ), grid-current onset, node check, simulated grid |
 | `step_tab.py`, `step_analysis.py` | Square & stability tab (square wave, oscillation check, overload recovery, simulated amplifier) and its analysis (period folding, rise time / overshoot / ringing / tilt, wideband lines, burst envelope) |
 | `xy_tab.py`, `xy_analysis.py` | XY transfer tab (simulated push-pull amplifier) and its analysis (cycle folding, phase alignment, linear fit, incremental gains) |
-| `balance_tab.py` | Bias & balance tab: cathode-current readout, push-pull balance, input impedance, output transformer (simulated backends) |
+| `balance_tab.py` | Bias & balance tab: cathode-current readout, push-pull balance, input impedance, output transformer, output transformer model (simulated backends) |
+| `opt_model.py` | Output transformer model: the equivalent circuit fitted to the secondary's impedance sweep (winding resistance, leakage and magnetising inductance, winding capacitance, core loss), referred to the primary, the predicted response and source impedance |
 | `drive_mode.py`, `drive_analysis.py` | Bias & balance, Output stage under drive: the power steps and Live trim, the plots, and the analysis of the two cathode currents (fold, AC balance, H2 of the difference current, conduction angle, class-A limit, verdict, two-tube model for Simulate) |
 | `impedance_tab.py` | Output impedance tab (current injection, damping factor, simulated amplifier) |
 | `crosstalk_tab.py` | Crosstalk tab (synchronous detection, noise-limit detection, simulated amplifier) |
 | `imd_tab.py`, `imd_analysis.py` | IMD tab (arbitrary two-tone buffer, simulated amplifier) and its analysis (phase-aligned averaging, SMPTE / DIN / CCIF figures, reference subtraction) |
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and its analysis (hum lines, noise without hum, A-weighting) |
+| `bplus.py`, `bplus_analysis.py` | B+ ripple map (Hum & noise) and B+ sag (THD vs power): the workers, simulated supplies, pages and CSV, and the analysis (ripple per node, filter attenuation, sag against power, rectifier verdict) |
+| `crackle.py`, `crackle_analysis.py` | Hum & noise, Crackle hunter / warm-up log: the long recording worker, the simulated warming amplifier, the page (event table, snippet, noise and hum trends, CSV), and the analysis (high-pass, robust noise level, events per channel, both-channel events, settling time, verdict) |
 | `tap_test.py`, `tap_analysis.py` | Hum & noise, Microphonics tap test: the HS3 level trigger with pre-trigger, the worker (idle noise, re-arming after each tap), the simulated amplifier with taps, the page (waveform, spectrogram, table, reference, CSV), and the analysis of a tap (peak, decay, ring frequency, crackle bursts, verdict, spectrogram) |
 | `diana/` | Distortion analyzer: `engine.py` (analysis), `scope.py` (HS3 driver + simulator), `runner.py` (measurement loop), `distortion_tab.py` (UI), `tests/`, `HARDWARE.md` (measured instrument facts) |
 | `theme.py` | Light/dark themes and the Settings menu (Theme; `tiepie_gui.py` adds Start-up tab) |
@@ -3026,7 +3110,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2101 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2194 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3053,7 +3137,9 @@ found, a log in Simulate, CSV, Stop, a log that runs on when the tab is left); t
 transformer model (known transformers fitted back from noisy impedances, the leakage resonance
 above the sweep, what is no winding refused, the values at the primary, the predicted low
 −3 dB point against (ra' ∥ RL) / 2πLm, the mode in Simulate with the turns ratio from the
-transformer sweep, the level limit, CSV, settings; its Zs equal to the Thevenin impedance of
+transformer sweep, the level limit, CSV, settings; a shorted turn, a load or a Zobel left on
+flagged, a slow device close, the probe and no-CH2 refusals, the Simulate tags of the turns
+ratio, the gain and the model; its Zs equal to the Thevenin impedance of
 its own response, the Feedback loop tab's load what-if from one run with it as good as from
 two runs); the output stage under drive (a gm mismatch hidden at idle
 shown under drive, the conduction angle and class-A limit against a two-tube model, a known
@@ -3100,7 +3186,14 @@ text colours and the selected tab in the dark theme, and the Qt message filter (
 harmless "precise timer" start-up warning), the THD vs frequency progress and empty-plot
 range, the cursors on the Oscilloscope, Bode, FFT and Square & stability tabs, and the drawn
 wiring sketches of the Amplifier and Output impedance tabs (in their tabs, following the
-method, in the text and accent colours of both themes).
+method, in the text and accent colours of both themes); and the fixes of the eleventh review
+(`test_fix11_*.py`): a CH2 or CH1 lost mid-run in the Feedback loop and B+ sag never driving
+past the limits, the divider foot's polarity range, Live trim never above its power, limits
+lowered mid-step, the Simulate tags of the gain, the turns ratio, the transformer model, the
+B+ map and the tap reference, a shorted turn and a Zobel flagged in the transformer model, a
+slow device close, the crackle threshold following a rise in the noise, B+ sag starting with
+the device guard, the B+ node table in the settings, a missing settings file at start-up, and
+the scope readouts in a narrow window and with ×10 probes.
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

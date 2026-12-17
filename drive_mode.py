@@ -47,6 +47,9 @@ MIN_AC_A = 0.2e-3          # below 0.2 mA of AC per tube the phase is not judged
 NO_AC_VPK = 0.05           # from 50 mV pk drive on, a difference current below MIN_AC_A is
                            # no AC current at all (bypassed cathode resistors)
 MAX_STEPS = 40
+LIVE_LOW = 0.9             # Live trim: a reading from 0.9× …
+LIVE_HIGH = 1.1            # … to 1.1× the Live-trim power is at it; above, the drive is
+                           # lowered to it (review OS11-1)
 DRIVE_PLOT = ["H2 / H3 of the difference current", "Conduction angle", "Phase error"]
 
 # the simulated pair: tube B with 16 % less K at about the same idle current (its gm mismatch
@@ -72,10 +75,14 @@ class SimPushPull(SimStep):
         return v / self.cfg.probes[ch]
 
 
-def first_drive(c):
-    """The first generator level: for the start power from the gain, else START_VPK."""
+def first_drive(c, p=None):
+    """The first generator level: for the power p (default the start power) from the gain,
+    never above the level the gain gives for Max. output power × LIMIT_AIM, else START_VPK.
+    Live trim passes the lower of the start power and the Live-trim power (review OS11-1)."""
+    p = c.p_start if p is None else p
     if c.gain:
-        v = math.sqrt(2 * c.p_start * c.load) / c.gain
+        p = min(p, c.max_power * LIMIT_AIM)
+        v = math.sqrt(2 * p * c.load) / c.gain
     else:
         v = START_VPK
     return min(v, c.gen_limit)
@@ -97,6 +104,27 @@ def targets(p_start, max_power, ppd):
 class DriveWorker(StepWorker):
     idle = Signal(dict)
     point = Signal(dict)
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self._p_per_v2 = None        # the last step's power (limit) per generator V pk²
+
+    def _drive_cap(self):
+        """The highest drive allowed now: the generator limit, and the level for Max. output
+        power from the gain and from the last step's power per drive². A Max. output power
+        lowered on the Amplifier tab then lowers the drive at once inside a settle or
+        capture, not only after the step (review OS11-3). The steps aim at most at
+        LIMIT_AIM × Max. output power, so the cap does not bite on them otherwise."""
+        c = self.cfg
+        caps = [getattr(c, "gen_limit", None)]
+        p_max = getattr(c, "max_power", None)
+        if p_max is not None and p_max > 0:
+            if c.gain and c.load:
+                caps.append(math.sqrt(2 * p_max * c.load) / c.gain)
+            if self._p_per_v2:
+                caps.append(math.sqrt(p_max / self._p_per_v2))
+        caps = [x for x in caps if x is not None]
+        return min(caps) if caps else None
 
     def run(self):
         c = self.cfg
@@ -164,6 +192,14 @@ class DriveWorker(StepWorker):
         m = da.step_metrics(va, vb, fs_a, f, c.r_ohm[0], c.r_ohm[1], idle,
                             turns=c.turns or None, load=c.load)
         shown, lim = da.power(m, c.gain, amp, c.load)
+        if lim and amp:
+            self._p_per_v2 = lim / amp ** 2
+        # a Max. output power lowered during the last record: lower the drive now; the
+        # reading keeps the drive it was taken at (review OS11-3)
+        self._adopt_limit()
+        cap = self._drive_cap()
+        if cap is not None and self._driven is not None and self._driven > cap:
+            self._set_amp(dev, cap)
         m.update(run=c.run, vgen=amp, power=shown, power_limit=lim,
                  p_gain=da.power_gain(c.gain, amp, c.load), clip=list(clip),
                  range=[rng[ch] * c.probes[ch] for ch in (0, 1)], t=time.time())
@@ -191,6 +227,7 @@ class DriveWorker(StepWorker):
 
     # ---------------------------------------------------------------- the steps
     def _run_steps(self, dev, c, f, fs, rng, idle):
+        self._adopt_limit()
         amp = first_drive(c)
         f_act = self._drive(dev, f, amp)
         if f_act:
@@ -247,11 +284,14 @@ class DriveWorker(StepWorker):
 
     # ---------------------------------------------------------------- live trim
     def _run_live(self, dev, c, f, fs, rng, idle):
-        amp = first_drive(c)
+        self._adopt_limit()
+        goal = min(c.live_w, c.max_power * LIMIT_AIM)
+        # never above the Live-trim power: a start power left high is not driven first
+        # (review OS11-1)
+        amp = first_drive(c, min(c.p_start, goal))
         f_act = self._drive(dev, f, amp)
         if f_act:
             f = f_act
-        goal = min(c.live_w, c.max_power * LIMIT_AIM)
         reached = False
         n = 0
         while not self._stop:
@@ -263,7 +303,13 @@ class DriveWorker(StepWorker):
                 m["step"] = n
                 self.point.emit(m)
                 n += 1
-                if lim is not None and lim >= 0.9 * goal or amp >= c.gen_limit * 0.999:
+                if lim is not None and lim > LIVE_HIGH * goal:
+                    # above the Live-trim power: lower the drive to it (review OS11-1)
+                    amp = min(amp * math.sqrt(goal / lim), c.gen_limit)
+                    self._drive(dev, f, amp)
+                    self.status.emit(f"Live trim: going to {da.fmt_w(goal)}…")
+                    continue
+                if lim is not None and lim >= LIVE_LOW * goal or amp >= c.gen_limit * 0.999:
                     reached = True
                 else:
                     amp = self._next_amp(c, amp, m, goal)
@@ -274,7 +320,9 @@ class DriveWorker(StepWorker):
             self.point.emit(m)
             self.status.emit(f"Live trim at {da.fmt_w(m['power'])}: trim the AC balance for "
                              f"minimum H2 (Stop to end)")
-            if lim is not None and lim > c.max_power:        # lowered on the Amplifier tab
+            # above Max. output power (lowered on the Amplifier tab) or well above the
+            # Live-trim power: back to it (review OS11-1)
+            if lim is not None and (lim > c.max_power or lim > LIVE_HIGH * goal):
                 amp *= math.sqrt(goal / lim)
                 self._drive(dev, f, amp)
         self.status.emit("Stopped")

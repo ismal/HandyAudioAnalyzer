@@ -66,6 +66,30 @@ OPT_MODEL_MAX_VPK = 1.0   # Output transformer model: the generator through the 
                           # on the secondary, the amplifier off. The primary carries at most
                           # n × this (25 V pk at 25 : 1, on the Lp-C peak), from a source of
                           # n² × (Rs + 50 Ω), ~100 kΩ: well under a milliamp
+OPT_H_MAX = 1.5           # Output transformer model: through the series resistor a passive
+                          # secondary reads |CH2 / CH1| ≤ 1. Above this, the CH2 probe setting
+                          # does not match the wiring: ×10 kept from Output transformer
+                          # (unpowered) on a 1:1 lead read 10 × and blamed "a load or a Zobel"
+                          # (review OT11-4). CH1 is checked against the generator as in mode 3
+OPT_DEAD_H = 0.01         # … and a secondary that reads below 1 % of CH1 (|Z| < 1 Ω at 100 Ω)
+OPT_LIVE_MIN = 3          # at all but OPT_LIVE_MIN - 1 frequencies is no signal on CH2: noise
+                          # gave a "Done" sweep, a model of 0.1–1.6 mΩ and a Zs for the
+                          # Feedback loop (review XC11-6). A secondary reads ≥ 0.02 at its
+                          # Lp-C peak even with a shorted turn of 2 Ω; one or two frequencies
+                          # may be hum on a floating tip and do not vouch for CH2 (as BIC10-1)
+# a value measured in (or out of) Simulate is not used for runs of the other kind (review
+# OS11-2 / XC11-2 / OT11-5 / XC11-6, the pattern of the open calibration BIC10-6)
+TURNS_SIM_WHY = {
+    True: "the Output transformer sweep was measured in Simulate: its turns ratio is not "
+          "used for HS3 runs",
+    False: "the Output transformer sweep was measured on the HS3: its turns ratio is not "
+           "used in Simulate"}
+GAIN_SIM_WHY = {
+    True: "the Amplifier tab's gain test ran in Simulate: its gain is not used for HS3 runs",
+    False: "the Amplifier tab's gain test ran on the HS3: its gain is not used in Simulate"}
+MODEL_SIM_WHY = {
+    True: "the transformer model was measured in Simulate: not used for HS3 sweeps",
+    False: "the transformer model was measured on the HS3: not used in Simulate"}
 PROBES = (1, 10, 100)
 SCOPE_R = 1e6             # HS3 input resistance
 SCOPE_C = 40e-12          # … and capacitance (datasheet); the cable adds to it
@@ -289,6 +313,13 @@ def ch2_dead(v1, v2):
     factors not applied). A dead CH2 read as balance −89 dB / −100 % or Zin ≈ 1 Ω, 'Done'
     (review BIC10-5); a weak but live channel is above either limit."""
     return abs(v2) < min(CH2_DEAD_VPK, CH2_DEAD_FRACTION * abs(v1))
+
+
+def opt_dead(hs):
+    """Output transformer model: |CH2 / CH1| of a sweep's points at noise level, below
+    OPT_DEAD_H at all but OPT_LIVE_MIN - 1 of them (review XC11-6)."""
+    hs = [h for h in hs if h is not None and math.isfinite(h)]
+    return bool(hs) and sum(h >= OPT_DEAD_H for h in hs) < min(OPT_LIVE_MIN, len(hs))
 
 
 def near_mains(f, record_s, mains):
@@ -802,6 +833,32 @@ class SweepWorker(QThread):
                     f"phase within {CH2_FOLLOW_DEG:g}°)")
         return None
 
+    def _optm_check(self, r, c, k, f_act):
+        """Output transformer model: CH1 sits on the generator and the secondary is passive,
+        so CH1 × its probe factor is at most the generator level and |CH2 / CH1| at most 1.
+        A probe setting that does not match the 1:1 wiring gave a 10 × error, or a model
+        blamed on 'a load or a Zobel' (review OT11-4). Fatal; the points measured so far are
+        no model (c.invalid)."""
+        v1_tip = r["vin_pk"] * c.probe1
+        if v1_tip > CH1_GEN_MAX * c.amplitude:
+            c.invalid = ("the CH1 probe setting does not match the wiring: set it to 1× for "
+                         "a direct lead and run the sweep again")
+            raise RuntimeError(
+                f"CH1 reads {v1_tip:.3g} V pk with its {c.probe1:g}× probe setting, but the "
+                f"generator gives only {c.amplitude:g} V pk (at {f_act:.4g} Hz): the CH1 "
+                "probe setting does not match. CH1 sits on the generator: for a direct "
+                "connection set the CH1 probe to 1×.")
+        h = abs(h_from_point(r)) * k
+        if h > OPT_H_MAX:
+            c.invalid = ("the probe settings do not match the wiring: for direct leads set "
+                         "both to 1× and run the sweep again")
+            raise RuntimeError(
+                f"CH2 reads {h:.3g} × CH1 at {f_act:.4g} Hz, with probe settings CH1 "
+                f"{c.probe1:g}×, CH2 {c.probe2:g}×. Through the series resistor the secondary "
+                "reads less than the generator: the probe settings do not match the wiring. "
+                "For direct leads set both probes to 1× (a 10× kept from Output transformer "
+                "(unpowered)?).")
+
     def run(self):
         c = self.cfg
         dev = None
@@ -862,6 +919,7 @@ class SweepWorker(QThread):
             stopped = False
             dead_freqs = []                 # points without a CH1 signal (BIC8-3)
             no_ch2 = []                     # … without a CH2 signal (BIC10-5)
+            opt_h = []                      # OPTM: |CH2 / CH1| per point (review XC11-6)
             for i, f in enumerate(c.freqs):
                 if self._stop:
                     stopped = True
@@ -933,6 +991,8 @@ class SweepWorker(QThread):
                                         "was stopped and the generator switched off: check "
                                         "the CH2 probe tip and its ground clip on the "
                                         "primary.")
+                            if c.mode == OPTM:
+                                self._optm_check(r, c, k, f_act)
                             H += h_from_point(r)
                             v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
                     except Aborted:
@@ -958,9 +1018,11 @@ class SweepWorker(QThread):
                     no_ch2.append(f_act)
                     self.progress.emit(i + 1, len(c.freqs))
                     continue
+                # tagged: a turns ratio or model measured in Simulate is not used for HS3
+                # runs, nor the other way round (review OT11-5, XC11-6)
                 p = dict(run=c.run, mode=c.mode, freq=f_act, H=H, clip=clip,
                          v1=v1 / c.averages * c.probe1, v2=v2 / c.averages * c.probe2,
-                         calibrating=c.calibrating)
+                         calibrating=c.calibrating, simulate=bool(c.simulate))
                 if c.mode == 3:
                     # a clipped capture on the primary is fatal: the level derived from
                     # the low-level scan is not valid here (review BIC7-1)
@@ -984,6 +1046,7 @@ class SweepWorker(QThread):
                     # 200 kHz against a secondary of ohms
                     p["z"] = opt_model.z_from_h(H, c.rs, scope_admittance(
                         f_act, c.c_in, None, c.probe2))
+                    opt_h.append(abs(H))
                 self.point.emit(p)
                 self.progress.emit(i + 1, len(c.freqs))
             if dead_freqs and not (self._stop or stopped) and \
@@ -996,6 +1059,16 @@ class SweepWorker(QThread):
                     f"No signal on CH2 at any frequency: {no_ch2_advice(c.mode, c.calibrating)}"
                     + (f" (and no signal on CH1 at {freq_span(dead_freqs)})" if dead_freqs
                        else "") + ".")
+            if c.mode == OPTM and not (self._stop or stopped) and opt_h and \
+                    opt_dead(opt_h):
+                # CH2 off the secondary: not "Done" with a model of its noise (XC11-6)
+                c.invalid = ("no signal on CH2: check its probe tip and ground clip on the "
+                             "secondary and run the sweep again")
+                raise RuntimeError(
+                    f"No signal on CH2: it reads below {OPT_DEAD_H * 100:g} % of CH1 at "
+                    f"{sum(h < OPT_DEAD_H for h in opt_h)} of {len(opt_h)} frequencies. A "
+                    "secondary reads far more at its primary-inductance peak. Check the CH2 "
+                    "probe tip and its ground clip on the secondary.")
             if self._stop or stopped:
                 self.status.emit("Stopped")
             elif no_ch2:
@@ -1063,6 +1136,8 @@ class BalanceTab(QWidget):
         self._zero_next = False
         self.open_timeout = 15.0
         self.cfg = None
+        self._active = False              # a run is on until its `finished` is handled: the
+                                          # model waits for it, not for the thread (OT11-1)
         self._probe_untouched = True      # the user has not chosen probes yet
         self._setting_probes = False
         # Output stage under drive: the steps, idle reading and run settings shown
@@ -1405,17 +1480,53 @@ class BalanceTab(QWidget):
         if self.mode.currentIndex() != 0:
             self._redraw()
 
-    def _amp_gain(self):
-        """The Amplifier tab's small-signal gain (V/V, larger channel), or None."""
+    def _amp_gain(self, simulate=None):
+        """(gain, why not): the Amplifier tab's small-signal gain (V/V, larger channel), or
+        (None, ''), or (None, why) when its gain test ran with the other Simulate setting
+        than the run for which it is asked (review OS11-2 / XC11-2). simulate None: no
+        check."""
         fn = getattr(self.setup, "small_signal_gain", None)
-        return fn() if callable(fn) else None
+        g = fn() if callable(fn) else None
+        if not g:
+            return None, ""
+        tag_fn = getattr(self.setup, "gain_test_simulate", None)
+        tag = tag_fn() if callable(tag_fn) else None
+        if simulate is not None and tag is not None and bool(tag) != bool(simulate):
+            return None, GAIN_SIM_WHY[bool(tag)]
+        return g, ""
+
+    def _sweep_simulate(self, mode):
+        """Whether the shown sweep of a mode was measured in Simulate: its points' tag, else
+        its run's; None when unknown (review OT11-5, XC11-6)."""
+        pts = [p for p in self.points.get(mode) or [] if not p.get("calibrating")]
+        if not pts:
+            return None
+        tags = [bool(p["simulate"]) for p in pts if "simulate" in p]
+        if tags:
+            return any(tags)
+        c = self.run_cfg.get(mode)
+        return bool(c.simulate) if c is not None and hasattr(c, "simulate") else None
 
     def _opt_turns(self):
-        """The turns ratio at 1 kHz of the last Output transformer sweep, or None."""
+        """The turns ratio at 1 kHz of the last Output transformer sweep, or None (whether
+        it was measured in Simulate or not: see _opt_turns_for)."""
         pts = [p for p in self.points[3] if not p.get("calibrating") and not p.get("clip")
                and finite(p.get("H"))]
         h = interp_complex(pts, 1e3, "H") if pts else None
         return abs(h) if h is not None and abs(h) > 0 else None
+
+    def _opt_turns_for(self, simulate=None):
+        """(turns ratio, why not) of the last Output transformer sweep for a run in
+        (simulate True) or out of Simulate: (None, why) when the sweep was measured with the
+        other setting. A simulated 25 : 1 made a real 40 : 1 read 0.39 × the power in
+        Output stage under drive (review OT11-5, OS11-2 / XC11-2). simulate None: no check."""
+        n = self._opt_turns()
+        if n is None:
+            return None, ""
+        tag = self._sweep_simulate(3)
+        if simulate is not None and tag is not None and tag != bool(simulate):
+            return None, TURNS_SIM_WHY[tag]
+        return n, ""
 
     def _mode_changed(self, *_):
         mode = self.mode.currentIndex()
@@ -1615,23 +1726,32 @@ class BalanceTab(QWidget):
     def _start_drive(self, probes, live):
         """Output stage under drive: the power steps, or Live trim at one power."""
         notes = []
+        refused = []                    # values measured with the other Simulate setting
+        sim = self.simulate.isChecked()
         gain = self.drive_gain.value() or None
         if gain is None:
-            gain = self._amp_gain()
+            # only from a gain test of the same kind as this run (review OS11-2 / XC11-2)
+            gain, why = self._amp_gain(sim)
             if gain:
                 notes.append(f"gain ×{gain:.3g} from the Amplifier tab's gain test")
+            elif why:
+                refused.append(why)
         turns = self.drive_turns.value() or None
         if turns is None:
-            turns = self._opt_turns()
+            turns, why = self._opt_turns_for(sim)          # (review OT11-5)
             if turns:
                 notes.append(f"turns ratio {turns:.3g} : 1 from the Output transformer sweep")
+            elif why:
+                refused.append(why)
         if not gain and not turns:
             QMessageBox.warning(
                 self, "Power unknown",
                 "The power steps need the output power: enter the amplifier gain (V out / V "
                 "in, or run the Amplifier tab's gain test) or the output transformer's turns "
-                "ratio (or run the Output transformer sweep first).")
+                "ratio (or run the Output transformer sweep first)."
+                + "".join(f" Not used: {w}." for w in refused))
             return
+        notes += [f"not used: {w}" for w in refused]
         if self.setup is not None:
             load, max_p, gen_lim = (self._load(), self.setup.max_power_w(),
                                     self.setup.gen_limit_vpk())
@@ -1723,6 +1843,7 @@ class BalanceTab(QWidget):
         self._holding = False
 
     def _set_running(self, running):
+        self._active = running
         self.start_btn.setEnabled(not running)
         self.cal_btn.setEnabled(not running)
         self.live_btn.setEnabled(not running)
@@ -1804,12 +1925,15 @@ class BalanceTab(QWidget):
         if c is not None and c.mode == DRIVE:
             self.progress.setRange(0, 1)
             self.progress.setValue(1 if self.drive_points else 0)
-        self._update_export()
         mode = self.mode.currentIndex()
         self.ref_btn.setEnabled(mode not in (0, DRIVE) and (
             bool(self.points.get(mode)) or self.reference.get(mode) is not None))
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
+        # the last point's redraw ran while the worker still closed the device (the HS3
+        # ramps the generator down for 0.3 s): the model was left out, the Result box
+        # empty (review OT11-1). Now that the run is over, draw it
+        self._redraw()
 
     # ------------------------------------------------------------------ bias
     def _zero_text(self):
@@ -2091,38 +2215,60 @@ class BalanceTab(QWidget):
         self.summary.setText(self._sweep_summary(mode))
 
     def _opt_n(self):
-        """(turns ratio, where it comes from) for the model, or (None, "")."""
+        """(turns ratio, where it comes from) for the model, or (None, why not). The
+        transformer sweep's ratio only when it was measured with the same Simulate setting
+        as the model's sweep (review OT11-5)."""
         if self.opt_turns.value() > 0:
             return self.opt_turns.value(), "entered"
-        n = self._opt_turns()
-        return (n, "from the transformer sweep") if n else (None, "")
+        sim = self._sweep_simulate(OPTM)
+        n, why = self._opt_turns_for(self.simulate.isChecked() if sim is None else sim)
+        return (n, "from the transformer sweep") if n else (None, why)
 
-    def opt_zs(self, f):
+    def opt_zs(self, f, simulate=None):
         """(Zs on f, note) for the Feedback loop tab: the amplifier's open-loop source
         impedance at the secondary from the transformer model and Source (ra-a); (None,
-        why) without them."""
+        why) without them. simulate: whether the loop sweep ran in Simulate; a model
+        measured with the other setting is refused (review XC11-6). None: no check."""
         res = self._opt_fit()
         if not isinstance(res, dict):
             return None, ("no transformer model: run Bias & balance → Output transformer "
                           "model" if res is None else f"no transformer model ({res})")
-        n, _ = self._opt_n()
+        tag = self._sweep_simulate(OPTM)
+        if simulate is not None and tag is not None and tag != bool(simulate):
+            return None, MODEL_SIM_WHY[tag]
+        n, why = self._opt_n()
         if not n:
             return None, ("the transformer model has no turns ratio: enter it on Bias & "
-                          "balance, or run the Output transformer (unpowered) sweep")
+                          "balance, or run the Output transformer (unpowered) sweep"
+                          + (f" ({why})" if why else ""))
         ra = self.opt_ra.value()
         if not ra:
             return None, ("no Source (ra-a): enter the tubes' plate resistance on Bias & "
                           "balance → Output transformer model")
-        return (opt_model.source_z(f, res["p"], n, ra),
-                f"Zs from the transformer model ({opt_model.fmt_r(ra)} plate to plate, "
+        note = (f"Zs from the transformer model ({opt_model.fmt_r(ra)} plate to plate, "
                 f"n = {n:.3g} : 1)")
+        if opt_model.fit_colour(res) == opt_model.BAD:
+            # shown in red on Bias & balance; said here too (review XC11-6)
+            note += (f" ⚠ the model does not fit well ({res['rms_db']:.1f} dB, "
+                     f"{res['rms_deg']:.0f}° rms): rough")
+        return opt_model.source_z(f, res["p"], n, ra), note
 
     def _opt_fit(self):
         """The model fitted to the shown sweep (cached), an error text, or None while it
         runs or without points."""
         pts = [p for p in self.points[OPTM] if not p.get("clip") and p.get("z") is not None]
-        if not pts or (self.is_running() and self.cfg is not None and self.cfg.mode == OPTM):
+        # running until its `finished` is handled, not until the thread ends (OT11-1)
+        if not pts or (self._active and self.cfg is not None and self.cfg.mode == OPTM):
             return None
+        c = self.run_cfg.get(OPTM)
+        bad = getattr(c, "invalid", None) if c is not None else None
+        if bad and all(p.get("run") == c.run for p in pts):
+            # a probe setting that does not match the wiring, or no signal on CH2: the
+            # points are no measurement of the secondary (review OT11-4, XC11-6)
+            return bad
+        if all("H" in p for p in pts) and opt_dead([abs(p["H"]) for p in pts]):
+            return (f"no signal on CH2 (below {OPT_DEAD_H * 100:g} % of CH1 at nearly every "
+                    "frequency): check the CH2 probe on the secondary")
         key = (id(self.points[OPTM]), len(pts))
         if self._opt_cache[0] == key:
             return self._opt_cache[1]

@@ -459,13 +459,20 @@ def worst_tap(taps):
 def match_ref(t, ref):
     """The reference tap for tap t: a named tap the reference tap of the same name
     (case ignored), an unnamed one the reference tap of the same number (tapped in the
-    same order)."""
+    same order). A simulated tap is never compared with a real one, nor a real one with a
+    simulated one (review HN11-2)."""
     if not ref:
         return None
+    ref = [r for r in ref if same_kind(r, t)]
     name = t["name"].strip().lower()
     if name:
         return next((r for r in ref if r["name"].strip().lower() == name), None)
     return next((r for r in ref if r["num"] == t["num"]), None)
+
+
+def same_kind(a, b):
+    """Both taps simulated, or both real."""
+    return bool(a.get("simulate")) == bool(b.get("simulate"))
 
 
 def short_verdict(t):
@@ -557,14 +564,23 @@ def summary_html(taps, armed=None, ref=None):
     if ref:
         pairs = [(t, match_ref(t, ref)) for t in taps]
         pairs = [(t, r) for t, r in pairs if r is not None]
+        # taps with no reference tap of their kind (simulated or real): review HN11-2
+        other = [t for t in taps if not any(same_kind(r, t) for r in ref)]
         if pairs:
             lines = [f"{tap_name(t)}: {short_verdict(r)} → <b>{short_verdict(t)}</b>"
                      for t, r in pairs]
             parts.append("<b>Against the reference</b> (" + str(len(ref))
                          + " taps):<br>" + "<br>".join(lines))
-        else:
+        elif not other:
             parts.append("Reference stored (" + str(len(ref)) + " taps): name the taps as "
                          "in the reference (or tap in the same order) to compare.")
+        if other:
+            sim = bool(other[0].get("simulate"))
+            parts.append("<span style='color:#c07000'>⚠ The reference is from "
+                         + ("real" if sim else "simulated") + " taps: "
+                         + ("simulated" if sim else "real") + " taps are not compared with "
+                         "it (" + str(len(other)) + " here). Clear the reference and store "
+                         "one from " + ("simulated" if sim else "real") + " taps.</span>")
     parts.append("<span style='color:#888'>Rings: the tap decays for 50 ms or more with a "
                  "clear tone; crackle: three or more separate broadband bursts. Decay: how long "
                  "the tap stays within 20 dB of its maximum. Tap each tube the same way, and the chassis "

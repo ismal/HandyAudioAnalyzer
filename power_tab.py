@@ -953,6 +953,8 @@ class PowerSweepWorker(QThread):
 # Tab
 # --------------------------------------------------------------------------- #
 class PowerTab(QWidget):
+    OWNER = OWNER       # the modes (B+ sag) take the HS3 as tab.OWNER (review XC11-1)
+
     def __init__(self, busy=None):
         super().__init__()
         self.busy = busy

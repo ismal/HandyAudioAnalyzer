@@ -109,6 +109,9 @@ def motorboat_text(mb):
     if mb.get("clip"):
         return ("<b style='color:#d62728'>⚠ motorboating</b>: the idle output exceeded the "
                 "range (a large slow swing)")
+    if mb["verdict"] == "no signal":                 # review OS11-5
+        return ("<b style='color:#d62728'>no signal</b> (hardly any at the gain "
+                "measurement: no verdict; check the wiring)")
     line = (f"{fmt_v(mb['line_v'])} at {fmt_freq(mb['line_f'])}" if mb["line_f"] else "–")
     if mb["pump"] is None:
         pump = "envelope too quiet to judge pumping"
@@ -856,6 +859,13 @@ class StepWorker(QThread):
         amps = [abs(bode_hs3.sine_fit(x, fs_g, f_act)) for x in xs]
         gain = self._check_gain(amps, probe)
         self._dead = self._no_signal(amps, probe)                 # HIS9-1
+        if mb:
+            # the motorboating check ran before the gain capture: a channel with no signal
+            # passed it on the HS3's noise alone; it has no verdict (review OS11-5). An idle
+            # output beyond the range stays motorboating
+            for ch in self._dead:
+                if ch in mb and not mb[ch].get("clip"):
+                    mb[ch]["verdict"] = "no signal"
         amp = min(self._level_cap() / gain, c.gen_limit)
         self.level.emit(amp, gain)
         # the driven range and the power check from the gain capture (≥ 10 periods): below

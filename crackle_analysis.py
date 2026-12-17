@@ -7,11 +7,16 @@ Per record (both channels, DC coupled)
 * DC offset: the mean.
 * Hum and noise: hum_analysis.analyze (hum lines, noise without them).
 * Events (clicks, crackles, pops): the record high-passed at HP_HZ (an FFT brick wall: above
-  the hum and the rectifier buzz), its noise sigma = 1.4826 × MAD (robust against the events
-  themselves), and every sample beyond factor × sigma. The sigma is the smaller of this
-  record's and the running median of the last records', so a record full of crackle does not
-  raise its own threshold. Samples less than GAP_S apart are one event: its time, peak (high-
-  passed), duration; a click is shorter than CLICK_MAX_S, a longer one a burst.
+  the hum and the rectifier buzz), and every sample beyond factor × the noise there. The noise
+  is measured in blocks of BLOCK_S (sigma = 1.4826 × MAD); a block with a peak beyond CLEAN_K
+  × its own sigma holds an event and does not count. Each block's noise is the median of the
+  clean blocks within LOCAL_BLOCKS of it, so the threshold follows a real change of the noise
+  at once (an amplifier switched on, standby to operate: review HN11-1), while crackle,
+  however dense, does not raise its own threshold. A record with no clean block, or whose
+  clean blocks have far more peaks beyond TAIL_K sigmas than noise has (many small pops), is
+  held: the noise is the smaller of its own and the running median of the last records'.
+  Samples less than GAP_S apart are one event: its time, peak (high-passed), duration; a
+  click is shorter than CLICK_MAX_S, a longer one a burst.
 * Events in both channels within BOTH_S of each other are "both": a disturbance that reaches
   both channels at once comes from what they share (the mains, the power switch or fuse
   contacts, the rectifier, the B+ capacitors, a heater supply). An event in one channel only
@@ -38,6 +43,12 @@ CLICK_MAX_S = 0.002         # a click; longer: a burst
 BOTH_S = 0.003              # events in both channels this close: both
 MAD_K = 1.4826
 SIGMA_HISTORY = 30          # records in the running median of the noise sigma
+BLOCK_S = 0.005             # the noise is measured in blocks this long (review HN11-1)
+LOCAL_BLOCKS = 4            # ... and taken from the clean blocks within this many of a block
+CLEAN_K = 6.0               # a block with a peak beyond this many of its sigmas holds an event
+TAIL_K = 4.0                # noise: P(|z| > 4) = 6.3e-5; a record of clean blocks with more
+TAIL_P = 6.334e-5           # than TAIL_EXCESS × that (and TAIL_MIN) samples beyond 4 sigmas
+TAIL_EXCESS, TAIL_MIN = 10.0, 20    # ... is not noise but many small pops: held
 DEFAULT_FACTOR = 8.0
 SNIP_PRE_S, SNIP_POST_S = 0.010, 0.040
 SETTLE_DB = 1.0
@@ -70,8 +81,50 @@ def robust_sigma(y):
     return float(MAD_K * np.median(np.abs(y - np.median(y))))
 
 
+def noise_level(y, fs, sigma_ref=None):
+    """The noise of the high-passed record y at each sample (review HN11-1). Returns (level,
+    sigma, held): level an array like y; sigma the record's noise (the median of its clean
+    blocks, or the whole record's MAD sigma when no block is clean); held when the record
+    looks like crackle rather than noise (no clean block, or too many peaks beyond TAIL_K
+    in the clean ones): then the level is at most sigma_ref, the running median of the last
+    records', so crackle does not raise its own threshold."""
+    y = np.asarray(y, float)
+    n = len(y)
+    bl = max(16, int(round(BLOCK_S * fs)))
+    nb = max(1, n // bl)
+    if n < bl:
+        bl = n
+    b = y[:nb * bl].reshape(nb, bl)
+    dev = np.abs(b - np.median(b, axis=1, keepdims=True))
+    bs = MAD_K * np.median(dev, axis=1)
+    clean = (bs > 0) & (dev.max(axis=1) < CLEAN_K * bs)
+    if clean.any():
+        sigma = float(np.median(bs[clean]))
+        w = LOCAL_BLOCKS
+        v = np.pad(np.where(clean, bs, np.nan), w, constant_values=np.nan)
+        win = np.lib.stride_tricks.sliding_window_view(v, 2 * w + 1)
+        have = np.isfinite(win).any(axis=1)
+        lev = np.full(nb, sigma)
+        if have.any():
+            lev[have] = np.nanmedian(win[have], axis=1)
+        z = dev[clean] / lev[clean, None]
+        tail = int(np.count_nonzero(z > TAIL_K))
+        held = tail > max(TAIL_MIN, TAIL_EXCESS * TAIL_P * z.size)
+    else:
+        sigma = robust_sigma(y)
+        lev = np.full(nb, sigma)
+        held = True
+    if held and sigma_ref is not None:
+        lev = np.minimum(lev, sigma_ref)
+    level = np.repeat(lev, bl)
+    if len(level) < n:
+        level = np.concatenate([level, np.full(n - len(level), lev[-1])])
+    return level, sigma, held
+
+
 def find_events(y, fs, thr, gap_s=GAP_S):
-    """Runs of |y| > thr, merged when less than gap_s apart: list of (i0, i1, i_peak)."""
+    """Runs of |y| > thr (a number, or an array like y), merged when less than gap_s apart:
+    list of (i0, i1, i_peak)."""
     idx = np.flatnonzero(np.abs(y) > thr)
     if idx.size == 0:
         return []
@@ -88,16 +141,15 @@ def find_events(y, fs, thr, gap_s=GAP_S):
 def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=0.0,
                    ch=0, rng=None, snippets=True):
     """One channel's record. Returns (stats, events): stats dc, hum, noise, sigma (high-
-    passed noise), clipped; events dicts t (s since the log's start), ch, peak, dur, kind,
+    passed noise, for the running median), held (see noise_level), clipped; events dicts t (s since the log's start), ch, peak, dur, kind,
     and snippet (the record around it, DC removed) when asked."""
     x = np.asarray(x, float)
     dc = float(np.mean(x))
     res = ha.analyze([x], fs, mains=mains, n_harmonics=N_HUM, f_low=20.0,
                      f_high=min(20e3, 0.45 * fs))
     y = highpass(x, fs)
-    sigma = robust_sigma(y)
-    s = sigma if sigma_ref is None else min(sigma, sigma_ref)
-    thr = factor * max(s, 1e-9)
+    level, sigma, held = noise_level(y, fs, sigma_ref)
+    thr = factor * np.maximum(level, 1e-9)
     clipped = bool(rng is not None and np.max(np.abs(x)) >= 0.98 * rng)
     events = []
     pre, post = int(SNIP_PRE_S * fs), int(SNIP_POST_S * fs)
@@ -108,7 +160,7 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
         dur = (i1 - i0 + 1) / fs
         e = dict(t=t0 + i0 / fs, ch=ch, peak=float(abs(y[ip])), dur=dur,
                  kind="click" if dur < CLICK_MAX_S else "burst", both=False,
-                 clipped=clipped, ratio=float(abs(y[ip]) / thr * factor))
+                 clipped=clipped, ratio=float(abs(y[ip]) / thr[ip] * factor))
         if snippets:
             a, b = max(0, i0 - pre), min(len(x), i0 + post)
             e["snippet"] = (x[a:b] - dc).astype(np.float32)
@@ -116,7 +168,7 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
             e["snip_t0"] = (a - i0) / fs
         events.append(e)
     stats = dict(dc=dc, hum=float(res.hum_rms), noise=float(res.noise_rms), sigma=sigma,
-                 clipped=clipped, mains=float(res.mains))
+                 held=held, clipped=clipped, mains=float(res.mains))
     return stats, events
 
 

@@ -525,7 +525,7 @@ Every change should be checked with the same measurement:
 
 When the hum is mostly 100 Hz (4.3), follow the ripple along the B+ chain to the stage that
 lets it through. **Hum & noise → Mode → B+ ripple map**; the HS3 on CH1 through a **1:10
-probe** (factor 10 in Settings → Probes). With the amplifier off and the capacitors
+probe** (factor 10 in the Amplifier tab, Probes and units). With the amplifier off and the capacitors
 discharged, clip the probe ground to the chassis; switch on, input shorted, and let it warm
 up. Keep one hand away from the chassis while you move the probe.
 

@@ -41,6 +41,14 @@ NAMES = {"rw": "winding resistance", "ll": "leakage inductance",
 MIN_POINTS = 8
 FIT_ITERS = 300
 GOOD_FIT_DB = 1.5          # rms misfit of |Z| above this: the model does not describe it
+GOOD_FIT_DEG = 10.0        # … and of the phase (the same log residual as 1.5 dB): a Zobel left
+                           # on fits |Z| to 1.2 dB but its phase to 19° rms, with C +63 % and
+                           # Rw +90 % (review OT11-3). A clean or 5 %-noise fit is below 3°
+RC_MIN_LOAD = 10.0         # core loss Rc at the secondary below this × the load: a shorted turn
+                           # or a load left on. Both sit across the magnetising branch, where
+                           # Rc is, and fit perfectly as a low Rc (5 Ω on SIM: 0.00 dB): only
+                           # Rc tells (review OT11-2). Healthy: 60 × (SIM), 112 × (SE example);
+                           # a shorted turn or a 4–16 Ω load reads 0.1–2.5 ×
 RESP_F = (1.0, 1e6)        # the predicted response is computed over this range
 REF_F = 1e3                # … relative to its value here
 SIM = dict(rw=0.54, ll=19.2e-6, lm=40e-3, c=0.65e-6, rc=480.0)   # 25 : 1 on 8 Ω, see SimBalance
@@ -177,20 +185,32 @@ def primary(p, n):
                 rc=p["rc"] * n2)
 
 
+def _gain(fr, p, n, ra, rl):
+    """Output voltage of the stage per open-circuit source volt referred to the secondary,
+    complex (not normalised)."""
+    s = 2j * np.pi * np.asarray(fr, float)
+    rsrc = ra / (n * n)
+    ysh = 1 / (s * p["lm"]) + 1 / p["rc"] + s * p["c"]
+    if rl:
+        zl = p["rw"] + s * p["ll"] + rl
+        zp = 1 / (ysh + 1 / zl)
+        return zp / (rsrc + zp) * rl / zl
+    zp = 1 / ysh
+    return zp / (rsrc + zp)
+
+
 def response(f, p, n, ra, rl):
     """Output voltage of the stage, complex, for a source of ra (plate to plate) on the
     primary and rl on the secondary (None: no load), relative to its value at REF_F."""
-    def h(fr):
-        s = 2j * np.pi * np.asarray(fr, float)
-        rsrc = ra / (n * n)
-        ysh = 1 / (s * p["lm"]) + 1 / p["rc"] + s * p["c"]
-        if rl:
-            zl = p["rw"] + s * p["ll"] + rl
-            zp = 1 / (ysh + 1 / zl)
-            return zp / (rsrc + zp) * rl / zl
-        zp = 1 / ysh
-        return zp / (rsrc + zp)
-    return h(f) / h(REF_F)
+    return _gain(f, p, n, ra, rl) / _gain(REF_F, p, n, ra, rl)
+
+
+def insertion_loss_db(p, n, ra, rl):
+    """The transformer's loss at REF_F (dB, ≥ 0 for a passive one): the output against an
+    ideal transformer's, rl / (ra / n² + rl). The response is normalised to REF_F and hides
+    it; a shorted turn or a load left on shows here (review OT11-2)."""
+    ideal = rl / (ra / (n * n) + rl) if rl else 1.0
+    return float(-20 * math.log10(abs(complex(_gain(REF_F, p, n, ra, rl))) / ideal))
 
 
 def bandwidth(p, n, ra, rl):
@@ -259,6 +279,25 @@ def fmt_f(v):
 GOOD, WARN, BAD = "#2ca02c", "#b35900", "#cc0000"
 
 
+def fit_colour(res):
+    """GOOD, WARN or BAD for the fit: the misfit of |Z| and of the phase (review OT11-3)."""
+    db, deg = res["rms_db"], res.get("rms_deg", 0.0)
+    if db > GOOD_FIT_DB or deg > GOOD_FIT_DEG:
+        return BAD
+    if db > GOOD_FIT_DB / 2 or deg > GOOD_FIT_DEG / 2:
+        return WARN
+    return GOOD
+
+
+def rc_low(p, rl):
+    """Rc at the secondary over the load, when below RC_MIN_LOAD (else None): a shorted turn
+    or a load left on the secondary (review OT11-2)."""
+    if not rl or rl <= 0:
+        return None
+    k = p["rc"] / rl
+    return k if k < RC_MIN_LOAD else None
+
+
 def summary_html(res, n, n_note, ra, rl):
     """The Result box: the model (at the primary when n is known), its fit, and the
     predicted bandwidth for ra and rl."""
@@ -273,32 +312,45 @@ def summary_html(res, n, n_note, ra, rl):
                   f"&nbsp;&nbsp;core loss {fmt_r(q['rc'])}, windings {fmt_r(q['rw'])}",
                   f"&nbsp;&nbsp;Lp / leakage {q['lm'] / q['ll']:,.0f}"]
     else:
-        lines.append("<b>At the secondary</b> (no turns ratio: enter it, or run "
+        why = f"{n_note}. " if n_note else ""
+        lines.append("<b>At the secondary</b> (no turns ratio: " + why + "enter it, or run "
                      "<i>Output transformer (unpowered)</i> for the values at the primary):")
     lines.append(f"<span style='color:gray'>at the secondary: Lm {fmt_h(p['lm'])}, leakage "
                  f"{fmt_h(p['ll'])}, C {fmt_c(p['c'])}, Rc {fmt_r(p['rc'])}, "
                  f"Rw {fmt_r(p['rw'])}</span>")
     fs_txt = fmt_f(res["fs"]) + ("" if res["fs_inside"] else " (above the sweep: estimated)")
     lines.append(f"resonances: {fmt_f(res['fp'])} (Lp with C), {fs_txt} (leakage with C)")
-    col = GOOD if res["rms_db"] <= GOOD_FIT_DB / 2 else WARN if res["rms_db"] <= GOOD_FIT_DB \
-        else BAD
+    col = fit_colour(res)
     lines.append(f"<span style='color:{col}'>fit: {res['rms_db']:.2f} dB, {res['rms_deg']:.1f}° "
                  f"rms over {res['n_points']} points</span>")
-    if res["rms_db"] > GOOD_FIT_DB:
+    if col == BAD:
+        # the phase counts as well (review OT11-3); a shorted turn fits, see Rc below
         lines.append(f"<span style='color:{BAD}'>The model does not fit well: a load or a "
-                     "Zobel left on the secondary, a second resonance, or a shorted turn. "
-                     "The values are rough.</span>")
+                     "Zobel left on the secondary, or a second resonance. The values are "
+                     "rough.</span>")
+    k = rc_low(p, rl)
+    if k is not None:
+        # a shorted turn or a load fits perfectly as a low Rc (review OT11-2)
+        lines.append(f"<span style='color:{BAD}'>Core loss Rc is only {k:.2g} × the "
+                     f"{rl:g} Ω load (a healthy transformer: well above "
+                     f"{RC_MIN_LOAD:g} ×): a shorted turn, or a load left on the secondary."
+                     "</span>")
     if n and ra:
         lo, hi, pk, fpk = bandwidth(p, n, ra, rl)
-        c_lo = GOOD if lo is not None and lo <= 20 else WARN if lo is not None and lo <= 40 \
-            else BAD
+        # lo None: the response stays within 3 dB down to RESP_F[0] (review OT11-6)
+        c_lo = GOOD if lo is None or lo <= 20 else WARN if lo <= 40 else BAD
         c_hi = GOOD if hi is None or hi >= 50e3 else WARN if hi >= 25e3 else BAD
         lines.append(f"<b>Predicted</b>, {fmt_r(ra)} plate to plate into {rl:g} Ω, without "
                      "feedback:")
-        lines.append(f"&nbsp;&nbsp;−3 dB <span style='color:{c_lo}'>{fmt_f(lo)}</span> … "
+        lines.append(f"&nbsp;&nbsp;−3 dB <span style='color:{c_lo}'>"
+                     f"{fmt_f(lo) if lo else f'below {RESP_F[0]:g} Hz'}</span> … "
                      f"<span style='color:{c_hi}'>"
                      f"{fmt_f(hi) if hi else 'above 1 MHz'}</span>"
                      + (f", peak +{pk:.1f} dB at {fmt_f(fpk)}" if pk else ""))
+        loss = insertion_loss_db(p, n, ra, rl)
+        c_loss = GOOD if loss <= 1.0 else WARN if loss <= 2.0 else BAD
+        lines.append(f"&nbsp;&nbsp;loss at {fmt_f(REF_F)} <span style='color:{c_loss}'>"
+                     f"{loss:.2f} dB</span> (windings and core)")
         lo0, hi0, pk0, fpk0 = bandwidth(p, n, ra, None)
         if pk0 > 1:
             lines.append(f"&nbsp;&nbsp;without load: +{pk0:.1f} dB at {fmt_f(fpk0)}")

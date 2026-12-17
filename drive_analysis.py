@@ -205,6 +205,15 @@ def fmt_ma(i):
     return "–" if i is None or not math.isfinite(i) else f"{i * 1e3:.1f} mA"
 
 
+def less_ac(bal):
+    """How much less AC current the weaker tube gives, as a fraction of the stronger one's:
+    1 − min(|A1|, |B1|) / max(|A1|, |B1|) from the AC balance bal = |B1| / |A1| − 1. The same
+    mismatch reads the same whichever channel holds the weaker tube (review OS11-4)."""
+    if not math.isfinite(bal):
+        return float("nan")
+    return -bal if bal < 0 else bal / (1 + bal)
+
+
 def verdict(points, idle, names=("A (CH1)", "B (CH2)")):
     """Plain-language findings from the steps (sorted by power). Returns a list of
     (level, text) with level "ok", "warn" or "info"."""
@@ -215,17 +224,17 @@ def verdict(points, idle, names=("A (CH1)", "B (CH2)")):
     top = pts[-1]
     pw = fmt_w(top["power"])
     bal = top["ac_balance_pct"] / 100
-    if math.isfinite(bal) and abs(bal) > IMBALANCE_WARN:
-        weak = names[1] if bal < 0 else names[0]
-        out.append(("warn", f"Tube {weak} gives {abs(bal) * 100:.0f} % less AC current at "
+    weak = names[1] if bal < 0 else names[0]
+    short = less_ac(bal)
+    if math.isfinite(short) and short > IMBALANCE_WARN:
+        out.append(("warn", f"Tube {weak} gives {short * 100:.0f} % less AC current at "
                             f"{pw}: a weak or mismatched tube (or an unequal drive)."))
-    elif math.isfinite(bal) and abs(bal) > IMBALANCE_OK:
-        weak = names[1] if bal < 0 else names[0]
-        out.append(("info", f"Tube {weak} gives {abs(bal) * 100:.1f} % less AC current at "
+    elif math.isfinite(short) and short > IMBALANCE_OK:
+        out.append(("info", f"Tube {weak} gives {short * 100:.1f} % less AC current at "
                             f"{pw}: fair; a better-matched pair would be within "
                             f"{IMBALANCE_OK * 100:.0f} %."))
-    elif math.isfinite(bal):
-        out.append(("ok", f"AC currents match within {abs(bal) * 100:.1f} % at {pw}."))
+    elif math.isfinite(short):
+        out.append(("ok", f"AC currents match within {short * 100:.1f} % at {pw}."))
     ph = top["phase_err_deg"]
     if math.isfinite(ph) and abs(ph) > PHASE_WARN_DEG:
         out.append(("warn", f"Phase error {ph:.1f}° at {pw}: the drive of the two grids is "

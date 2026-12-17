@@ -340,7 +340,7 @@ def _side_verdict(name, s):
     return max(levels, key=_LEVELS.index), reasons
 
 
-def margins(f, T, f_ref=F_REF, _swap=True):
+def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     """Stability margins of a measured loop gain T(f) (complex, any order; NaN points are
     skipped). Returns a dict:
       f, T, mag_db, phase_deg   the valid points sorted by f, |T| in dB, ∠T unwrapped from
@@ -368,7 +368,9 @@ def margins(f, T, f_ref=F_REF, _swap=True):
                                 above 1), with reasons (plain words) and warnings
       swapped                   for positive feedback: margins(f, −T), the loop after the
                                 leads are swapped (else None)
-    Values that do not exist are None."""
+    Values that do not exist are None. polarity_check=False (the divider foot, where the phase
+    at f_ref can come from an Rk/Rfb error; review FL11-2): a positive polarity is reported
+    but does not make the verdict 'poor' or ask to swap the leads."""
     f, T = _clean(f, T)
     out = _empty_result(f_ref)
     if len(f) < 2:
@@ -478,7 +480,7 @@ def margins(f, T, f_ref=F_REF, _swap=True):
         if s["verdict"] != "none":
             levels.append(s["verdict"])
     verdict = max(levels, key=_LEVELS.index) if levels else "none"
-    if polarity == "positive":
+    if polarity == "positive" and polarity_check:
         # the margins of this T mean nothing: say what to do, and what the swap will give
         verdict = "poor"
         reasons = [f"Positive feedback: T at {fmt_freq(f_used)} has a phase of {p_wrap:.0f}° "
@@ -963,11 +965,12 @@ def _gm_warn(rise, g0, g1):
     return rise > RESONANCE_RISE_DB and (g0 is None or g1 is None or g1 < g0 - GM_DROP_DB)
 
 
-def compare(f, T, T_new, f_ref=F_REF):
+def compare(f, T, T_new, f_ref=F_REF, polarity_check=True):
     """Margins before and after a what-if, with a warning when the change raises |T| at the
     HF resonance (its gain margin drops). dict(before, after, resonance (f, rise dB) or None,
-    warnings)."""
-    before, after = margins(f, T, f_ref), margins(f, T_new, f_ref)
+    warnings). polarity_check as in margins()."""
+    before = margins(f, T, f_ref, polarity_check=polarity_check)
+    after = margins(f, T_new, f_ref, polarity_check=polarity_check)
     warns = []
     fc = before["hf"]["fc_hz"] or f_ref
     res = resonance_rise(f, T, T_new, fc, before["hf"]["f180_hz"])

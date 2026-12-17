@@ -57,6 +57,7 @@ F_LOW, F_HIGH = 20.0, 2000.0
 IMBAL_WARN, IMBAL_BAD = 0.2, 0.5        # mains / 2 × mains at the reservoir (full-wave)
 C_WARN, C_BAD = 0.75, 0.5               # effective C / marked C
 MIN_ATTEN_DB = 6.0                      # a stage without values: less is "hardly filters"
+SAG_FULL = 0.7          # the sag is judged only at the THD limit or this × Max. output power
 RES_RIPPLE_WARN = 0.05                  # ripple (V rms) / B+ at the reservoir
 SAG_OK, SAG_WARN, SAG_BAD = 5.0, 15.0, 25.0     # %
 
@@ -153,6 +154,11 @@ def ripple_map(nodes, rectifier=FULL, mains=50.0):
             prev = nodes[i - 1].get("meas")
             if prev is None:
                 r["notes"].append("the node before is not measured: no attenuation")
+            elif bool(prev.get("simulated")) != bool(m.get("simulated")):
+                # one node from Simulate, the other from the HS3: nothing to compare
+                # (review BP11-3)
+                r["notes"].append("one of this node and the node before was measured in "
+                                  "Simulate: no attenuation")
             else:
                 levels += _stage(prev, m, n, k, f_r, r)
         r["level"] = _worst(levels)                 # None: nothing to judge
@@ -238,21 +244,26 @@ def _stage(prev, m, n, k, f_r, r):
         else:
             levels.append("ok")
             r["notes"].append(f"the capacitor works as {c_eff:.3g} µF ({c_uf:g} µF fitted)")
-    elif kind in (RC, LC) and not (n.get("value") and c_uf):
-        r["notes"].append("enter R (or L) and C for the expected attenuation and the "
-                          "capacitor's working value")
-        if r["atten_db"] < MIN_ATTEN_DB and not r["lower"]:
-            levels.append("warn")
-            r["notes"].append(f"only {r['atten_db']:.1f} dB: this stage hardly filters")
-        else:
-            levels.append("ok")
     else:
-        if r["atten_db"] < MIN_ATTEN_DB and not r["lower"]:
-            levels.append("warn")
-            r["notes"].append(f"only {r['atten_db']:.1f} dB: this stage hardly filters")
-        else:
-            levels.append("ok")
+        if kind in (RC, LC) and not (n.get("value") and c_uf):
+            r["notes"].append("enter R (or L) and C for the expected attenuation and the "
+                              "capacitor's working value")
+        levels += _atten_level(r)
     return levels
+
+
+def _atten_level(r):
+    """The verdict of a stage from its attenuation alone. A lower bound (the ripple here
+    below the noise) under MIN_ATTEN_DB leaves too little to judge: no verdict, where it
+    was 'OK' however small, even negative (review BP11-4)."""
+    if r["atten_db"] >= MIN_ATTEN_DB:
+        return ["ok"]
+    if r["lower"]:
+        r["notes"].append(f"ripple below the noise (at least {r['atten_db']:.1f} dB): too "
+                          "little left to judge")
+        return []
+    r["notes"].append(f"only {r['atten_db']:.1f} dB: this stage hardly filters")
+    return ["warn"]
 
 
 # --------------------------------------------------------------------------- #
@@ -285,13 +296,14 @@ def supply_point(x, fs, mains=50.0, f_signal=None):
 
 
 def sag_summary(points, idle, rectifier=FULL):
-    """points: the loaded steps (p_w, b_plus, lines, thdn_pct, clipped), idle: the B+ with
-    no signal. Returns b_idle, b_last, p_last, sag_v, sag_pct, ripple_idle, ripple_last
-    (the fr line), p_clip (first step over the THD limit, or None), level, text."""
+    """points: the loaded steps (p_w, b_plus, lines, thdn_pct, clipped, capped, max_power),
+    idle: the B+ with no signal. Returns b_idle, b_last, p_last, sag_v, sag_pct, ripple_idle,
+    ripple_last (the fr line), p_clip (first step over the THD limit, or None), full (the
+    last step is at the THD limit or near Max. output power), level, text."""
     k = ripple_k(rectifier)
     out = dict(b_idle=idle["b_plus"] if idle else None, b_last=None, p_last=None, sag_v=None,
                sag_pct=None, ripple_idle=idle["lines"].get(k) if idle else None,
-               ripple_last=None, p_clip=None, level=None, text="")
+               ripple_last=None, p_clip=None, full=False, level=None, text="")
     if not idle or not points:
         return out
     last = points[-1]
@@ -307,7 +319,15 @@ def sag_summary(points, idle, rectifier=FULL):
         sag = -sag              # a negative supply sags towards 0
     pct = 100 * sag / abs(b0)
     out["sag_v"], out["sag_pct"] = sag, pct
-    if pct < SAG_OK:
+    # the thresholds are for full power: a run cut short (generator limit, Stop, a lost
+    # signal) called a tube-rectifier supply "stiff" (review BP11-5)
+    mp = last.get("max_power")
+    out["full"] = bool(last.get("clipped")) or mp is None or last["p_w"] >= SAG_FULL * mp
+    if not out["full"]:
+        out["text"] = ("the generator limit (Amplifier tab) ended the run below Max. output "
+                       "power: no verdict" if last.get("capped") else
+                       "the run ended below Max. output power and the THD limit: no verdict")
+    elif pct < SAG_OK:
         out["level"] = "ok"
         out["text"] = ("stiff supply: a solid-state rectifier, a large reservoir, a regulated "
                        "supply, or a class-A amplifier whose current hardly changes")

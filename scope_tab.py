@@ -18,7 +18,7 @@ from dataclasses import dataclass, fields, replace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
@@ -40,7 +40,8 @@ def _themed(c):
     except Exception:
         return c
 
-from plot_cursors import CH_COLORS, CursorSet, XCursor, YCursor, info_label  # noqa: E402
+from plot_cursors import (CH_COLORS, CursorSet, XCursor, YCursor, fmt_dt,  # noqa: E402
+                          fmt_volt, info_label)
 DEFAULT_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]
 SPANS = [k * 10.0 ** e for e in range(-5, 1) for k in (1, 2, 5)]          # 10 µs … 5 s
 RECORD_LENGTHS = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 131072]   # HS3 max 131 072
@@ -1086,6 +1087,12 @@ class ScopeTab(QWidget):
         self.cursor_info = info_label()
         self.cursor_info.setText(self._cursor_table(["x"] * 3))
         self.cursor_info.setFixedHeight(self.cursor_info.sizeHint().height())
+        # its height follows its width: the widest readout (both Y pairs and the X pair, not
+        # yet fixed) wrapped as it would be, so a narrow window never cuts off 1/Δt, and
+        # placing a pair still never moves the plot (review SH11-2)
+        self._cursor_probe = info_label()
+        self._cursor_probe.setText(self._cursor_table(self._widest_cursor_lines()))
+        self.cursor_info.installEventFilter(self)
         self.cset.refresh()
 
         self.reset_y_btn = QPushButton("Reset Y axes")
@@ -1098,8 +1105,7 @@ class ScopeTab(QWidget):
         self.meas.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
         # a fixed width, that of the widest values, so a changing frequency (1 kHz, then
         # 1.00001 kHz) or an OVER RANGE never moves the cursor readout beside it
-        self.meas.setText(self._meas_table(MEAS_WIDEST, MEAS_WIDEST))
-        self.meas.setFixedWidth(self.meas.sizeHint().width() + 4)
+        self._fit_meas_width((1.0, 1.0))
 
         right = QVBoxLayout()
         refs = QHBoxLayout()
@@ -1490,6 +1496,40 @@ class ScopeTab(QWidget):
         rows = "".join(f"<tr><td>{s or '&nbsp;'}</td></tr>" for s in lines)
         return f"<table cellspacing=4><tr><th>&nbsp;</th></tr>{rows}</table>"
 
+    @staticmethod
+    def _widest_cursor_lines():
+        """The longest readout lines the scope shows: both Y pairs and the X pair, each with
+        '(click to fix)' (review SH11-2)."""
+        fix = " <span style='color:gray'>(click to fix)</span>"
+        v = fmt_volt(-888.888)
+        y = [f"<b>CH{i + 1}</b> Y1 {v} · Y2 {v} · <b>ΔV {v}</b>{fix}" for i in range(2)]
+        t = fmt_dt(-888.888e-3)
+        x = (f"<b>X</b> T1 {t} · T2 {t} · <b>Δt {t}</b> · 1/Δt {fmt_freq(888.888)}{fix}")
+        return y + [x]
+
+    def eventFilter(self, obj, ev):
+        if obj is getattr(self, "cursor_info", None) and ev.type() == QEvent.Resize:
+            w = ev.size().width()
+            if w > 0:
+                need = max(self._cursor_probe.heightForWidth(w),
+                           self._cursor_probe.sizeHint().height())
+                if need != obj.height():
+                    obj.setFixedHeight(need)
+        return super().eventFilter(obj, ev)
+
+    def _fit_meas_width(self, k):
+        """The channel table's fixed width: that of the widest values at the probe factors
+        in use (±80 V × the factor, OVER RANGE, too few periods), so ×10 or ×100 probes do
+        not cut off 'OVER RANGE' (review SH11-2)."""
+        f = max(1.0, *(abs(float(x)) for x in k))
+        m = dict(MEAS_WIDEST, vpp=MEAS_WIDEST["vpp"] * f, vrms=MEAS_WIDEST["vrms"] * f,
+                 mean=MEAS_WIDEST["mean"] * f)
+        shown = self.meas.text()
+        self.meas.setText(self._meas_table(m, m))
+        self.meas.setFixedWidth(self.meas.sizeHint().width() + 4)
+        if shown:
+            self.meas.setText(shown)           # the values shown stay; only the width moves
+
     def _set_cursor_text(self, _html=None):
         if not hasattr(self, "cursor_info"):
             return
@@ -1631,6 +1671,7 @@ class ScopeTab(QWidget):
             c.setCurrentIndex(min(idx, c.count() - 1))
             c.blockSignals(False)
         self._probe_k = k
+        self._fit_meas_width(k)
         self._on_range_changed()
 
     def _on_info(self, info):

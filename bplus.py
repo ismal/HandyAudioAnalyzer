@@ -13,13 +13,15 @@ B+ supply measurements, analysis in bplus_analysis.py:
   settling time: B+, its ripple and the output power, and the sag.
 
 B+ is lethal: the probe is clipped on with the amplifier off and the capacitors discharged.
-A run on the HS3 needs a probe factor of at least 10 on the channel on B+ (Settings → Probes):
-the HS3's input takes ±200 V at most.
+A run on the HS3 needs a probe factor of about 10 on the channel on B+ (Amplifier tab →
+Probes and units): the HS3's input takes ±200 V at most.
 """
 
 import csv
+import json
 import math
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -35,12 +37,14 @@ from PySide6.QtWidgets import (
 import bplus_analysis as ba
 from dut_info import dut_rows
 from hs3_common import driver_error, generator_off, probe_factors
-from power_tab import LogAxis, fmt_w
+from power_tab import MIN_GAIN, LogAxis, dead_channels, fmt_w, no_signal_reason
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, HS3_RANGES, Hs3Backend
 import theme
 
-MIN_PROBE = 10.0            # probe factor needed on the channel on B+
+# probe factor needed on the channel on B+: a 1:10 probe entered as its measured ratio (9.96)
+# was refused (review BP11-6); 9.5 still keeps 400 V well inside the HS3's ±200 V
+MIN_PROBE = 9.5
 MIN_DC = 1.0                # V: less is no B+ at the probe
 CLIP = 0.98                 # of the range: clipped
 SIM_TIME = 1.0              # tests set 0: simulated waits take no time
@@ -57,6 +61,9 @@ DEFAULT_NODES = (("Reservoir", ba.FIRST), ("After the choke", ba.LC),
 FS_SAG, N_SAG = 97656.25, 65536         # 0.67 s, bin 1.5 Hz
 GAIN_VIN = 0.05                         # V pk: the first, small level
 SAG_F_RANGE = (400.0, 5000.0)
+
+# where the probe factors are set (review BP11-7: there is no Settings → Probes)
+PROBE_BOX = "Amplifier tab → Probes and units"
 
 
 class SettingsError(Exception):
@@ -219,7 +226,7 @@ class RippleWorker(QThread):
                 dev = RippleHS3(c.open_timeout, self._stopping, self.status.emit)
                 if dev.k[0] < MIN_PROBE:
                     raise SettingsError(f"CH1's probe factor is {dev.k[0]:g}: B+ needs a 1:10 "
-                                        "probe (Settings → Probes).")
+                                        f"probe ({PROBE_BOX}: CH1 probe / divider 10).")
             fs, n = dev.configure(16, FS_RIP, N_RIP)
             dev.set_ac(False)
             rng = dev.set_range(dev.range_max(), 0)
@@ -228,8 +235,7 @@ class RippleWorker(QThread):
             dc = float(np.mean(x))
             if float(np.max(np.abs(x))) >= CLIP * rng:
                 raise SettingsError(f"More than ±{rng:g} V at the probe (the largest range). "
-                                    "Is the probe factor right (a 1:10 probe, Settings → "
-                                    "Probes)?")
+                                    f"Is the probe factor right (a 1:10 probe, {PROBE_BOX})?")
             if abs(dc) < MIN_DC:
                 raise SettingsError("No DC voltage at the probe: is the amplifier on, the probe "
                                     "on the node and its ground on the chassis?")
@@ -250,7 +256,8 @@ class RippleWorker(QThread):
                     continue
                 recs.append(x)
             meas = ba.analyze_node(recs, fs, dc, c.mains)
-            meas.update(range=rng, fs=fs, n=n)
+            # Simulate kept with the node, not read from the box at export (review BP11-3)
+            meas.update(range=rng, fs=fs, n=n, simulated=bool(c.simulate))
             self.result.emit(dict(run=c.run, row=c.row, meas=meas))
         except InterruptedError:
             self.status.emit("Stopped")
@@ -294,6 +301,7 @@ COLS = ["Node", "Filter", "R (Ω) / L (H)", "C (µF)", "DC", "Ripple total", "At
         "At mains", "Atten.", "Expected", "C works as", "Verdict"]
 C_NAME, C_KIND, C_VAL, C_CAP, C_DC, C_TOT, C_F2, C_F1, C_ATT, C_EXP, C_CEFF, C_VERD = range(12)
 LEVEL_WORDS = {"ok": "OK", "warn": "check", "bad": "fault"}
+MAX_NODES = 100             # rows taken from a settings file at most
 
 
 class RipplePage(QWidget):
@@ -360,7 +368,7 @@ class RipplePage(QWidget):
         self.recompute()
 
     # ---- rows
-    def add_row(self, name=None, kind=ba.RC):
+    def add_row(self, name=None, kind=ba.RC, recompute=True):
         self._filling = True
         r = self.table.rowCount()
         self.table.insertRow(r)
@@ -378,7 +386,8 @@ class RipplePage(QWidget):
             self.table.setItem(r, col, it)
         self.meas.append(None)
         self._filling = False
-        self.recompute()
+        if recompute:
+            self.recompute()
         return r
 
     def remove_row(self):
@@ -394,6 +403,49 @@ class RipplePage(QWidget):
         self.meas = [None] * self.table.rowCount()
         self.table.selectRow(0)
         self.recompute()
+
+    # ---- the rows as text, for the settings files (review BP11-8)
+    def rows_text(self):
+        """The nodes as entered (name, filter, R or L, C), as JSON."""
+        rows = []
+        for r in range(self.table.rowCount()):
+            combo = self.table.cellWidget(r, C_KIND)
+            it = self.table.item(r, C_NAME)
+            rows.append([it.text() if it is not None else "",
+                         combo.currentIndex() if combo is not None else ba.OTHER,
+                         self.table.item(r, C_VAL).text(), self.table.item(r, C_CAP).text()])
+        return json.dumps(rows, ensure_ascii=False)
+
+    def set_rows_text(self, text):
+        """Rebuild the table from rows_text(). Text that is not such a list is ignored (the
+        table stays). A node keeps its measured values when its row keeps its name."""
+        try:
+            rows = json.loads(text)
+            rows = [(str(nm), int(k), str(v), str(c)) for nm, k, v, c in rows]
+        except (ValueError, TypeError, RecursionError):
+            return False
+        if not 1 <= len(rows) <= MAX_NODES or not all(0 <= k < len(ba.FILTERS)
+                                                       for _, k, _, _ in rows):
+            return False
+        if text == self.rows_text():
+            return True
+        old = {r: (self.node_name(r), self.meas[r]) for r in range(self.table.rowCount())}
+        sel = self.current_row()
+        self._filling = True
+        self.table.setRowCount(0)
+        self.meas = []
+        for name, kind, val, cap in rows:
+            r = self.add_row(name, kind, recompute=False)
+            self._filling = True
+            self.table.item(r, C_VAL).setText(val)
+            self.table.item(r, C_CAP).setText(cap)
+            o = old.get(r)
+            if o is not None and o[0] == self.node_name(r):
+                self.meas[r] = o[1]
+        self._filling = False
+        self.table.selectRow(min(sel, self.table.rowCount() - 1))
+        self.recompute()
+        return True
 
     def current_row(self):
         r = self.table.currentRow()
@@ -440,7 +492,8 @@ class RipplePage(QWidget):
             m = n["meas"]
             vals = [""] * len(COLS)
             if m is not None:
-                vals[C_DC] = fmt_dc(m["dc"])
+                # a node measured in Simulate says so (review BP11-3)
+                vals[C_DC] = fmt_dc(m["dc"]) + (" (sim.)" if m.get("simulated") else "")
                 vals[C_TOT] = fmt_v(m["total"])
                 for col, kk in ((C_F2, 2), (C_F1, 1)):
                     v, present, up = ba.line(m, kk)
@@ -515,6 +568,8 @@ class RipplePage(QWidget):
                 continue
             word = LEVEL_WORDS.get(res["level"], "")
             head = f"<b>{n['name']}</b>: {fmt_dc(m['dc'])}"
+            if m.get("simulated"):
+                head += " (simulated)"                 # review BP11-3
             if word:
                 head += " — " + _level_html(res["level"], word)
             lines.append(head)
@@ -560,10 +615,10 @@ class RippleMode(QObject):
         tab.rip_clear_btn.clicked.connect(self.page.clear_values)
         wiring = QLabel(
             "<b>Wiring</b>: amplifier off and the capacitors discharged: <b>B+ is lethal</b>. "
-            "CH1 through a <b>1:10 probe</b> (Settings → Probes: CH1 factor 10), probe ground "
-            "on the chassis. Switch on, no signal, input shorted, warmed up. Hold or clip the "
-            "probe on one node after the other, from the reservoir onwards, and enter each "
-            "stage's R (or the choke's L) and C in the table.")
+            f"CH1 through a <b>1:10 probe</b> ({PROBE_BOX}: CH1 probe / divider 10), probe "
+            "ground on the chassis. Switch on, no signal, input shorted, warmed up. Hold or "
+            "clip the probe on one node after the other, from the reservoir onwards, and "
+            "enter each stage's R (or the choke's L) and C in the table.")
         wiring.setWordWrap(True)
         form = QFormLayout()
         form.addRow(wiring)
@@ -577,8 +632,23 @@ class RippleMode(QObject):
         self.box.setLayout(form)
         self.controls = (tab.rip_rectifier, tab.rip_add_btn, tab.rip_remove_btn,
                          tab.rip_clear_btn)
+        # the node table in the settings files and in Reset to defaults (review BP11-8): a
+        # hidden text field that settings_store saves like any other, kept equal to the
+        # table; a value loaded into it rebuilds the table
+        tab.rip_nodes = QLineEdit(self.box)
+        tab.rip_nodes.setMaxLength(1 << 20)
+        tab.rip_nodes.hide()
+        tab.rip_nodes.editingFinished.connect(self._nodes_loaded)
         self.page.changed.connect(self.update_buttons)
+        self.page.changed.connect(self._nodes_changed)
         self._recompute()
+
+    def _nodes_changed(self):
+        self.tab.rip_nodes.setText(self.page.rows_text())
+
+    def _nodes_loaded(self):
+        if not self.page.set_rows_text(self.tab.rip_nodes.text()):
+            self._nodes_changed()                  # not a node list: the table stays
 
     def _select(self, r):
         self.page.table.selectRow(r)
@@ -607,7 +677,8 @@ class RippleMode(QObject):
         simulate = tab.simulate.isChecked()
         if not simulate and probe_factors()[0] < MIN_PROBE:
             msg = (f"CH1's probe factor is {probe_factors()[0]:g}. B+ needs a 1:10 probe on "
-                   "CH1 (Settings → Probes: factor 10): the HS3's input takes ±200 V at most.")
+                   f"CH1 ({PROBE_BOX}: CH1 probe / divider 10): the HS3's input takes ±200 V "
+                   "at most.")
             tab.status.setText(msg)
             QMessageBox.warning(tab, "1:10 probe needed", msg)
             return
@@ -722,8 +793,7 @@ class RippleMode(QObject):
         if not path:
             return
         try:
-            write_ripple_csv(path, self.page, getattr(tab, "setup", None),
-                             tab.simulate.isChecked())
+            write_ripple_csv(path, self.page, getattr(tab, "setup", None))
         except OSError as e:
             QMessageBox.warning(tab, "Export failed", f"Could not write {path}:\n{e}")
             return
@@ -733,17 +803,21 @@ class RippleMode(QObject):
 RIPPLE_CSV_HEADER = ["node", "filter", "R_or_L", "C_uF", "dc_V", "ripple_total_Vrms",
                      "mains_Hz", "line_1x_Vrms", "line_2x_Vrms", "line_2x_present",
                      "atten_dB", "atten_lower_bound", "expected_dB", "C_works_as_uF",
-                     "verdict", "notes"]
+                     "verdict", "notes", "simulated"]
 
 
-def write_ripple_csv(path, page, setup=None, simulated=False):
+def write_ripple_csv(path, page, setup=None):
+    """The map as CSV. The 'simulated' tag comes from how the nodes were measured, not from
+    the Simulate box at export, and each row says it (review BP11-3)."""
     nodes = page.nodes()
+    sims = [bool(n["meas"].get("simulated")) for n in nodes if n["meas"] is not None]
+    tag = (["simulated"] if sims and all(sims) else
+           ["partly simulated (see the simulated column)"] if any(sims) else [])
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerows(dut_rows(setup))
         w.writerow(["# B+ ripple map", time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "rectifier", ba.RECTIFIERS[page.rectifier]]
-                   + (["simulated"] if simulated else []))
+                    "rectifier", ba.RECTIFIERS[page.rectifier]] + tag)
         w.writerow([])
         w.writerow(RIPPLE_CSV_HEADER)
         for n, res in zip(nodes, page.res):
@@ -758,7 +832,8 @@ def write_ripple_csv(path, page, setup=None, simulated=False):
                     "yes" if res["lower"] else "no",
                     "" if res["expected_db"] is None else res["expected_db"],
                     "" if res["c_eff"] is None else res["c_eff"],
-                    res["level"] or "", "; ".join(res["notes"])]
+                    res["level"] or "", "; ".join(res["notes"]),
+                    "yes" if m.get("simulated") else "no"]
             w.writerow(row)
 
 
@@ -852,7 +927,12 @@ class SagWorker(QThread):
         super().__init__()
         self.cfg = cfg
         self._stop = False
+        self._lock = threading.Lock()
         self._pending = {}
+        self._dev = None
+        self._applied = 0.0         # V pk on the generator now
+        self._gain = None           # output V pk per generator V pk, measured last
+        self._cut = False           # the drive was lowered to a new limit
 
     def stop(self):
         self._stop = True
@@ -861,20 +941,50 @@ class SagWorker(QThread):
         return self._stop
 
     def set_limits(self, gen_limit=None, max_power=None, max_thd=None, load=None):
-        """The Amplifier tab's limits changed mid-run: taken at the next step."""
-        for k, v in (("gen_limit", gen_limit), ("max_power", max_power),
-                     ("max_thd", max_thd)):
-            if v is not None:
-                self._pending[k] = v
+        """The Amplifier tab's limits changed mid-run (GUI thread): taken during the hold and
+        around each capture, under a lock; the load is kept too (review BP11-2)."""
+        with self._lock:
+            for k, v in (("gen_limit", gen_limit), ("max_power", max_power),
+                         ("max_thd", max_thd), ("load", load)):
+                if v is not None:
+                    self._pending[k] = float(v)
 
     def set_gen_limit(self, lim):
         self.set_limits(gen_limit=lim)
 
     def _adopt(self, dev):
+        """Take the pending limits into cfg. A drive above the new generator limit, or above
+        the level that gives the new Max. output power at the last gain, comes down at once;
+        it waited for the next level, through the hold and the captures (review BP11-2). A
+        changed Load stops the run: the powers would be computed with the old one. Returns
+        True when the drive was lowered."""
+        with self._lock:
+            pending, self._pending = self._pending, {}
+        if not pending:
+            return False
         c = self.cfg
-        for k, v in list(self._pending.items()):
+        load = pending.pop("load", None)
+        if load is not None and abs(load - c.load) > 1e-9 * max(1.0, abs(c.load), abs(load)):
+            raise SettingsError(f"Load changed from {c.load:g} Ω to {load:g} Ω (Amplifier "
+                                "tab): B+ sag stopped, start again.")
+        for k, v in pending.items():
             setattr(c, k, v)
-            self._pending.pop(k, None)
+        top = c.gen_limit
+        if self._gain:
+            top = min(top, math.sqrt(2 * c.max_power * c.load) / self._gain)
+        if dev is None or self._applied <= max(top, 0.0) * (1 + 1e-9):
+            return False
+        self._set_amp(dev, max(top, 0.0))
+        self._cut = True
+        return True
+
+    def _set_amp(self, dev, a):
+        dev.set_amplitude(a)
+        self._applied = a
+
+    def _poll(self):
+        self._adopt(self._dev)
+        return self._stop
 
     def _cap(self, dev):
         if self._stop:
@@ -882,7 +992,9 @@ class SagWorker(QThread):
         return dev.capture(self._stopping)
 
     def _wait(self, s):
-        _wait(s, self._stopping, SIM_TIME if self.cfg.simulate else 1.0)
+        """Hold s seconds, following the Amplifier tab's limits meanwhile (review BP11-2)."""
+        self._adopt(self._dev)
+        _wait(s, self._poll, SIM_TIME if self.cfg.simulate else 1.0)
 
     def run(self):
         c = self.cfg
@@ -897,7 +1009,8 @@ class SagWorker(QThread):
                 generator_off(dev.gen)
                 if dev.k[1] < MIN_PROBE:
                     raise SettingsError(f"CH2's probe factor is {dev.k[1]:g}: B+ needs a 1:10 "
-                                        "probe (Settings → Probes).")
+                                        f"probe ({PROBE_BOX}: CH2 probe / divider 10).")
+            self._dev = dev
             fs, n = dev.configure(16, FS_SAG, N_SAG)
             self._run(dev, fs)
         except InterruptedError:
@@ -920,8 +1033,24 @@ class SagWorker(QThread):
                 except Exception:
                     pass
 
+    def _capture(self, dev, r1, r2, rl1, rl2):
+        """CH1 and CH2, a range up where one clips (up to 4 tries)."""
+        for _ in range(4):
+            x1, x2 = self._cap(dev)
+            up = False
+            if float(np.max(np.abs(x1))) >= CLIP * r1 and r1 < rl1[-1]:
+                r1 = dev.set_range(r1 * 1.01, 0)
+                up = True
+            if float(np.max(np.abs(x2))) >= CLIP * r2 and r2 < rl2[-1]:
+                r2 = dev.set_range(r2 * 1.01, 1)
+                up = True
+            if not up:
+                break
+        return x1, x2, r1, r2
+
     def _run(self, dev, fs):
         c = self.cfg
+        tags = dict(run=c.run, simulated=bool(c.simulate))      # review BP11-3
         rl1, rl2 = sorted(dev.range_list(0)), sorted(dev.range_list(1))
         self.status.emit("B+ with no signal…")
         r2 = dev.set_range(rl2[-1], 1)
@@ -938,62 +1067,78 @@ class SagWorker(QThread):
         _, x2 = self._cap(dev)
         idle = ba.supply_point(x2, fs, c.mains, c.f)
         idle.update(kind="idle", p_w=0.0, v_rms=0.0, vin=0.0, thdn_pct=None, clipped=False,
-                    capped=False, run=c.run)
+                    capped=False, max_power=c.max_power, **tags)
         self.point.emit(idle)
 
-        # the gain, at a small level
+        # the gain, at one small level. With no signal at CH1 the run stops here: the drive
+        # went up ×4 to the generator limit, the amplifier into hard clipping far above
+        # Max. output power, before "No signal at CH1" (review BP11-1, as the THD vs power
+        # sweep's MIN_GAIN)
+        self._adopt(dev)
         a = min(GAIN_VIN, c.gen_limit)
+        if self._stop:
+            raise InterruptedError
         f = dev.start_gen("Sine", c.f, a)
+        self._applied = a
         while True:
             self._wait(0.3)
             x1, _ = self._cap(dev)
-            amp, _, _ = ba.sine_fit(x1, fs, f)
+            if self._adopt(dev):
+                continue                     # a lower limit came in: read again
             if float(np.max(np.abs(x1))) >= CLIP * r1 and r1 < rl1[-1]:
                 r1 = dev.set_range(r1 * 1.01, 0)
                 continue
-            if amp >= 3e-3:
-                break
-            if a >= c.gen_limit:
-                raise SettingsError("No signal at CH1: is CH1 on the amplifier's output and "
-                                    "the generator on its input?")
-            a = min(a * 4, c.gen_limit)
-            dev.set_amplitude(a)
-        gain = amp / a
+            break
+        a = self._applied
+        amp, _, _ = ba.sine_fit(x1, fs, f)
+        gain = amp / a if a > 0 else 0.0
+        if not gain >= MIN_GAIN:
+            raise SettingsError(
+                f"No signal at CH1 (gain {gain:.3g} at {fmt_v(a)} pk): is CH1 on the "
+                "amplifier's output and the generator on its input? Is the amplifier on, "
+                "warmed up, with the volume up?")
+        self._gain = gain
 
         for p_target in np.geomspace(c.max_power / 100, c.max_power, c.steps):
             self._adopt(dev)
             if p_target > c.max_power * 1.001:
                 break
             vpk = math.sqrt(2 * p_target * c.load)
-            a = vpk / gain
-            capped = a > c.gen_limit
-            a = min(a, c.gen_limit)
+            a_want = vpk / gain
             r1 = dev.set_range(min(1.3 * vpk, rl1[-1]), 0)
-            dev.set_amplitude(a)
-            self.status.emit(f"{fmt_w(p_target)}: holding {c.settle:g} s for B+ to settle…")
-            self._wait(c.settle)
-            for _ in range(4):
-                x1, x2 = self._cap(dev)
-                up = False
-                if float(np.max(np.abs(x1))) >= CLIP * r1 and r1 < rl1[-1]:
-                    r1 = dev.set_range(r1 * 1.01, 0)
-                    up = True
-                if float(np.max(np.abs(x2))) >= CLIP * r2 and r2 < rl2[-1]:
-                    r2 = dev.set_range(r2 * 1.01, 1)
-                    up = True
-                if not up:
+            self._set_amp(dev, min(a_want, c.gen_limit))
+            while True:
+                self._cut = False
+                self.status.emit(f"{fmt_w(p_target)}: holding {c.settle:g} s for B+ to "
+                                 "settle…")
+                self._wait(c.settle)
+                x1, x2, r1, r2 = self._capture(dev, r1, r2, rl1, rl2)
+                if not (self._adopt(dev) or self._cut):
                     break
+                # a limit came down during the hold or the capture: the drive is lowered,
+                # held and read again (review BP11-2)
+            a = self._applied
+            capped = a_want > c.gen_limit * (1 + 1e-9)
             amp, _, res = ba.sine_fit(x1, fs, f)
             v_rms = amp / math.sqrt(2)
+            # CH1 lost on the way (lead off): its noise read as THD+N 10⁶ % at 0 W, ended
+            # "Done" and gave a green sag verdict (review BP11-1, as dead_channels there)
+            expect = gain * a / math.sqrt(2)
+            if dead_channels(dict(v1=[v_rms]), [0], expect=expect):
+                raise SettingsError(
+                    f"{no_signal_reason([0])}: CH1 reads {fmt_v(v_rms)} rms where the drive "
+                    f"gives about {fmt_v(expect)}. B+ sag stopped; the levels before are "
+                    "kept.")
             p_w = v_rms ** 2 / c.load
             thdn = 100 * res / v_rms if v_rms > 0 else float("nan")
             sp = ba.supply_point(x2, fs, c.mains, f)
             clipped = thdn > c.max_thd
             sp.update(kind="step", p_w=p_w, v_rms=v_rms, vin=a, thdn_pct=thdn,
-                      clipped=clipped, capped=capped, run=c.run)
+                      clipped=clipped, capped=capped, max_power=c.max_power, **tags)
             self.point.emit(sp)
-            if amp > 0:
+            if amp > 0 and a > 0:
                 gain = amp / a
+                self._gain = gain
             if clipped:
                 self.status.emit(f"Done: THD+N {thdn:.1f} % at {fmt_w(p_w)}, over the limit "
                                  f"({c.max_thd:g} %)")
@@ -1143,7 +1288,8 @@ def sag_html(points, ref=None, rectifier=ba.FULL):
     if idle is None:
         return "Start the measurement: the result appears here."
     s = ba.sag_summary(steps, idle, rectifier)
-    lines = [f"<b>B+ with no signal</b>: {fmt_dc(s['b_idle'])}"]
+    lines = [f"<b>B+ with no signal</b>: {fmt_dc(s['b_idle'])}"
+             + (" (simulated)" if idle.get("simulated") else "")]        # review BP11-3
     if s["ripple_idle"]:
         lines.append(f"ripple {fmt_v(s['ripple_idle'])} rms")
     if s["sag_pct"] is not None:
@@ -1159,7 +1305,9 @@ def sag_html(points, ref=None, rectifier=ba.FULL):
         ri, rs = SagPage.split(ref)
         r = ba.sag_summary(rs, ri, rectifier)
         if r["sag_pct"] is not None:
-            lines.append(f"<span style='color:#999'>reference: {fmt_dc(r['b_idle'])} → "
+            # a reference from Simulate compared with an HS3 run says so (review BP11-3)
+            sim = " (simulated)" if ri is not None and ri.get("simulated") else ""
+            lines.append(f"<span style='color:#999'>reference{sim}: {fmt_dc(r['b_idle'])} → "
                          f"{fmt_dc(r['b_last'])} at {fmt_w(r['p_last'])}, sag "
                          f"{r['sag_pct']:.1f} %</span>")
     return "<br>".join(lines)
@@ -1170,9 +1318,9 @@ def sag_html(points, ref=None, rectifier=ba.FULL):
 # --------------------------------------------------------------------------- #
 SAG_WIRING = ("<b>Wiring</b>: amplifier off and the capacitors discharged: <b>B+ is "
               "lethal</b>. Generator to both amplifier inputs (T-piece); both outputs on "
-              "their loads; CH1 on one output; CH2 through a <b>1:10 probe</b> (Settings → "
-              "Probes: CH2 factor 10) on B+ (the reservoir, or after the choke), probe "
-              "ground on the chassis. Then switch on and let it warm up.")
+              "their loads; CH1 on one output; CH2 through a <b>1:10 probe</b> "
+              f"({PROBE_BOX}: CH2 probe / divider 10) on B+ (the reservoir, or after the "
+              "choke), probe ground on the chassis. Then switch on and let it warm up.")
 
 
 class SagMode(QObject):
@@ -1244,7 +1392,8 @@ class SagMode(QObject):
         simulate = tab.simulate.isChecked()
         if not simulate and probe_factors()[1] < MIN_PROBE:
             msg = (f"CH2's probe factor is {probe_factors()[1]:g}. B+ needs a 1:10 probe on "
-                   "CH2 (Settings → Probes: factor 10): the HS3's input takes ±200 V at most.")
+                   f"CH2 ({PROBE_BOX}: CH2 probe / divider 10): the HS3's input takes ±200 V "
+                   "at most.")
             tab.status.setText(msg)
             QMessageBox.warning(tab, "1:10 probe needed", msg)
             return
