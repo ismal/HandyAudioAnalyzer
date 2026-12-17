@@ -698,7 +698,7 @@ class RippleMode(QObject):
         if self._stale():
             return
         tab = self.tab
-        if tab._running() or tab.tap.is_running():
+        if tab._others_running(self):
             self._stopping = False
             for w in self.controls:
                 w.setEnabled(True)

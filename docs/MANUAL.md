@@ -2520,7 +2520,7 @@ The generator is switched off at the start of each measurement.
 ### Settings
 | Setting | Meaning |
 |---|---|
-| Mode | **Hum & noise** (this section), **Microphonics tap test** ([below](#microphonics-tap-test)) or **B+ ripple map** ([below](#b-ripple-map)) |
+| Mode | **Hum & noise** (this section), **Microphonics tap test** ([below](#microphonics-tap-test)), **B+ ripple map** ([below](#b-ripple-map)) or **Crackle hunter / warm-up log** ([below](#crackle-hunter--warm-up-log)) |
 | Channels | CH1 + CH2 (both amplifier channels), CH1 or CH2 |
 | Range | **Auto** picks the smallest range that does not clip. In **Continuous** a range raised by a clipping peak (a switch-on thump) comes back down one step after 3 results in a row that would fit the next lower range with twice the usual headroom. The ±0.2 … ±0.8 V ranges have the least noise: from ±2 V the attenuator adds about 12 dB. A fixed value is an HS3 hardware range: with ×10 probes ±80 V is the 80 V range, i.e. ±800 V at the tip |
 | Coupling | AC (default) removes a DC offset at the output, so the small ranges can be used |
@@ -2733,6 +2733,68 @@ ripple, analysed as on the Hum & noise page (mains measured, lines at 1 … 6 ×
 *Clear values* forgets the measured values (the nodes and components stay); *Export CSV…*
 writes every node.
 
+### Crackle hunter / warm-up log
+
+![Crackle hunter / warm-up log](screenshots/crackle_log.png)
+
+*Screenshot: Simulate, ten minutes from power-on. CH1 crackles on its own (a plate resistor in
+the simulated amplifier); the stars are pops in both channels at once. The hum rises as the
+tubes warm up and settles after about 3½ minutes; the DC offset rises, then drifts down. A click
+is selected: grey the output, yellow what the detector sees above 1 kHz.*
+
+Some faults show only now and then: a crackle every few minutes, a pop when a thermostat
+switches, a noise that comes once the amplifier is warm. This mode records the outputs back
+to back for minutes or hours and keeps every event with its time and waveform, and the hum,
+noise and DC of each record: the warm-up of an amplifier switched on after the log started.
+
+**Wiring**: generator off, the amplifier input shorted (or its source connected), the outputs
+on their loads → CH1 / CH2, 1:1, as for Hum & noise. For a **warm-up log**, start the log
+with the amplifier switched off, then switch it on.
+
+| Setting | Meaning |
+|---|---|
+| Channels | CH1 + CH2 (to tell one channel's crackle from what reaches both), CH1, or CH2 |
+| Range | DC coupled, default ±0.8 V: the noise and most crackles fit; a switch-on thump may clip (its events are marked *clipped*) |
+| Duration | 5 min … 8 h, or *Until Stop* (default 30 min) |
+| Event at | Default 8 × the noise: an event is the output above 1 kHz exceeding this many times its noise. Lower finds smaller clicks, and more false ones |
+
+**How it measures**: records of 0.67 s (16 bit, 97.7 kSa/s), one after the other; the HS3
+cannot record during its dead time between records (the summary gives the share recorded,
+about 97 %). Per record and channel: the DC (the mean), hum and noise (as on the Hum & noise
+page), and the events: the record high-passed at 1 kHz (above the hum and the rectifier buzz),
+its noise measured robustly (median absolute deviation, so the events themselves do not raise
+it; the lower of this record's and the median of the last 30 records'), and every stretch
+beyond the threshold, joined when less than 5 ms apart. Under 2 ms is a *click*, longer a
+*burst*. An event with one in the other channel within 3 ms is marked **both**. The first 400
+events keep their waveform (10 ms before, 40 ms after).
+
+The log goes on when another tab is shown (the HS3 stays busy); Stop or Stop all (F12) ends
+it, and it ends by itself at the chosen duration.
+
+**Reading the result**:
+
+- **Event timeline** (top): each event's peak against time, ● in one channel, ★ in both.
+- **Hum and noise** (middle, — hum, - - noise) and **DC offset** (bottom) against time: the
+  warm-up, a drift, a jump.
+- **Summary** (right): the time logged and recorded, per channel the events (clicks, bursts,
+  in this channel only), their rate, the biggest, hum and DC from start to end, and the time
+  after which the hum stayed within 1 dB of its final value.
+- **Events table**: time, channel (or *both*), peak, duration, kind; click a row for its
+  waveform: grey the output, in colour the part above 1 kHz that the detector sees.
+
+What it tells you:
+
+| Seen | Likely cause |
+|---|---|
+| Events in **one channel only**, 1 per minute or more | A part in that channel: a carbon-composition plate resistor (the classic), a leaky coupling capacitor, a noisy tube, a cracked solder joint, a dirty switch or pot. Tap gently, warm one part with a hair dryer or cool it with freezer spray while the log runs, and see the rate change |
+| Occasional single clicks in one channel | Watch: a rate that rises over hours or days points at a part going |
+| Events in **both channels at once** | From what the channels share: the mains (a fridge, a heater thermostat or a light switch nearby), the power switch or fuse contacts, the rectifier, the B+ capacitors, the heater supply |
+| Hum settling late, or rising again after it settled | A heater–cathode problem in a tube (compare the channels, swap tubes), a hum source that heats up |
+| DC offset that drifts or jumps | In an amplifier with an output transformer, the DC at the speaker should stay near 0: a jump means the secondary's return is broken. In an OTL or a solid-state amplifier, drift is the output stage's bias settling |
+
+*Export CSV…* writes the summary, every record (time, DC, hum, noise per channel) and every
+event.
+
 ## 21. Settings files (File menu)
 
 All parameters on all tabs (frequencies, amplitudes, ranges, channels, analysis options, the
@@ -2887,7 +2949,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2077 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2087 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -2907,7 +2969,10 @@ closed-loop wirings against the true T and the divider foot's sensitivity to Rk/
 Feedback loop tab in Simulate (all three wirings, the foot's T following a corrected Rk, the
 wiring texts and sketches); the B+ supply (the RC and LC stage formulas and their inversion,
 a dried-out capacitor found from synthetic ripple, the rectifier's balance, the sag levels,
-the ripple map and the sag in Simulate, the 1:10 probe refusal); the output stage under drive (a gm mismatch hidden at idle
+the ripple map and the sag in Simulate, the 1:10 probe refusal); the crackle hunter (no false
+events in quiet records, clicks and bursts with their times, events in both channels, the
+running noise threshold, the settle time, every injected event of the simulated amplifier
+found, a log in Simulate, CSV, Stop, a log that runs on when the tab is left); the output stage under drive (a gm mismatch hidden at idle
 shown under drive, the conduction angle and class-A limit against a two-tube model, a known
 bias shift, the power estimates, the refusals and stops of the steps, Live trim, CSV and
 settings); the quick wins of the feature proposals (the least-damped pole's Q and decay

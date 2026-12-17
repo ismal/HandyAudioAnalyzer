@@ -1835,14 +1835,14 @@ class MainWindow(QMainWindow):
             return                      # the test sequence's step runs on (F12 stops it)
         # FFT and Hum & noise: only a continuous measurement stops (a single one, however
         # many averages, finishes), and an armed tap test (it waits for taps until Stop);
-        # the Distortion tab always runs until stopped
+        # a B+ node and a crackle / warm-up log (hours) go on. The Distortion tab always
+        # runs until stopped
         if w is not self.thd and self.thd.is_running() and _continuous(self.thd):
             self.thd.stop()
         if w is not self.dist and self.dist.is_running():
             self.dist.stop_measurement()
-        if w is not self.hum and self.hum.is_running() and (
-                _continuous(self.hum) or self.hum.tap.is_running()):
-            self.hum.stop()
+        if w is not self.hum:
+            self.hum.stop_on_leave()
         if w is not self.amp and self.amp.is_running():
             self.amp.stop()
         if w is not self.power and self.power.is_running():

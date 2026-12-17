@@ -1011,7 +1011,7 @@ class TapMode(QObject):
     def _on_finished(self):
         if self._stale():
             return
-        if self.tab._running() or self.tab.ripple.is_running():
+        if self.tab._others_running(self):
             # queued from a test that ended just before a hum measurement (or a B+ node)
             # started: the HS3 and the shared controls are that measurement's now
             self._stopping = False

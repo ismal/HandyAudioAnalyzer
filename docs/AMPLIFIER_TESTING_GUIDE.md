@@ -18,7 +18,7 @@ numbers in them are examples, not measurements.
 2. [Equipment](#2-equipment)
 3. [Before you start](#3-before-you-start) (3.5: bias of the output tubes, 3.6: test sequence and report)
 4. [Hum: measuring and hum balancing](#4-hum-measuring-and-hum-balancing) (4.10: the B+ supply, ripple map and sag)
-5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio) (5.1: microphonic tubes, the tap test)
+5. [Noise and signal-to-noise ratio](#5-noise-and-signal-to-noise-ratio) (5.1: microphonic tubes, the tap test; 5.2: crackles that come and go)
 6. [Frequency response of both channels](#6-frequency-response-of-both-channels) (6.5: output impedance and damping factor, 6.6: input impedance, 6.7: output transformer)
 7. [THD at a fixed level](#7-thd-at-a-fixed-level) (7.4: THD vs output power, 7.5: IMD, 7.6: THD vs frequency and power bandwidth, 7.7: transfer curve, 7.8: dynamic headroom and the power supply)
 8. [Low-level distortion without the generator's distortion](#8-low-level-distortion-without-the-generators-distortion)
@@ -583,7 +583,9 @@ amplifier gives 25 dB(A): just audible near the speaker in a quiet room.
 
 **Hunting crackle and noisy parts.** Run **Continuous** (Averages 1) and watch the *Noise without
 hum* tile: a noisy input tube or carbon-composition plate resistor makes it jump around. To find
-a microphonic tube, use the tap test ([5.1](#51-microphonic-tubes-the-tap-test)).
+a microphonic tube, use the tap test ([5.1](#51-microphonic-tubes-the-tap-test)). For crackle
+that comes only now and then, or once the amplifier is warm, use the long log
+([5.2](#52-crackles-that-come-and-go-the-crackle-hunter)).
 
 ### 5.1 Microphonic tubes: the tap test
 
@@ -617,6 +619,26 @@ Reading the result:
 - **Before and after**: *Store as reference*, swap the tube, *Clear taps*, Arm and tap in the
   same order (or give the taps the same names): the *Reference* column shows the old verdict
   next to the new one.
+
+### 5.2 Crackles that come and go: the crackle hunter
+
+A crackle that comes every few minutes, or only once the amplifier is warm, is hard to catch
+by listening. **Hum & noise → Mode → Crackle hunter / warm-up log** records both outputs (input
+shorted, outputs on their loads, as in 4.1) for the time you choose and marks every click with
+its time, its size and whether the other channel had it too.
+
+1. For the warm-up as well, start the log with the amplifier **off** (Duration 30 min or 1 h),
+   then switch it on.
+2. Leave it; the log runs on while you look at other tabs. Afterwards read the summary:
+   - **one channel only**, a rate of one a minute or more: a part in that channel. Keep the log
+     running (*Until Stop*) and tap, warm (hair dryer) or cool (freezer spray) one part at a
+     time: carbon plate resistors first, then the coupling capacitors, the tubes (swap L↔R:
+     the crackle moves with a tube), the solder joints.
+   - **both channels at once**: the mains or the shared supply. A pop when the fridge or a
+     thermostat switches is the mains; otherwise the power switch, the fuse holder, the
+     rectifier, the B+ capacitors.
+3. The hum plot shows when the amplifier has warmed up (the summary gives the time the hum
+   settled): measure hum and noise (4.2, 5) after that.
 
 ---
 
@@ -1335,6 +1357,7 @@ Reading it:
 | Strong 50 Hz and 100 Hz, pot has no effect | One half of the rectifier weak (unbalanced ripple) | [4.3](#43-which-hum-is-it-reading-the-hum-lines); [4.10](#410-the-b-supply-ripple-map-and-sag) ripple map at the reservoir; check the rectifier |
 | Hum or hiss in one channel only | A tube in that channel (heater–cathode leakage, noisy) | Swap tubes L↔R, [4.3](#43-which-hum-is-it-reading-the-hum-lines), [5](#5-noise-and-signal-to-noise-ratio) |
 | Hiss, crackle, popping | Noisy or microphonic tube, carbon-composition resistor | [5](#5-noise-and-signal-to-noise-ratio) Continuous, [5.1](#51-microphonic-tubes-the-tap-test) tap test; [10.1](#101-oscillation-check-idle-and-driven) |
+| Crackle or pops now and then, or only once warm | A part in one channel (resistor, capacitor, tube, joint), or the mains / supply when both channels | [5.2](#52-crackles-that-come-and-go-the-crackle-hunter) crackle hunter: one channel or both |
 | Ringing or howl when a tube is tapped, with loud bass or with the speaker close | Microphonic tube (a loose grid or plate); crackle when tapped: a cracked joint or a loose socket | [5.1](#51-microphonic-tubes-the-tap-test) tap test, swap tubes L↔R |
 | Noise tile shows ⚠ | The amplifier is quieter than the HS3 floor | [3.3](#33-measure-the-hs3s-own-noise-floor-once-per-session); the result is an upper limit |
 | Output tubes red-plating, warm load at idle | Parasitic or ultrasonic oscillation | [10.1](#101-oscillation-check-idle-and-driven) |

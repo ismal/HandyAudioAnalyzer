@@ -1,0 +1,644 @@
+"""
+"Crackle hunter / warm-up log", a mode of the Hum & noise tab (analysis in
+crackle_analysis.py): the outputs recorded back to back with no signal, for minutes or hours,
+DC coupled. Each record gives the DC offset, the hum and the noise of each channel, and every
+click, crackle or pop with its time, peak and waveform, marked when it reaches both channels
+at once. The page shows the events on a time line, hum, noise and DC against time (the
+warm-up), the events in a table (a click on one shows its waveform) and the summary.
+
+For a warm-up log start the log with the amplifier off and switch it on: the log begins with
+the silence before power-on. A long log keeps running when another tab is shown; Stop (or
+Stop all) ends it.
+"""
+
+import csv
+import math
+import os
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHeaderView, QLabel, QMessageBox, QPushButton, QScrollArea, QSplitter, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget)
+
+import crackle_analysis as ca
+import hum_analysis as ha
+from dut_info import dut_rows
+from hs3_common import driver_error, generator_off
+from power_tab import LogAxis
+from thd_tab import CH_COLORS, HS3_RANGES, Hs3Backend
+import theme
+
+FS, N = 97656.25, 65536             # 16 bit, 0.67 s per record
+DURATIONS = [("5 min", 300.0), ("15 min", 900.0), ("30 min", 1800.0), ("1 h", 3600.0),
+             ("2 h", 7200.0), ("4 h", 14400.0), ("8 h", 28800.0), ("Until Stop", None)]
+DEFAULT_DURATION = 2
+CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
+MAX_SNIPPETS = 400                  # events whose waveform is kept
+MAX_TABLE = 2000                    # rows in the events table (the newest)
+REDRAW_MS = 500
+SIM_TIME = 1.0                      # tests set 0: simulated time passes at once
+SIM_DEAD = 0.02                     # s between simulated records (the HS3's dead time)
+
+
+def fmt_v(v):
+    if v is None or not math.isfinite(v):
+        return "–"
+    a = abs(v)
+    if a >= 1:
+        return f"{v:.3g} V"
+    if a >= 1e-3:
+        return f"{v * 1e3:.3g} mV"
+    return f"{v * 1e6:.3g} µV"
+
+
+def fmt_clock(s):
+    s = int(max(0, s))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else \
+        f"{s // 60}:{s % 60:02d}"
+
+
+# --------------------------------------------------------------------------- #
+# Simulated amplifier: warming up from power-on, a crackling plate resistor in CH1, a rare
+# click in CH2, and pops from the mains in both
+# --------------------------------------------------------------------------- #
+SIM_WARM_TAU = 40.0                 # s: the tubes come up
+SIM_HUM_EXTRA_TAU = 90.0            # s: extra hum while the heaters settle
+SIM_RATES = {"ch1": 4.0, "ch1_burst": 1.0, "ch2": 0.3, "both": 0.6}    # per minute
+SIM_DC = (0.015, -0.008)            # V at power-on, drifting to a few mV
+
+
+class SimCrackle:
+    def __init__(self, cfg):
+        self.chs = list(cfg.channels)
+        self.k = [1.0, 1.0]
+        self.fs, self.n = FS, N
+        self.t = 0.0
+        self.r = {ch: 0.8 for ch in self.chs}
+        self.rng = np.random.default_rng(getattr(cfg, "seed", None))
+        self.injected = []          # (t, key, amplitude): what was put in (tests)
+
+    def configure(self, bits, fs, n, fs_min=None):
+        self.fs, self.n = fs, n
+        return fs, n
+
+    def set_range(self, v, ch):
+        self.r[ch] = min((r for r in HS3_RANGES if r >= v * 0.9999), default=HS3_RANGES[-1])
+        return self.r[ch]
+
+    def elapsed(self):
+        return self.t
+
+    def _events(self, dur):
+        rng, out = self.rng, []
+        for key, rate in SIM_RATES.items():
+            for _ in range(rng.poisson(rate * dur / 60.0)):
+                out.append((key, rng.uniform(0.01, dur - 0.03)))
+        return out
+
+    def capture(self, should_stop=None):
+        stop = should_stop or (lambda: False)
+        end = time.time() + min(self.n / self.fs, 0.1) * SIM_TIME
+        while time.time() < end:
+            if stop():
+                raise InterruptedError
+            time.sleep(0.005)
+        if stop():
+            raise InterruptedError
+        t0, n, fs, rng = self.t, self.n, self.fs, self.rng
+        tt = t0 + np.arange(n) / fs
+        g = 1 - math.exp(-t0 / SIM_WARM_TAU)
+        hum_scale = g * (1 + 1.5 * math.exp(-t0 / SIM_HUM_EXTRA_TAU))
+        evs = self._events(n / fs)
+        amps = {}
+        for key, te in evs:
+            amps[te] = (0.03 * g + 0.004 if key == "both" else 0.003 if key == "ch2"
+                        else rng.uniform(0.002, 0.008) if key == "ch1"
+                        else rng.uniform(0.002, 0.006))
+            self.injected.append((t0 + te, key, amps[te]))
+        out = []
+        for ch in self.chs:
+            x = ha.synth(fs, n, mains=50.03, scale=0.3 + 0.7 * g, rng=rng,
+                         hum={k: v * hum_scale / (0.3 + 0.7 * g) * (1.0 if ch == 0 else 0.8)
+                              for k, v in ha.SIM_HUM.items()})
+            x += SIM_DC[ch] * (0.15 + 0.85 * np.exp(-tt / 120.0)) * g
+            for key, te in evs:
+                i0 = int(te * fs)
+                if (key == "both" or (key in ("ch1", "ch1_burst") and ch == 0)
+                        or (key == "ch2" and ch == 1)):
+                    x += ca.synth_click(n, fs, i0, amps[te],
+                                        "burst" if key == "ch1_burst" else "click", rng)
+            r = self.r[ch]
+            q = 2 * r / 2 ** 16
+            out.append(np.clip(np.round(x / q) * q, -r, r - q))
+        self.t += n / fs + SIM_DEAD
+        return out
+
+    def close(self):
+        pass
+
+
+class CrackleHS3(Hs3Backend):
+    def __init__(self, channels, timeout=15.0, should_stop=None, status=None):
+        super().__init__(channels, False, timeout=timeout, should_stop=should_stop,
+                         status=status)
+        generator_off(self.gen)
+        self._t0 = time.monotonic()
+
+    def elapsed(self):
+        return time.monotonic() - self._t0
+
+
+# --------------------------------------------------------------------------- #
+# Worker
+# --------------------------------------------------------------------------- #
+class CrackleWorker(QThread):
+    record = Signal(object)
+    status = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def _stopping(self):
+        return self._stop
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            self.status.emit("Opening instrument…")
+            dev = (SimCrackle(c) if c.simulate else
+                   CrackleHS3(c.channels, c.open_timeout, self._stopping, self.status.emit))
+            fs, n = dev.configure(16, FS, N)
+            k = [1.0, 1.0] if c.simulate else list(dev.k)
+            rng = {ch: dev.set_range(c.range * k[ch], ch) for ch in c.channels}
+            tracker = ca.SigmaTracker()
+            n_ev = 0
+            t_start = dev.elapsed()
+            while not self._stop:
+                t_rec = dev.elapsed() - t_start
+                if c.duration is not None and t_rec >= c.duration:
+                    break
+                caps = dev.capture(self._stopping)
+                rec = dict(run=c.run, t=t_rec, dur=n / fs, ch={}, events=[])
+                for i, ch in enumerate(c.channels):
+                    st, ev = ca.analyze_record(caps[i], fs, c.mains, tracker.ref(ch),
+                                               c.factor, t_rec, ch, rng[ch],
+                                               snippets=n_ev < MAX_SNIPPETS)
+                    tracker.add(ch, st["sigma"])
+                    rec["ch"][ch] = st
+                    rec["events"] += ev
+                ca.mark_both(rec["events"])
+                n_ev += len(rec["events"])
+                self.record.emit(rec)
+                total = "" if c.duration is None else f" / {fmt_clock(c.duration)}"
+                self.status.emit(f"Logging {fmt_clock(t_rec + n / fs)}{total} · {n_ev} "
+                                 f"event{'s' if n_ev != 1 else ''}")
+            self.status.emit("Stopped" if self._stop else "Done")
+        except InterruptedError:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+
+
+# --------------------------------------------------------------------------- #
+# Page
+# --------------------------------------------------------------------------- #
+EV_COLS = ["Time", "Ch", "Peak", "Duration", "Kind"]
+
+
+class CracklePage(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.channels = [0, 1]
+        self.clear()
+        self._pending = False
+        self.ev_plot = pg.PlotWidget(axisItems={"left": LogAxis("left", fmt_v)})
+        self.ev_plot.setLogMode(y=True)
+        self.ev_plot.setLabel("left", "Events (peak)")
+        self.hn_plot = pg.PlotWidget(axisItems={"left": LogAxis("left", fmt_v)})
+        self.hn_plot.setLogMode(y=True)
+        self.hn_plot.setLabel("left", "Hum, noise (V rms)")
+        self.dc_plot = pg.PlotWidget()
+        self.dc_plot.setLabel("left", "DC offset", units="V")
+        self.dc_plot.setLabel("bottom", "Time (min)")
+        for p in (self.ev_plot, self.hn_plot, self.dc_plot):
+            p.showGrid(x=True, y=True, alpha=0.3)
+            p.setClipToView(True)
+            p.setDownsampling(auto=True, mode="peak")
+        self.hn_plot.setXLink(self.ev_plot)
+        self.dc_plot.setXLink(self.ev_plot)
+        self.key = QLabel()
+        self.key.setWordWrap(True)
+        self.summary = QLabel("Start the log: the result appears here.")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        self.summary.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        f = self.summary.font()
+        f.setPointSizeF(f.pointSizeF() * 1.1)
+        self.summary.setFont(f)
+        self.table = QTableWidget(0, len(EV_COLS))
+        self.table.setHorizontalHeaderLabels(EV_COLS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.itemSelectionChanged.connect(self._show_snippet)
+        self.snip_plot = pg.PlotWidget()
+        self.snip_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.snip_plot.setLabel("bottom", "Time from the event", units="s")
+        self.snip_plot.setLabel("left", "Output", units="V")
+        self.snip_label = QLabel("Click an event for its waveform.")
+        self.snip_label.setTextFormat(Qt.RichText)
+        plots = QVBoxLayout()
+        plots.addWidget(self.ev_plot, 1)
+        plots.addWidget(self.hn_plot, 1)
+        plots.addWidget(self.dc_plot, 1)
+        plots.addWidget(self.key)
+        right = QSplitter(Qt.Vertical)
+        sa = QScrollArea()
+        sa.setWidget(self.summary)
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QFrame.NoFrame)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right.addWidget(sa)
+        right.addWidget(self.table)
+        sw = QWidget()
+        sl = QVBoxLayout(sw)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.addWidget(self.snip_label)
+        sl.addWidget(self.snip_plot, 1)
+        right.addWidget(sw)
+        right.setSizes([330, 210, 220])
+        left = QWidget()
+        left.setLayout(plots)
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setSizes([700, 380])
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(split)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.redraw)
+
+    def clear(self, channels=None, duration=None):
+        if channels is not None:
+            self.channels = list(channels)
+        self.records = []
+        self.events = []
+        self.duration = duration
+        self.elapsed = 0.0
+        self._offset = 0
+        if hasattr(self, "table"):
+            self.table.setRowCount(0)
+            self.snip_plot.clear()
+            self.redraw()
+
+    def add_record(self, rec):
+        self.records.append(rec)
+        self.events += rec["events"]
+        self.elapsed = rec["t"] + rec["dur"]
+        if not self._timer.isActive():
+            self._timer.start(REDRAW_MS)
+
+    def flush(self):
+        self._timer.stop()
+        self.redraw()
+
+    def redraw(self):
+        for p in (self.ev_plot, self.hn_plot, self.dc_plot):
+            p.clear()
+        recs = self.records
+        keys = []
+        for ch in self.channels:
+            col = CH_COLORS[ch]
+            keys.append(f"<span style='color:{col}'>■ CH{ch + 1}</span>")
+            t = np.array([r["t"] / 60 for r in recs if ch in r["ch"]])
+            if t.size:
+                for key, style in (("hum", Qt.SolidLine), ("noise", Qt.DashLine)):
+                    v = np.array([r["ch"][ch][key] for r in recs if ch in r["ch"]])
+                    ok = v > 0
+                    if ok.any():
+                        self.hn_plot.plot(t[ok], v[ok], pen=pg.mkPen(col, width=1.5,
+                                                                     style=style))
+                self.dc_plot.plot(t, [r["ch"][ch]["dc"] for r in recs if ch in r["ch"]],
+                                  pen=pg.mkPen(col, width=1.5))
+            for both, sym, size in ((False, "o", 6), (True, "star", 11)):
+                ev = [e for e in self.events if e["ch"] == ch and e["both"] == both]
+                if ev:
+                    self.ev_plot.plot([e["t"] / 60 for e in ev], [e["peak"] for e in ev],
+                                      pen=None, symbol=sym, symbolSize=size, symbolBrush=col,
+                                      symbolPen=col)
+        keys += ["● one channel", "★ both channels at once", "— hum", "- - noise"]
+        self.key.setText(" &nbsp; ".join(keys))
+        self._fill_table()
+        self.summary.setText(summary_html(self.records, self.events, self.channels,
+                                          self.duration))
+
+    def _fill_table(self):
+        """The newest MAX_TABLE events; rows are appended while the window does not slide."""
+        off = max(0, len(self.events) - MAX_TABLE)
+        ev = self.events[off:]
+        if off != self._offset or self.table.rowCount() > len(ev):
+            self.table.setRowCount(0)
+        self._offset = off
+        have = self.table.rowCount()
+        self.table.setRowCount(len(ev))
+        for r in range(have, len(ev)):
+            e = ev[r]
+            vals = [fmt_clock(e["t"]) + f".{int((e['t'] % 1) * 1000):03d}",
+                    "both" if e["both"] else f"CH{e['ch'] + 1}", fmt_v(e["peak"]),
+                    f"{e['dur'] * 1e3:.1f} ms",
+                    e["kind"] + (" (clipped)" if e["clipped"] else "")]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c == 1:
+                    it.setForeground(pg.mkColor(CH_COLORS[e["ch"]]))
+                self.table.setItem(r, c, it)
+
+    def _show_snippet(self):
+        rows = self.table.selectionModel().selectedRows()
+        self.snip_plot.clear()
+        if not rows:
+            return
+        i = self._offset + rows[0].row()
+        if i >= len(self.events):
+            return
+        e = self.events[i]
+        if "snippet" not in e:
+            self.snip_label.setText(f"{fmt_clock(e['t'])}: no waveform kept (only the first "
+                                    f"{MAX_SNIPPETS} events keep theirs).")
+            return
+        y = np.asarray(e["snippet"], float)
+        t = e["snip_t0"] + np.arange(len(y)) / FS
+        self.snip_plot.plot(t, y, pen=pg.mkPen("#888", width=1))
+        if "snippet_hp" in e:
+            self.snip_plot.plot(t, np.asarray(e["snippet_hp"], float),
+                                pen=pg.mkPen(CH_COLORS[e["ch"]], width=1.2))
+        self.snip_label.setText(f"CH{e['ch'] + 1} at {fmt_clock(e['t'])}: {e['kind']}, peak "
+                                f"{fmt_v(e['peak'])}, {e['dur'] * 1e3:.1f} ms"
+                                + (" — also in the other channel" if e["both"] else "")
+                                + "<br><span style='color:#888'>grey: the output; colour: "
+                                "above 1 kHz (what is detected)</span>")
+
+
+def summary_html(records, events, channels, duration=None):
+    if not records:
+        return "Start the log: the result appears here."
+    s = ca.summarize(records, events, channels)
+    lines = [f"<b>Logged {ca.fmt_minutes(s['elapsed'])}</b>"
+             + ("" if duration is None else f" of {ca.fmt_minutes(duration)}")
+             + (f" · {100 * s['coverage']:.0f} % recorded" if s["coverage"] else "")]
+    for ch in channels:
+        c = s["ch"][ch]
+        col = CH_COLORS[ch]
+        rate = "" if c["rate"] is None else f", {c['rate']:.2f}/min"
+        lines.append(f"<span style='color:{col}'><b>CH{ch + 1}</b></span>: {c['n']} events"
+                     f"{rate} ({c['n_click']} clicks, {c['n_burst']} bursts; "
+                     f"{c['n_only']} in this channel only)")
+        if c["biggest"] is not None:
+            b = c["biggest"]
+            lines.append(f"&nbsp;&nbsp;biggest {fmt_v(b['peak'])} at {fmt_clock(b['t'])}")
+        if c["hum_first"] is not None:
+            first = fmt_v(c["hum_first"]) if c["hum_first"] else "none"
+            lines.append(f"&nbsp;&nbsp;hum {first} → {fmt_v(c['hum_last'])}, "
+                         f"DC {fmt_v(c['dc_first'])} → {fmt_v(c['dc_last'])}")
+    if len(channels) > 1:
+        lines.append(f"<b>Both channels at once</b>: {s['n_both']}")
+    for level, text in ca.verdict(s, channels):
+        col = {"ok": "#2a8a2a", "warn": "#c07000", "bad": "#c62828"}.get(level)
+        lines.append(f"<span style='color:{col}'>{text}</span>" if col else text)
+    return "<br>".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# The mode
+# --------------------------------------------------------------------------- #
+class CrackleMode(QObject):
+    def __init__(self, tab):
+        super().__init__(tab)
+        self.tab = tab
+        self.worker = None
+        self._old_worker = None
+        self._stopping = False
+        self._run = 0
+        self.cfg = None
+        self.seed = None                # Simulate: a fixed seed repeats a log (tests)
+        self.page = CracklePage()
+        tab.crk_channel = QComboBox()
+        for name, chs in CHANNEL_CHOICES:
+            tab.crk_channel.addItem(name, chs)
+        tab.crk_range = QComboBox()
+        for r in HS3_RANGES[:6]:
+            tab.crk_range.addItem(f"±{r:g} V", float(r))
+        tab.crk_range.setCurrentIndex(2)
+        tab.crk_range.setToolTip("DC coupled. ±0.8 V holds the noise and most crackles; a "
+                                 "power-on thump may clip (marked).")
+        tab.crk_duration = QComboBox()
+        for name, s in DURATIONS:
+            tab.crk_duration.addItem(name, s)
+        tab.crk_duration.setCurrentIndex(DEFAULT_DURATION)
+        tab.crk_factor = QDoubleSpinBox()
+        tab.crk_factor.setRange(4.0, 50.0)
+        tab.crk_factor.setDecimals(1)
+        tab.crk_factor.setValue(ca.DEFAULT_FACTOR)
+        tab.crk_factor.setSuffix(" × noise")
+        tab.crk_factor.setToolTip(
+            "An event: the output above 1 kHz exceeds this many times its noise (robust "
+            "sigma).\nLower: smaller clicks too, and more false ones from the HS3's own noise.")
+        tab.crk_start_btn = QPushButton("Start log")
+        theme.set_role(tab.crk_start_btn, "start")
+        tab.crk_start_btn.setToolTip("Record until the time is up or Stop; the log keeps "
+                                     "running on other tabs.")
+        tab.crk_start_btn.clicked.connect(self.start)
+        wiring = QLabel("<b>Wiring</b>: generator off, amplifier input shorted (or its source "
+                        "connected), outputs on their loads → CH1 / CH2, 1:1. <b>Warm-up "
+                        "log</b>: start with the amplifier off, then switch it on.")
+        wiring.setWordWrap(True)
+        form = QFormLayout()
+        form.addRow(wiring)
+        form.addRow("Channels", tab.crk_channel)
+        form.addRow("Range", tab.crk_range)
+        form.addRow("Duration", tab.crk_duration)
+        form.addRow("Event at", tab.crk_factor)
+        self.box = QGroupBox("Crackle hunter / warm-up log")
+        self.box.setLayout(form)
+        self.controls = (tab.crk_channel, tab.crk_range, tab.crk_duration, tab.crk_factor)
+
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def _stale(self):
+        w = self.sender()
+        return w is not None and w is not self.worker
+
+    def start(self):
+        tab = self.tab
+        if tab.is_running():
+            return
+        s = getattr(tab, "setup", None)
+        self._run += 1
+        cfg = SimpleNamespace(run=self._run, channels=list(tab.crk_channel.currentData()),
+                              range=tab.crk_range.currentData(),
+                              duration=tab.crk_duration.currentData(),
+                              factor=tab.crk_factor.value(),
+                              mains=s.mains_hz() if s is not None else 50.0,
+                              simulate=tab.simulate.isChecked(),
+                              open_timeout=getattr(tab, "open_timeout", 15.0),
+                              seed=self.seed)
+        tab._release()
+        if not cfg.simulate and tab.busy is not None:
+            if not tab.busy.try_acquire(tab.OWNER):
+                msg = f"The HS3 is in use by the {tab.busy.owner}. Stop it there first."
+                tab.status.setText(msg)
+                QMessageBox.warning(tab, "Instrument busy", msg)
+                return
+            tab._holding = True
+        self.cfg = cfg
+        self.page.clear(cfg.channels, cfg.duration)
+        self._stopping = False
+        self._old_worker = self.worker
+        self.worker = CrackleWorker(cfg)
+        self.worker.record.connect(self._on_record)
+        self.worker.status.connect(self._on_status)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        tab.acq_label.setText(f"16 bit · {FS / 1e3:.4g} kSa/s · {N} pts ({N / FS:.3g} s) per "
+                              "record, DC coupled · events above 1 kHz")
+        self.set_running(True)
+        self.worker.start()
+
+    def stop(self):
+        if self.is_running():
+            self._stopping = True
+            self.worker.stop()
+            self.tab.status.setText("Stopping…")
+
+    def shutdown(self):
+        if self.is_running():
+            self.worker.stop()
+            if not self.worker.wait(15000):
+                return False
+        return True
+
+    def set_running(self, running):
+        tab = self.tab
+        tab._set_running(running)
+        tab.crk_start_btn.setEnabled(not running)
+        for w in self.controls:
+            w.setEnabled(not running)
+        self.update_buttons()
+
+    def update_buttons(self):
+        tab = self.tab
+        if tab.is_crackle_mode():
+            tab.export_btn.setEnabled(bool(self.page.records) and not self.is_running())
+
+    def _on_status(self, text):
+        if self._stale():
+            return
+        if self._stopping and text != "Stopped":
+            return
+        self.tab.status.setText(text)
+
+    def _on_record(self, rec):
+        if self._stale() or rec.get("run") != self._run:
+            return
+        self.page.add_record(rec)
+
+    def _on_failed(self, msg):
+        if self._stale():
+            return
+        self.tab.status.setText(f"Error: {msg}")
+        QMessageBox.critical(self.tab, "Crackle log failed", msg)
+
+    def _on_finished(self):
+        if self._stale():
+            return
+        tab = self.tab
+        self.page.flush()
+        if tab._others_running(self):
+            self._stopping = False
+            for w in self.controls:
+                w.setEnabled(True)
+            return
+        tab._release()
+        self.set_running(False)
+        if self._stopping and not tab.status.text().startswith("Error"):
+            tab.status.setText("Stopped")
+        self._stopping = False
+
+    def export_csv(self):
+        if not self.page.records:
+            return
+        import settings_store
+        tab = self.tab
+        path, _ = QFileDialog.getSaveFileName(
+            tab, "Export crackle / warm-up log",
+            os.path.join(settings_store.default_folder(), "crackle_log.csv"), "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            write_csv(path, self.page, self.cfg, getattr(tab, "setup", None))
+        except OSError as e:
+            QMessageBox.warning(tab, "Export failed", f"Could not write {path}:\n{e}")
+            return
+        theme.saved_status(tab.status, path)
+
+
+EVENT_HEADER = ["time_s", "channel", "both_channels", "kind", "peak_V", "duration_ms",
+                "clipped"]
+
+
+def write_csv(path, page, cfg=None, setup=None):
+    chs = page.channels
+    s = ca.summarize(page.records, page.events, chs)
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerows(dut_rows(setup))
+        head = ["# Crackle hunter / warm-up log", time.strftime("%Y-%m-%d %H:%M:%S"),
+                "logged (s)", s["elapsed"], "recorded (s)", s["covered"]]
+        if cfg is not None:
+            head += ["event at (x noise)", cfg.factor] + (["simulated"] if cfg.simulate else [])
+        w.writerow(head)
+        for ch in chs:
+            c = s["ch"][ch]
+            w.writerow([f"CH{ch + 1}", "events", c["n"], "only this channel", c["n_only"],
+                        "per minute", "" if c["rate"] is None else c["rate"],
+                        "hum settled after (s)", "" if c["hum_settle"] is None
+                        else c["hum_settle"]])
+        w.writerow(["both channels at once", s["n_both"]])
+        w.writerow([])
+        w.writerow(["time_s"] + [f"CH{ch + 1}_{q}" for ch in chs
+                                 for q in ("dc_V", "hum_Vrms", "noise_Vrms", "clipped")])
+        for r in page.records:
+            row = [r["t"]]
+            for ch in chs:
+                st = r["ch"].get(ch)
+                row += (["", "", "", ""] if st is None else
+                        [st["dc"], st["hum"], st["noise"], "yes" if st["clipped"] else "no"])
+            w.writerow(row)
+        w.writerow([])
+        w.writerow(EVENT_HEADER)
+        for e in page.events:
+            w.writerow([e["t"], f"CH{e['ch'] + 1}", "yes" if e["both"] else "no", e["kind"],
+                        e["peak"], e["dur"] * 1e3, "yes" if e["clipped"] else "no"])

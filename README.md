@@ -102,6 +102,10 @@ light and dark themes.
   A third mode is the **B+ ripple map**: DC and ripple node by node along the B+ chain (1:10
   probe), each filter stage's attenuation against its RC or LC values, the capacitance that
   actually works there (a dried-out capacitor stands out), and the rectifier's balance.
+  A fourth is the **crackle hunter / warm-up log**: the outputs recorded for minutes or hours,
+  every click and crackle with its time and waveform, marked when it reaches both channels at
+  once (mains or supply) or one only (a part in that channel), and hum, noise and DC against
+  time from switch-on.
 - **Light / dark theme** (Settings → Theme, follows Windows by default) and a chosen
   **start-up tab** (Settings → Start-up tab).
 - **Settings files** (File menu): every parameter saved as XML; the last settings are restored
@@ -195,6 +199,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `hum_tab.py`, `hum_analysis.py` | Hum & noise tab and analysis |
 | `tap_test.py`, `tap_analysis.py` | Microphonics tap test (Hum & noise) and its analysis |
 | `bplus.py`, `bplus_analysis.py` | B+ ripple map (Hum & noise) and B+ sag (THD vs power) and their analysis |
+| `crackle.py`, `crackle_analysis.py` | Crackle hunter / warm-up log (Hum & noise) and its analysis |
 | `diana/` | Distortion analyzer (engine, HS3 driver + simulator, UI, 65 tests) |
 | `tests/` | Tests of the hum & noise analysis, the THD-vs-power and THD-vs-frequency helpers, the Bode summary, the output impedance, the crosstalk, the IMD, the square-wave / stability analysis, the XY transfer and the bias / balance maths |
 | `theme.py` | Light/dark themes |

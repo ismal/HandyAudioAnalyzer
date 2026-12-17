@@ -15,6 +15,9 @@ A second mode, "Microphonics tap test", waits for taps on the tubes (a triggered
 and shows each tap's waveform, spectrogram and verdict: tap_test.py, tap_analysis.py.
 A third, "B+ ripple map", measures the DC and the ripple of one B+ node after another
 through a 1:10 probe and judges each filter stage: bplus.py, bplus_analysis.py.
+A fourth, "Crackle hunter / warm-up log", records the outputs for minutes or hours: every
+click and crackle (in one channel or both), hum, noise and DC against time: crackle.py,
+crackle_analysis.py.
 """
 
 import csv
@@ -41,13 +44,15 @@ from si_units import fmt_freq, parse_freq
 from thd_tab import (CLIP_FRACTION, CH_COLORS, HEADROOM, HS3_RANGES, NOMINAL_RATES,
                      Hs3Backend, HzAxis, fmt_volt, pick_range, range_list, theme_color)
 import bplus
+import crackle
 import tap_test
 import theme
 from levels import PowerSpin
 
 OWNER = "Hum & noise"
-MODES = ["Hum & noise", "Microphonics tap test", "B+ ripple map"]
-HUM, TAP, RIPPLE = 0, 1, 2
+MODES = ["Hum & noise", "Microphonics tap test", "B+ ripple map",
+         "Crackle hunter / warm-up log"]
+HUM, TAP, RIPPLE, CRACKLE = 0, 1, 2, 3
 CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 # Frequency resolution: the full 16-bit record (128 k) at 195.3, 97.7 or 48.8 kSa/s. The hum
 # lines must be resolved (0.6 s of signal at least), so a shorter record would not be faster.
@@ -327,11 +332,14 @@ class HumTab(QWidget):
             "Microphonics tap test: waits for taps on the tubes (a pencil) and shows which\n"
             "tap rings or crackles at the output: a microphonic tube, a cracked joint.\n"
             "B+ ripple map: DC and ripple of each B+ node (1:10 probe), each filter stage's\n"
-            "attenuation, its capacitor's working value and the rectifier's balance.")
+            "attenuation, its capacitor's working value and the rectifier's balance.\n"
+            "Crackle hunter / warm-up log: the outputs recorded for minutes or hours: every\n"
+            "click and crackle, in one channel or both, and hum, noise and DC against time.")
         mode_form = QFormLayout()
         mode_form.addRow("Mode", self.mode)
         self.tap = tap_test.TapMode(self)          # its controls: tap_* attributes of the tab
         self.ripple = bplus.RippleMode(self)       # its controls: rip_* attributes
+        self.crackle = crackle.CrackleMode(self)   # its controls: crk_* attributes
 
         # ---- input ----
         self.channel = QComboBox()
@@ -450,11 +458,12 @@ class HumTab(QWidget):
 
         row1.addWidget(self.tap_arm_btn)
         row1.addWidget(self.rip_measure_btn)
+        row1.addWidget(self.crk_start_btn)
         self.hum_boxes = (in_box, an_box, ref_box, fl_box)
         left = QVBoxLayout()
         left.addLayout(mode_form)
         for w in (in_box, an_box, ref_box, fl_box, self.tap.box, self.ripple.box,
-                  self.simulate):
+                  self.crackle.box, self.simulate):
             left.addWidget(w)
         left.addLayout(row1)
         left.addLayout(row2)
@@ -557,6 +566,7 @@ class HumTab(QWidget):
         self.pages.addWidget(hum_page)
         self.pages.addWidget(self.tap.page)
         self.pages.addWidget(self.ripple.page)
+        self.pages.addWidget(self.crackle.page)
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
         layout.addWidget(self.pages, 1)
@@ -572,22 +582,34 @@ class HumTab(QWidget):
     def is_hum_mode(self):
         return self.mode.currentIndex() == HUM
 
+    def is_crackle_mode(self):
+        return self.mode.currentIndex() == CRACKLE
+
+    def _modes(self):
+        return (self.tap, self.ripple, self.crackle)
+
+    def _others_running(self, me=None):
+        """A measurement other than `me` (a mode, or None: the hum measurement) is running:
+        a queued `finished` from `me` must then leave the HS3 and the controls alone."""
+        return ((me is not None and self._running())
+                or any(m.is_running() for m in self._modes() if m is not me))
+
     def _mode_changed(self, *_):
         mode = self.mode.currentIndex()
-        hum, tap, rip = mode == HUM, mode == TAP, mode == RIPPLE
+        hum, tap, rip, crk = mode == HUM, mode == TAP, mode == RIPPLE, mode == CRACKLE
         for w in self.hum_boxes:
             w.setVisible(hum)
         self.tap.box.setVisible(tap)
         self.ripple.box.setVisible(rip)
+        self.crackle.box.setVisible(crk)
         self.measure_btn.setVisible(hum)
         self.cont_btn.setVisible(hum)
         self.tap_arm_btn.setVisible(tap)
         self.rip_measure_btn.setVisible(rip)
+        self.crk_start_btn.setVisible(crk)
         self.pages.setCurrentIndex(mode)
-        if tap:
-            self.tap.update_buttons()
-        elif rip:
-            self.ripple.update_buttons()
+        if not hum:
+            self._modes()[mode - 1].update_buttons()
         else:
             self.export_btn.setEnabled(self.last is not None and not self._running())
 
@@ -663,7 +685,7 @@ class HumTab(QWidget):
         return self.worker is not None and self.worker.isRunning()
 
     def is_running(self):
-        return self._running() or self.tap.is_running() or self.ripple.is_running()
+        return self._running() or any(m.is_running() for m in self._modes())
 
     def start(self, continuous=False, floor=False):
         if self.is_running():
@@ -740,13 +762,24 @@ class HumTab(QWidget):
             self.status.setText("Stopping…")
         self.tap.stop()                 # the tap test, if armed
         self.ripple.stop()              # a B+ node, if measuring
+        self.crackle.stop()             # a crackle / warm-up log
+
+    def stop_on_leave(self):
+        """Another tab shown: a continuous hum measurement and an armed tap test stop; a
+        single measurement (however many averages), a B+ node and a crackle / warm-up log
+        (hours) go on."""
+        if self._running() and getattr(self.worker.cfg, "continuous", True):
+            self._stopping = True
+            self.worker.stop()
+            self.status.setText("Stopping…")
+        self.tap.stop()
 
     def shutdown(self):
         if self._running():
             self.worker.stop()
             if not self.worker.wait(15000):
                 return              # still holds the HS3: don't hand the guard out
-        if not self.tap.shutdown() or not self.ripple.shutdown():
+        if not all([m.shutdown() for m in self._modes()]):
             return
         self._release()
 
@@ -761,6 +794,7 @@ class HumTab(QWidget):
         self.floor_btn.setEnabled(not running)
         self.tap_arm_btn.setEnabled(not running)
         self.rip_measure_btn.setEnabled(not running)
+        self.crk_start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         for w in (self.channel, self.range, self.coupling, self.f_low, self.f_high,
                   self.n_lines, self.resolution, self.n_avg, self.simulate, self.mode):
@@ -796,7 +830,7 @@ class HumTab(QWidget):
     def _on_finished(self):
         if self._stale_sender():
             return
-        if self.tap.is_running() or self.ripple.is_running():
+        if self._others_running():
             # queued from a run that ended just before the tap test was armed (or a B+ node
             # measured): the HS3 and the controls are theirs now
             self._stopping = False
@@ -1052,6 +1086,9 @@ class HumTab(QWidget):
         rip = getattr(self, "ripple", None)
         if e.type() == QEvent.PaletteChange and rip is not None:
             rip.page.recolour()
+        crk = getattr(self, "crackle", None)
+        if e.type() == QEvent.PaletteChange and crk is not None:
+            crk.page.redraw()
         super().changeEvent(e)
 
     # ------------------------------------------------------------------ export
@@ -1061,6 +1098,9 @@ class HumTab(QWidget):
             return
         if self.is_ripple_mode():
             self.ripple.export_csv()
+            return
+        if self.is_crackle_mode():
+            self.crackle.export_csv()
             return
         d = self.last
         if d is None:
