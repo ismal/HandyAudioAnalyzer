@@ -1627,6 +1627,7 @@ class MainWindow(QMainWindow):
                   self.power, self.dist, self.hum):
             t.setup = self.amp
         self.loop.bode_tab, self.loop.step_tab = self.bode, self.step   # for its predictions
+        self.loop.balance_tab = self.balance        # Zs from the output transformer model
         self.amp.changed.connect(self._apply_setup)
         self._apply_setup()
         self.setCentralWidget(tabs)
@@ -1870,6 +1871,11 @@ class MainWindow(QMainWindow):
         w = self.tabs.widget(i)
         if w is not self.scope:
             self.scope.stop_acquisition(wait=True)
+        if w is self.loop:
+            try:
+                self.loop.refresh_zs_model()
+            except Exception:
+                traceback.print_exc()
         if self.seq.is_running():
             return                      # the test sequence's step runs on (F12 stops it)
         # FFT and Hum & noise: only a continuous measurement stops (a single one, however

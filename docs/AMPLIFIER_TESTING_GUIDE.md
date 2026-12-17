@@ -818,7 +818,9 @@ transformer (unpowered)*.
   have without feedback for the tubes' plate resistance. Typical for a push-pull transformer:
   Lp 10–100 H, leakage 5–30 mH, a few hundred pF to a few nF. A low Lp (or one far below the
   other channel's) is a weak bass or a shorted turn; a large leakage, a low resonance and
-  little room for feedback.
+  little room for feedback. With Source (ra-a) set, the model also gives the Feedback loop
+  tab its Zs (*Zs from → Output transformer model*): one loop-gain run then predicts the
+  margins at other loads.
 
 ---
 

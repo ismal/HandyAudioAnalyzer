@@ -44,7 +44,8 @@ shows PM, GM and Ms (against the full sweep) while a trimmer is turned or Cfb ch
 
 What-if (computed, nothing is driven): new Rfb / Cfb, a plate step network, another load
 (R, R ∥ C, C alone, open, a Zobel, a speaker curve) with the secondary's source impedance Zs
-from two runs at different loads (this sweep and a stored reference); the predicted T′, its
+from two runs at different loads (this sweep and a stored reference), or from the Bias &
+balance tab's output transformer model and the tubes' plate resistance; the predicted T′, its
 margins against the measured ones, the closed-loop change (on the Bode tab's sweep when
 there is one) and the square wave (from the Square & stability tab's last record, else
 "loop only"). Suggest Cfb searches E12 values 0 … 1 nF over a set of loads.
@@ -164,7 +165,9 @@ VIEWS = ["Nyquist (compressed)", "Nichols", "Closed-loop change", "Square wave"]
 LOAD_KINDS = ["As measured", "Resistor", "R ∥ C", "C alone", "Open (no load)",
               "R + Zobel", "Speaker (typical 2-way model)", "Speaker file…"]
 LK_SAME, LK_R, LK_RC, LK_C, LK_OPEN, LK_ZOBEL, LK_MODEL, LK_FILE = range(8)
-ZS_SOURCES = ["None", "This sweep + Ref 1", "This sweep + Ref 2", "Ref 1 + Ref 2"]
+ZS_SOURCES = ["None", "This sweep + Ref 1", "This sweep + Ref 2", "Ref 1 + Ref 2",
+              "Output transformer model"]
+ZS_MODEL = 4               # Zs from the Bias & balance tab's transformer model and ra-a
 BODE_SOURCES = ["Ref 1", "Ref 2", "Ref 3", "Ref 4", "Current sweep"]
 
 T_COLOR = "#1f77b4"
@@ -1158,6 +1161,7 @@ class LoopTab(QWidget):
         self.setup = None                 # the Amplifier tab, set by the main window
         self.bode_tab = None              # Bode plot and Square & stability tabs: their data
         self.step_tab = None              # for the closed-loop and square-wave predictions
+        self.balance_tab = None           # Bias & balance: Zs from its transformer model
         self.worker = None
         self.cfg = None
         self._holding = False
@@ -1277,7 +1281,7 @@ class LoopTab(QWidget):
         self.correct.setToolTip(
             "With Rfb lifted it no longer loads the secondary: T reads high by\n"
             "(1 + Zs∥ZL / (Zfb + Zk)), well under 0.1 dB in most amplifiers. Undone with Zs\n"
-            "from two runs (What-if → Zs from) or the Zs typed below.")
+            "from two runs or the transformer model (What-if → Zs from), or the Zs typed below.")
         self.zs_ohm = _spin(0.0, 1000.0, 0.0, 2, " Ω", 0.5, special="from two runs", tip=(
             "Open-loop source impedance at the secondary (resistive), for the correction when\n"
             "no two runs are stored (0 = from two runs)."))
@@ -1311,7 +1315,7 @@ class LoopTab(QWidget):
         self.load_to = QComboBox()
         self.load_to.addItems(LOAD_KINDS)
         self.load_to.setToolTip("The load to predict for (needs Zs: two stored runs at "
-                                "different loads, see Zs from).")
+                                "different loads, or the transformer model; see Zs from).")
         self.r_new = _spin(0.0, 1000.0, 8.0, 2, " Ω")
         self.c_new = _spin(0.0, 10.0, 0.47, 3, " µF", 0.1)
         self.zobel_r = _spin(0.1, 1000.0, 10.0, 1, " Ω", tip="Zobel resistor")
@@ -1321,7 +1325,10 @@ class LoopTab(QWidget):
         self.zs_src.setToolTip(
             "Zs, the secondary's open-loop source impedance, from two runs at different loads\n"
             "(the same tap and level; feedback taken from the loaded node): this sweep and a\n"
-            "reference stored from this tab, or two references. T(ZL) = T_open·ZL/(ZL + Zs).")
+            "reference stored from this tab, or two references. T(ZL) = T_open·ZL/(ZL + Zs).\n"
+            "Output transformer model: from the model fitted on Bias & balance and its Source\n"
+            "(ra-a), the tubes' plate resistance: one run is enough. The model must be of the\n"
+            "tap the feedback is taken from.")
         self.view = QComboBox()
         self.view.addItems(VIEWS)
         self.view.setToolTip("The plot next to the Bode plot.")
@@ -1965,6 +1972,11 @@ class LoopTab(QWidget):
     def _zs(self, f):
         """(Zs on f, note) from two runs (Zs from) or the typed Zs; (None, why) without."""
         src = self.zs_src.currentIndex()
+        if src == ZS_MODEL:
+            bt = self.balance_tab
+            if bt is None:
+                return None, "no Bias & balance tab"
+            return bt.opt_zs(f)
         if src == 0:
             if self.zs_ohm.value() > 0:
                 return (np.full(len(f), complex(self.zs_ohm.value())),
@@ -2036,6 +2048,13 @@ class LoopTab(QWidget):
         self._redraw()
         self._show_result()
         self.results_btn.setEnabled(not self.is_running())
+
+    def refresh_zs_model(self):
+        """The tab shown again: with Zs from the transformer model and the loading correction
+        on, the model may have changed on Bias & balance since (Predict reads it anew)."""
+        if (self.zs_src.currentIndex() == ZS_MODEL and self.correct.isChecked()
+                and self.points and not self.is_running()):
+            self._analyse()
 
     def _foot_t(self, f, T):
         """Divider foot: T again from each point's H (CH2/CH1) with Rk, Rfb and Cfb as now

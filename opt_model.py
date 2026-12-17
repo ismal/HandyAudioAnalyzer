@@ -25,6 +25,11 @@ by Lm against ra ∥ the reflected load, the high one by Ll and C.
 The HS3 drives the primary to only a few volts: the primary inductance is that at a low flux
 (the core's initial permeability), typically 2-5 × below its value at a moderate level and
 far above it near saturation.
+
+The same model gives the amplifier's open-loop source impedance at the secondary, Zs (the
+Feedback loop tab's load what-if, Zs from "Output transformer model"): the tubes (ra plate
+to plate, ra / n² at the secondary) in parallel with the shunt, through the leakage and the
+windings: Zs = Rw + jωLl + (jωLm ∥ Rc ∥ 1/jωC ∥ ra/n²) (source_z).
 """
 import math
 
@@ -62,6 +67,15 @@ def z_from_h(h, rs, y_scope=0.0):
     if abs(y) < 1e-12:
         return None
     return 1 / y
+
+
+def source_z(f, p, n, ra):
+    """The open-loop source impedance at the secondary, complex on f: the output tubes as a
+    source of ra (plate to plate) on the primary, seen through the transformer. A load ZL
+    then takes ZL / (ZL + Zs) of the open-circuit voltage."""
+    s = 2j * np.pi * np.asarray(f, float)
+    ysh = 1 / (s * p["lm"]) + 1 / p["rc"] + s * p["c"] + n * n / ra
+    return p["rw"] + s * p["ll"] + 1 / ysh
 
 
 def resonances(p):

@@ -855,7 +855,7 @@ Simulate), so the foot is driven at a few millivolts. Live trim is not offered w
 | Vx max (Injection max, Vf max) | Highest injected level, default 1 V pk (where |T| is small): at X, across the transformer's secondary, or at the foot. The generator stays within the Amplifier tab's generator limit |
 | Load (run), C across load | The dummy load during the run (0 = open: Vy target at most 0.5 V rms) and a capacitor across it. Recorded with the sweep for the load what-if |
 | Feedback network: Rk, Rfb, Cfb now | V1's unbypassed cathode resistor, the feedback resistor and the lead capacitor now fitted. Used by the what-if, the loading correction and Simulate |
-| Correct for the opened loop, Zs | With Rfb lifted it no longer loads the secondary, so T reads high by 1 + Zs∥ZL / (Zfb + Zk) (well under 0.1 dB in most amplifiers). The correction needs Zs: from two runs (What-if → Zs from) or typed |
+| Correct for the opened loop, Zs | With Rfb lifted it no longer loads the secondary, so T reads high by 1 + Zs∥ZL / (Zfb + Zk) (well under 0.1 dB in most amplifiers). The correction needs Zs: from two runs or the output transformer model (What-if → Zs from), or typed |
 
 ### How it measures
 
@@ -928,6 +928,13 @@ after soldering.
   stored reference, or the two references): for example a sweep at 8 Ω stored in Ref 1 and a
   sweep with the load open (small signal). Then T(ZL) = T_open·ZL/(ZL + Zs) for any load.
   Both runs must use the same tap and level, with the feedback taken from the loaded node.
+  Or, with one run, **Zs from: Output transformer model**: Zs computed from the
+  [transformer model](#output-transformer-model) of the Bias & balance tab and its Source
+  (ra-a), the tubes' plate resistance: Zs = Rw + jωLl + (jωLm ∥ Rc ∥ 1/jωC ∥ ra-a/n²). The
+  model must be of the tap the feedback is taken from. It is as good as ra-a: the tubes'
+  plate resistance changes with the operating point, and the model's Lp is at a low flux (it
+  matters only at the low end), so two runs are the more exact way where the load can be
+  changed. When the Feedback loop tab is shown again it uses the model as it is then.
 - **Closed-loop change**: A′/A = (A′/A of the forward path)·(1 + T)/(1 + T′), and, when the Bode
   tab holds a sweep, that sweep and its prediction (normalised to 1 kHz).
 - **Square wave**: the last square wave of the Square & stability tab with every harmonic
@@ -937,7 +944,7 @@ after soldering.
 
 ### Suggest Cfb
 
-Searches E12 values from none to 1 nF. With Zs (two runs) every value is checked at the nominal
+Searches E12 values from none to 1 nF. With Zs (two runs or the transformer model) every value is checked at the nominal
 load, the nominal load with 0.1, 0.22, 0.47, 1 and 2.2 µF across it, open, and 0.47 µF alone;
 without Zs only at the measured load. The table lists the worst case per value (PM_HF, GM_HF,
 the high-frequency Ms, stable at every load); the tooltip of a row has each load. The proposal is
@@ -1498,6 +1505,12 @@ the capacitance do not depend on the level.
 
 *Export CSV…* writes the sweep (H, the levels, the impedance) and the model's values at the
 secondary and the primary.
+
+**For the Feedback loop tab**: with the turns ratio and Source (ra-a) set, the model gives the
+amplifier's open-loop source impedance at the secondary, Zs. On the Feedback loop tab, *What-if
+→ Zs from → Output transformer model* uses it for the load what-if, Suggest Cfb's set of loads
+and the opened-loop correction, from a single loop-gain run
+([Feedback loop: what-if](#9-feedback-loop-tab)).
 
 ### Output stage under drive
 
@@ -3013,7 +3026,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2098 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2101 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3040,7 +3053,9 @@ found, a log in Simulate, CSV, Stop, a log that runs on when the tab is left); t
 transformer model (known transformers fitted back from noisy impedances, the leakage resonance
 above the sweep, what is no winding refused, the values at the primary, the predicted low
 −3 dB point against (ra' ∥ RL) / 2πLm, the mode in Simulate with the turns ratio from the
-transformer sweep, the level limit, CSV, settings); the output stage under drive (a gm mismatch hidden at idle
+transformer sweep, the level limit, CSV, settings; its Zs equal to the Thevenin impedance of
+its own response, the Feedback loop tab's load what-if from one run with it as good as from
+two runs); the output stage under drive (a gm mismatch hidden at idle
 shown under drive, the conduction angle and class-A limit against a two-tube model, a known
 bias shift, the power estimates, the refusals and stops of the steps, Live trim, CSV and
 settings); the quick wins of the feature proposals (the least-damped pole's Q and decay

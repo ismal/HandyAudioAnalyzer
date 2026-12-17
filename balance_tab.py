@@ -2097,6 +2097,26 @@ class BalanceTab(QWidget):
         n = self._opt_turns()
         return (n, "from the transformer sweep") if n else (None, "")
 
+    def opt_zs(self, f):
+        """(Zs on f, note) for the Feedback loop tab: the amplifier's open-loop source
+        impedance at the secondary from the transformer model and Source (ra-a); (None,
+        why) without them."""
+        res = self._opt_fit()
+        if not isinstance(res, dict):
+            return None, ("no transformer model: run Bias & balance → Output transformer "
+                          "model" if res is None else f"no transformer model ({res})")
+        n, _ = self._opt_n()
+        if not n:
+            return None, ("the transformer model has no turns ratio: enter it on Bias & "
+                          "balance, or run the Output transformer (unpowered) sweep")
+        ra = self.opt_ra.value()
+        if not ra:
+            return None, ("no Source (ra-a): enter the tubes' plate resistance on Bias & "
+                          "balance → Output transformer model")
+        return (opt_model.source_z(f, res["p"], n, ra),
+                f"Zs from the transformer model ({opt_model.fmt_r(ra)} plate to plate, "
+                f"n = {n:.3g} : 1)")
+
     def _opt_fit(self):
         """The model fitted to the shown sweep (cached), an error text, or None while it
         runs or without points."""

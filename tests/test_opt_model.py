@@ -243,3 +243,79 @@ class _Win:
         self.tab = tab
         self.tabs = QTabWidget()
         self.tabs.addTab(tab, "Bias & balance")
+
+
+# ------------------------------------------------------------------------ Feedback loop: Zs
+def test_source_z_is_the_thevenin_of_the_response():
+    """Zs from the model: the loaded response over the unloaded one is ZL / (ZL + Zs)."""
+    f = np.geomspace(10, 200e3, 50)
+    zs = om.source_z(f, om.SIM, 25, 4000)
+    z1 = om.source_z([om.REF_F], om.SIM, 25, 4000)[0]
+    ratio = (om.response(f, om.SIM, 25, 4000, 8) / om.response(f, om.SIM, 25, 4000, None)
+             * 8 / (8 + z1))
+    assert np.allclose(ratio, 8 / (8 + zs), rtol=1e-9)
+    # mid-band: about ra / n² ∥ Rc in series with Rw
+    assert abs(om.source_z([1e3], om.SIM, 25, 4000)[0]) == pytest.approx(
+        om.SIM["rw"] + 6.4 * 480 / (6.4 + 480), rel=0.15)
+
+
+def test_balance_tab_gives_zs(app):
+    t = _tab()
+    try:
+        f = np.geomspace(10, 100e3, 20)
+        zs, why = t.opt_zs(f)
+        assert zs is None and "run Bias & balance" in why
+        t.start()
+        assert pump(app, 120, lambda: not t.is_running())
+        zs, why = t.opt_zs(f)
+        assert zs is None and "turns ratio" in why
+        t.opt_turns.setValue(25.0)
+        t.opt_ra.setValue(0)
+        assert "Source (ra-a)" in t.opt_zs(f)[1]
+        t.opt_ra.setValue(4000)
+        zs, why = t.opt_zs(f)
+        assert np.allclose(zs, om.source_z(f, t._opt_fit()["p"], 25, 4000))
+        assert "transformer model (4 kΩ plate to plate, n = 25 : 1)" in why
+    finally:
+        t.close()
+
+
+class _ModelZs:
+    """A Bias & balance tab whose transformer model gives the simulated amplifier's Zs."""
+
+    def __init__(self, zs_fn, ok=True):
+        self.zs_fn, self.ok = zs_fn, ok
+
+    def opt_zs(self, f):
+        if not self.ok:
+            return None, "no transformer model: run Bias & balance → Output transformer model"
+        return self.zs_fn(np.asarray(f, float)), "Zs from the transformer model (test)"
+
+
+def test_loop_load_whatif_from_one_run_with_the_model(app):
+    """One open-loop run plus Zs from the model predicts another load as two runs do."""
+    import loop_gain as lg
+    import loop_tab
+    from test_loop_tab import make_tab, run, truth
+    t = make_tab()
+    try:
+        t.load_r.setValue(0)                               # open, as the two-run test
+        run(app, t)
+        t.zs_src.setCurrentIndex(loop_tab.ZS_MODEL)
+        t.load_to.setCurrentIndex(loop_tab.LK_RC)
+        t.r_new.setValue(8)
+        t.c_new.setValue(1.0)
+        t.balance_tab = _ModelZs(None, ok=False)
+        t.predict()
+        assert t.pred is None or "load open" not in t.whatif_text.text()
+        t.balance_tab = _ModelZs(lg.LoopModel().zs)
+        t.predict()
+        after = t.pred["compare"]["after"]["hf"]
+        true = truth(c_load=1e-6)["hf"]
+        assert abs(after["pm_deg"] - true["pm_deg"]) < 3.0
+        assert abs(after["gm_db"] - true["gm_db"]) < 0.5
+        assert "load open → 8 Ω ∥ 1 µF" in t.whatif_text.text()
+        t.suggest_cfb()
+        assert len(t.search["loads"]) == 3 + len(loop_tab.CFB_LOAD_CS)
+    finally:
+        t.close()
