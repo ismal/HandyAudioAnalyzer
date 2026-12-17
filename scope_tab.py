@@ -44,6 +44,9 @@ from plot_cursors import CH_COLORS, CursorSet, XCursor, YCursor, info_label  # n
 DEFAULT_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]
 SPANS = [k * 10.0 ** e for e in range(-5, 1) for k in (1, 2, 5)]          # 10 µs … 5 s
 RECORD_LENGTHS = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 131072]   # HS3 max 131 072
+# the widest values the channel table can show (±80 V range, less than one period on screen,
+# over range): its width is fixed to them
+MEAS_WIDEST = dict(vpp=160.0, vrms=56.5685, mean=-80.0, freq=None, over=True, partial=True)
 PRE_SAMPLE_RATIO = 0.5                       # trigger point mid-screen
 AUTO_TIMEOUT_MIN = 0.1                       # s, Auto mode: free-run after this
 MAX_FPS = 30
@@ -1077,10 +1080,12 @@ class ScopeTab(QWidget):
                         "1/Δt (the frequency of one period between the lines).\n"
                         "Click the button again to remove the lines.", [self.xcursor])
         self.cur_btns = self.cset.buttons
-        self.cursor_info = info_label()   # fixed height: the plot stays put
-        self.cursor_info.setVisible(False)   # no empty row until a cursor is switched on
-        for b in self.cset.buttons:
-            b.toggled.connect(self._cursor_row_visible)
+        # the readout: right of the channel table, each channel's pair on that channel's row
+        # and the time pair under them, in a space that is always there (a cursor switched on
+        # never moves the plot)
+        self.cursor_info = info_label()
+        self.cursor_info.setText(self._cursor_table(["x"] * 3))
+        self.cursor_info.setFixedHeight(self.cursor_info.sizeHint().height())
         self.cset.refresh()
 
         self.reset_y_btn = QPushButton("Reset Y axes")
@@ -1091,6 +1096,10 @@ class ScopeTab(QWidget):
         self.meas = QLabel("")
         self.meas.setTextFormat(Qt.RichText)
         self.meas.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
+        # a fixed width, that of the widest values, so a changing frequency (1 kHz, then
+        # 1.00001 kHz) or an OVER RANGE never moves the cursor readout beside it
+        self.meas.setText(self._meas_table(MEAS_WIDEST, MEAS_WIDEST))
+        self.meas.setFixedWidth(self.meas.sizeHint().width() + 4)
 
         right = QVBoxLayout()
         refs = QHBoxLayout()
@@ -1100,9 +1109,10 @@ class ScopeTab(QWidget):
             refs.addWidget(b, 0)
         right.addLayout(refs)
         right.addWidget(self.plot, 1)
-        right.addWidget(self.cursor_info)
         below = QHBoxLayout()
-        below.addWidget(self.meas, 1)
+        below.addWidget(self.meas, 0, Qt.AlignTop)
+        below.addSpacing(16)
+        below.addWidget(self.cursor_info, 1, Qt.AlignTop)
         below.addWidget(self.reset_y_btn, 0, Qt.AlignTop)
         right.addLayout(below)
 
@@ -1473,14 +1483,22 @@ class ScopeTab(QWidget):
     def _show_cursors(self):
         self.cset.refresh()
 
-    def _set_cursor_text(self, html):
-        if hasattr(self, "cursor_info"):
-            self.cursor_info.setText(html)
+    @staticmethod
+    def _cursor_table(lines):
+        """The readout as a table spaced like the channel table: an empty header row, then
+        the lines (one per channel row, then the time pair)."""
+        rows = "".join(f"<tr><td>{s or '&nbsp;'}</td></tr>" for s in lines)
+        return f"<table cellspacing=4><tr><th>&nbsp;</th></tr>{rows}</table>"
 
-    def _cursor_row_visible(self, *_):
-        """The readout line exists only while a cursor button is on, so an unused tab has no
-        empty row (and switching one on reserves it before the first click)."""
-        self.cursor_info.setVisible(self.cset.armed is not None)
+    def _set_cursor_text(self, _html=None):
+        if not hasattr(self, "cursor_info"):
+            return
+        line = self.cset.line
+        on = [i for i in range(2) if self.ch_en[i].isChecked()]
+        lines = [line(self.ycursors[i]) for i in on]             # beside the channel's row
+        lines += [s for s in (line(self.ycursors[i]) for i in range(2) if i not in on) if s]
+        lines.append(line(self.xcursor))
+        self.cursor_info.setText(self._cursor_table(lines))
 
     def _sync_vb2(self):
         self.vb2.setGeometry(self.vb1.sceneBoundingRect())
@@ -1709,15 +1727,29 @@ class ScopeTab(QWidget):
         QMessageBox.critical(self, "Oscilloscope error", msg)
 
     def _show_meas(self, fr):
+        self.meas.setText(self._meas_table(*(
+            [(fr["meas"][i] if fr and fr["meas"][i] else None) if self.ch_en[i].isChecked()
+             else False for i in range(2)])))
+        partial = any(fr and m and m.get("partial") for m in (fr or {}).get("meas", ()))
+        self.meas.setToolTip(
+            "Vrms (AC) and mean (DC) are taken over whole periods (first to last rising "
+            "crossing);\nfrequency is a least-squares fit over all crossings (needs 2 periods)."
+            + ("\n* Less than one full period on screen: Vrms and mean are over the whole "
+               "trace\n  and depend on where it starts; use a longer time span." if partial else ""))
+        if hasattr(self, "cursor_info"):
+            self._set_cursor_text()               # its rows follow the channels shown
+
+    @staticmethod
+    def _meas_table(m1, m2):
+        """The channel table: m = a channel's measurements, None (no values yet) or False
+        (channel off, no row)."""
         head = ("<tr><th></th><th align=right>&nbsp;Vpp</th><th align=right>&nbsp;Vrms (AC)</th>"
                 "<th align=right>&nbsp;Mean (DC)</th><th align=right>&nbsp;Frequency</th>"
                 "<th></th></tr>")
         rows = []
-        partial = False
-        for i in range(2):
-            if not self.ch_en[i].isChecked():
+        for i, m in enumerate((m1, m2)):
+            if m is False:
                 continue
-            m = fr["meas"][i] if fr and fr["meas"][i] else None
             name = f"<td style='color:{CH_COLORS[i]}'><b>CH{i + 1}</b></td>"
             if m is None:
                 cells = "<td align=right>&nbsp;–</td>" * 4 + "<td></td>"
@@ -1728,7 +1760,6 @@ class ScopeTab(QWidget):
                 # less than one period on screen: Vrms / mean over the whole trace, greyed
                 # + '*', and the (empty) frequency cell says why
                 if m.get("partial"):
-                    partial = True
                     pa, pz = "<span style='color:#999'>", "*</span>"
                     if not m["freq"]:
                         f = "<span style='color:#999'>* too few periods</span>"
@@ -1739,9 +1770,4 @@ class ScopeTab(QWidget):
                          f"<td align=right>&nbsp;&nbsp;{pa}{m['mean']:+.4f} V{pz}</td>"
                          f"<td align=right>&nbsp;&nbsp;{f}</td>{warn}")
             rows.append(f"<tr>{name}{cells}</tr>")
-        self.meas.setText(f"<table cellspacing=4>{head}{''.join(rows)}</table>")
-        self.meas.setToolTip(
-            "Vrms (AC) and mean (DC) are taken over whole periods (first to last rising "
-            "crossing);\nfrequency is a least-squares fit over all crossings (needs 2 periods)."
-            + ("\n* Less than one full period on screen: Vrms and mean are over the whole "
-               "trace\n  and depend on where it starts; use a longer time span." if partial else ""))
+        return f"<table cellspacing=4>{head}{''.join(rows)}</table>"

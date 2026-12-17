@@ -369,9 +369,10 @@ class CursorSet:
     extra_lines() gives other draggable lines (e.g. trigger levels): a click on one of
     them is for dragging it and places no cursor."""
 
-    def __init__(self, plots, on_text, extra_lines=None):
+    def __init__(self, plots, on_text, extra_lines=None, sep="&nbsp;" * 4):
         self.plots = plots
         self.on_text = on_text
+        self.sep = sep                    # between the pairs' readouts ("<br>": one per line)
         self.extra_lines = extra_lines or (lambda: [])
         self.kinds = []
         self._order = []                       # kinds switched on, last = armed
@@ -516,12 +517,19 @@ class CursorSet:
             self._syncing = False
 
     # ---- readout
+    @staticmethod
+    def line(c):
+        """Cursor c's readout ("" while it has no line), with a hint until it is fixed."""
+        line = c.readout()
+        if not line:
+            return ""
+        return line + ("" if c.state == 2 else " <span style='color:gray'>(click to fix)</span>")
+
     def refresh(self):
         parts = []
         for k in self.kinds:
             for c in (k.cursors[:1] if k.linked else k.cursors):
-                line = c.readout()
+                line = self.line(c)
                 if line:
-                    parts.append(line + ("" if c.state == 2 else
-                                         " <span style='color:gray'>(click to fix)</span>"))
-        self.on_text("&nbsp;&nbsp;&nbsp;&nbsp;".join(parts) or "&nbsp;")
+                    parts.append(line)
+        self.on_text(self.sep.join(parts) or "&nbsp;")
