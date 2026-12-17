@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 
 import bode_hs3
 import theme
+from wiring_sketch import ZoutSketch
 from dut_info import dut_rows
 from bode_refs import _looks_numeric, _number, number_format
 from hs3_common import Aborted, driver_error, generator_off, wait
@@ -752,7 +753,7 @@ class ZoutTab(QWidget):
 
         self.wiring = wiring = QLabel()
         wiring.setWordWrap(True)
-        self.sketch = sketch = QLabel()
+        self.sketch = sketch = ZoutSketch()
 
         self.start_btn = QPushButton("Start sweep")
         theme.set_role(self.start_btn, "start")
@@ -891,11 +892,7 @@ class ZoutTab(QWidget):
                 "<b>Wiring</b> (one channel at a time): amplifier on, generator → its "
                 "<b>input</b> and CH1; its output on load R1 → CH2. After the first sweep the "
                 "generator goes off and you are asked to change the load to R2.")
-            self.sketch.setText("<pre style='font-family: Consolas, monospace;'>"
-                                "AWG ─┬────────► CH1\n"
-                                "     └─► amp input\n"
-                                "amp output ─┬─► CH2\n"
-                                "            └─ R1 / R2 ─ ⏚</pre>")
+            self.sketch.set_two_loads(True)
             self.amplitude.setToolTip(
                 "Generator level at the amplifier input: small, so the output stays well\n"
                 "below clipping on both loads (0.1 V pk is about 1 W from a ×20 amplifier\n"
@@ -909,11 +906,7 @@ class ZoutTab(QWidget):
                 "<b>Wiring</b> (one channel at a time): amplifier on, its <b>input shorted</b>, "
                 "dummy load on the output.<br>Generator → CH1, and through Rs → amplifier "
                 "output → CH2.")
-            self.sketch.setText("<pre style='font-family: Consolas, monospace;'>"
-                                "AWG ─┬──────────► CH1\n"
-                                "     └─ Rs ─┬───► CH2\n"
-                                "            ├─ amp output\n"
-                                "            └─ load ─ ⏚</pre>")
+            self.sketch.set_two_loads(False)
             self.amplitude.setToolTip(
                 "Generator level. 2 V pk through 22 Ω into an 8 Ω load is about\n"
                 "87 mA pk into the output (tens of mV at the output), harmless for\n"

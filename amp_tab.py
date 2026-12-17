@@ -28,6 +28,7 @@ import levels
 from hs3_common import Aborted, driver_error, wait
 from si_units import fmt_freq, parse_freq
 import theme
+from wiring_sketch import GainSketch
 
 OWNER = "Gain test"
 GEN_MAX_VPK = 12.0                 # the HS3 generator's own maximum
@@ -947,14 +948,16 @@ class AmpTab(QWidget):
         g_box = QGroupBox("Gain test")
         g_box.setLayout(g_form)
 
-        wiring = QLabel(
-            "<b>Wiring for the gain test</b>"
-            "<pre style='font-family: Consolas, monospace;'>"
-            " AWG out ──┬──► left input      left output  (on its load) ──► CH1\n"
-            "           └──► right input     right output (on its load) ──► CH2</pre>"
-            "Volume control fully up (or at the position you want to measure).")
-        wiring.setTextFormat(Qt.RichText)
-        wiring.setWordWrap(True)
+        wiring = QWidget()
+        wl = QVBoxLayout(wiring)
+        wl.setContentsMargins(0, 0, 0, 0)
+        head = QLabel("<b>Wiring for the gain test</b>")
+        self.sketch = GainSketch()
+        tail = QLabel("Volume control fully up (or at the position you want to measure).")
+        tail.setWordWrap(True)
+        wl.addWidget(head)
+        wl.addWidget(self.sketch, 0, Qt.AlignLeft)
+        wl.addWidget(tail)
 
         self.status = QLabel("Ready")
         self.status.setWordWrap(True)

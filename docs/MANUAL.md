@@ -2591,6 +2591,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `loop_tab.py`, `loop_gain.py` | Feedback loop tab (loop-gain sweep, live trim, what-if, Suggest Cfb) and its analysis (margins, Nyquist / Nichols, compensation and load what-if, model amplifier for Simulate) |
 | `HandyAudioAnalyzer.pyw` | Start without a console window; start-up errors to a message box and a log file |
 | `amp_tab.py` | Amplifier tab: setup shared by all tabs, limits, gain test |
+| `wiring_sketch.py` | Drawn wiring sketches of the Amplifier (gain test) and Output impedance tabs |
 | `sequence_tab.py` | Test sequence tab: runs the other tabs' measurements in turn, wiring prompts, HTML/PDF report, power-up thump recorder |
 | `dut_info.py` | The device name and notes as `#` lines for every CSV export |
 | `bode_hs3.py` | Bode measurement core (HS3 + simulated backend, sine fit) and command-line tool |
@@ -2631,7 +2632,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2007 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2015 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -2683,7 +2684,9 @@ crosstalk threshold, the speaker choice restored, and the probe-range rounding; 
 layout (vertical axis titles next to their tick labels, the left margin), the progress-bar
 text colours and the selected tab in the dark theme, and the Qt message filter (the
 harmless "precise timer" start-up warning), the THD vs frequency progress and empty-plot
-range, and the cursors on the Oscilloscope, Bode, FFT and Square & stability tabs.
+range, the cursors on the Oscilloscope, Bode, FFT and Square & stability tabs, and the drawn
+wiring sketches of the Amplifier and Output impedance tabs (in their tabs, following the
+method, in the text and accent colours of both themes).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

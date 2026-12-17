@@ -157,6 +157,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `tiepie_gui.py` | Main window and Bode tab |
 | `loop_tab.py`, `loop_gain.py` | Feedback loop tab and its analysis |
 | `amp_tab.py` | Amplifier tab: shared setup, limits, gain test |
+| `wiring_sketch.py` | Drawn wiring sketches (Amplifier, Output impedance) |
 | `bode_hs3.py` | Bode measurement core and command-line sweep tool |
 | `bode_balance.py` | Bode response summary and channel balance |
 | `bode_refs.py` | Bode reference traces |
