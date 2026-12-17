@@ -222,7 +222,8 @@ def test_dsp9_3_50hz_and_other_methods_unchanged():
     for key in ("smpte", "din", "ccif"):
         _, f1, f2, _ = ia.METHODS[key]
         old = ia.plan(f1, f2, imd_tab.FA, imd_tab.N_BUF)
-        assert ia.plan(f1, f2, imd_tab.FA, imd_tab.N_BUF, mains=50.0) == old, key
+        if key == "smpte":      # DIN and CCIF move on 50 Hz mains since review DSP10-2
+            assert ia.plan(f1, f2, imd_tab.FA, imd_tab.N_BUF, mains=50.0) == old, key
         assert ia.plan(f1, f2, imd_tab.FA, imd_tab.N_BUF, mains=None) == old, key
         if key != "smpte":
             assert ia.plan(f1, f2, imd_tab.FA, imd_tab.N_BUF, mains=60.0) == old, key

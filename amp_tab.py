@@ -15,7 +15,7 @@ import threading
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget,
@@ -54,6 +54,16 @@ INVALID_RETRIES = 3                # invalid (NaN) captures in a row before stop
 # below this gain at the small level no amplifier answers (off, standby, volume at zero, a
 # lead off): the same threshold as power_tab.MIN_GAIN (review AMP9-1)
 MIN_GAIN = 0.1
+# every raise of the drive, small-signal steps and the 1 W stage's approach to the quarter
+# level and to the target, is at most STEP_MAX x the last drive: one low reading set the
+# next drive from that reading alone, 56 W from a x20 amplifier (review SEQ4-6, AMP10-1).
+# Bounds on the small-signal steps and on the approach steps (review AMP10-2)
+STEP_MAX = 4.0
+SMALL_STEPS_MAX = 20
+APPROACH_MAX = 8
+# a capture _measure had to lower from more than OVER_WARN x Max. output power is named in
+# the final status instead of a plain "Done" (review AMP10-1)
+OVER_WARN = 1.05
 
 
 def gain_resolution(freq):
@@ -103,6 +113,31 @@ def parse_load(text):
         return None
     return r if 0 < r < 1e6 else None
 
+
+# line breaks (also VT, FF, NEL, U+2028/U+2029), other control characters, lone surrogates
+# and the XML non-characters U+FFFE/U+FFFF
+_NOT_ONE_LINE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]+")
+
+
+class OneLineValidator(QValidator):
+    """Device and Notes: line breaks and control characters, typed or pasted (or set from
+    code), become a space; the cursor stays after what was typed or pasted. A Word manual
+    line break (U+000B) in Device made the settings file unreadable, so the next start fell
+    back to the default limits (review SH10-1); a pasted line break split the CSV's
+    '# Notes' row (SH10-4)."""
+
+    def validate(self, text, pos):
+        clean = _NOT_ONE_LINE.sub(" ", text)
+        if clean != text:
+            # Qt counts the cursor in UTF-16 units, Python in code points (an emoji is 2)
+            n = i = 0
+            while i < len(text) and n < pos:
+                n += 2 if ord(text[i]) > 0xFFFF else 1
+                i += 1
+            pos = sum(2 if ord(ch) > 0xFFFF else 1 for ch in _NOT_ONE_LINE.sub(" ", text[:i]))
+        return QValidator.State.Acceptable, clean, pos
+
+
 class GainWorker(QThread):
     step = Signal(object)          # dict: one measured level
     status = Signal(str)
@@ -118,9 +153,27 @@ class GainWorker(QThread):
         self._gain = None                 # largest gain measured at the last level
         self._clamps = 0                  # times a lowered limit cut the amplitude
         self._lowered_for_limit = False   # the last _measure lowered the drive for power
+        self._over = None                 # (W, limit W): worst capture lowered from above
+                                          # OVER_WARN x the limit (review AMP10-1)
 
     def stop(self):
         self._stop = True
+
+    def _over_note(self):
+        """'⚠ a capture reached X W, above the limit of Y W …' after a capture _measure had
+        to lower from above OVER_WARN x the limit, else ''."""
+        if self._over is None:
+            return ""
+        po, lo = self._over
+        return (f"⚠ a capture reached {fmt_w(po)}, above the limit of {fmt_w(lo)} (the gain "
+                "rose with the level, or a reading was low): the level was lowered at once.")
+
+    def _end(self, msg):
+        """Final status of the run. The overshoot is named on every ending, not only after
+        'Done': a run ending 'Not measured at 1 W …' after captures at 3.7x Max. output
+        power never said so (review AMP10-1, verifier)."""
+        note = self._over_note()
+        self.status.emit(f"{msg} · {note}" if note else msg)
 
     def set_limits(self, gen_limit=None, max_power=None):
         """Limits changed on the Amplifier tab while the test runs (review LIM6-6).
@@ -188,6 +241,7 @@ class GainWorker(QThread):
         for _ in range(10):
             n0 = self._clamps
             pk = vin * math.sqrt(2)
+            lim0 = max(c.max_power, 0.0)                  # the limit this capture ran under
             r = bode_hs3.measure_point(dev, f_act, self._args(vin), rng)
             res = self._result(r, vin, label)
             vin_used = vin
@@ -201,8 +255,8 @@ class GainWorker(QThread):
                 invalid += 1
                 if invalid >= INVALID_RETRIES:
                     chs = " and ".join(f"CH{i + 1}" for i in (bad or [0]))
-                    self.status.emit(f"Stopped: no valid capture at {fmt_v(vin)} rms input "
-                                     f"(no signal / trigger failed on {chs}).")
+                    self._end(f"Stopped: no valid capture at {fmt_v(vin)} rms input "
+                              f"(no signal / trigger failed on {chs}).")
                     return None, vin_used
                 self._clamp(dev)                          # limits only, last valid gain
                 vin = self._applied_pk / math.sqrt(2)
@@ -214,6 +268,13 @@ class GainWorker(QThread):
             changed = self._clamp(dev, g)                 # adopts changed limits
             lim = max(c.max_power, 0.0)
             if p > lim * (1 + 1e-6):
+                # lowered below, quietly: the run then ended "Done" after a capture at
+                # 3.75x Max. output power (review AMP10-1). Remember the worst one (against
+                # the limit in force when it was taken, not one lowered during it)
+                ref = max(lim0, lim)
+                if p > OVER_WARN * ref and (self._over is None
+                                            or p * self._over[1] > self._over[0] * ref):
+                    self._over = (p, ref)
                 if not (math.isfinite(g) and g > 0) or lim <= 0:
                     break                                 # no safe lower drive exists
                 new_pk = min(self._power_pk(hist, lim * 0.98),
@@ -231,13 +292,13 @@ class GainWorker(QThread):
                 continue
             return res, vin_used
         if res is not None and not all(math.isfinite(x) for x in res["power"] + res["gain"]):
-            self.status.emit(f"Stopped: no valid capture at {fmt_v(vin_used)} rms input "
-                             "(no signal / trigger failed).")             # AMP8-2
+            self._end(f"Stopped: no valid capture at {fmt_v(vin_used)} rms input "
+                      "(no signal / trigger failed).")             # AMP8-2
             return None, vin_used
         # bounded: never hand back a point above the power limit as a valid result
         if res is not None and max(res["power"]) > self.cfg.max_power * (1 + 1e-6):
-            self.status.emit(f"Stopped: output {fmt_w(max(res['power']))} is above the "
-                             f"limit of {fmt_w(max(self.cfg.max_power, 0.0))}.")
+            self._end(f"Stopped: output {fmt_w(max(res['power']))} is above the "
+                      f"limit of {fmt_w(max(self.cfg.max_power, 0.0))}.")
             return None, vin_used
         return res, vin_used
 
@@ -255,6 +316,20 @@ class GainWorker(QThread):
                 if k > 0.05:
                     new_pk = min(new_pk, pk * (target / p) ** (1.0 / k))
         return max(new_pk, pk / 16.0)
+
+    @staticmethod
+    def _trend(pts):
+        """Power-vs-drive exponent from the last (vin, power) point of `pts` and the latest
+        earlier one more than K_MIN_STEP (ln) away in drive, or None. A step of a few %
+        (a quarter level just above the First level) hid the trend, and the first attempt
+        at the target assumed constant gain: 1.29x Max. output power (review AMP10-3)."""
+        if not pts:
+            return None
+        v, p = pts[-1]
+        for v0, p0 in reversed(pts[:-1]):
+            if v > 0 and v0 > 0 and p > 0 and p0 > 0 and abs(math.log(v / v0)) > K_MIN_STEP:
+                return math.log(p / p0) / math.log(v / v0)
+        return None
 
     def run(self):
         c = self.cfg
@@ -295,6 +370,9 @@ class GainWorker(QThread):
             if res is None:
                 return
             self._gain = max(res["gain"])
+            ss_prev = None             # (vin, power) of the small-signal point before res
+            pts = [(vin, max(res["power"]))]       # (vin, power) of every point measured
+            raises = 0
             while True:
                 self._adopt()
                 if self._too_much(res):
@@ -308,38 +386,71 @@ class GainWorker(QThread):
                 g = max(res["gain"])
                 if not g >= MIN_GAIN:
                     self.step.emit(res)
-                    self.status.emit(
+                    self._end(
                         f"Hardly any signal at the output (gain {g:.3g} at {fmt_v(vin)} rms "
                         "input): is the amplifier on (not on standby), warmed up, with the "
                         "volume up? Check the wiring.")
                     return
+                # _measure lowered this point for the power limit: it lies below the level
+                # asked for, and raising again overshot again, every second capture at
+                # 1.41x Max. output power until Stop (review AMP10-2)
+                if self._lowered_for_limit and vin < target_vin * (1 - 1e-9):
+                    self.step.emit(res)
+                    self._end(
+                        f"Stopped: the output went above the limit of {fmt_w(c.max_power)} "
+                        f"below the First level ({fmt_v(target_vin)} rms input); measured at "
+                        f"{fmt_v(vin)} rms instead.")
+                    return
                 if vin >= target_vin:
                     break
-                nxt = min(target_vin, vin * 4)
+                nxt = min(target_vin, vin * STEP_MAX)
                 cap = c.gen_limit / math.sqrt(2)
                 if nxt > cap:
                     nxt = cap
                 if nxt <= vin * (1 + 1e-9):
                     self.step.emit(res)
-                    self.status.emit(
+                    self._end(
                         f"Stopped: generator limit of {c.gen_limit:g} V pk reached at "
                         f"{fmt_v(vin)} rms input (First level {fmt_v(target_vin)} not "
                         "reached).")
                     return
-                p_pred = (max(res["gain"]) * nxt) ** 2 / c.load
+                if raises >= SMALL_STEPS_MAX:                # bounded (review AMP10-2)
+                    self.step.emit(res)
+                    self._end(
+                        f"Stopped: First level {fmt_v(target_vin)} not reached after "
+                        f"{raises} steps (last {fmt_v(vin)} rms input).")
+                    return
+                # the power at the next level from the trend of the points so far (never
+                # below constant gain): a gain rising with level overshot Max. output power
+                # 1.34x on a x4 step at constant gain (review AMP10-3, as AMP9-5)
+                p = max(res["power"])
+                kt = self._trend(pts)
+                kp = min(kt, 4.0) if (kt is not None and kt > 2.0) else 2.0
+                p_pred = p * (nxt / vin) ** kp
                 if not math.isfinite(p_pred):             # never raise blind (AMP8-2)
-                    self.status.emit("Stopped: no valid gain to predict the next level "
-                                     "(no signal / trigger failed).")
+                    self._end("Stopped: no valid gain to predict the next level "
+                              "(no signal / trigger failed).")
                     return
                 # _clamp cuts at exactly c.max_power: a level predicted above it was
                 # raised, clamped, re-measured below the target and asked for again for
                 # ever (review AMP7-1). Same limit here as in _clamp.
                 if p_pred > c.max_power * (1 + 1e-9):
-                    self.step.emit(res)
-                    self.status.emit(
-                        f"Stopped: output {fmt_w(p_pred)} at {fmt_v(nxt)} rms input would be "
-                        f"above the limit of {fmt_w(c.max_power)}.")
-                    return
+                    # only the rising trend puts it above the limit (constant gain would
+                    # not): first a step aimed at LIMIT_AIM x Max., then the prediction
+                    # again from closer by, instead of a stop on an extrapolation
+                    nxt2 = vin * (LIMIT_AIM * c.max_power / p) ** (1.0 / kp)
+                    if (kp > 2.0 and p * (nxt / vin) ** 2 <= c.max_power * (1 + 1e-9)
+                            and math.isfinite(nxt2) and math.log(nxt2 / vin) > K_MIN_STEP):
+                        nxt = min(nxt, nxt2)
+                    else:
+                        self.step.emit(res)
+                        self._end(
+                            f"Stopped: output {fmt_w(p_pred)} at {fmt_v(nxt)} rms input "
+                            f"would be above the limit of {fmt_w(c.max_power)}.")
+                        return
+                ss_prev = (vin, p)
+                g_ss = g                    # gain of the point before the next one
+                raises += 1
                 requested_pk = nxt * math.sqrt(2)
                 vin = nxt
                 dev.set_amplitude(requested_pk)
@@ -351,6 +462,20 @@ class GainWorker(QThread):
                 res, vin = self._measure(dev, c.f_act, vin, rng, "small signal")
                 if res is None:
                     return
+                # a gain more than COMPRESS_DROP below the previous small-signal point is
+                # measured once more at the same drive before it is used: one low reading
+                # on the last point set the first 1 W-stage drive alone, 8 W for Max. 1 W
+                # from a x20 amplifier (review AMP10-1, verifier residual)
+                g_new = max(res["gain"])
+                if g_new < g_ss * (1 - COMPRESS_DROP):
+                    was_lowered = self._lowered_for_limit
+                    self.status.emit(f"Measuring again at {fmt_v(vin)} rms input (gain "
+                                     f"{20 * math.log10(g_new / g_ss):+.1f} dB)…")
+                    res, vin = self._measure(dev, c.f_act, vin, rng, "small signal")
+                    if res is None:
+                        return
+                    self._lowered_for_limit = self._lowered_for_limit or was_lowered
+                pts.append((vin, max(res["power"])))
                 self._gain = max(res["gain"])
             self.step.emit(res)
             # 2. at 1 W (the louder channel), if the limits allow it. Limits lowered in
@@ -365,9 +490,9 @@ class GainWorker(QThread):
                 target = min(1.0, c.max_power)
                 vin1 = math.sqrt(target * c.load) / g
                 if not math.isfinite(vin1) or vin1 * math.sqrt(2) > c.gen_limit:
-                    self.status.emit(f"Not measured at {fmt_w(target)}: needs "
-                                     f"{fmt_v(vin1 * math.sqrt(2))} pk from the generator, "
-                                     f"above the limit of {c.gen_limit:g} V pk.")
+                    self._end(f"Not measured at {fmt_w(target)}: needs "
+                              f"{fmt_v(vin1 * math.sqrt(2))} pk from the generator, "
+                              f"above the limit of {c.gen_limit:g} V pk.")
                     return
                 # raise the level in two steps (quarter, then target), so a channel that
                 # behaves differently is caught before the full level. The target point
@@ -378,11 +503,22 @@ class GainWorker(QThread):
                 # from each fresh, falling gain drove a clipping amplifier up to the
                 # generator limit, 1,170 measurements (review AMP8-1).
                 g_small = g
+                v_small = vin
                 stage = 0                  # 0: quarter level next, 1: target level
                 tried = False              # a point was measured for the target
                 relevels = 0
-                prev = None                # (vin, power) of the point before res
+                approaches = 0             # STEP_MAX-capped steps (approach points)
+                approach = False           # the point measured next is one
+                staged = False             # res was measured in this stage
+                # the small-signal point before res: with a First level at or above the
+                # quarter level the first attempt at the target assumed constant gain and a
+                # gain rising with level overshot Max. output power 1.69x (review AMP10-3)
+                prev = ss_prev             # (vin, power) of the point before res
                 lowered = False            # res was lowered by _measure for the limit
+                rechecked = False          # res is already a repeat of a gain-drop point
+                ss_idx = len(pts) - 1      # the small-signal point in pts
+                resmall = False            # small signal measured again (once per run)
+                fresh = None               # that fresh small-signal point, not yet shown
                 while True:
                     self._adopt()
                     if self._too_much(res):
@@ -391,6 +527,18 @@ class GainWorker(QThread):
                     p = max(res["power"])
                     if not (math.isfinite(g) and g > 0 and math.isfinite(p)):
                         raise RuntimeError("No output signal: check the wiring.")
+                    # AMP9-1 on every point of this stage: an output that died at the
+                    # quarter level (a fuse, the protection, a lead) ended with "Not
+                    # measured at 1 W: needs 200 V pk" (a mere 'check'), the point not shown,
+                    # and the sequence went on with the small-signal gain (review AMP10-4)
+                    if not g >= MIN_GAIN:
+                        self.step.emit(res if res["label"] == "¼ level"
+                                       else dict(res, label=fmt_w(p)))
+                        self._end(
+                            f"Hardly any signal at the output (gain {g:.3g} at {fmt_v(vin)} "
+                            f"rms input, {g_small:.3g} at the small level): a fuse, the "
+                            "protection or a lead? Check the amplifier and the wiring.")
+                        return
                     target = min(1.0, c.max_power)
                     lim = max(c.max_power, 0.0)
                     if target <= 0:
@@ -411,6 +559,21 @@ class GainWorker(QThread):
                     # the target's tolerance: with Max. 1.3 W a point lowered to 1.27 W
                     # was labelled "1 W" (review AMP9-2); it is re-levelled instead
                     rising = k is None or k > 2.04 or relevels > 0
+                    # quarter-level and approach points are checked like the points at the
+                    # target (review AMP10-1/-4, the AMP8-1 rule): a gain more than
+                    # COMPRESS_DROP below small signal, or the power no longer following
+                    # the drive. Only above the small-signal drive: with a First level above
+                    # 1 W the target lies below it, where a gain that rises with level is
+                    # lower (found by the AMP10 fuzz)
+                    gain_drop = g < g_small * (1 - COMPRESS_DROP) and vin > v_small
+                    drop = staged and p < target * (1 - TARGET_TOL) and (
+                        gain_drop or (k_wide and vin > prev[0] and k < 1.0))
+                    if fresh is not None:
+                        # the small-signal point measured again cleared the drop: the
+                        # first reading there was the outlier. It replaces that row
+                        if not drop:
+                            self.step.emit(dict(fresh, replaces="small signal"))
+                        fresh = None
                     if p <= lim * (1 + 1e-6) and (
                             (not lowered and abs(p / target - 1) <= TARGET_TOL)
                             or (lowered and rising
@@ -420,20 +583,99 @@ class GainWorker(QThread):
                         # Max. output power changed meanwhile (AMP7-2)
                         self.step.emit(dict(res, label=fmt_w(target)))
                         break
+                    if drop:
+                        db = 20 * math.log10(g / g_small)
+                        # one low reading (the volume moved, a scratchy pot) ended the
+                        # test here with that gain as the last row: "compresses", a mere
+                        # 'check', and the sequence levelled Bode from it, 4-56 W for 1 W.
+                        # Measure once more at the same drive before judging it (review
+                        # AMP10-1, verifier)
+                        if not rechecked:
+                            rechecked = True
+                            self.status.emit(f"Measuring again at {fmt_v(vin)} rms input "
+                                             f"(gain {db:+.1f} dB)…")
+                            res, vin = self._measure(dev, c.f_act, vin, rng, res["label"])
+                            if res is None:
+                                return
+                            pts[-1] = (vin, max(res["power"]))
+                            lowered = self._lowered_for_limit
+                            self._gain = max(res["gain"])
+                            continue
+                        # the drop seen twice is judged against the small-signal gain: one
+                        # HIGH reading there (+1 dB) halted a linear amplifier with "the
+                        # gain fell … on two captures". Measure small signal once more, at
+                        # its own lower drive (safe), and judge again against that fresh
+                        # gain (review AMP10-1, verifier residual)
+                        if not resmall and v_small < vin * (1 - 1e-9):
+                            resmall = True
+                            pk_s = v_small * math.sqrt(2)
+                            dev.set_amplitude(pk_s)
+                            self._applied_pk = pk_s
+                            self.status.emit(f"Measuring small signal again at "
+                                             f"{fmt_v(v_small)} rms input…")
+                            wait(0.3 if not c.simulate else 0.05, stop)
+                            self._clamp(dev)
+                            rs, vs = self._measure(dev, c.f_act,
+                                                   self._applied_pk / math.sqrt(2), rng,
+                                                   "small signal")
+                            if rs is None:
+                                return
+                            gs = max(rs["gain"])
+                            if not gs >= MIN_GAIN:
+                                self.step.emit(res if res["label"] == "¼ level"
+                                               else dict(res, label=fmt_w(p)))
+                                self._end(
+                                    f"Hardly any signal at the output (gain {gs:.3g} at "
+                                    f"{fmt_v(vs)} rms input, measured again after "
+                                    f"{g:.3g} at {fmt_v(vin)} rms): a fuse, the protection "
+                                    "or a lead? Check the amplifier and the wiring.")
+                                return
+                            ps = max(rs["power"])
+                            if prev is not None and abs(prev[0] - v_small) <= 1e-9 * v_small:
+                                prev = (vs, ps)           # prev was the small-signal point
+                            pts[ss_idx] = (vs, ps)
+                            g_small, v_small = gs, vs
+                            fresh = rs
+                            self._gain = g                # the drive goes on from res
+                            continue
+                        self.step.emit(res if res["label"] == "¼ level"
+                                       else dict(res, label=fmt_w(p)))
+                        again = (", small signal measured again" if resmall else "")
+                        why = (f"the gain fell {db:+.1f} dB from small signal" if gain_drop
+                               else "the output stopped rising with the drive (gain "
+                                    f"{db:+.1f} dB from small signal)")
+                        if vin <= 0.5 * math.sqrt(target * c.load) / g_small * (1 + 1e-6):
+                            # seen twice at no more than half the drive for the target
+                            # (the ¼ level, approach points far below it): a fault or an
+                            # output that clips far below the target, not a result. Words
+                            # the sequence halts on. Closer to the target it is the AMP8-1
+                            # "compresses" result, as before
+                            self._end(f"Stopped: {why} at {fmt_w(p)}, on two captures"
+                                      f"{again}, far below {fmt_w(target)}: an output that "
+                                      "clips that early, or the volume, a tube, the "
+                                      "protection or the wiring? Check the amplifier, then "
+                                      "run the test again.")
+                            return
+                        self._end(f"Output compresses/clips at {fmt_w(p)}: no "
+                                  f"{fmt_w(target)} point (gain {db:+.1f} dB from "
+                                  "small signal).")
+                        return
                     vin1 = math.sqrt(target * c.load) / g
                     cap = c.gen_limit / math.sqrt(2)
                     if not math.isfinite(vin1):
                         raise RuntimeError("No output signal: check the wiring.")
                     if not tried:
                         if vin1 > cap:
-                            self.status.emit(f"Not measured at {fmt_w(target)}: needs "
-                                             f"{fmt_v(vin1 * math.sqrt(2))} pk from the "
-                                             f"generator, above the limit of "
-                                             f"{c.gen_limit:g} V pk.")
+                            self._end(f"Not measured at {fmt_w(target)}: needs "
+                                      f"{fmt_v(vin1 * math.sqrt(2))} pk from the "
+                                      f"generator, above the limit of "
+                                      f"{c.gen_limit:g} V pk.")
                             return
                         if stage == 0:
                             v = vin1 / 4
-                            if v <= vin * (1 + 1e-9):   # already above the quarter level
+                            # already above the quarter level, or an approach point
+                            # (checked like it) close below it: no capture at x1.02
+                            if v <= vin * (1 + 1e-9) or (staged and v <= vin * RAISE_MAX):
                                 stage = 1
                                 continue
                         else:
@@ -443,24 +685,32 @@ class GainWorker(QThread):
                             # or near it (Max. <= 1 W, review AMP9-5). Predict the power
                             # from the trend since the small-signal point (never below
                             # constant gain) and aim at most LIMIT_AIM x Max.; the
-                            # re-levels then close in on the target from below
-                            kp = min(k, 4.0) if (k_wide and k > 2.0) else 2.0
+                            # re-levels then close in on the target from below. The trend
+                            # over a wide enough step, also from the small-signal points
+                            # (review AMP10-3)
+                            kt = self._trend(pts)
+                            kp = min(kt, 4.0) if (kt is not None and kt > 2.0) else 2.0
                             v = min(vin1, vin * (LIMIT_AIM * lim / p) ** (1.0 / kp))
+                        # never more than STEP_MAX x the last drive: one low reading at the
+                        # small level put the quarter level 141x above it, at the quarter
+                        # level the target 10x, 56 W from a x20 amplifier (review AMP10-1).
+                        # Such a capped step is an approach point, checked like the quarter
+                        # level, and the level it was meant for is predicted again from it
+                        approach = v > vin * STEP_MAX
+                        if approach:
+                            approaches += 1
+                            if approaches > APPROACH_MAX:
+                                self._end(f"Not measured at {fmt_w(target)}: not "
+                                          f"reached in {APPROACH_MAX} steps (last "
+                                          f"point {fmt_w(p)}).")
+                                return
+                            v = vin * STEP_MAX
                     else:
-                        if p < target * (1 - TARGET_TOL) and (
-                                g < g_small * (1 - COMPRESS_DROP)
-                                or (k_wide and vin > prev[0] and k < 1.0)):
-                            self.step.emit(dict(res, label=fmt_w(p)))
-                            self.status.emit(f"Output compresses/clips at {fmt_w(p)}: no "
-                                             f"{fmt_w(target)} point (gain "
-                                             f"{20 * math.log10(g / g_small):+.1f} dB from "
-                                             "small signal).")
-                            return
                         if relevels >= MAX_RELEVELS:
                             self.step.emit(dict(res, label=fmt_w(p)))
-                            self.status.emit(f"Not measured at {fmt_w(target)}: not "
-                                             f"reached after {MAX_RELEVELS} corrections "
-                                             f"(last point {fmt_w(p)}).")
+                            self._end(f"Not measured at {fmt_w(target)}: not "
+                                      f"reached after {MAX_RELEVELS} corrections "
+                                      f"(last point {fmt_w(p)}).")
                             return
                         relevels += 1
                         kk = k if (k is not None and 1.0 <= k <= 4.0) else 2.0
@@ -472,9 +722,9 @@ class GainWorker(QThread):
                             v = cap
                             if v <= vin * (1 + 1e-9):
                                 self.step.emit(dict(res, label=fmt_w(p)))
-                                self.status.emit(f"Not measured at {fmt_w(target)}: "
-                                                 f"generator limit of {c.gen_limit:g} V pk "
-                                                 f"reached at {fmt_w(p)}.")
+                                self._end(f"Not measured at {fmt_w(target)}: "
+                                          f"generator limit of {c.gen_limit:g} V pk "
+                                          f"reached at {fmt_w(p)}.")
                                 return
                     requested_pk = v * math.sqrt(2)
                     dev.set_amplitude(requested_pk)
@@ -485,23 +735,31 @@ class GainWorker(QThread):
                     v = self._applied_pk / math.sqrt(2)
                     prev = (vin, p)
                     res, vin = self._measure(dev, c.f_act, v, rng,
-                                             "¼ level" if stage == 0 else fmt_w(target))
+                                             "¼ level" if stage == 0 and not approach
+                                             else fmt_w(target))
                     if res is None:
                         return
+                    pts.append((vin, max(res["power"])))
                     lowered = self._lowered_for_limit
                     self._gain = max(res["gain"])
-                    if stage == 0:
-                        stage = 1
-                    else:
-                        tried = True
+                    staged = True
+                    rechecked = False
+                    if not tried and not approach:
+                        if stage == 0:
+                            stage = 1
+                        else:
+                            tried = True
             self._adopt()
             if self._too_much(res):
                 return
-            self.status.emit("Done")
+            # not a plain "Done" after a capture well above the limit (review AMP10-1)
+            self._end("Done")
         except Aborted:
-            self.status.emit("Stopped")
+            self._end("Stopped")
         except Exception as e:
-            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+            msg = driver_error(e) or f"{type(e).__name__}: {e}"
+            note = self._over_note()                      # (review AMP10-1, verifier)
+            self.failed.emit(f"{msg} · {note}" if note else msg)
         finally:
             if dev is not None:
                 dev.close()
@@ -523,11 +781,11 @@ class GainWorker(QThread):
         self._adopt()
         c = self.cfg
         if max(res["power"]) > c.max_power * 1.05:
-            self.status.emit(f"Stopped: output {fmt_w(max(res['power']))} is above the "
-                             f"limit of {fmt_w(c.max_power)}.")
+            self._end(f"Stopped: output {fmt_w(max(res['power']))} is above the "
+                      f"limit of {fmt_w(c.max_power)}.")
             return True
         if any(res["clip"]):
-            self.status.emit("Stopped: an input clipped (output above ±80 V?).")
+            self._end("Stopped: an input clipped (output above ±80 V?).")
             return True
         return False
 
@@ -553,6 +811,9 @@ class AmpTab(QWidget):
         self.load.addItems(["4", "8", "16"])
         self.load.setCurrentText("8")
         self._load_text = "8"             # the Load text in use (review FFT9-1)
+        # settings_store saves this, not the half-typed (or completed) text shown: Ctrl+S
+        # while typing stored a load that was not in use (review SH10-6)
+        self.load.setProperty("committedText", self._load_text)
         self._load_typing = False         # Load text typed, not yet confirmed
         self.load.setToolTip("Load resistor on each output (Ω): the speaker impedance the\n"
                              "output transformer tap is meant for. Never run a tube amplifier\n"
@@ -707,6 +968,8 @@ class AmpTab(QWidget):
         self.notes.setPlaceholderText("e.g. new filter caps, bias 32 mA")
         self.notes.setToolTip("Notes on this test (what was changed, conditions). Written at the\n"
                               "top of every CSV export and in the test report.")
+        for w in (self.dut, self.notes):
+            w.setValidator(OneLineValidator(w))           # review SH10-1
         dut_form = QFormLayout()
         dut_form.addRow("Device", self.dut)
         dut_form.addRow("Notes", self.notes)
@@ -759,7 +1022,9 @@ class AmpTab(QWidget):
         # over 15 W sent 2 W, which clamped other tabs' values for good and ended running
         # ramps. A typed number takes effect on Enter or leaving the field; the arrows and
         # setValue() still act at once (review FFT9-1, as AMP8-5)
-        for w in (self.gen_limit, self.max_power, self.max_thd):
+        # The probe factors too: retyping "10" (or "10.04") over x10 sent x1 first, which made
+        # the Oscilloscope clamp its trigger level for good (review SH10-5)
+        for w in (self.gen_limit, self.max_power, self.max_thd, *self.probe):
             w.setKeyboardTracking(False)
         for w in (self.rated, self.gen_limit, self.max_power, self.max_thd, self.ramp, *self.probe):
             w.valueChanged.connect(self._changed)
@@ -794,6 +1059,7 @@ class AmpTab(QWidget):
         self._load_typing = False
         if self.load.currentText() != self._load_text:
             self._load_text = self.load.currentText()
+            self.load.setProperty("committedText", self._load_text)     # SH10-6
             self._changed()
 
     def rated_w(self):
@@ -962,7 +1228,19 @@ class AmpTab(QWidget):
     def _on_step(self, res):
         if self._stale_sender():
             return
-        self.results.append(res)
+        # a point measured again ("replaces": its label) takes the place of the row it
+        # repeats: a small-signal reading that was the outlier (review AMP10-1, verifier)
+        key = res.get("replaces")
+        if key is not None:
+            res = {k: v for k, v in res.items() if k != "replaces"}
+            for i in range(len(self.results) - 1, -1, -1):
+                if self.results[i]["label"] == key:
+                    self.results[i] = res
+                    break
+            else:
+                self.results.append(res)
+        else:
+            self.results.append(res)
         self._fill_table()
 
     def _fill_table(self):
@@ -980,8 +1258,17 @@ class AmpTab(QWidget):
         rows.append(("Channel balance (CH2 − CH1)",
                      [f"{last['gain_db'][1] - last['gain_db'][0]:+.2f} dB", ""]))
         rated = self.rated_w()
+        # the inputs for 1 W / rated power from the last gain, unless it fell more than
+        # COMPRESS_DROP below the largest measured on the channel (a stop on a gain drop,
+        # compression): then from the largest, the safe direction, not 4-40x too much
+        # input from one low reading (review AMP10-1, verifier)
+        g_use = []
+        for i, g in enumerate(last["gain"]):
+            top = max((r["gain"][i] for r in self.results if math.isfinite(r["gain"][i])),
+                      default=g)
+            g_use.append(top if math.isfinite(g) and g < top * (1 - COMPRESS_DROP) else g)
         for p, extra in ((1.0, ""), (rated, " (extrapolated)" if rated > 1 else "")):
-            vin = [math.sqrt(p * load) / g if g > 0 else float("nan") for g in last["gain"]]
+            vin = [math.sqrt(p * load) / g if g > 0 else float("nan") for g in g_use]
             rows.append((f"Input for {p:g} W{extra}", [f"{fmt_v(v)} rms ({fmt_v(v * math.sqrt(2))} pk)"
                                                      for v in vin]))
         if len(self.results) > 1:
@@ -1015,7 +1302,7 @@ class AmpTab(QWidget):
             notes.append("⚠ The channels differ by more than 1 dB: check the tubes, the "
                          "feedback network and the volume/balance control.")
         # a non-finite (failed-capture) gain must not crash the table (review AMP8-2)
-        need = max((math.sqrt(rated * load) / g for g in last["gain"]
+        need = max((math.sqrt(rated * load) / g for g in g_use
                     if math.isfinite(g) and g > 0), default=float("nan")) * math.sqrt(2)
         if not math.isfinite(need):
             notes.append("⚠ No valid gain at the last level: no signal or the trigger "

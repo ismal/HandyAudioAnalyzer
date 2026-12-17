@@ -226,7 +226,8 @@ def test_amp8_3_expanding_gain_with_low_power_limit_terminates(monkeypatch, k, m
                     lambda pk, n: 20.0 * (1 + k * pk))
     w.run()
     assert not rec.failed, rec.failed
-    assert rec.statuses[-1] == "Done", rec.statuses
+    # a capture above 1.05x Max. is named in the final status (review AMP10-1)
+    assert rec.statuses[-1].startswith("Done"), rec.statuses
     hit = rec.steps[-1]
     assert hit["label"] == amp_tab.fmt_w(maxp)
     assert maxp * (1 - amp_tab.LIMIT_TOL) <= max(hit["power"]) <= maxp * (1 + 1e-6)

@@ -163,7 +163,7 @@ amplifier does not produce. Therefore:
   there (see [MANUAL: General behaviour](MANUAL.md#4-general-behaviour)).
 - **File → Save settings as…** after you have set up a procedure (e.g. `hum_balance.xml`,
   `thd_1W.xml`). Next time you open it and start at once. See
-  [MANUAL: Settings files](MANUAL.md#20-settings-files-file-menu).
+  [MANUAL: Settings files](MANUAL.md#21-settings-files-file-menu).
 
 ### 3.3 Measure the HS3's own noise floor (once per session)
 The HS3's own noise (about 54 µV unweighted, 43 µV A-weighted on the ±0.2 V range in 20 Hz –
@@ -221,7 +221,9 @@ channels and does that arithmetic for you
 Example: gain 20 (26 dB): 1 W into 8 Ω (4.0 V pk out) needs 4.0 ÷ 20 = **0.2 V pk** from the
 generator; 25 W rated (20 V pk out) needs 1.0 V pk, so a generator limit of about 1.3 V pk.
 
-The test stops at once when an output goes above *Max. output power* or an input clips. If the
+A capture above *Max. output power* is lowered at once and measured again (one more than 5 %
+above it is named in the final status); the test stops if the output cannot be brought below
+it, or when an input clips. If the
 generator limit is too low for the 1 W step, it measures only the first level and says so.
 
 ### 3.5 Check the bias (cathode currents)
@@ -231,7 +233,7 @@ design asks for. Too cold gives crossover distortion ([7.7](#77-transfer-curve-c
 too hot shortens the tubes' life, and a mismatch gives H2 and 100 Hz hum
 ([4.3](#43-which-hum-is-it-reading-the-hum-lines)). The **Bias & balance** tab, mode *Bias
 (cathode currents)*, reads both currents at once. Details:
-[MANUAL: Bias & balance tab](MANUAL.md#11-bias--balance-tab).
+[MANUAL: Bias & balance tab](MANUAL.md#12-bias--balance-tab).
 
 Most amplifiers built for bias adjustment have a 1–10 Ω sense resistor in each output tube's
 cathode, with test points. Where there is none, a cathode resistor shared by both tubes gives the
@@ -290,7 +292,7 @@ imbalance in the output stage.
 Hum is the most common complaint about tube amplifiers. The **Hum & noise** tab measures the hum
 lines at 50, 100, 150 Hz … separately, per channel, and its **Continuous** mode turns the hum bars
 into a live meter for adjusting a hum-balance pot or heater elevation. For the tab's settings
-and results see [MANUAL: Hum & noise tab](MANUAL.md#19-hum--noise-tab).
+and results see [MANUAL: Hum & noise tab](MANUAL.md#20-hum--noise-tab).
 
 ![Hum & noise tab in Continuous mode](guide/hum_live.png)
 
@@ -595,8 +597,16 @@ Response and balance box on the left.*
 1. Connect the generator through the T-piece straight to CH1 and CH2.
 2. Click **Measure calibration…**, then **OK** in the dialog. The tab sweeps with the current
    settings and stores the result for stereo mode.
-3. The result is shown corrected: a flat line at 0 dB / 0° means the calibration was stored. The
-   text above the button shows its range, amplitude and resolution.
+3. Read the status line: it says whether the calibration was stored. A flat plot alone does not
+   confirm it. A stored calibration's sweep is shown corrected by itself, so it is flat at
+   0 dB / 0° by construction; untick **Apply to the results** to see it as measured. A sweep
+   that does not read like a loop-back is refused, shown as measured, and the previous
+   calibration stays. In stereo mode it is refused for a gain more than 3 dB from 0 dB on either
+   channel (6 dB above 1 MHz, and at 14/16 bit above a quarter of the sample rate); in transfer
+   mode for a gain CH2 / CH1 more than 3 dB from 0 dB, or a phase more than 30° off below
+   100 kHz. The status line then names the likely cause: the amplifier still in the loop, a lead
+   not connected, or a probe factor that does not match the cable. The text above the button
+   shows the stored calibration's range, amplitude and resolution.
 4. Calibrate with the **same frequencies, amplitude and resolution** as the measurement. A ⚠ in
    the calibration text means the amplitude now differs from the calibration's. Real
    calibrations are stored and loaded again at the next start
@@ -654,7 +664,7 @@ what actually arrives at the input, so the generator and cables cancel out.
 The **Output impedance** tab measures how stiff each output is: its output impedance Zout from
 20 Hz to 100 kHz and the damping factor DF = load ÷ |Zout|. A loudspeaker's impedance varies
 with frequency, so a high Zout changes its response: with 3 Ω, the bass resonance of a speaker
-gets a few dB louder. Details: [MANUAL: Output impedance tab](MANUAL.md#12-output-impedance-tab).
+gets a few dB louder. Details: [MANUAL: Output impedance tab](MANUAL.md#13-output-impedance-tab).
 
 **Wiring**, one channel at a time:
 1. Amplifier on, warmed up, **input shorted** (shorting plug), dummy load on the output.
@@ -730,7 +740,7 @@ transformer (unpowered)*.
 ## 7. THD at a fixed level
 
 The **FFT** tab measures THD, THD+N and the individual harmonics of both channels at once, at one
-frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#14-fft-tab).
+frequency and level. Settings: [MANUAL: FFT tab](MANUAL.md#15-fft-tab).
 
 ![FFT tab, 997 Hz, both channels](guide/fft_997.png)
 
@@ -789,7 +799,7 @@ result near that level is limited by the instrument: use [section 8](#8-low-leve
 
 The **THD vs power** tab steps the output power up and measures both channels at every step:
 the curve shows where the amplifier starts to compress and clip, and its power at 1, 3, 5 and
-10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#15-thd-vs-power-tab).
+10 % THD. Settings: [MANUAL: THD vs power tab](MANUAL.md#16-thd-vs-power-tab).
 
 ![THD vs power tab](screenshots/thd_vs_power.png)
 
@@ -840,7 +850,7 @@ Reading the result:
 ### 7.5 Intermodulation distortion (IMD)
 
 Two tones at once show distortion that a single sine hides: products where no harmonic falls,
-and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#17-imd-tab).
+and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#18-imd-tab).
 
 **Wiring**: as for THD (generator to both inputs, outputs on their loads to CH1 / CH2).
 
@@ -869,7 +879,7 @@ and the bass modulating the treble. Settings: [MANUAL: IMD tab](MANUAL.md#17-imd
 THD at one level across the band shows where the amplifier is worst: at low frequencies the
 output transformer, at high frequencies the feedback running out and slewing. The power
 bandwidth shows how much power is left at each end. Settings:
-[MANUAL: THD vs frequency tab](MANUAL.md#16-thd-vs-frequency-tab).
+[MANUAL: THD vs frequency tab](MANUAL.md#17-thd-vs-frequency-tab).
 
 ![THD vs frequency tab](screenshots/thd_vs_frequency.png)
 
@@ -902,7 +912,7 @@ Reading the result:
 
 THD gives one number; the **XY transfer** tab shows *where* in the cycle the distortion
 happens. It plots the output against the input with the straight line taken out, so the
-remaining bends are easy to see. Details: [MANUAL: XY transfer tab](MANUAL.md#10-xy-transfer-tab).
+remaining bends are easy to see. Details: [MANUAL: XY transfer tab](MANUAL.md#11-xy-transfer-tab).
 
 ![XY transfer tab](screenshots/xy_transfer.png)
 
@@ -933,7 +943,7 @@ HS3 generator's own distortion (H2 ≈ −70 dBc). The **Distortion** tab in **r
 measures the amplifier's input and output together and removes the part of the output's
 harmonics that came from the generator. Its floor is about −80 dB THD, and averaging many
 captures pulls harmonics far below the noise. Method and settings:
-[MANUAL: Distortion tab](MANUAL.md#18-distortion-tab).
+[MANUAL: Distortion tab](MANUAL.md#19-distortion-tab).
 
 ![Distortion tab, reference mode](guide/distortion_reference.png)
 
@@ -1047,7 +1057,7 @@ the two waveforms should be in phase. A channel 180° out of phase has its outpu
 (output transformer leads or speaker terminals). With global feedback taken from the
 secondary, a reversed output transformer would make that channel oscillate instead.
 
-**Crosstalk**: the **Crosstalk** tab ([MANUAL: Crosstalk tab](MANUAL.md#13-crosstalk-tab)).
+**Crosstalk**: the **Crosstalk** tab ([MANUAL: Crosstalk tab](MANUAL.md#14-crosstalk-tab)).
 1. Generator to the left input, the right input shorted, dummy loads on both outputs; the left
    output to CH1, the right output to CH2. *Direction* Left → Right, *Output power* 1 W.
 2. Start the sweep, then swap everything round for Right → Left.
@@ -1093,7 +1103,7 @@ An amplifier that oscillates may still seem to work, but it runs hot, distorts a
 its output tubes. Signs: output tubes with glowing (red) plates, a warm dummy load at idle,
 distortion that is too high, THD+N far above THD, a "thick" or fuzzy trace. The **Square &
 stability** tab has three checks for this; settings and method:
-[MANUAL: Square & stability tab](MANUAL.md#9-square--stability-tab).
+[MANUAL: Square & stability tab](MANUAL.md#10-square--stability-tab).
 
 Wiring for all three: as for THD ([7.1](#71-wiring)): generator to both inputs, each output on
 its dummy load to CH1 / CH2.
@@ -1164,7 +1174,7 @@ open output at low frequencies.
 When a tube amplifier is driven into clipping, grid current charges the coupling capacitors of the
 output (or driver) stage. After the overload the bias is shifted and the gain drops until they
 discharge: on music a "farting" or choked sound after loud passages. Settings:
-[MANUAL: Overload recovery](MANUAL.md#9-square--stability-tab).
+[MANUAL: Overload recovery](MANUAL.md#10-square--stability-tab).
 
 1. On the **Amplifier** tab set *Max. output power* to about the **clipping power** (from
    [7.4](#74-thd-vs-output-power): the power at 3–5 % THD). The burst level is relative to it.
@@ -1254,4 +1264,4 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 
 The HS3's own limits for comparison: noise floor about 54 µV (unweighted) on the ±0.2 V range,
 single-channel THD about −70 dB, reference-mode floor about −80 dB THD
-([MANUAL: Measured performance of the HS3](MANUAL.md#23-measured-performance-of-the-hs3)).
+([MANUAL: Measured performance of the HS3](MANUAL.md#24-measured-performance-of-the-hs3)).

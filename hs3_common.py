@@ -3,12 +3,19 @@ Shared helpers for the HS3 drivers of all tabs: stopping a measurement on reques
 releasing the instrument safely (generator off, scope halted, device given back).
 """
 
+import math
 import time
 
 # Generator ramp-down time when switching off (s); set from the Amplifier tab. A sine
 # that stops abruptly gives a click, which a high-gain amplifier and speaker don't like.
 RAMP_SECONDS = 0.3
 RAMP_STEPS = 15
+# A DC offset (Oscilloscope tab) is ramped too, in steps of at most OFFSET_STEP volts but
+# never more than RAMP_STEPS_MAX writes, so a ramp of 12 V stays a slope, not a thump, and
+# its time stays bounded (review BOD10-2). Below OFFSET_MIN there is no offset to ramp.
+OFFSET_STEP = 0.2
+RAMP_STEPS_MAX = 60
+OFFSET_MIN = 1e-3
 
 # Probe / attenuator factor per channel (CH1, CH2); set from the Amplifier tab. A 10:1
 # probe or divider gives 10: the instrument sees a tenth of the voltage at the tip.
@@ -83,33 +90,93 @@ def halt(scp):
         time.sleep(0.005)
 
 
+def _offset(gen):
+    """The generator's DC offset if it has one worth ramping (|offset| >= OFFSET_MIN),
+    else None; never raises (a generator without an offset, or a mock without one)."""
+    try:
+        if not gen.has_offset:
+            return None
+        off = float(gen.offset)
+        return off if math.isfinite(off) and abs(off) >= OFFSET_MIN else None
+    except Exception:
+        return None
+
+
+def _ramp(gen, seconds, amp=None, offset=None, should_stop=None):
+    """Step a running generator in `seconds`: amp=(a0, a_min) lowers the amplitude from
+    a0 to 1 % logarithmically, offset=(o0, o1) moves the offset linearly from o0 to
+    exactly o1. RAMP_STEPS steps, more for a large offset (at most OFFSET_STEP each, up to
+    RAMP_STEPS_MAX). Each step waits for its own moment from the start, and a slow write
+    skips steps rather than stretching the ramp, so it takes about `seconds` whatever the
+    USB does. should_stop() true: return at once, leaving the values where they are."""
+    n = RAMP_STEPS
+    if offset is not None:
+        n = max(n, min(RAMP_STEPS_MAX, math.ceil(abs(offset[1] - offset[0]) / OFFSET_STEP)))
+    t0 = time.monotonic()
+    k = 0
+    while k < n:
+        if should_stop is not None and should_stop():
+            return
+        k = min(n, max(k + 1, int((time.monotonic() - t0) / seconds * n)))
+        x = k / n
+        if offset is not None:
+            o0, o1 = offset
+            gen.offset = o1 if k == n else o0 + (o1 - o0) * x
+        if amp is not None:
+            a0, a_min = amp
+            gen.amplitude = max(a0 * 0.01 ** x, a_min)
+        rem = t0 + seconds * x - time.monotonic()
+        if rem > 0:
+            time.sleep(rem)
+
+
 def ramp_down(gen, seconds=None):
     """Lower the amplitude of a running generator to 1 % in `seconds` (default
-    RAMP_SECONDS), logarithmically, so a following stop makes no audible click.
-    Does nothing for a stopped generator or a DC signal; never raises."""
+    RAMP_SECONDS), logarithmically, so a following stop makes no audible click. A DC
+    offset is brought to 0 V in the same time (a DC signal: the offset alone), so the stop
+    is no DC step into the amplifier either (review BOD10-2). Does nothing for a stopped
+    generator; never raises."""
     seconds = RAMP_SECONDS if seconds is None else seconds
     if seconds <= 0:
         return
     try:
-        if not (gen.is_running and gen.output_enable and gen.has_amplitude):
+        if not (gen.is_running and gen.output_enable):
             return
-        import libtiepie
-        if gen.signal_type == libtiepie.ST_DC:
+        amp = None
+        if gen.has_amplitude:
+            import libtiepie
+            if gen.signal_type != libtiepie.ST_DC:
+                a0, a_min = gen.amplitude, gen.amplitude_min
+                if a0 > max(a_min, 0.01):
+                    amp = (a0, a_min)
+        off = _offset(gen)
+        if amp is None and off is None:
             return
-        a0, a_min = gen.amplitude, gen.amplitude_min
-        if a0 <= max(a_min, 0.01):
+        _ramp(gen, seconds, amp=amp, offset=None if off is None else (off, 0.0))
+    except Exception:
+        pass
+
+
+def ramp_offset(gen, target, seconds=None, should_stop=None):
+    """Move the DC offset of a running generator linearly from its present value to
+    `target` in `seconds` (default RAMP_SECONDS), so switching an offset on is no step
+    into the amplifier (review BOD10-2). should_stop() true: stop where it is (a switch-off
+    ramps down from there). Without a ramp time the offset is set at once; never raises."""
+    seconds = RAMP_SECONDS if seconds is None else seconds
+    try:
+        o0 = float(gen.offset)
+        if seconds <= 0 or not math.isfinite(o0) or abs(target - o0) < OFFSET_MIN:
+            gen.offset = target
             return
-        for k in range(1, RAMP_STEPS + 1):
-            gen.amplitude = max(a0 * 0.01 ** (k / RAMP_STEPS), a_min)
-            time.sleep(seconds / RAMP_STEPS)
+        _ramp(gen, seconds, offset=(o0, target), should_stop=should_stop)
     except Exception:
         pass
 
 
 def generator_off(gen, ramp=True):
-    """Stop the generator and switch its output off, after a short amplitude ramp
-    (see ramp_down); each step on its own, so a failing stop() can't leave the output
-    enabled."""
+    """Stop the generator and switch its output off, after a short amplitude ramp and an
+    offset ramp to 0 V (see ramp_down); each step on its own, so a failing stop() can't
+    leave the output enabled."""
     if ramp:
         ramp_down(gen)
     try:

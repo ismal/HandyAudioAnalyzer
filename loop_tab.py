@@ -1,0 +1,2245 @@
+"""
+Feedback loop tab: the loop gain T(f) of an amplifier's global feedback loop and its stability
+margins, measured with the loop opened at the feedback resistor's secondary end, and the
+compensation / load what-if computed from the measured T (analysis in loop_gain.py).
+
+Wiring (power off and the capacitors discharged before rewiring; only for amplifiers with an
+output transformer - an OTL or a DC-coupled global loop must not be opened this way):
+
+    V1 cathode ──┬──[Rfb ∥ Cfb]──┬── X ◄── HS3 generator (offset 0 V)
+                [Rk]        [R_keep 47 Ω]  └──► CH1  Vx
+                 │               │
+                gnd             gnd
+    secondary tap (Rfb lifted) ──┬─────────► CH2  Vy
+                    [dummy load (∥ C under test), or open]
+    secondary common ────────────┴── gnd = HS3 ground
+    amplifier input shorted (or its normal source impedance)
+
+T = −Vy/Vx = −CH2/CH1 (closed loop = A/(1 + T); with negative feedback T is real and positive
+at mid-band). A full sweep: an idle check with the generator off (an amplifier that
+oscillates on its own with the loop open stops the run), 1 kHz at 5 mV pk (no signal at CH1,
+none at CH2, clipping: the run stops with the reason), up to the stop frequency, down to the
+start frequency, then points bisecting every crossover and ±180° crossing
+(loop_gain.refine_points, two passes). At each point the injected level is chosen so the
+amplifier output stays near the Vy target, Vx = Vy target / |T| of the neighbouring point
+(2 mV … Vx max at X), and measured again lower when the output is over twice the target,
+clipped or distorted (three times at one point stop the run); an output above Vy max (or
+above Max. output power into the load, Amplifier tab) stops the run at once. The generator
+stays on between points and ramps down at the end, also on Stop. Resolution per band:
+16 bit up to 60 kHz, 14 bit up to 1 MHz, 12 bit above. Points without a valid T (no signal
+at CH1 or CH2) are NaN: left out of the margins.
+
+Live trim repeats 12 points from fc_HF/3 to 3·f180_HF of the last full sweep until Stop and
+shows PM, GM and Ms (against the full sweep) while a trimmer is turned or Cfb changed.
+
+What-if (computed, nothing is driven): new Rfb / Cfb, a plate step network, another load
+(R, R ∥ C, C alone, open, a Zobel, a speaker curve) with the secondary's source impedance Zs
+from two runs at different loads (this sweep and a stored reference); the predicted T′, its
+margins against the measured ones, the closed-loop change (on the Bode tab's sweep when
+there is one) and the square wave (from the Square & stability tab's last record, else
+"loop only"). Suggest Cfb searches E12 values 0 … 1 nF over a set of loads.
+From the Bode tab: lower bounds of the margins from the closed-loop peak, and T from an
+open-loop and a closed-loop reference sweep (T = H_ol/H_cl − 1).
+"""
+
+import cmath
+import csv
+import math
+import os
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
+    QScrollArea, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget,
+)
+
+import bode_hs3
+import loop_gain as lg
+import step_analysis as sa
+import theme
+from bode_refs import RefSlot
+from dut_info import dut_rows
+from hs3_common import HS3_FS_MAX, Aborted, driver_error, probe_factors, wait
+from power_tab import LogAxis
+from si_units import fmt_freq, parse_freq
+
+OWNER = "Feedback loop"
+GEN_FMIN, GEN_FMAX = 1.0, 2e6
+GEN_MAX_VPK = 12.0          # the HS3 generator's own maximum
+GEN_MIN_VPK = 1e-4          # lowest generator amplitude the worker sets
+F_REF = lg.F_REF            # mid-band reference: the first point, polarity, feedback amount
+FIRST_VX = 5e-3             # V pk at X for the first point (1 kHz)
+VX_MIN = 2e-3               # V pk at X: the lowest injected level of the levelling …
+VX_MIN_RELEVEL = 2e-4       # … and of a re-level (an output still too high)
+VY_HIGH = 2.0               # output above this × the target: measured again lower
+VY_LOW = math.sqrt(2.0)     # output below target / this (−3 dB): measured once more, higher
+RELEVEL_TRIES = 3           # lowerings at one point before the run stops
+DEAD_IN_ROW = 3             # points in a row without a signal at CH1 stop the run
+MIN_T_FIRST_DB = -26.0      # |T(1 kHz)| below this: no loop gain at CH2 (dead / not connected)
+CH2_MIN = 2e-5              # Vy below this × Vx (or CH2_FLOOR_V): no signal at CH2
+CH2_FLOOR_V = 1e-5
+DIST_MAX = 0.10             # CH2 fit residual above this share of the fundamental: distorted
+DIST_MIN_V = 0.02           # … checked from this output level up (V pk; below it is noise)
+OPEN_VY_MAX = 0.5           # V rms: highest Vy target with the load open (small signal only)
+KDIV_GUESS = 0.48           # X / generator before the first point: 50 Ω into R_keep 47 Ω
+GEN_R = 50.0                # Ω, the HS3 generator's output resistance (simulator)
+R_KEEP = 47.0               # Ω, R_keep from X to ground (simulator)
+REFINE_PASSES = 2           # bisection passes after the sweep …
+REFINE_MAX = 30             # … with at most this many points each
+TRIM_POINTS = 12            # live trim: points per pass, fc_HF/3 … 3·f180_HF
+RES16_F_MAX = 60e3          # 16 bit up to here (195 kSa/s) …
+RES14_F_MAX = 1e6           # … 14 bit up to here (3.125 MSa/s), 12 bit above
+LF_SLOW = 20.0              # below: 10 settling periods, 10-period records
+IDLE_FS, IDLE_N = 10e6, 65536   # idle check: 12 bit, 6.5 ms of CH2
+IDLE_RANGE = 2.0            # V, CH2 range of the idle check
+RECORD_N = 10000            # samples per capture (as the Bode tab)
+SIM_SETTLE = 0.005          # s per point in Simulate
+CFB_LOAD_CS = (0.1e-6, 0.22e-6, 0.47e-6, 1e-6, 2.2e-6)   # Suggest Cfb: C across the load …
+CFB_C_ALONE = 0.47e-6                                     # … and a capacitor alone
+WHATIF_PPD = 48             # what-if grid: the measured T interpolated onto this many points
+                            # per decade, the network / load factors exact on it (a load
+                            # resonance is sharper than the sweep's grid)
+
+MODES = ["Full sweep", "Live trim"]
+VIEWS = ["Nyquist (compressed)", "Nichols", "Closed-loop change", "Square wave"]
+LOAD_KINDS = ["As measured", "Resistor", "R ∥ C", "C alone", "Open (no load)",
+              "R + Zobel", "Speaker (typical 2-way model)", "Speaker file…"]
+LK_SAME, LK_R, LK_RC, LK_C, LK_OPEN, LK_ZOBEL, LK_MODEL, LK_FILE = range(8)
+ZS_SOURCES = ["None", "This sweep + Ref 1", "This sweep + Ref 2", "Ref 1 + Ref 2"]
+BODE_SOURCES = ["Ref 1", "Ref 2", "Ref 3", "Ref 4", "Current sweep"]
+
+T_COLOR = "#1f77b4"
+PH_COLOR = "#d62728"
+S_COLOR = "#888888"
+PRED_COLOR = "#9467bd"
+TRIM_COLOR = "#b8860b"
+MARK_COLOR = "#cc0000"
+VERDICT_COLORS = dict(good="#2ca02c", marginal="#b35900", poor="#cc0000",
+                      unknown="#888888", none="#888888")
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def resolution_for(f):
+    """Resolution of a point at f: 16 bit up to 60 kHz, 14 bit up to 1 MHz, 12 bit above."""
+    return 16 if f <= RES16_F_MAX else 14 if f <= RES14_F_MAX else 12
+
+
+def sweep_grid(fstart, fstop, ppd, f_ref=F_REF):
+    """(first, up, down): the first frequency (f_ref when inside the sweep, else fstart), the
+    points above it in rising order and the points below it in falling order. ppd points per
+    decade at 10^(k/ppd), fstart and fstop included."""
+    k0 = math.ceil(math.log10(fstart) * ppd - 1e-9)
+    k1 = math.floor(math.log10(fstop) * ppd + 1e-9)
+    grid = {float(f"{10 ** (k / ppd):.6g}") for k in range(k0, k1 + 1)}
+    grid = {f for f in grid if fstart * (1 + 1e-9) < f < fstop * (1 - 1e-9)}
+    grid |= {fstart, fstop}
+    first = f_ref if fstart <= f_ref <= fstop else fstart
+    grid = sorted(f for f in grid if abs(f / first - 1) > 1e-9)
+    return first, [f for f in grid if f > first], [f for f in grid if f < first][::-1]
+
+
+def _finite(*v):
+    return all(x is not None and isinstance(x, (int, float)) and math.isfinite(x) for x in v)
+
+
+def points_t(points):
+    """(f, T) arrays from tab points or reference points: |T| in gain_db, ∠T in phase_deg;
+    NaN where a point has no valid value."""
+    f = np.array([float(p["freq_hz"]) for p in points], float)
+    T = np.array([10 ** (p["gain_db"] / 20) * cmath.exp(1j * math.radians(p["phase_deg"]))
+                  if _finite(p.get("gain_db"), p.get("phase_deg")) else complex(np.nan, np.nan)
+                  for p in points], complex)
+    return f, T
+
+
+def run_load(points):
+    """(R Ω or 0 = open, C F) of the run the points come from; None when not recorded (a
+    reference loaded from a CSV file)."""
+    for p in points:
+        if _finite(p.get("load_r")):
+            return float(p["load_r"]), float(p.get("load_c") or 0.0)
+    return None
+
+
+def load_z(f, load):
+    """Impedance of a run's load (R, C) at f; OPEN for no load."""
+    r, c = load
+    return lg.load_z(f, r if r > 0 else None, c if c > 0 else None)
+
+
+def load_text(load):
+    r, c = load
+    if r <= 0 and c <= 0:
+        return "open"
+    parts = [f"{r:g} Ω"] if r > 0 else []
+    if c > 0:
+        parts.append(f"{c * 1e6:.3g} µF" + ("" if parts else " alone"))
+    return " ∥ ".join(parts)
+
+
+def fmt_c(c):
+    if c is None:
+        return "–"
+    if c == 0:
+        return "none"
+    return lg._fmt_c(c)
+
+
+def _fmt(v, spec, unit="", none="–"):
+    return f"{v:{spec}}{unit}" if _finite(v) else none
+
+
+def dense_t(f, T, ppd=WHATIF_PPD):
+    """(f, T) on a denser grid for the what-if: the valid measured points plus ppd points
+    per decade between them, T interpolated (|T| dB and phase linear in log f)."""
+    ok = np.isfinite(T) & np.isfinite(f) & (f > 0)
+    f, T = np.asarray(f, float)[ok], np.asarray(T, complex)[ok]
+    if len(f) < 2:
+        return f, T
+    lo, hi = f.min(), f.max()
+    n = max(2, int(math.ceil(math.log10(hi / lo) * ppd)) + 1)
+    fd = np.unique(np.concatenate([f, np.geomspace(lo, hi, n)]))
+    return fd, lg.interp_t(f, T, fd)
+
+
+def vy_cap_pk(cfg):
+    """Highest allowed output (V pk): Vy max, and Max. output power into the run's load (or
+    the Amplifier tab's load when the run's is open)."""
+    cap = cfg.vy_max_rms
+    p = getattr(cfg, "max_power", None)
+    if p and p > 0 and cfg.r_power > 0:
+        cap = min(cap, math.sqrt(p * cfg.r_power))
+    return cap * math.sqrt(2.0)
+
+
+def write_sweep_csv(points, path, comments=()):
+    """The sweep as CSV (sorted by frequency): f, |T| dB, ∠T, Vx, Vy, the generator level and
+    the flags of every point; NaN cells empty."""
+    cols = ["freq_hz", "t_db", "t_deg", "vx_pk", "vy_pk", "gen_pk", "bits", "range_ch1",
+            "range_ch2", "captures", "clip_ch1", "clip_ch2", "dead_ch1", "dead_ch2",
+            "distortion", "relevels", "kind", "load_r", "load_c"]
+
+    def cell(v):
+        if isinstance(v, float) and not math.isfinite(v):
+            return ""
+        return v
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerows(comments)
+        w.writerow(cols)
+        for p in sorted(points, key=lambda p: p["freq_hz"]):
+            q = dict(p, t_db=p.get("gain_db"), t_deg=p.get("phase_deg"))
+            w.writerow([cell(q.get(k, "")) for k in cols])
+
+
+def results_rows(m, pred=None, search=None, trim=None):
+    """[quantity, value, unit] rows of a margins() result (and a what-if, a Cfb search and the
+    last live-trim pass) for the results CSV."""
+    rows = [["verdict", m["verdict"], ""], ["polarity", m["polarity"], ""],
+            ["feedback", m["feedback_db"], "dB"], ["T at f_ref", m["t_ref_db"], "dB"],
+            ["f_ref", m["f_ref"], "Hz"]]
+    for side in ("hf", "lf"):
+        s = m[side]
+        tag = side.upper()
+        rows += [[f"fc_{tag}", s["fc_hz"], "Hz"], [f"PM_{tag}", s["pm_deg"], "deg"],
+                 [f"f180_{tag}", s["f180_hz"], "Hz"], [f"GM_{tag}", s["gm_db"], "dB"],
+                 [f"Ms_{tag}", s["ms_db"], "dB"], [f"verdict_{tag}", s["verdict"], ""]]
+    rows += [["Ms", m["ms_db"], "dB"], ["f_Ms", m["f_ms_hz"], "Hz"], ["Mt", m["mt_db"], "dB"],
+             ["f_Mt", m["f_mt_hz"], "Hz"], ["encirclements", m["encirclements"], ""],
+             ["stable", m["stable"], ""], ["conditional", m["conditional"], ""]]
+    rows += [["reason", r, ""] for r in m["reasons"]]
+    rows += [["warning", w, ""] for w in m["warnings"]]
+    if pred is not None:
+        a = pred["compare"]["after"]
+        rows.append(["what-if", pred["label"], ""])
+        for side in ("hf", "lf"):
+            s = a[side]
+            tag = side.upper()
+            rows += [[f"what-if fc_{tag}", s["fc_hz"], "Hz"],
+                     [f"what-if PM_{tag}", s["pm_deg"], "deg"],
+                     [f"what-if GM_{tag}", s["gm_db"], "dB"]]
+        rows += [["what-if Ms", a["ms_db"], "dB"], ["what-if verdict", a["verdict"], ""]]
+        rows += [["what-if warning", w, ""] for w in pred["compare"]["warnings"]]
+    if search is not None:
+        rows.append(["Suggest Cfb loads", " | ".join(search["loads"]), ""])
+        for r in search["rows"]:
+            w = r["worst"]
+            rows.append([f"Cfb {fmt_c(r['cfb'])}",
+                         f"PM_HF {_fmt(w['pm_hf_deg'], '.1f')} / GM_HF "
+                         f"{_fmt(w['gm_hf_db'], '.1f')} / Ms {_fmt(w['ms_db'], '.1f')}"
+                         + ("" if w["stable"] else " / unstable"), "worst case"])
+        rows.append(["Cfb proposed", search["proposed"], "F"])
+        rows.append(["Cfb reason", search["reason"], ""])
+    if trim is not None:
+        t = trim["margins"]["hf"]
+        rows += [["live trim pass", trim["n"], ""], ["live trim PM_HF", t["pm_deg"], "deg"],
+                 ["live trim GM_HF", t["gm_db"], "dB"],
+                 ["live trim Ms", trim["margins"]["ms_db"], "dB"]]
+    return [[q, "" if isinstance(v, float) and not math.isfinite(v) else
+             "" if v is None else v, u] for q, v, u in rows]
+
+
+def write_results_csv(rows, path, comments=()):
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerows(comments)
+        w.writerow(["quantity", "value", "unit"])
+        w.writerows(rows)
+
+
+# --------------------------------------------------------------------------- #
+# Instruments
+# --------------------------------------------------------------------------- #
+class LoopHS3(bode_hs3.HS3):
+    """bode_hs3.HS3 with the resolution set per point and the last capture kept (the
+    distortion check of the output)."""
+    last = None
+
+    def set_resolution(self, bits):
+        self.scp.resolution = bits
+        return float(self.sample_rate_max)
+
+    def acquire(self, fs, n):
+        out = super().acquire(fs, n)
+        self.last = out
+        return out
+
+
+class SimLoop(bode_hs3.Simulated):
+    """The loop wiring on a loop_gain.LoopModel amplifier: CH1 = X (the generator through its
+    50 Ω into R_keep ∥ (Rfb + Rk)), CH2 = the open secondary, hard-clipped at the model's
+    vy_clip. Faults for the tests: no signal at CH1 or CH2, an idle oscillation (osc_v V rms
+    at 1.3 MHz on CH2)."""
+
+    def __init__(self, model, resolution=16, dead_ch1=False, dead_ch2=False, osc_v=0.0,
+                 noise=3e-4, hum=0.0, mains=50.0):
+        super().__init__(noise=noise, hum=hum, mains=mains, resolution=resolution)
+        self.model = model
+        self.dead_ch1, self.dead_ch2, self.osc_v = dead_ch1, dead_ch2, osc_v
+        self.amp = 0.0
+        self.running = False
+        self.last = None
+        self._h = {}
+
+    def set_model(self, model):
+        self.model = model
+        self._h = {}
+
+    def kdiv(self):
+        rx = 1 / (1 / R_KEEP + 1 / (self.model.rfb + self.model.rk))
+        return rx / (GEN_R + rx)
+
+    def set_resolution(self, bits):
+        self.resolution = int(bits)
+        self.sample_rate_max = HS3_FS_MAX[self.resolution]
+        return self.sample_rate_max
+
+    def start_generator(self, f, amplitude):
+        self.running = True
+        return super().start_generator(f, amplitude)
+
+    def transfer_h(self, f):
+        h = self._h.get(f)
+        if h is None:
+            h = self._h[f] = -complex(self.model.measured_t([f])[0])
+        return h
+
+    def acquire(self, fs, n):
+        if self.should_stop is not None and self.should_stop():
+            raise Aborted
+        fs = min(fs, self.sample_rate_max)
+        t = np.arange(n) / fs + self.rng.uniform(0, 1)
+        w = 2 * np.pi * self.f * t
+        vx = self.amp * self.kdiv() if self.running else 0.0
+        x1 = np.zeros(n) if self.dead_ch1 else vx * np.cos(w)
+        if vx > 0 and not self.dead_ch2:
+            h = self.transfer_h(self.f)
+            x2 = np.clip(vx * abs(h) * np.cos(w + cmath.phase(h)), -self.model.vy_clip,
+                         self.model.vy_clip)
+        else:
+            x2 = np.zeros(n)
+        if self.osc_v:
+            x2 = x2 + self.osc_v * math.sqrt(2) * np.sin(2 * np.pi * 1.3e6 * t)
+        out = []
+        tm = np.arange(n) / fs
+        th = self.rng.uniform(0, 2 * np.pi)
+        for ch, x in enumerate((x1, x2)):
+            r = self.rng_v[ch]
+            x = x + self.rng.normal(0, self.noise, n)
+            if self.hum and ch == 1:
+                x = x + self.hum * np.cos(2 * np.pi * self.mains * tm + th)
+            q = 2 * r / 2 ** self.resolution
+            out.append(np.clip(np.round(x / q) * q, -r, r))
+        self.last = (fs, out[0], out[1])
+        return self.last
+
+    def close(self):
+        self.amp, self.running = 0.0, False      # the generator ramps down, output off
+
+
+# --------------------------------------------------------------------------- #
+# Worker
+# --------------------------------------------------------------------------- #
+class LoopWorker(QThread):
+    point = Signal(object)          # one measured point (dict)
+    trim_pass = Signal(object)      # live trim: dict(n, points)
+    progress = Signal(int, int)
+    status = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self._stop = False
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._restart = False
+        self._amp = None
+        self._bits = None
+        self._dead_row = 0
+        self.kdiv = KDIV_GUESS
+        self.dev = None
+        self.notes = []
+
+    # ---- control from the GUI ----
+    def stop(self):
+        self._stop = True
+
+    def set_gen_limit(self, lim):
+        """The Amplifier tab's generator limit changed: adopted at once, the generator
+        lowered (and the point measured again) when it is above it."""
+        with self._lock:
+            self._pending["gen_limit"] = float(lim)
+
+    def set_max_power(self, p):
+        """Max. output power changed: the output cap follows at once."""
+        with self._lock:
+            self._pending["max_power"] = float(p)
+
+    def set_sim_model(self, model):
+        """Simulate, live trim: the amplifier changed (Cfb turned)."""
+        with self._lock:
+            self._pending["model"] = model
+
+    def _adopt(self, dev):
+        """Take over pending changes; True when the generator had to be lowered."""
+        with self._lock:
+            pend, self._pending = self._pending, {}
+        if not pend:
+            return False
+        c = self.cfg
+        if "model" in pend and hasattr(dev, "set_model"):
+            dev.set_model(pend["model"])
+        for k in ("gen_limit", "max_power"):
+            if k in pend:
+                setattr(c, k, pend[k])
+        c.vy_cap_pk = vy_cap_pk(c)
+        lim = min(GEN_MAX_VPK, c.gen_limit)
+        if self._amp is not None and self._amp > lim + 1e-12:
+            self._set_amp(dev, lim)
+            self.status.emit(f"⚠ Generator limit lowered to {lim:g} V pk (Amplifier tab): "
+                             "the point is measured again.")
+            return True
+        return False
+
+    def _abort_check(self, dev):
+        if self._stop:
+            return True
+        if self._adopt(dev):
+            self._restart = True
+            return True
+        return False
+
+    def _set_amp(self, dev, a):
+        self._amp = a
+        dev.set_amplitude(a)
+
+    def _gen_for(self, vx):
+        c = self.cfg
+        return min(max(vx / self.kdiv, GEN_MIN_VPK), GEN_MAX_VPK, c.gen_limit)
+
+    def _vx_for(self, t_abs):
+        """Injected level for a point where |T| is about t_abs."""
+        c = self.cfg
+        if not _finite(t_abs) or t_abs <= 0:
+            return c.vx_max
+        return min(max(c.vy_target_pk / t_abs, VX_MIN), c.vx_max)
+
+    # ---- one point ----
+    def _distortion(self, dev, f):
+        """CH2's sine-fit residual (hum terms removed) over its fundamental, both rms."""
+        last = getattr(dev, "last", None)
+        if last is None:
+            return 0.0
+        fs, _, x2 = last
+        hum = bode_hs3.hum_terms(f, fs, len(x2), self.cfg.mains)[0]
+        p, sigma = bode_hs3._fit_sine(np.asarray(x2, float), fs, f, hum)
+        a = abs(p) / math.sqrt(2)
+        return sigma / a if a > 0 else 0.0
+
+    def _measure(self, dev, f, vx_want, kind, rng, first=False):
+        c = self.cfg
+        target = c.vy_target_pk
+        down, up, relevels = 0, False, 0
+        while True:
+            if self._stop:
+                raise Aborted
+            self._adopt(dev)
+            bits = resolution_for(f)
+            if bits != self._bits:
+                dev.set_resolution(bits)
+                self._bits = bits
+            amp = self._gen_for(vx_want)
+            self._set_amp(dev, amp)
+            f_act = dev.set_frequency(f)
+            self._restart = False
+            slow = f < LF_SLOW
+            try:
+                wait(SIM_SETTLE if c.simulate else 0.05 + (10.0 if slow else 5.0) / f_act,
+                     lambda: self._abort_check(dev))
+                args = SimpleNamespace(mode="transfer", mains=c.mains, record_length=RECORD_N,
+                                       periods=10 if slow else 20, amplitude=amp)
+                r = bode_hs3.measure_point(dev, f_act, args, rng)
+            except Aborted:
+                if self._stop or not self._restart:
+                    raise
+                continue                         # the limit changed: measure again
+            if self._adopt(dev):
+                continue
+            if r.get("dead_ch1"):
+                return self._point(r, f_act, amp, kind, relevels, dead1=True)
+            vx, vy = float(r["vin_pk"]), float(r["vout_pk"])
+            if amp > 0 and vx > 0 and math.isfinite(vx):
+                self.kdiv = vx / amp
+            if vy > c.vy_cap_pk:
+                raise RuntimeError(
+                    f"Stopped: the amplifier output reached {vy / math.sqrt(2):.3g} V rms at "
+                    f"{fmt_freq(f_act)} ({vx * 1e3:.3g} mV pk at X), above the limit of "
+                    f"{c.vy_cap_pk / math.sqrt(2):.3g} V rms (Vy max, and Max. output power "
+                    "into the load on the Amplifier tab). Check the wiring: CH2 must be on the "
+                    "secondary tap Rfb came from, with the loop open.")
+            dist = self._distortion(dev, f_act) if vy >= DIST_MIN_V else 0.0
+            clip = bool(r["clip_ch1"] or r["clip_ch2"])
+            if clip or dist > DIST_MAX or vy > VY_HIGH * target:
+                why = ("clipped" if clip else
+                       f"distorted ({dist * 100:.0f} % residual)" if dist > DIST_MAX else
+                       f"{vy / target:.1f} × the target")
+                if first:
+                    raise RuntimeError(
+                        f"The output at {fmt_freq(f_act)} is {why} already at "
+                        f"{vx * 1e3:.3g} mV pk at X. The amplifier may be overloaded or "
+                        "oscillating, or a channel is on the wrong node (CH1 on X, CH2 on the "
+                        "secondary tap). Check the wiring and the Oscillation check (Square & "
+                        "stability tab).")
+                down += 1
+                relevels += 1
+                if down > RELEVEL_TRIES:
+                    raise RuntimeError(
+                        f"Stopped: the output at {fmt_freq(f_act)} was still {why} after "
+                        f"lowering the injected level {RELEVEL_TRIES} times "
+                        f"({vx * 1e3:.3g} mV pk at X). Is the amplifier clipping or "
+                        "oscillating? Lower the Vy target.")
+                factor = 0.3 if clip else 0.5 if dist > DIST_MAX else 0.9 * target / vy
+                vx_want = max(VX_MIN_RELEVEL, vx * factor)
+                self.status.emit(f"{fmt_freq(f_act)}: output {why}, measured again lower…")
+                continue
+            if (not first and not up and 0 < vy < target / VY_LOW
+                    and vx < 0.7 * c.vx_max):
+                up = True
+                relevels += 1
+                vx_want = min(c.vx_max, vx * target / vy)
+                continue
+            return self._point(r, f_act, amp, kind, relevels, dist=dist)
+
+    def _point(self, r, f, amp, kind, relevels, dead1=False, dist=0.0):
+        vx, vy = float(r["vin_pk"]), float(r["vout_pk"])
+        dead2 = (not dead1) and not (vy >= max(CH2_FLOOR_V, CH2_MIN * vx))
+        ok = not (dead1 or dead2 or r["clip_ch1"] or r["clip_ch2"])
+        t_db = t_deg = float("nan")
+        if ok and _finite(r.get("gain_db"), r.get("phase_deg")):
+            T = -10 ** (r["gain_db"] / 20) * cmath.exp(1j * math.radians(r["phase_deg"]))
+            t_db = 20 * math.log10(max(abs(T), 1e-12))
+            t_deg = math.degrees(cmath.phase(T))
+        self._dead_row = self._dead_row + 1 if dead1 else 0
+        if self._dead_row >= DEAD_IN_ROW:
+            raise RuntimeError(
+                f"No signal at CH1 at {DEAD_IN_ROW} points in a row (last {fmt_freq(f)}): "
+                "check the generator connection to X and the CH1 probe and ground.")
+        return dict(freq_hz=float(f), gain_db=t_db, phase_deg=t_deg, vx_pk=vx, vy_pk=vy,
+                    gen_pk=float(amp), bits=self._bits, range_ch1=r["range_ch1"],
+                    range_ch2=r["range_ch2"], captures=r["captures"],
+                    clip_ch1=bool(r["clip_ch1"]), clip_ch2=bool(r["clip_ch2"]),
+                    dead_ch1=bool(dead1), dead_ch2=bool(dead2), distortion=float(dist),
+                    relevels=relevels, kind=kind, aliased=bool(r.get("aliased")),
+                    load_r=self.cfg.load_r, load_c=self.cfg.load_c)
+
+    # ---- the run ----
+    def _idle_check(self, dev, rng):
+        """Generator off (X held at ground by R_keep): an amplifier that oscillates on its own
+        with the loop open (an unstable local loop) stops the run."""
+        self.status.emit("Idle check: generator off, looking for an oscillation at CH2…")
+        fs_max = dev.set_resolution(12)
+        self._bits = 12
+        rng[1] = dev.set_range(1, IDLE_RANGE)
+        fs, _, x2 = dev.acquire(min(IDLE_FS, fs_max), IDLE_N)
+        x2 = np.asarray(x2, float)
+        clipped = bool(np.max(np.abs(x2)) >= bode_hs3.CLIP_FRACTION * rng[1])
+        osc = sa.oscillation(x2, fs, None)
+        if clipped or osc["verdict"] == "oscillation":
+            what = ("CH2 clipped on its range" if clipped else
+                    f"{osc['level'] * 1e3:.3g} mV rms near {fmt_freq(osc['line_f'])}")
+            raise RuntimeError(
+                f"The amplifier oscillates on its own with the loop open and no signal "
+                f"({what}): a local loop is unstable. Fix that first (Square & stability → "
+                "Oscillation check); the loop gain cannot be measured while it oscillates.")
+        if osc["verdict"] == "note":
+            self.notes.append(f"idle: {osc['level'] * 1e3:.2g} mV rms near "
+                              f"{fmt_freq(osc['line_f'])} at CH2 (RF pickup?)")
+
+    def _check_first(self, p):
+        if p["dead_ch1"]:
+            raise RuntimeError(
+                f"No signal at CH1 at {fmt_freq(p['freq_hz'])}: check that the generator "
+                "drives X (the lifted end of Rfb, with R_keep to ground) and that CH1 is on X "
+                "with its ground on the amplifier ground.")
+        if p["dead_ch2"] or not _finite(p["gain_db"]) or p["gain_db"] < MIN_T_FIRST_DB:
+            g = _fmt(p["gain_db"], ".1f", " dB", "no signal")
+            raise RuntimeError(
+                f"Hardly any loop gain at CH2: |T| at {fmt_freq(p['freq_hz'])} is {g} "
+                f"(Vy {p['vy_pk'] * 1e3:.3g} mV pk for Vx {p['vx_pk'] * 1e3:.3g} mV pk). "
+                "Check that CH2 is on the secondary tap Rfb came from, that the amplifier is "
+                "on and warmed up, and that X feeds the cathode through Rfb.")
+
+    def _emit(self, p, done, total):
+        self.point.emit(p)
+        self.progress.emit(done, total)
+
+    def _run_sweep(self, dev, rng):
+        c = self.cfg
+        self._idle_check(dev, rng)
+        total = 1 + len(c.up) + len(c.down)
+        self.progress.emit(0, total)
+        if self._stop:
+            raise Aborted
+        self._adopt(dev)
+        amp0 = self._gen_for(FIRST_VX)
+        dev.start_generator(c.first, amp0)
+        self._amp = amp0
+        self.status.emit(f"First point: {fmt_freq(c.first)} at {FIRST_VX * 1e3:g} mV pk at X…")
+        p = self._measure(dev, c.first, FIRST_VX, "first", rng, first=True)
+        self._check_first(p)
+        pts = [p]
+        done = 1
+        self._emit(p, done, total)
+        for seq, what in ((c.up, "up to"), (c.down, "down to")):
+            prev = p
+            if seq:
+                self.status.emit(f"Sweeping {what} {fmt_freq(seq[-1])}…")
+            for f in seq:
+                q = self._measure(dev, f, self._vx_for(10 ** (prev["gain_db"] / 20)),
+                                  "sweep", rng)
+                pts.append(q)
+                done += 1
+                self._emit(q, done, total)
+                if _finite(q["gain_db"]):
+                    prev = q
+        for k in range(REFINE_PASSES):
+            f, T = points_t(pts)
+            new = lg.refine_points(f, T, 3)
+            if not len(new):
+                break
+            if len(new) > REFINE_MAX:            # the brackets nearest the crossings first
+                new = new[np.linspace(0, len(new) - 1, REFINE_MAX).round().astype(int)]
+            total += len(new)
+            self.status.emit(f"Refining the crossings (pass {k + 1}, {len(new)} points)…")
+            for fn in new:
+                tn = lg.interp_t(f, T, [fn])[0]
+                q = self._measure(dev, float(fn), self._vx_for(abs(tn)), "refine", rng)
+                pts.append(q)
+                done += 1
+                self._emit(q, done, total)
+
+    def _run_trim(self, dev, rng):
+        c = self.cfg
+        self._idle_check(dev, rng)
+        lf_, lT = np.asarray(c.level_f, float), np.asarray(c.level_T, complex)
+        freqs = list(c.trim_freqs)
+        if self._stop:
+            raise Aborted
+        self._adopt(dev)
+        t0 = lg.interp_t(lf_, lT, [freqs[0]])[0]
+        amp0 = self._gen_for(self._vx_for(abs(t0)))
+        dev.start_generator(freqs[0], amp0)
+        self._amp = amp0
+        k = 0
+        while not self._stop:
+            k += 1
+            pts = []
+            for i, f in enumerate(freqs):
+                tn = lg.interp_t(lf_, lT, [f])[0]
+                pts.append(self._measure(dev, f, self._vx_for(abs(tn)), "trim", rng))
+                self.progress.emit(i + 1, len(freqs))
+            self.trim_pass.emit(dict(n=k, points=pts))
+            self.status.emit(f"Live trim: pass {k} done (Stop ends it)…")
+            # the next pass is levelled with this one (T follows the trimmer)
+            pf, pT = points_t(pts)
+            ok = np.isfinite(pT)
+            if ok.sum() >= 2:
+                keep = (lf_ < pf[ok].min()) | (lf_ > pf[ok].max())
+                lf_ = np.concatenate([lf_[keep], pf[ok]])
+                lT = np.concatenate([lT[keep], pT[ok]])
+                order = np.argsort(lf_)
+                lf_, lT = lf_[order], lT[order]
+
+    def run(self):
+        c = self.cfg
+        dev = None
+        try:
+            self.status.emit("Opening instrument…")
+            if c.simulate:
+                sim = dict(getattr(c, "sim_faults", {}) or {})
+                dev = SimLoop(c.model, **sim)
+            else:
+                dev = LoopHS3(12, probes=c.probes)
+            self.dev = dev
+            dev.should_stop = lambda: self._abort_check(dev)
+            if self._stop:
+                self.status.emit("Stopped")
+                return
+            rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
+            dev.set_generator_trigger(False)
+            if c.trim:
+                self._run_trim(dev, rng)
+            else:
+                self._run_sweep(dev, rng)
+            note = ("  ⚠ " + "; ".join(self.notes)) if self.notes else ""
+            self.status.emit(("Stopped" if self._stop else "Done") + note)
+        except Aborted:
+            self.status.emit("Stopped")
+        except Exception as e:
+            self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+        finally:
+            if dev is not None:
+                dev.close()                     # ramps the generator down, output off
+
+
+# --------------------------------------------------------------------------- #
+# Tab
+# --------------------------------------------------------------------------- #
+def _spin(lo, hi, value, decimals, suffix, step=None, special=None, tip=""):
+    w = QDoubleSpinBox()
+    w.setRange(lo, hi)
+    w.setDecimals(decimals)
+    w.setValue(value)
+    w.setSuffix(suffix)
+    if step is not None:
+        w.setSingleStep(step)
+    if special:
+        w.setSpecialValueText(special)
+    if tip:
+        w.setToolTip(tip)
+    return w
+
+
+class LoopTab(QWidget):
+    def __init__(self, busy=None):
+        super().__init__()
+        self.busy = busy
+        self.setup = None                 # the Amplifier tab, set by the main window
+        self.bode_tab = None              # Bode plot and Square & stability tabs: their data
+        self.step_tab = None              # for the closed-loop and square-wave predictions
+        self.worker = None
+        self.cfg = None
+        self._holding = False
+        self._run = 0
+        self.points = []                  # the shown full sweep
+        self.margins = None               # loop_gain.margins of it (corrected if asked)
+        self._base = None                 # (f, T) behind the margins
+        self._base_note = ""
+        self.trim = None                  # the last live-trim pass: dict(n, points, margins)
+        self.pred = None                  # the what-if prediction
+        self.search = None                # the last Suggest Cfb
+        self._speaker = None              # what-if speaker: list of (f, Z)
+        self._speaker_name = ""
+        self._sim_kw = {}                 # Simulate: LoopModel changes and faults (tests)
+
+        # ---- wiring ----
+        self.wiring = QLabel(
+            "<b>Wiring</b> (power off to rewire): lift the secondary end of Rfb (with Cfb) "
+            "= X; R_keep 47 Ω from X to ground; generator → X and CH1; CH2 → the secondary "
+            "tap Rfb came from; dummy load on; amplifier input shorted. Both 1:1, DC.")
+        self.wiring.setWordWrap(True)
+        self.sketch = QLabel(
+            "<pre style='font-family: Consolas, monospace;'>"
+            "cathode ─[Rfb∥Cfb]─┬─ X ◄ GEN\n"
+            "   [Rk]       [47 Ω] └► CH1\n"
+            "secondary tap ─┬────► CH2\n"
+            "           [load]  (Rfb lifted)</pre>")
+        self._wired = QCheckBox("Wiring checked (see tooltip)")
+        self._wired.setToolTip(
+            "Needed before a run on the HS3 (not in Simulate):\n"
+            "• an amplifier with an output transformer (not an OTL or a DC-coupled loop)\n"
+            "• the wiring was changed with the power off and the capacitors discharged\n"
+            "• R_keep (47 Ω) from X to ground is fitted\n"
+            "• the dummy load is connected (or 'open' set: small signal only)\n"
+            "• the amplifier input is shorted (or has its normal source impedance)\n"
+            "After the test reconnect Rfb (swapped if the polarity was positive) and check\n"
+            "with the Square wave and the Oscillation check.")
+        w_lay = QVBoxLayout()
+        w_lay.addWidget(self.wiring)
+        w_lay.addWidget(self.sketch)
+        w_lay.addWidget(self._wired)
+        w_box = QGroupBox("Loop opened at the Rfb end")
+        w_box.setLayout(w_lay)
+
+        # ---- sweep ----
+        self.mode = QComboBox()
+        self.mode.addItems(MODES)
+        self.mode.setToolTip(
+            "Full sweep: start … stop frequency with the crossings refined.\n"
+            "Live trim: 12 points from fc_HF/3 to 3·f180_HF of the last full sweep, repeated\n"
+            "until Stop, for turning a trimmer across Rfb or changing Cfb.")
+        self.fstart = QLineEdit("1")
+        self.fstop = QLineEdit("2M")
+        for w in (self.fstart, self.fstop):
+            w.setToolTip("Hz. Accepts 1, 10, 1k, 2M …  (HS3 generator: 1 Hz … 2 MHz). The low-\n"
+                         "frequency crossover of a valve amplifier can lie near 1 Hz: start low.")
+        self.ppd = QSpinBox()
+        self.ppd.setRange(3, 48)
+        self.ppd.setValue(12)
+        self.ppd.setToolTip("Points per decade (log spaced); crossings are refined afterwards.")
+        self.vy_target = _spin(0.01, 5.0, 0.3, 3, " V rms", 0.05, tip=(
+            "Output level the injection is set for at every point (0.3 V rms = 11 mW into\n"
+            "8 Ω): small signal. The injected Vx = Vy target / |T|, from 2 mV pk up to Vx max."))
+        self.vy_max = _spin(0.05, 20.0, 2.0, 2, " V rms", 0.1, tip=(
+            "The run stops when the output exceeds this (or Max. output power into the\n"
+            "load, Amplifier tab). Must be at least twice the Vy target."))
+        self.vx_max = _spin(0.01, GEN_MAX_VPK, 1.0, 3, " V pk", 0.1, tip=(
+            "Highest injected level at X (where |T| is small). The generator itself stays\n"
+            "within the Amplifier tab's generator limit."))
+        self.load_r = _spin(0.0, 1000.0, 8.0, 2, " Ω", special="open", tip=(
+            "The dummy load during the run (0 = open: small signal only). Recorded with the\n"
+            "sweep: the load what-if and the Zs estimate use it."))
+        self.load_c = _spin(0.0, 10.0, 0.0, 3, " µF", 0.1, special="none",
+                            tip="Capacitor across the load during the run (0 = none).")
+        self.simulate = QCheckBox("Simulate (no hardware)")
+        self.simulate.setToolTip(
+            "A valve amplifier model (loop_gain.LoopModel: about 20 dB of feedback, an OPT\n"
+            "resonance, three LF poles) with the Rk, Rfb, Cfb, step network and load set here.")
+        self.limits = QLabel()
+        self.limits.setWordWrap(True)
+        form = QFormLayout()
+        form.addRow("Mode", self.mode)
+        form.addRow("Start frequency", self.fstart)
+        form.addRow("Stop frequency", self.fstop)
+        form.addRow("Points / decade", self.ppd)
+        form.addRow("Vy target", self.vy_target)
+        form.addRow("Vy max", self.vy_max)
+        form.addRow("Vx max", self.vx_max)
+        form.addRow("Load (run)", self.load_r)
+        form.addRow("C across load", self.load_c)
+        form.addRow(self.simulate)
+        form.addRow(self.limits)
+        s_box = QGroupBox("Sweep")
+        s_box.setLayout(form)
+
+        self.start_btn = QPushButton("Start")
+        theme.set_role(self.start_btn, "start")
+        self.stop_btn = QPushButton("Stop")
+        theme.set_role(self.stop_btn, "stop")
+        self.stop_btn.setEnabled(False)
+        self.save_btn = QPushButton("Save CSV…")
+        self.save_btn.setToolTip("The sweep: f, |T|, ∠T, Vx, Vy, generator level and flags.")
+        self.results_btn = QPushButton("Save results…")
+        self.results_btn.setToolTip("Margins, verdict, reasons, the what-if and Suggest Cfb.")
+        for b in (self.save_btn, self.results_btn):
+            b.setEnabled(False)
+        self.start_btn.clicked.connect(self.start)
+        self.stop_btn.clicked.connect(self.stop)
+        self.save_btn.clicked.connect(self.save_csv)
+        self.results_btn.clicked.connect(self.save_results)
+        self.progress = QProgressBar()
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+
+        # ---- feedback network ----
+        self.rk = _spin(1.0, 100e3, 220.0, 1, " Ω", tip="Cathode resistor (unbypassed) of V1.")
+        self.rfb = _spin(10.0, 1e6, 4700.0, 0, " Ω", 100, tip="Feedback resistor.")
+        self.cfb = _spin(0.0, 100e3, 0.0, 0, " pF", 10, special="none",
+                         tip="Lead capacitor across Rfb now (0 = none). In Simulate it can\n"
+                             "be changed during Live trim, as a trimmer would be.")
+        self.correct = QCheckBox("Correct for the opened loop")
+        self.correct.setToolTip(
+            "With Rfb lifted it no longer loads the secondary: T reads high by\n"
+            "(1 + Zs∥ZL / (Zfb + Zk)), well under 0.1 dB in most amplifiers. Undone with Zs\n"
+            "from two runs (What-if → Zs from) or the Zs typed below.")
+        self.zs_ohm = _spin(0.0, 1000.0, 0.0, 2, " Ω", 0.5, special="from two runs", tip=(
+            "Open-loop source impedance at the secondary (resistive), for the correction when\n"
+            "no two runs are stored (0 = from two runs)."))
+        nf = QFormLayout()
+        nf.addRow("Rk", self.rk)
+        nf.addRow("Rfb", self.rfb)
+        nf.addRow("Cfb now", self.cfb)
+        nf.addRow(self.correct)
+        nf.addRow("Zs", self.zs_ohm)
+        n_box = QGroupBox("Feedback network")
+        n_box.setLayout(nf)
+
+        # ---- what-if ----
+        self.rfb_new = _spin(0.0, 1e6, 0.0, 0, " Ω", 100, special="unchanged")
+        self.cfb_new = _spin(-1.0, 100e3, -1.0, 0, " pF", 10, special="unchanged",
+                             tip="New Cfb (0 = none, 'unchanged' = as now).")
+        self.node_r = _spin(0.0, 10e3, 38.5, 1, " kΩ", 1, special="unknown", tip=(
+            "Step network: resistance of V1's plate node, ≈ R_L ∥ r_p ∥ R_g."))
+        self.node_c = _spin(0.0, 10e3, 330.0, 0, " pF", 10, tip=(
+            "Step network: capacitance of the node (the next stage's Miller C)."))
+        self.rs_now = _spin(0.0, 1e4, 33.0, 2, " kΩ", 1, tip="Step network Rs now.")
+        self.cs_now = _spin(0.0, 1e5, 150.0, 0, " pF", 10, special="none",
+                            tip="Step network Cs now (0 = no step network).")
+        self.rs_new = _spin(0.0, 1e4, 33.0, 2, " kΩ", 1, tip="Step network Rs new.")
+        self.cs_new = _spin(-1.0, 1e5, -1.0, 0, " pF", 10, special="unchanged",
+                            tip="Step network Cs new (0 = removed, 'unchanged' = no change).")
+        # before load_to: a settings load gives the file (and the 'File: …' item) first
+        self.speaker_file = QLineEdit(self)
+        self.speaker_file.hide()
+        self.speaker_file.editingFinished.connect(self._on_speaker_file)
+        self.load_to = QComboBox()
+        self.load_to.addItems(LOAD_KINDS)
+        self.load_to.setToolTip("The load to predict for (needs Zs: two stored runs at "
+                                "different loads, see Zs from).")
+        self.r_new = _spin(0.0, 1000.0, 8.0, 2, " Ω")
+        self.c_new = _spin(0.0, 10.0, 0.47, 3, " µF", 0.1)
+        self.zobel_r = _spin(0.1, 1000.0, 10.0, 1, " Ω", tip="Zobel resistor")
+        self.zobel_c = _spin(0.001, 10.0, 0.1, 3, " µF", 0.01, tip="Zobel capacitor")
+        self.zs_src = QComboBox()
+        self.zs_src.addItems(ZS_SOURCES)
+        self.zs_src.setToolTip(
+            "Zs, the secondary's open-loop source impedance, from two runs at different loads\n"
+            "(the same tap and level; feedback taken from the loaded node): this sweep and a\n"
+            "reference stored from this tab, or two references. T(ZL) = T_open·ZL/(ZL + Zs).")
+        self.view = QComboBox()
+        self.view.addItems(VIEWS)
+        self.view.setToolTip("The plot next to the Bode plot.")
+        self.predict_btn = QPushButton("Predict")
+        theme.set_role(self.predict_btn, "alt")
+        self.predict_btn.setToolTip("Predict T′ for the new values (computed only: verify by "
+                                    "measurement after soldering).")
+        self.suggest_btn = QPushButton("Suggest Cfb")
+        self.suggest_btn.setToolTip(
+            "E12 values 0 … 1 nF: the margins at every load (with Zs: nominal, ∥ 0.1 … 2.2 µF,\n"
+            "open, 0.47 µF alone; without: the measured load); proposes the lowest worst-case\n"
+            "Ms with PM_HF ≥ 45° at the nominal load.")
+        self.use_cfb_btn = QPushButton("Use")
+        self.use_cfb_btn.setToolTip("Put the proposed Cfb into the what-if and predict.")
+        self.use_cfb_btn.setEnabled(False)
+        self.clear_pred_btn = QPushButton("Clear")
+        self.clear_pred_btn.setToolTip("Remove the prediction from the plots.")
+        self.predict_btn.clicked.connect(self.predict)
+        self.suggest_btn.clicked.connect(self.suggest_cfb)
+        self.use_cfb_btn.clicked.connect(self._use_cfb)
+        self.clear_pred_btn.clicked.connect(self.clear_prediction)
+        self.load_to.activated.connect(self._on_load_kind)
+        self.load_to.currentIndexChanged.connect(self._load_rows)
+        wf = QFormLayout()
+        wf.addRow("Rfb new", self.rfb_new)
+        wf.addRow("Cfb new", self.cfb_new)
+        wf.addRow("Node R", self.node_r)
+        wf.addRow("Node C", self.node_c)
+        wf.addRow("Rs now", self.rs_now)
+        wf.addRow("Cs now", self.cs_now)
+        wf.addRow("Rs new", self.rs_new)
+        wf.addRow("Cs new", self.cs_new)
+        wf.addRow("Load to", self.load_to)
+        wf.addRow("R", self.r_new)
+        wf.addRow("C", self.c_new)
+        wf.addRow("Zobel R", self.zobel_r)
+        wf.addRow("Zobel C", self.zobel_c)
+        wf.addRow("Zs from", self.zs_src)
+        self.wform = wf
+        wb = QHBoxLayout()
+        wb.addWidget(self.predict_btn)
+        wb.addWidget(self.clear_pred_btn)
+        wb2 = QHBoxLayout()
+        wb2.addWidget(self.suggest_btn, 1)
+        wb2.addWidget(self.use_cfb_btn)
+        w_v = QVBoxLayout()
+        w_v.addLayout(wf)
+        w_v.addLayout(wb)
+        w_v.addLayout(wb2)
+        wi_box = QGroupBox("What-if (computed)")
+        wi_box.setLayout(w_v)
+
+        # ---- from the Bode tab ----
+        self.ol_src = QComboBox()
+        self.ol_src.addItems(BODE_SOURCES)
+        self.ol_src.setToolTip("Bode tab: the open-loop sweep (Rfb end grounded, amplitude\n"
+                               "lowered by the feedback factor), transfer mode.")
+        self.cl_src = QComboBox()
+        self.cl_src.addItems(BODE_SOURCES)
+        self.cl_src.setCurrentIndex(len(BODE_SOURCES) - 1)
+        self.cl_src.setToolTip("Bode tab: the closed-loop sweep of the same path.")
+        self.bounds_btn = QPushButton("Margin bounds")
+        self.bounds_btn.setToolTip(
+            "From the Bode tab's current (closed-loop) sweep: Mt = its peak over the 1 kHz\n"
+            "value; PM ≥ 2·asin(1/(2Mt)), GM ≥ 20·log(1 + 1/Mt). Valid with CH1 at V1's grid\n"
+            "and no filter outside the loop; with Cfb the response is divided by 1/β(f).")
+        self.from_refs_btn = QPushButton("T from refs")
+        self.from_refs_btn.setToolTip("T = H_open/H_closed − 1 from the two Bode sweeps, shown "
+                                      "here as the sweep (good near the crossover only).")
+        self.bounds_btn.clicked.connect(self.bode_bounds)
+        self.from_refs_btn.clicked.connect(self.t_from_bode)
+        bf = QFormLayout()
+        bf.addRow("Open loop", self.ol_src)
+        bf.addRow("Closed loop", self.cl_src)
+        bb_ = QHBoxLayout()
+        bb_.addWidget(self.bounds_btn)
+        bb_.addWidget(self.from_refs_btn)
+        b_v = QVBoxLayout()
+        b_v.addLayout(bf)
+        b_v.addLayout(bb_)
+        b_box = QGroupBox("From the Bode tab")
+        b_box.setLayout(b_v)
+
+        left = QVBoxLayout()
+        left.addWidget(w_box)
+        left.addWidget(s_box)
+        btns = QHBoxLayout()
+        btns.addWidget(self.start_btn)
+        btns.addWidget(self.stop_btn)
+        left.addLayout(btns)
+        sv = QHBoxLayout()
+        sv.addWidget(self.save_btn)
+        sv.addWidget(self.results_btn)
+        left.addLayout(sv)
+        left.addWidget(self.progress)
+        left.addWidget(self.status)
+        left.addWidget(n_box)
+        left.addWidget(wi_box)
+        left.addWidget(b_box)
+        left.addStretch()
+        inner = QWidget()
+        inner.setLayout(left)
+        left_w = QScrollArea()
+        left_w.setWidget(inner)
+        left_w.setWidgetResizable(True)
+        left_w.setFrameShape(QFrame.NoFrame)
+        left_w.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_w.setFixedWidth(300)
+        for c in (self.mode, self.load_to, self.zs_src, self.view, self.ol_src, self.cl_src):
+            c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            c.setMinimumContentsLength(10)
+
+        # ---- plots ----
+        self.mag_plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_freq)})
+        self.ph_plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_freq)})
+        for p, lab, unit in ((self.mag_plot, "|T|", "dB"), (self.ph_plot, "∠T", "°")):
+            p.setLogMode(x=True, y=False)
+            p.showGrid(x=True, y=True, alpha=0.3)
+            p.setLabel("left", lab, units=unit)
+            p.getAxis("left").enableAutoSIPrefix(False)
+            p.getAxis("left").setWidth(55)
+        self.ph_plot.setXLink(self.mag_plot)
+        self.ph_plot.setLabel("bottom", "Frequency")
+        self.mag_plot.addLegend(offset=(5, -5))      # bottom left: |T| is low there
+        self.t_mag = self.mag_plot.plot(pen=pg.mkPen(T_COLOR, width=2), symbol="o",
+                                        symbolSize=4, symbolBrush=T_COLOR, name="|T|")
+        self.s_mag = self.mag_plot.plot(pen=pg.mkPen(S_COLOR, width=1, style=Qt.DotLine),
+                                        name="|S| = 1/|1+T|")
+        self.t_ph = self.ph_plot.plot(pen=pg.mkPen(PH_COLOR, width=2), symbol="o",
+                                      symbolSize=4, symbolBrush=PH_COLOR)
+        self.pred_mag = self.mag_plot.plot(pen=pg.mkPen(PRED_COLOR, width=2, style=Qt.DashLine),
+                                           name="T′ predicted")
+        self.pred_ph = self.ph_plot.plot(pen=pg.mkPen(PRED_COLOR, width=2, style=Qt.DashLine))
+        self.trim_mag = self.mag_plot.plot(pen=pg.mkPen(TRIM_COLOR, width=2), symbol="s",
+                                           symbolSize=5, symbolBrush=TRIM_COLOR,
+                                           name="live trim")
+        self.trim_ph = self.ph_plot.plot(pen=pg.mkPen(TRIM_COLOR, width=2), symbol="s",
+                                         symbolSize=5, symbolBrush=TRIM_COLOR)
+        grey = pg.mkPen("#888888", width=1, style=Qt.DashLine)
+        self.mag_plot.addItem(pg.InfiniteLine(pos=0, angle=0, pen=grey), ignoreBounds=True)
+        for lvl in (-180, 180):
+            self.ph_plot.addItem(pg.InfiniteLine(pos=lvl, angle=0, pen=grey), ignoreBounds=True)
+        self.mag_marks = pg.ScatterPlotItem(size=12, pen=pg.mkPen(MARK_COLOR, width=2),
+                                            brush=None)
+        self.ph_marks = pg.ScatterPlotItem(size=12, pen=pg.mkPen(MARK_COLOR, width=2),
+                                           brush=None)
+        for p, m in ((self.mag_plot, self.mag_marks), (self.ph_plot, self.ph_marks)):
+            m.setZValue(20)
+            p.addItem(m)
+        self._labels = []                 # PM / GM text items on the plots
+
+        # second plot: Nyquist, Nichols, closed-loop change, square wave
+        self.ny_plot = pg.PlotWidget()
+        self.ny_plot.setAspectLocked(True)
+        self.ny_plot.showGrid(x=True, y=True, alpha=0.2)
+        self.ny_plot.setLabel("bottom", "Re (compressed: ρ = log₂(1 + |T|))")
+        self.ny_t = self.ny_plot.plot(pen=pg.mkPen(T_COLOR, width=2))
+        self.ny_pred = self.ny_plot.plot(pen=pg.mkPen(PRED_COLOR, width=2, style=Qt.DashLine))
+        self.ny_unit = self.ny_plot.plot(pen=pg.mkPen("#888888", width=1))
+        self.ny_ms = self.ny_plot.plot(pen=pg.mkPen(MARK_COLOR, width=1, style=Qt.DashLine))
+        self.ny_rings = [self.ny_plot.plot(pen=pg.mkPen("#bbbbbb", width=1, style=Qt.DotLine))
+                         for _ in lg.NYQUIST_RINGS_DB]
+        self.ny_m1 = pg.ScatterPlotItem([-1.0], [0.0], symbol="+", size=16,
+                                        pen=pg.mkPen(MARK_COLOR, width=2))
+        self.ny_plot.addItem(self.ny_m1)
+        self.ni_plot = pg.PlotWidget()
+        self.ni_plot.showGrid(x=True, y=True, alpha=0.2)
+        self.ni_plot.setLabel("bottom", "∠T", units="°")
+        self.ni_plot.setLabel("left", "|T|", units="dB")
+        self.ni_t = self.ni_plot.plot(pen=pg.mkPen(T_COLOR, width=2))
+        self.ni_pred = self.ni_plot.plot(pen=pg.mkPen(PRED_COLOR, width=2, style=Qt.DashLine))
+        for mdb, curves in lg.nichols_contours().items():
+            for ph, db in curves:
+                self.ni_plot.plot(ph, db, pen=pg.mkPen("#bbbbbb", width=1, style=Qt.DotLine))
+        self.ni_marks = pg.ScatterPlotItem([-180.0, 180.0], [0.0, 0.0], symbol="+", size=16,
+                                           pen=pg.mkPen(MARK_COLOR, width=2))
+        self.ni_plot.addItem(self.ni_marks)
+        self.cl_plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_freq)})
+        self.cl_plot.setLogMode(x=True, y=False)
+        self.cl_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.cl_plot.setLabel("left", "closed loop", units="dB")
+        self.cl_plot.getAxis("left").enableAutoSIPrefix(False)
+        self.cl_plot.addLegend(offset=(-5, 5))
+        self.cl_ratio = self.cl_plot.plot(pen=pg.mkPen(PRED_COLOR, width=2),
+                                          name="change A′/A")
+        self.cl_meas = self.cl_plot.plot(pen=pg.mkPen(T_COLOR, width=2),
+                                         name="Bode tab (re 1 kHz)")
+        self.cl_new = self.cl_plot.plot(pen=pg.mkPen(PRED_COLOR, width=2, style=Qt.DashLine),
+                                        name="predicted")
+        self.sq_plot = pg.PlotWidget()
+        self.sq_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.sq_plot.setLabel("bottom", "Time", units="s")
+        self.sq_plot.addLegend(offset=(-5, 5))
+        self.sq_meas = self.sq_plot.plot(pen=pg.mkPen(T_COLOR, width=2), name="now")
+        self.sq_new = self.sq_plot.plot(pen=pg.mkPen(PRED_COLOR, width=2), name="predicted")
+        self.stack = QStackedWidget()
+        for p in (self.ny_plot, self.ni_plot, self.cl_plot, self.sq_plot):
+            self.stack.addWidget(p)
+        self.view.currentIndexChanged.connect(self.stack.setCurrentIndex)
+        self.view.currentIndexChanged.connect(lambda *_: self._redraw())
+        self._extra = []                  # reference curves in the second plots
+
+        # reference slots: the Bode-tab slots, two of them, storing this tab's sweeps
+        self.ref_slots = [RefSlot(i, self.mag_plot, self.ph_plot, self._ref_points)
+                          for i in range(2)]
+        for s in self.ref_slots:
+            s.store_btn.setToolTip("Copy this sweep (with its load) into this slot: shown "
+                                   "dashed, and usable for the Zs estimate.")
+            s.store_btn.clicked.connect(lambda *_: self._refs_changed())
+            s.show_box.toggled.connect(lambda *_: self._refs_changed())
+            for a in (s.act_load, s.act_clear):
+                a.triggered.connect(lambda *_: self._refs_changed())
+
+        self.fit_btn = QPushButton("Fit axes")
+        self.fit_btn.clicked.connect(self._fit_axes)
+        self.hover = QLabel(" ")
+        self.hover.setStyleSheet("font-family: Consolas, monospace; color: #555;")
+        for p in (self.mag_plot, self.ph_plot):
+            p.scene().sigMouseMoved.connect(lambda pos, p=p: self._on_mouse(p, pos))
+
+        # results
+        self.big = QLabel("")
+        f = QFont()
+        f.setPointSize(16)
+        f.setBold(True)
+        self.big.setFont(f)
+        self.big.setTextFormat(Qt.RichText)
+        self.big.hide()
+        self.result = QLabel("Run a sweep (or Simulate) to see the loop gain and its margins.")
+        self.whatif_text = QLabel("Set new values on the left and click Predict.")
+        self.bode_text = QLabel("Uses the Bode tab's sweeps: its current sweep and its "
+                                "reference slots.")
+        for lb in (self.result, self.whatif_text, self.bode_text):
+            lb.setWordWrap(True)
+            lb.setTextFormat(Qt.RichText)
+            lb.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+            lb.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.cfb_reason = QLabel("")
+        self.cfb_reason.setWordWrap(True)
+        self.cfb_table = QTableWidget(0, 5)
+        self.cfb_table.setHorizontalHeaderLabels(["Cfb", "PM_HF", "GM_HF", "Ms_HF", "stable"])
+        self.cfb_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.cfb_table.verticalHeader().setVisible(False)
+        self.cfb_table.setEditTriggers(QTableWidget.NoEditTriggers)
+
+        def scroll(w):
+            sa_ = QScrollArea()
+            sa_.setWidget(w)
+            sa_.setWidgetResizable(True)
+            sa_.setFrameShape(QFrame.NoFrame)
+            return sa_
+        res_w = QWidget()
+        res_l = QVBoxLayout(res_w)
+        res_l.setContentsMargins(4, 4, 4, 4)
+        res_l.addWidget(self.big)
+        res_l.addWidget(self.result)
+        res_l.addStretch()
+        cfb_w = QWidget()
+        cfb_l = QVBoxLayout(cfb_w)
+        cfb_l.setContentsMargins(4, 4, 4, 4)
+        cfb_l.addWidget(self.cfb_reason)
+        cfb_l.addWidget(self.cfb_table, 1)
+        self.out_tabs = QTabWidget()
+        self.out_tabs.addTab(scroll(res_w), "Result")
+        self.out_tabs.addTab(scroll(self.whatif_text), "What-if")
+        self.out_tabs.addTab(cfb_w, "Suggest Cfb")
+        self.out_tabs.addTab(scroll(self.bode_text), "From Bode tab")
+        self.out_tabs.setMinimumHeight(200)
+
+        right = QVBoxLayout()
+        right.setSpacing(2)
+        top = QHBoxLayout()
+        for s in self.ref_slots:
+            top.addWidget(s, 1)
+        top.addWidget(QLabel("Plot"))
+        top.addWidget(self.view)
+        top.addWidget(self.fit_btn)
+        right.addLayout(top)
+        bode = QVBoxLayout()
+        bode.addWidget(self.mag_plot, 1)
+        bode.addWidget(self.ph_plot, 1)
+        mid = QHBoxLayout()
+        mid.addLayout(bode, 3)
+        mid.addWidget(self.stack, 2)
+        right.addLayout(mid, 3)
+        right.addWidget(self.hover)
+        right.addWidget(self.out_tabs, 2)
+
+        layout = QHBoxLayout(self)
+        layout.addWidget(left_w)
+        layout.addLayout(right, 1)
+
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        for w in (self.vy_max, self.load_r):
+            w.valueChanged.connect(lambda *_: self.update_from_setup())
+        for w in (self.correct, ):
+            w.toggled.connect(lambda *_: self._analyse())
+        for w in (self.zs_ohm, self.rk, self.rfb, self.cfb):
+            w.valueChanged.connect(self._network_changed)
+        self.zs_src.currentIndexChanged.connect(lambda *_: self._analyse())
+        self._load_rows()
+        self._mode_changed()
+        self.update_from_setup()
+
+    # ------------------------------------------------------------------ setup
+    def _limits(self):
+        s = self.setup
+        if s is None:
+            return 8.0, 15.0, GEN_MAX_VPK
+        return s.load_ohm(), s.max_power_w(), s.gen_limit_vpk()
+
+    def _vy_cap_rms(self):
+        amp_load, pmax, _ = self._limits()
+        r = self.load_r.value() if self.load_r.value() > 0 else amp_load
+        cap = self.vy_max.value()
+        if pmax and pmax > 0:
+            cap = min(cap, math.sqrt(pmax * r))
+        return cap
+
+    def update_from_setup(self):
+        """Amplifier tab changed: the limits shown, the Vx max box and a running worker."""
+        amp_load, pmax, gen_lim = self._limits()
+        self.vx_max.setMaximum(max(self.vx_max.minimum(), min(GEN_MAX_VPK, gen_lim)))
+        cap = self._vy_cap_rms()
+        self.limits.setText(
+            f"<span style='color:gray'>Amplifier tab: generator ≤ {gen_lim:g} V pk · max. "
+            f"{pmax:g} W into {self.load_r.value() or amp_load:g} Ω → the run stops above "
+            f"{cap:.3g} V rms at CH2</span>")
+        w = self.worker
+        if w is not None and w.isRunning():
+            w.set_gen_limit(gen_lim)
+            w.set_max_power(pmax)
+
+    # ------------------------------------------------------------------ run
+    def is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def live(self):
+        """A live trim is running (it repeats until Stop)."""
+        return self.is_running() and bool(getattr(self.cfg, "trim", False))
+
+    def _freqs(self):
+        f0, f1 = parse_freq(self.fstart.text()), parse_freq(self.fstop.text())
+        if not GEN_FMIN <= f0 < f1 <= GEN_FMAX:
+            raise ValueError(f"Need {fmt_freq(GEN_FMIN)} ≤ start < stop ≤ {fmt_freq(GEN_FMAX)}.")
+        return f0, f1
+
+    def _sim_model(self):
+        cs = self.cs_now.value()
+        kw = dict(rk=self.rk.value(), rfb=self.rfb.value(), cfb=self.cfb.value() * 1e-12,
+                  r_load=self.load_r.value() if self.load_r.value() > 0 else None,
+                  c_load=self.load_c.value() * 1e-6,
+                  step=(self.rs_now.value() * 1e3, cs * 1e-12) if cs > 0 else None)
+        kw.update({k: v for k, v in self._sim_kw.items()
+                   if k not in ("dead_ch1", "dead_ch2", "osc_v", "noise", "hum")})
+        return lg.LoopModel(**kw)
+
+    def _refuse(self, title, msg):
+        self.status.setText(msg)
+        QMessageBox.warning(self, title, msg)
+
+    def start(self):
+        if self.is_running():
+            return
+        try:
+            f0, f1 = self._freqs()
+        except ValueError as e:
+            self._refuse("Invalid settings", str(e))
+            return
+        trim = self.mode.currentIndex() == 1
+        simulate = self.simulate.isChecked()
+        amp_load, pmax, gen_lim = self._limits()
+        target, vmax = self.vy_target.value(), self.vy_max.value()
+        cap = self._vy_cap_rms()
+        r_run, c_run = self.load_r.value(), self.load_c.value() * 1e-6
+        if not simulate and not self._wired.isChecked():
+            self._refuse("Check the wiring first",
+                         "Tick 'Wiring checked' after going through its list (the tooltip): "
+                         "an amplifier with an output transformer, the wiring changed with the "
+                         "power off, R_keep fitted, the dummy load on (or 'open' set) and the "
+                         "input shorted.")
+            return
+        if target * VY_HIGH > cap + 1e-9:
+            self._refuse("Level above the limits",
+                         f"The Vy target {target:g} V rms leaves no room below the limit of "
+                         f"{cap:.3g} V rms (Vy max {vmax:g} V rms, Max. output power {pmax:g} W "
+                         f"into {r_run or amp_load:g} Ω): the output may reach twice the target "
+                         f"before it is re-levelled. Lower the Vy target to "
+                         f"{cap / VY_HIGH:.3g} V rms or less.")
+            return
+        if r_run <= 0 and target > OPEN_VY_MAX + 1e-9:
+            self._refuse("Level above the limits",
+                         f"With the load open only a small signal is allowed: lower the Vy "
+                         f"target to {OPEN_VY_MAX:g} V rms or less, or connect the dummy load.")
+            return
+        if min(GEN_MAX_VPK, gen_lim) < FIRST_VX / KDIV_GUESS:
+            self._refuse("Level above the limits",
+                         f"The generator limit ({gen_lim:g} V pk, Amplifier tab) is below the "
+                         f"first point's level ({FIRST_VX / KDIV_GUESS * 1e3:.3g} mV pk).")
+            return
+        first, up, down = sweep_grid(f0, f1, self.ppd.value())
+        cfg = SimpleNamespace(
+            trim=trim, first=first, up=up, down=down, simulate=simulate,
+            vy_target_pk=target * math.sqrt(2), vy_max_rms=vmax,
+            vx_max=self.vx_max.value(), gen_limit=gen_lim, max_power=pmax,
+            r_power=r_run if r_run > 0 else amp_load, load_r=r_run, load_c=c_run,
+            mains=self.setup.mains_hz() if self.setup is not None else 50.0,
+            probes=None if simulate else probe_factors(), fstart=f0, fstop=f1)
+        cfg.vy_cap_pk = vy_cap_pk(cfg)
+        if simulate:
+            cfg.model = self._sim_model()
+            cfg.sim_faults = {k: v for k, v in self._sim_kw.items()
+                              if k in ("dead_ch1", "dead_ch2", "osc_v", "noise", "hum")}
+        if trim:
+            m = self.margins
+            fc = m["hf"]["fc_hz"] if m is not None else None
+            if fc is None or not self.points:
+                self._refuse("Live trim needs a sweep",
+                             "Run a full sweep first: live trim repeats a short sweep around "
+                             "the high-frequency crossover fc_HF and f180_HF found by it.")
+                return
+            f180 = m["hf"]["f180_hz"]
+            lo = max(GEN_FMIN, fc / 3)
+            hi = min(GEN_FMAX, 3 * f180 if f180 else 9 * fc)
+            cfg.trim_freqs = [float(x) for x in np.geomspace(lo, hi, TRIM_POINTS)]
+            cfg.level_f, cfg.level_T = points_t(self.points)
+            ok = np.isfinite(cfg.level_T)
+            cfg.level_f, cfg.level_T = cfg.level_f[ok], cfg.level_T[ok]
+            order = np.argsort(cfg.level_f)
+            cfg.level_f, cfg.level_T = cfg.level_f[order], cfg.level_T[order]
+        if not simulate and self.busy is not None:
+            if not self.busy.try_acquire(OWNER):
+                self._refuse("Instrument busy",
+                             f"The HS3 is in use by the {self.busy.owner}. Stop it there first.")
+                return
+            self._holding = True
+        self._run += 1
+        cfg.run = self._run
+        self.cfg = cfg
+        if trim:
+            self.trim = None
+            self.big.setText("Live trim: waiting for the first pass…")
+            self.big.show()
+        else:
+            self.points = []
+            self.trim = None
+            self.pred = None
+            self.big.hide()
+            self._analyse()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.worker = LoopWorker(cfg)
+        run = cfg.run
+        self.worker.point.connect(lambda p, run=run: self._on_point(p, run))
+        self.worker.trim_pass.connect(lambda d, run=run: self._on_trim(d, run))
+        self.worker.progress.connect(self._on_progress)
+        self.worker.status.connect(self.status.setText)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_finished)
+        self._set_running(True)
+        self.worker.start()
+
+    def stop(self):
+        if self.is_running():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    request_stop = stop
+
+    def shutdown(self):
+        if self.is_running():
+            self.worker.stop()
+            if not self.worker.wait(10000):
+                return
+        self._release()
+
+    def _release(self):
+        if self._holding and self.busy is not None:
+            self.busy.release(OWNER)
+        self._holding = False
+
+    def _controls(self):
+        return (self.mode, self.fstart, self.fstop, self.ppd, self.vy_target, self.vy_max,
+                self.vx_max, self.load_r, self.load_c, self.simulate, self._wired, self.rk,
+                self.rfb, self.cfb, self.correct, self.zs_ohm, self.rfb_new, self.cfb_new,
+                self.node_r, self.node_c, self.rs_now, self.cs_now, self.rs_new, self.cs_new,
+                self.load_to, self.r_new, self.c_new, self.zobel_r, self.zobel_c, self.zs_src,
+                self.predict_btn, self.suggest_btn, self.use_cfb_btn, self.clear_pred_btn,
+                self.ol_src, self.cl_src, self.bounds_btn, self.from_refs_btn, self.save_btn,
+                self.results_btn, *[s.store_btn for s in self.ref_slots],
+                *[s.menu_btn for s in self.ref_slots])
+
+    def _set_running(self, running):
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        for w in self._controls():
+            w.setEnabled(not running)
+        if running and self.cfg is not None and self.cfg.trim and self.cfg.simulate:
+            self.cfb.setEnabled(True)            # Simulate: Cfb plays the trimmer
+        if not running:
+            self.use_cfb_btn.setEnabled(bool(self.search and self.search["proposed"]
+                                              is not None))
+            self.save_btn.setEnabled(bool(self.points))
+            self.results_btn.setEnabled(self.margins is not None)
+
+    def _on_progress(self, i, n):
+        self.progress.setRange(0, max(1, n))
+        self.progress.setValue(i)
+
+    def _on_failed(self, msg):
+        self.status.setText(f"Error: {msg}")
+        QMessageBox.critical(self, "Feedback loop stopped", msg)
+
+    def _on_finished(self):
+        self._release()
+        self._set_running(False)
+        if self.status.text() == "Stopping…":
+            self.status.setText("Stopped")
+        pts = self.points
+        if pts and not (self.cfg is not None and self.cfg.trim):
+            bad = [p for p in pts if not _finite(p["gain_db"])]
+            notes = []
+            if bad:
+                notes.append(f"{len(bad)} point(s) without a valid T (no signal at CH1 or "
+                             "CH2), left out")
+            hi = [p for p in pts if p.get("relevels")]
+            if hi:
+                notes.append(f"{len(hi)} point(s) re-levelled")
+            if notes and not self.status.text().startswith("Error"):
+                self.status.setText(self.status.text() + "  ⚠ " + "; ".join(notes) + ".")
+
+    def _mode_changed(self, *_):
+        self.start_btn.setText("Start live trim" if self.mode.currentIndex() == 1 else
+                               "Start sweep")
+
+    def _network_changed(self, *_):
+        if self.live() and self.cfg.simulate and self.sender() is self.cfb:
+            self.worker.set_sim_model(self.cfg.model.with_(cfb=self.cfb.value() * 1e-12))
+            return
+        if self.correct.isChecked():
+            self._analyse()
+
+    # ------------------------------------------------------------------ results
+    def _on_point(self, p, run):
+        if self.cfg is None or run != self.cfg.run:
+            return
+        self.points.append(p)
+        self._analyse()
+        self.save_btn.setEnabled(True)
+
+    def _on_trim(self, d, run):
+        if self.cfg is None or run != self.cfg.run or not self.points:
+            return
+        pts = d["points"]
+        pf, pT = points_t(pts)
+        f, T = self._base if self._base is not None else points_t(self.points)
+        ok = np.isfinite(pT)
+        if ok.sum() >= 2:
+            lo, hi = pf[ok].min() * (1 - 1e-6), pf[ok].max() * (1 + 1e-6)
+            keep = (f < lo) | (f > hi)
+            mt = lg.margins(np.concatenate([f[keep], pf[ok]]),
+                            np.concatenate([T[keep], pT[ok]]))
+        else:
+            mt = None
+        self.trim = dict(n=d["n"], points=pts, margins=mt)
+        self._show_trim()
+        self._redraw()
+
+    def _show_trim(self):
+        t = self.trim
+        if t is None or t["margins"] is None or self.margins is None:
+            return
+        a, b = t["margins"], self.margins
+
+        def part(name, va, vb, spec, unit):
+            if not _finite(va):
+                return f"{name} –"
+            d = f" <span style='font-size:11pt; color:gray'>({va - vb:+{spec}})</span>" \
+                if _finite(vb) else ""
+            return f"{name} {va:{spec}}{unit}{d}"
+        col = VERDICT_COLORS.get(a["hf"]["verdict"], "#888888")
+        self.big.setText(
+            f"<span style='color:{col}'>"
+            + " &nbsp; ".join([part("PM", a["hf"]["pm_deg"], b["hf"]["pm_deg"], ".1f", "°"),
+                               part("GM", a["hf"]["gm_db"], b["hf"]["gm_db"], ".1f", " dB"),
+                               part("Ms", a["ms_db"], b["ms_db"], ".1f", " dB")])
+            + f"</span> <span style='font-size:9pt; color:gray'>pass {t['n']}, Δ against the "
+              "full sweep</span>")
+        self.big.show()
+
+    def _zk(self):
+        return complex(self.rk.value())
+
+    def _run_load(self):
+        """(R, C) of the shown sweep."""
+        ld = run_load(self.points)
+        if ld is not None:
+            return ld
+        return self.load_r.value(), self.load_c.value() * 1e-6
+
+    def _zs(self, f):
+        """(Zs on f, note) from two runs (Zs from) or the typed Zs; (None, why) without."""
+        src = self.zs_src.currentIndex()
+        if src == 0:
+            if self.zs_ohm.value() > 0:
+                return (np.full(len(f), complex(self.zs_ohm.value())),
+                        f"Zs = {self.zs_ohm.value():g} Ω (typed)")
+            return None, ("no Zs: choose two runs at different loads in Zs from (or type Zs "
+                          "for the loading correction)")
+        if src in (1, 2):
+            slot = self.ref_slots[src - 1]
+            runs = [(self.points, "this sweep"), (slot.points, slot.name)]
+        else:
+            runs = [(self.ref_slots[0].points, self.ref_slots[0].name),
+                    (self.ref_slots[1].points, self.ref_slots[1].name)]
+        for pts, name in runs:
+            if not pts:
+                return None, f"{name} is empty: store a sweep there first"
+            if run_load(pts) is None:
+                return None, (f"{name} has no load recorded (loaded from a file?): store a "
+                              "sweep of this tab there")
+        (pa, na), (pb, nb) = runs
+        la, lb = run_load(pa), run_load(pb)
+        fa, Ta = points_t(pa)
+        fb, Tb = points_t(pb)
+        Tb_a = lg.interp_t(fb, Tb, fa)
+        za, zb = load_z(fa, la), load_z(fa, lb)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            same = np.nanmax(np.abs(np.where(np.isinf(za), 0, 1 / np.where(np.isinf(za), 1, za))
+                                    - np.where(np.isinf(zb), 0,
+                                               1 / np.where(np.isinf(zb), 1, zb)))) < 1e-4
+        if same:
+            return None, (f"{na} and {nb} were measured at the same load "
+                          f"({load_text(la)}): Zs needs two different loads")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            zs, _ = lg.zs_from_loads(Ta, za, Tb_a, zb)
+        zs = lg.interp_t(fa, zs, f)
+        return zs, f"Zs from {na} ({load_text(la)}) and {nb} ({load_text(lb)})"
+
+    def _analyse(self):
+        """Margins of the shown sweep (corrected for the opened loop when asked), then the
+        plots and the result box."""
+        if not self.points:
+            self.margins, self._base, self._base_note = None, None, ""
+            self._redraw()
+            self._show_result()
+            return
+        f, T = points_t(self.points)
+        note = ""
+        if self.correct.isChecked():
+            zs, why = self._zs(f)
+            if zs is None:
+                note = f"Loading correction not applied: {why}."
+            else:
+                z_run = load_z(f, self._run_load())
+                zsf = np.where(np.isfinite(zs), zs, 0)
+                T = lg.correct_loading(T, zsf, z_run, self._zk(), self.rfb.value(),
+                                       self.cfb.value() * 1e-12, f)
+                note = f"Corrected for the opened loop ({why})."
+        self._base = (f, T)
+        self._base_note = note
+        self.margins = lg.margins(f, T)
+        self._redraw()
+        self._show_result()
+        self.results_btn.setEnabled(not self.is_running())
+
+    def _side_html(self, name, s):
+        def v(x, spec, unit):
+            return _fmt(x, spec, unit)
+        col = VERDICT_COLORS.get(s["verdict"], "#888888")
+        def fq(x):
+            return fmt_freq(x) if _finite(x) else "–"
+        return (f"<tr><td><b>{name}</b></td><td>{fq(s['fc_hz'])}"
+                f"</td><td>{v(s['pm_deg'], '.1f', '°')}</td>"
+                f"<td>{fq(s['f180_hz'])}</td>"
+                f"<td>{v(s['gm_db'], '.1f', ' dB')}</td><td>{v(s['ms_db'], '.1f', ' dB')}</td>"
+                f"<td style='color:{col}'>{s['verdict']}</td></tr>")
+
+    def _margins_table(self, m):
+        return ("<table cellspacing='6'><tr style='color:gray'><td></td><td>fc</td><td>PM</td>"
+                "<td>f180</td><td>GM</td><td>Ms</td><td></td></tr>"
+                + self._side_html("HF", m["hf"]) + self._side_html("LF", m["lf"])
+                + "</table>")
+
+    def _show_result(self):
+        m = self.margins
+        if m is None:
+            self.result.setText("Run a sweep (or Simulate) to see the loop gain and its "
+                                "margins.")
+            return
+        if not len(m["f"]):
+            self.result.setText("No valid points yet.")
+            return
+        col = VERDICT_COLORS.get(m["verdict"], "#888888")
+        pol = {"negative": "negative feedback (correct)",
+               "positive": "<b style='color:#cc0000'>POSITIVE feedback: swap the feedback "
+                           "leads?</b>",
+               "unknown": "unknown (|T| < 1 at the reference)"}[m["polarity"]]
+        lines = [f"<b style='color:{col}; font-size:13pt'>Verdict: {m['verdict']}</b>",
+                 f"Feedback {_fmt(m['feedback_db'], '.1f', ' dB')} at "
+                 f"{fmt_freq(m['f_ref'])} (|T| {_fmt(m['t_ref_db'], '.1f', ' dB')}, "
+                 f"{_fmt(m['t_ref_deg'], '.0f', '°')}) · polarity: {pol}",
+                 self._margins_table(m),
+                 f"Ms {_fmt(m['ms_db'], '.1f', ' dB')}"
+                 + (f" at {fmt_freq(m['f_ms_hz'])}" if m["f_ms_hz"] else "")
+                 + f" · Mt {_fmt(m['mt_db'], '.1f', ' dB')}"
+                 + (f" at {fmt_freq(m['f_mt_hz'])}" if m["f_mt_hz"] else "")
+                 + " · stable: " + {True: "yes", False: "<b style='color:#cc0000'>no</b>",
+                                    None: "cannot be told"}[m["stable"]]
+                 + (" (conditionally)" if m["conditional"] else "")]
+        lines += [r.replace("<", "&lt;") for r in m["reasons"]]
+        lines += [f"<span style='color:#b35900'>⚠ {w}</span>" for w in m["warnings"]]
+        if self._base_note:
+            lines.append(f"<span style='color:gray'>{self._base_note}</span>")
+        if self.points and self.points[0].get("kind") == "bode":
+            lines.append("<span style='color:gray'>T from the Bode tab's open- and closed-loop "
+                         "sweeps: good near the crossover, poor where |T| ≪ 1.</span>")
+        self.result.setText("<br>".join(lines))
+
+    def _redraw(self):
+        m = self.margins
+        for plot, item in self._labels + self._extra:
+            plot.removeItem(item)
+        self._labels, self._extra = [], []
+        empty = ([], [])
+        if m is None or not len(m["f"]):
+            for c in (self.t_mag, self.s_mag, self.t_ph, self.ny_t, self.ni_t, self.ny_unit,
+                      self.ny_ms, *self.ny_rings):
+                c.setData(*empty)
+            self.mag_marks.setData([], [])
+            self.ph_marks.setData([], [])
+        else:
+            f, mag, ph, T = m["f"], m["mag_db"], m["phase_deg"], m["T"]
+            self.t_mag.setData(f, mag)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                self.s_mag.setData(f, -20 * np.log10(np.maximum(np.abs(1 + T), 1e-12)))
+            self.t_ph.setData(f, ph)
+            self._marks(m)
+            ny = lg.nyquist_compressed(T, m["ms"])
+            self.ny_t.setData(ny["x"], ny["y"])
+            self.ny_unit.setData(*ny["unit"])
+            if ny["ms_circle"] is not None:
+                self.ny_ms.setData(*ny["ms_circle"])
+            th = np.linspace(0, 2 * np.pi, 181)
+            for c, (_, rad) in zip(self.ny_rings, ny["rings"]):
+                c.setData(rad * np.cos(th), rad * np.sin(th))
+            self.ni_t.setData(ph, mag)
+        # the prediction
+        p = self.pred
+        if p is not None:
+            pph, pdb = lg.nichols(p["T"], p["f"])
+            self.pred_mag.setData(p["f"], pdb)
+            self.pred_ph.setData(p["f"], pph)
+            c = lg.compress(p["T"])
+            self.ny_pred.setData(c.real, c.imag)
+            self.ni_pred.setData(pph, pdb)
+        else:
+            for c in (self.pred_mag, self.pred_ph, self.ny_pred, self.ni_pred):
+                c.setData(*empty)
+        # live trim
+        t = self.trim
+        if t is not None:
+            tf, tT = points_t(t["points"])
+            ok = np.isfinite(tT)
+            ref_f = m["f"] if m is not None and len(m["f"]) else None
+            tph = np.degrees(np.angle(tT[ok]))
+            if ref_f is not None and ok.any():
+                # on the sweep's unwrapped phase: the turn nearest the sweep there
+                base = np.interp(np.log10(tf[ok]), np.log10(ref_f), m["phase_deg"])
+                tph = tph + 360 * np.round((base - tph) / 360)
+            self.trim_mag.setData(tf[ok], 20 * np.log10(np.maximum(np.abs(tT[ok]), 1e-12)))
+            self.trim_ph.setData(tf[ok], tph)
+        else:
+            self.trim_mag.setData(*empty)
+            self.trim_ph.setData(*empty)
+        # references in the Nyquist and Nichols plots
+        for s in self.ref_slots:
+            if not s.points or not s.show_box.isChecked():
+                continue
+            rf, rT = points_t(s.points)
+            pen = pg.mkPen(s.color, width=1.5, style=Qt.DashLine)
+            c = lg.compress(rT)
+            self._extra.append((self.ny_plot, self.ny_plot.plot(c.real, c.imag, pen=pen)))
+            rph, rdb = lg.nichols(rT, rf)
+            self._extra.append((self.ni_plot, self.ni_plot.plot(rph, rdb, pen=pen)))
+        self._draw_closed_loop()
+        self._draw_square()
+
+    def _marks(self, m):
+        xs_m, ys_m, xs_p, ys_p, sym_m, sym_p = [], [], [], [], [], []
+        f, ph = m["f"], m["phase_deg"]
+        lf_ = np.log10(f)
+        for name in ("hf", "lf"):
+            s = m[name]
+            tag = name.upper()
+            if s["fc_hz"]:
+                x = math.log10(s["fc_hz"])
+                p = float(np.interp(x, lf_, ph))
+                xs_m.append(x), ys_m.append(0.0), sym_m.append("o")
+                xs_p.append(x), ys_p.append(p), sym_p.append("o")
+                if _finite(s["pm_deg"]):
+                    self._label(self.ph_plot, x, p, f"PM_{tag} {s['pm_deg']:.0f}°")
+            if s["f180_hz"] and _finite(s["gm_db"]):
+                x = math.log10(s["f180_hz"])
+                p = float(np.interp(x, lf_, ph))
+                xs_m.append(x), ys_m.append(-s["gm_db"]), sym_m.append("t")
+                xs_p.append(x), ys_p.append(p), sym_p.append("t")
+                self._label(self.mag_plot, x, -s["gm_db"], f"GM_{tag} {s['gm_db']:.1f} dB")
+        self.mag_marks.setData(xs_m, ys_m, symbol=sym_m)
+        self.ph_marks.setData(xs_p, ys_p, symbol=sym_p)
+
+    def _label(self, plot, x, y, text):
+        lab = pg.TextItem(text, color=theme.map_color(MARK_COLOR), anchor=(0, 1))
+        lab.setPos(x, y)
+        plot.addItem(lab, ignoreBounds=True)
+        self._labels.append((plot, lab))
+
+    def _ref_points(self):
+        """The sweep for a reference slot: sorted by frequency, the phase unwrapped as shown
+        (the points come in measurement order: 1 kHz, up, down, refinements)."""
+        pts = sorted((dict(p) for p in self.points), key=lambda p: p["freq_hz"])
+        m = self.margins
+        if m is not None and len(m["f"]):
+            for p in pts:
+                if _finite(p.get("phase_deg")):
+                    i = int(np.argmin(np.abs(m["f"] - p["freq_hz"])))
+                    p["phase_deg"] += 360 * round((m["phase_deg"][i] - p["phase_deg"]) / 360)
+        return pts
+
+    def _refs_changed(self):
+        self._redraw()
+        if self.correct.isChecked() and self.zs_src.currentIndex():
+            self._analyse()
+
+    def _fit_axes(self):
+        for p in (self.mag_plot, self.ph_plot, self.ny_plot, self.ni_plot, self.cl_plot,
+                  self.sq_plot):
+            p.getViewBox().enableAutoRange()
+
+    def _on_mouse(self, plot, pos):
+        m = self.margins
+        if m is None or not len(m["f"]) or not plot.sceneBoundingRect().contains(pos):
+            self.hover.setText(" ")
+            return
+        x = plot.getPlotItem().vb.mapSceneToView(pos).x()
+        i = int(np.argmin(np.abs(np.log10(m["f"]) - x)))
+        T = m["T"][i]
+        self.hover.setText(f"Nearest point: {fmt_freq(m['f'][i])}   |T| {m['mag_db'][i]:+.2f} dB"
+                           f"   ∠T {m['phase_deg'][i]:+.1f}°   |1+T| "
+                           f"{20 * math.log10(max(abs(1 + T), 1e-12)):+.2f} dB")
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.PaletteChange and hasattr(self, "_labels") and self.margins:
+            self._redraw()                        # labels in theme colours
+        super().changeEvent(e)
+
+    # ------------------------------------------------------------------ what-if
+    def _load_rows(self, *_):
+        k = self.load_to.currentIndex()
+        f = self.wform
+        f.setRowVisible(self.r_new, k in (LK_R, LK_RC, LK_ZOBEL))
+        f.setRowVisible(self.c_new, k in (LK_RC, LK_C))
+        f.setRowVisible(self.zobel_r, k == LK_ZOBEL)
+        f.setRowVisible(self.zobel_c, k == LK_ZOBEL)
+
+    def _on_load_kind(self, idx):
+        """A speaker file chosen in the list: read it (the user's choice only, not a settings
+        load, which gives the path in speaker_file)."""
+        if idx != LK_FILE:
+            return
+        import settings_store
+        from impedance_tab import load_speaker
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Speaker impedance", settings_store.default_folder(),
+            "Impedance (*.zma *.txt *.csv *.frd *.dat);;All files (*)")
+        if not path:
+            self.load_to.setCurrentIndex(LK_SAME if self._speaker is None else LK_FILE)
+            return
+        try:
+            curve, has_phase = load_speaker(path)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Speaker impedance", f"Could not read {path}:\n{e}")
+            self.load_to.setCurrentIndex(LK_SAME)
+            return
+        self._set_speaker(curve, os.path.basename(path), path, has_phase)
+
+    def _on_speaker_file(self):
+        path = self.speaker_file.text().strip()
+        if not path:
+            return
+        from impedance_tab import load_speaker
+        try:
+            curve, has_phase = load_speaker(path)
+        except (OSError, ValueError) as e:
+            self.speaker_file.setText("")
+            self.status.setText(f"Speaker impedance {path} not read: {e}")
+            return
+        self._set_speaker(curve, os.path.basename(path), path, has_phase)
+
+    def _set_speaker(self, curve, name, path, has_phase=True):
+        self._speaker, self._speaker_name = curve, name
+        self.load_to.setItemText(LK_FILE, f"File: {name}")
+        self.load_to.setCurrentIndex(LK_FILE)
+        self.speaker_file.setText(path)
+        if not has_phase:
+            self.status.setText(f"{name}: no phase column, taken as 0°: the prediction is "
+                                "only approximate.")
+
+    def _load_to(self):
+        """The what-if load (loop_gain.Load), or None for 'as measured'."""
+        k = self.load_to.currentIndex()
+        r, c = self.r_new.value(), self.c_new.value() * 1e-6
+        if k == LK_SAME:
+            return None
+        if k == LK_R:
+            return lg.Load(r=r or None)
+        if k == LK_RC:
+            return lg.Load(r=r or None, c=c or None)
+        if k == LK_C:
+            return lg.Load(c=c or None)
+        if k == LK_OPEN:
+            return lg.Load()
+        if k == LK_ZOBEL:
+            return lg.Load(r=r or None, zobel=(self.zobel_r.value(), self.zobel_c.value() * 1e-6))
+        from impedance_tab import speaker_model
+        if k == LK_MODEL:
+            fs = np.geomspace(5, 200e3, 300)
+            return lg.Load(speaker=lg.speaker_curve([(x, speaker_model(x)) for x in fs]),
+                           name="speaker (typical 2-way model)")
+        if self._speaker is None:
+            raise ValueError("Choose a speaker impedance file first (Load to → Speaker file…).")
+        return lg.Load(speaker=lg.speaker_curve(self._speaker),
+                       name=f"speaker {self._speaker_name}")
+
+    def _whatif_args(self, f):
+        """(kwargs for loop_gain.whatif, label) from the what-if fields."""
+        kw, parts = {}, []
+        rk, rfb, cfb = self._zk(), self.rfb.value(), self.cfb.value() * 1e-12
+        rfb_new = self.rfb_new.value() or None
+        cfb_new = self.cfb_new.value() * 1e-12 if self.cfb_new.value() >= 0 else None
+        if rfb_new is not None or cfb_new is not None:
+            kw.update(zk=rk, rfb=rfb, cfb=cfb, rfb_new=rfb_new, cfb_new=cfb_new)
+            if rfb_new is not None:
+                parts.append(f"Rfb {rfb:g} → {rfb_new:g} Ω")
+            if cfb_new is not None:
+                parts.append(f"Cfb {fmt_c(cfb)} → {fmt_c(cfb_new)}")
+        if self.cs_new.value() >= 0:
+            if self.node_r.value() <= 0:
+                raise ValueError("A step-network change needs the node resistance (Node R).")
+            now = ((self.rs_now.value() * 1e3, self.cs_now.value() * 1e-12)
+                   if self.cs_now.value() > 0 else None)
+            new = ((self.rs_new.value() * 1e3, self.cs_new.value() * 1e-12)
+                   if self.cs_new.value() > 0 else None)
+            kw.update(step_r=self.node_r.value() * 1e3, step_c=self.node_c.value() * 1e-12,
+                      step_from=now, step_to=new)
+
+            def net(n):
+                return "none" if n is None else f"{n[0] / 1e3:g} kΩ + {fmt_c(n[1])}"
+            parts.append(f"step network {net(now)} → {net(new)}")
+        ld = self._load_to()
+        if ld is not None:
+            zs, why = self._zs(f)
+            if zs is None:
+                raise ValueError(f"A load change needs Zs: {why}.")
+            kw.update(zs=np.where(np.isfinite(zs), zs, 0), z_from=load_z(f, self._run_load()),
+                      z_to=ld.z(f))
+            parts.append(f"load {load_text(self._run_load())} → {ld.label}")
+        return kw, ", ".join(parts)
+
+    def predict(self):
+        if self._base is None or self.margins is None or not len(self.margins["f"]):
+            self.whatif_text.setText("Run a sweep first: the what-if starts from a measured T.")
+            self.out_tabs.setCurrentIndex(1)
+            return
+        f, T = dense_t(*self._base)
+        try:
+            kw, label = self._whatif_args(f)
+        except ValueError as e:
+            self.whatif_text.setText(str(e))
+            self.out_tabs.setCurrentIndex(1)
+            return
+        if not kw:
+            self.whatif_text.setText("Nothing to predict: set a new Rfb or Cfb, a new step "
+                                     "network (Cs new) or another load.")
+            self.out_tabs.setCurrentIndex(1)
+            return
+        res = lg.whatif(f, T, **kw)
+        cmp_ = lg.compare(f, T, res["T"])
+        ratio = lg.closed_loop_ratio(T, res["T"], res["fwd"])
+        self.pred = dict(f=f, T0=T, T=res["T"], fwd=res["fwd"], ratio=ratio, compare=cmp_,
+                         label=label, kw=kw)
+        self._redraw()                      # also the square-wave note for the text
+        self._whatif_html()
+        self.out_tabs.setCurrentIndex(1)
+
+    def clear_prediction(self):
+        self.pred = None
+        self.whatif_text.setText("Set new values on the left and click Predict.")
+        self._redraw()
+
+    def _whatif_html(self):
+        p = self.pred
+        b, a = p["compare"]["before"], p["compare"]["after"]
+        col = VERDICT_COLORS.get(a["verdict"], "#888888")
+        lines = [f"<b>What-if:</b> {p['label']}",
+                 "<b>Measured</b>", self._margins_table(b),
+                 f"<b>Predicted</b> <span style='color:{col}'>({a['verdict']})</span>",
+                 self._margins_table(a),
+                 f"Ms {_fmt(b['ms_db'], '.1f', ' dB')} → {_fmt(a['ms_db'], '.1f', ' dB')}"]
+        lines += [f"<span style='color:#b35900'>⚠ {w}</span>" for w in p["compare"]["warnings"]]
+        sq = getattr(self, "_sq_note", "")
+        if sq:
+            lines.append(sq)
+        lines.append("<span style='color:gray'>Small signal and linear; computed only - "
+                     "verify by measurement after soldering. Both load runs must use the same "
+                     "tap and level; a Zobel on the primary or a change inside the forward path "
+                     "must be measured.</span>")
+        self.whatif_text.setText("<br>".join(lines))
+
+    def _bode_closed(self):
+        """(f, complex H) of the Bode tab's current transfer sweep, or None."""
+        bt = self.bode_tab
+        res = [r for r in (getattr(bt, "results", None) or [])
+               if "gain2_db" not in r and _finite(r.get("gain_db"), r.get("phase_deg"))]
+        if len(res) < 2:
+            return None
+        f = np.array([r["freq_hz"] for r in res], float)
+        H = np.array([10 ** (r["gain_db"] / 20) * cmath.exp(1j * math.radians(r["phase_deg"]))
+                      for r in res], complex)
+        return f, H
+
+    def _draw_closed_loop(self):
+        p = self.pred
+        empty = ([], [])
+        if p is None:
+            for c in (self.cl_ratio, self.cl_meas, self.cl_new):
+                c.setData(*empty)
+            return
+        ok = np.isfinite(p["ratio"])
+        self.cl_ratio.setData(p["f"][ok], 20 * np.log10(np.maximum(np.abs(p["ratio"][ok]),
+                                                                  1e-12)))
+        bode = self._bode_closed()
+        if bode is None:
+            self.cl_meas.setData(*empty)
+            self.cl_new.setData(*empty)
+            return
+        fb, H = bode
+        r = lg.interp_t(p["f"], p["ratio"], fb, outside=1.0)
+        r = np.where(np.isfinite(r), r, 1.0)
+        ref = lg.interp_t(fb, H, [F_REF])[0]
+        norm = abs(ref) if np.isfinite(ref) and abs(ref) > 0 else 1.0
+        self.cl_meas.setData(fb, 20 * np.log10(np.maximum(np.abs(H) / norm, 1e-12)))
+        self.cl_new.setData(fb, 20 * np.log10(np.maximum(np.abs(H * r) / norm, 1e-12)))
+
+    def _square_record(self):
+        """(y, period s, label) of the Square & stability tab's last square wave, or None."""
+        r = getattr(self.step_tab, "result", None)
+        if not r or r.get("mode") != 0:
+            return None
+        for ch, d in sorted(r.get("chans", {}).items()):
+            if d.get("metrics") and not d.get("no_signal") and not d.get("clip"):
+                return np.asarray(d["y"], float), float(r["period"]), \
+                    f"CH{ch + 1}, {fmt_freq(r['f'])} square (Square & stability tab)"
+        return None
+
+    def _draw_square(self):
+        p = self.pred
+        self._sq_note = ""
+        if p is None:
+            self.sq_meas.setData([], [])
+            self.sq_new.setData([], [])
+            return
+        rec = self._square_record()
+        if rec is not None:
+            y, period, label = rec
+            out = lg.predict_square(y, period, p["f"], np.where(np.isfinite(p["ratio"]),
+                                                                p["ratio"], 1.0))
+            t = (np.arange(len(y)) / len(y) - sa.EDGE_AT) * period
+            self.sq_meas.setData(t, y)
+            self.sq_new.setData(t, out["y"])
+            m0, m1 = sa.square_metrics(y, period), out["metrics"]
+            self._sq_note = "Square wave (" + label + "): " + self._sq_text(m0, m1)
+            return
+        # no measured square wave: the closed loop alone ("loop only"), 1 kHz
+        f, T = p["f"], p["T0"]
+        kw = p["kw"]
+        rk, rfb, cfb = self._zk(), self.rfb.value(), self.cfb.value() * 1e-12
+        b0 = lg.beta(f, rk, rfb, cfb) / (rk / (rk + rfb))
+        rfb1 = kw.get("rfb_new") or rfb
+        cfb1 = kw.get("cfb_new") if kw.get("cfb_new") is not None else cfb
+        b1 = lg.beta(f, rk, rfb1, cfb1) / (rk / (rk + rfb1))
+        ok = np.isfinite(T) & np.isfinite(p["T"])
+        try:
+            y0 = lg.loop_only_square(f[ok], T[ok], 1000.0, 2048, b0[ok])
+            y1 = lg.loop_only_square(f[ok], p["T"][ok], 1000.0, 2048, b1[ok])
+        except Exception:
+            self.sq_meas.setData([], [])
+            self.sq_new.setData([], [])
+            return
+        t = (np.arange(len(y0)) / len(y0) - sa.EDGE_AT) * 1e-3
+        self.sq_meas.setData(t, y0)
+        self.sq_new.setData(t, y1)
+        self._sq_note = ("Square wave, loop only (no square-wave record on the Square & "
+                         "stability tab; 1 kHz, the closed loop T/(1+T) alone): "
+                         + self._sq_text(sa.square_metrics(y0, 1e-3),
+                                         sa.square_metrics(y1, 1e-3)))
+
+    @staticmethod
+    def _sq_text(m0, m1):
+        def one(m):
+            if m is None:
+                return "–"
+            ov = m.get("overshoot")
+            ring = m.get("ring_hz")
+            return (f"overshoot {_fmt(ov, '.1f', ' %')}"
+                    + (f", ringing {fmt_freq(ring)}" if ring else ""))
+        return f"now {one(m0)}; predicted {one(m1)}"
+
+    # ------------------------------------------------------------------ Suggest Cfb
+    def suggest_cfb(self):
+        if self._base is None or self.margins is None or not len(self.margins["f"]):
+            self.cfb_reason.setText("Run a sweep first.")
+            self.out_tabs.setCurrentIndex(2)
+            return
+        f, T = dense_t(*self._base)
+        zs, why = (None, "") if self.zs_src.currentIndex() == 0 else self._zs(f)
+        rk, rfb, cfb = self._zk(), self.rfb.value(), self.cfb.value() * 1e-12
+        loads = None
+        note = ""
+        if zs is not None:
+            zs = np.where(np.isfinite(zs), zs, 0)
+            z_run = load_z(f, self._run_load())
+            T = lg.whatif(f, T, zs=zs, z_from=z_run, z_to=lg.OPEN)["T"]     # unloaded
+            r_nom = self._run_load()[0] or (self._limits()[0])
+            loads = ([lg.Load(r=r_nom, name=f"{r_nom:g} Ω (nominal)")]
+                     + [lg.Load(r=r_nom, c=c) for c in CFB_LOAD_CS]
+                     + [lg.Load(name="open"), lg.Load(c=CFB_C_ALONE)])
+            note = why
+        elif self.zs_src.currentIndex():
+            note = f"Only the measured load ({why})."
+        res = lg.search_cfb(f, T, zs, rk, rfb, cfb, loads=loads)
+        self.search = res
+        self._fill_cfb_table(res, note)
+        self.use_cfb_btn.setEnabled(res["proposed"] is not None and not self.is_running())
+        self.out_tabs.setCurrentIndex(2)
+
+    def _fill_cfb_table(self, res, note):
+        rows = [("now " + fmt_c(res["current"]["cfb"]), res["current"])] + \
+               [(fmt_c(r["cfb"]), r) for r in res["rows"]]
+        tb = self.cfb_table
+        tb.setRowCount(len(rows))
+        bold = QFont()
+        bold.setBold(True)
+        for i, (name, r) in enumerate(rows):
+            w = r["worst"]
+            cells = [name, _fmt(w["pm_hf_deg"], ".1f", "°"), _fmt(w["gm_hf_db"], ".1f", " dB"),
+                     _fmt(w["ms_db"], ".1f", " dB"), "yes" if w["stable"] else "no"]
+            tip = "\n".join(
+                f"{lab}: PM_HF {_fmt(s['pm_hf_deg'], '.1f', '°')}, GM_HF "
+                f"{_fmt(s['gm_hf_db'], '.1f', ' dB')}, Ms {_fmt(s['ms_db'], '.1f', ' dB')}"
+                for lab, s in zip(res["loads"], r["per_load"]))
+            tip += "".join("\n⚠ " + x for x in r["warnings"])
+            for j, txt in enumerate(cells):
+                it = QTableWidgetItem(txt)
+                it.setToolTip(tip)
+                if r is res["proposed_row"]:
+                    it.setFont(bold)
+                    it.setForeground(pg.mkColor(theme.map_color("#2ca02c")))
+                tb.setItem(i, j, it)
+        prop = res["proposed"]
+        txt = (f"<b>Proposed: {fmt_c(prop)}</b> - {res['reason']}" if prop is not None
+               else f"<b>No proposal</b>: {res['reason']}")
+        txt += f"<br>Loads: {', '.join(res['loads'])} (worst case per row; the tooltip has " \
+               "each load)."
+        if note:
+            txt += f"<br><span style='color:gray'>{note}</span>"
+        txt += "".join(f"<br><span style='color:#b35900'>⚠ {w}</span>" for w in res["warnings"])
+        self.cfb_reason.setTextFormat(Qt.RichText)
+        self.cfb_reason.setText(txt)
+
+    def _use_cfb(self):
+        if self.search is None or self.search["proposed"] is None:
+            return
+        self.cfb_new.setValue(round(self.search["proposed"] * 1e12))
+        self.predict()
+
+    # ------------------------------------------------------------------ Bode tab
+    def _bode_source(self, idx):
+        """(f, H, name) of a Bode-tab source (a reference slot or its current sweep)."""
+        bt = self.bode_tab
+        if bt is None:
+            raise ValueError("The Bode tab is not available.")
+        if idx == len(BODE_SOURCES) - 1:
+            d = self._bode_closed()
+            if d is None:
+                raise ValueError("The Bode tab has no transfer sweep.")
+            return d[0], d[1], "the Bode tab's current sweep"
+        slot = bt.refs.slots[idx]
+        pts = [p for p in slot.points if p.get("mode", "transfer") != "stereo"
+               and _finite(p.get("gain_db"), p.get("phase_deg"))]
+        if len(pts) < 2:
+            raise ValueError(f"Bode tab Ref {idx + 1} holds no transfer sweep with phase.")
+        f = np.array([p["freq_hz"] for p in pts], float)
+        H = np.array([10 ** (p["gain_db"] / 20) * cmath.exp(1j * math.radians(p["phase_deg"]))
+                      for p in pts], complex)
+        return f, H, f"Bode Ref {idx + 1}"
+
+    def bode_bounds(self):
+        """Quick check: guaranteed lower bounds of the margins from the closed-loop peak of the
+        Bode tab's current sweep."""
+        self.out_tabs.setCurrentIndex(3)
+        d = self._bode_closed()
+        if d is None:
+            self.bode_text.setText("The Bode tab has no transfer sweep: measure the closed "
+                                   "loop there (CH1 at V1's grid, CH2 at the output).")
+            return
+        f, H = d
+        g = 20 * np.log10(np.maximum(np.abs(H), 1e-12))
+        rk, rfb, cfb = self.rk.value(), self.rfb.value(), self.cfb.value() * 1e-12
+        note = ""
+        if cfb > 0:
+            g = g + 20 * np.log10(np.abs(lg.beta(f, rk, rfb, cfb)) / (rk / (rk + rfb)))
+            note = f" (divided by 1/β(f) for Cfb = {fmt_c(cfb)})"
+        pk = lg.closed_loop_peak(f, g)
+        if pk is None:
+            self.bode_text.setText("The Bode tab's sweep does not include 1 kHz.")
+            return
+        b = lg.margin_bounds_from_peak(max(pk["peak_db"], 0.0))
+        self.bode_text.setText(
+            f"<b>Margin bounds from the closed loop</b>{note}: peak "
+            f"{pk['peak_db']:+.2f} dB at {fmt_freq(pk['f_peak_hz'])} re 1 kHz (Mt = "
+            f"{b['mt']:.3f}) → <b>PM ≥ {b['pm_min_deg']:.0f}°, GM ≥ {b['gm_min_db']:.1f} dB</b>"
+            "<br><span style='color:gray'>Guaranteed lower bounds (often far below the true "
+            "margins). Valid only with CH1 at V1's grid, no filter outside the loop hiding the "
+            "peak, and with Rk / Rfb / Cfb entered when there is a lead capacitor.</span>")
+
+    def t_from_bode(self):
+        """Quick check: T = H_open/H_closed − 1 from two Bode sweeps, shown as the sweep."""
+        self.out_tabs.setCurrentIndex(3)
+        if self.is_running():
+            return
+        try:
+            fo, Ho, no = self._bode_source(self.ol_src.currentIndex())
+            fc_, Hc, nc = self._bode_source(self.cl_src.currentIndex())
+        except ValueError as e:
+            self.bode_text.setText(str(e))
+            return
+        if no == nc:
+            self.bode_text.setText("Choose two different sweeps: the open loop (Rfb end "
+                                   "grounded) and the closed loop.")
+            return
+        Hc_o = lg.interp_t(fc_, Hc, fo)
+        T = lg.loop_from_open_closed(Ho, Hc_o)
+        r, c = self.load_r.value(), self.load_c.value() * 1e-6
+        self.points = [dict(freq_hz=float(fi), gain_db=(20 * math.log10(max(abs(t), 1e-12))
+                                                        if np.isfinite(t) else float("nan")),
+                            phase_deg=(math.degrees(cmath.phase(t)) if np.isfinite(t)
+                                       else float("nan")),
+                            vx_pk=float("nan"), vy_pk=float("nan"), gen_pk=float("nan"),
+                            kind="bode", load_r=r, load_c=c)
+                       for fi, t in zip(fo, T)]
+        self.trim = self.pred = None
+        self._analyse()
+        self.save_btn.setEnabled(True)
+        self.bode_text.setText(
+            f"<b>T from the Bode tab</b>: open loop {no}, closed loop {nc}; T = H_ol/H_cl − 1, "
+            "shown as the sweep (Result tab). Good near the crossover, poor where |T| ≪ 1 "
+            "(0.25 dB error at −27 dB in a model). The open-loop sweep needs the Rfb end "
+            "grounded and the amplitude lowered by the feedback factor.")
+
+    # ------------------------------------------------------------------ files
+    def _comments(self):
+        rows = dut_rows(self.setup)
+        if self.points:
+            rows.append(["# Load", load_text(self._run_load())])
+        rows.append(["# Feedback network", f"Rk {self.rk.value():g} ohm, Rfb "
+                     f"{self.rfb.value():g} ohm, Cfb {self.cfb.value():g} pF"])
+        if self.cfg is not None and self.cfg.simulate:
+            rows.append(["# Simulated", "loop_gain.LoopModel"])
+        return rows
+
+    def _save_path(self, title, name):
+        import settings_store
+        path, _ = QFileDialog.getSaveFileName(
+            self, title, os.path.join(settings_store.default_folder(), name), "CSV (*.csv)")
+        return path
+
+    def save_csv(self, path=None):
+        if not self.points:
+            return False
+        path = path or self._save_path("Save loop gain", "loop_gain.csv")
+        if not path:
+            return False
+        try:
+            write_sweep_csv(self.points, path, self._comments())
+        except OSError as e:
+            QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}\n\n"
+                                "Is the file open in another program?")
+            return False
+        theme.saved_status(self.status, path)
+        return True
+
+    def save_results(self, path=None):
+        if self.margins is None:
+            return False
+        path = path or self._save_path("Save loop results", "loop_results.csv")
+        if not path:
+            return False
+        try:
+            write_results_csv(results_rows(self.margins, self.pred, self.search, self.trim),
+                              path, self._comments())
+        except OSError as e:
+            QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}\n\n"
+                                "Is the file open in another program?")
+            return False
+        theme.saved_status(self.status, path)
+        return True

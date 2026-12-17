@@ -33,6 +33,11 @@ light and dark themes.
   (each on its own axis) with a stored loop-back calibration; −1 / −3 dB points, peaking,
   polarity and the **CH1 − CH2 balance** (normalised and difference views, ±0.5 dB band); and
   **4 reference traces** (store, show/hide, recolour, CSV import/export).
+- **Feedback loop** — the loop gain of the global feedback loop, measured with the loop opened
+  at the Rfb end: phase and gain margin at high and low frequencies, the amount and polarity of
+  the feedback, Nyquist and Nichols plots, a live trim mode for adjusting the lead capacitor, and
+  a what-if that predicts a new Cfb, Rfb, step network or load (capacitive loads, speakers) before
+  soldering, with a suggested Cfb.
 - **FFT** (THD analysis) — one or both channels (two independent level axes, a reference spectrum per
   channel); THD, THD+N, SINAD, SNR and ENOB with a 7-term Blackman-Harris window, power-spectrum
   averaging, automatic resolution/sample-rate choice, spectrum, harmonics table and bar chart;
@@ -50,7 +55,7 @@ light and dark themes.
   per frequency, with its half-power points.
 - **Square & stability** — square-wave response at 40 Hz … 10 kHz (rise time, overshoot, ringing
   and its damping, LF tilt; resistive vs capacitive load); a 10 MSa/s check for ultrasonic and
-  parasitic oscillation, idle and driven; and tone-burst overload recovery (grid blocking).
+  parasitic oscillation, idle and driven; and tone-burst overload recovery (grid blocking, optionally seen at the output-tube grid).
 - **XY transfer** — the transfer curve (output against input) with the straight line taken out:
   crossover kinks (bias too cold), soft and hard clipping, asymmetric clipping; incremental gain
   at the peaks and around zero; repeat mode for adjusting the bias.
@@ -99,7 +104,7 @@ light and dark themes.
 | **XY transfer** (simulated push-pull amplifier, 6 W) | **Bias & balance** (cathode currents, simulated) |
 | ![XY transfer](docs/screenshots/xy_transfer.png) | ![Bias & balance](docs/screenshots/bias_balance.png) |
 | **Test sequence** (simulated, all steps done) | |
-| ![Test sequence](docs/screenshots/sequence.png) | |
+| ![Test sequence](docs/screenshots/sequence.png) | ![Feedback loop](docs/screenshots/feedback_loop.png) |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the
 inputs). FFT shows both channels on their own level axes, with a reference spectrum per channel
@@ -143,6 +148,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | Path | Contents |
 |---|---|
 | `tiepie_gui.py` | Main window and Bode tab |
+| `loop_tab.py`, `loop_gain.py` | Feedback loop tab and its analysis |
 | `amp_tab.py` | Amplifier tab: shared setup, limits, gain test |
 | `bode_hs3.py` | Bode measurement core and command-line sweep tool |
 | `bode_balance.py` | Bode response summary and channel balance |
@@ -155,6 +161,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `power_tab.py` | THD vs power tab |
 | `freq_tab.py` | THD vs frequency tab |
 | `step_tab.py`, `step_analysis.py` | Square & stability tab and analysis |
+| `grid_block.py` | Grid blocking at the output-tube grid (Overload recovery) |
 | `xy_tab.py`, `xy_analysis.py` | XY transfer tab and analysis |
 | `balance_tab.py` | Bias & balance tab |
 | `impedance_tab.py` | Output impedance tab |

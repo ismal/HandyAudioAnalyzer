@@ -87,6 +87,14 @@ class Runner:
         # None; polled before every configure and capture so a lowered generator limit
         # reaches the instrument during auto range / the gain steps too (review AMP7-4)
         self.get_pending = None
+        # set by the worker: the poll scope.fetch() calls while a capture is in flight (True
+        # = abort); it also lowers the generator at once for a lowered limit (AMP10-5).
+        # None: stop_flag
+        self.fetch_flag = None
+        # set by the worker: the settings still pending, without taking them, or None.
+        # Once begin() no longer polls, a lower pending level caps the setup's configures
+        # even when it came in while the generator played below it (gain steps; AMP10-5)
+        self.peek_pending = None
         self.s = None
         self.hw = None
         self.cur = None
@@ -100,6 +108,9 @@ class Runner:
         self.overlap = False
         self.pending_range = None               # (channel, range) for pending_setup()
         self._poll_enabled = True               # False after MAX_SETUP_RESTARTS in begin()
+        # generator level (0.0: off) lowered during a capture while begin() no longer polls:
+        # its further configures stay at or below it (review AMP10-5). None: no cap
+        self._drive_cap = None
         self.reset_counters()
 
     # ---- setup ------------------------------------------------------------ #
@@ -199,7 +210,7 @@ class Runner:
                             if restarts >= MAX_SETUP_RESTARTS:
                                 self._poll_enabled = False
                             continue
-                    self.cur = self.scope.configure(self.hw)
+                    self.cur = self._cfg(self.hw)
                     if s.auto_range:
                         self.autorange()
                     self.gains = self.gain_info = None
@@ -226,14 +237,48 @@ class Runner:
                 return self.cur
         finally:
             self._poll_enabled = True
+            self._drive_cap = None
+
+    def _cfg(self, hw):
+        """scope.configure(hw), capped to a generator level lowered during a capture once
+        begin() stopped polling (review AMP10-5): the change that lowered it stays pending
+        until the capture loop takes it, and the setup's configures must not raise the
+        generator above it meanwhile. A capped configure leaves drive_lowered set: the
+        generator is below what self.s says, so the run sets up again before it measures."""
+        peek = self.peek_pending
+        if not self._poll_enabled and peek is not None and self.s is not None and self.s.gen_on:
+            # a lower level still pending caps too, also one that came in while the gain
+            # steps played at a quarter of it, which lower_drive() had no reason to lower
+            p = peek()
+            if p is not None:
+                lvl = p.gen_amp if p.gen_on else 0.0
+                if lvl < self.s.gen_amp:
+                    self._drive_cap = (lvl if self._drive_cap is None
+                                       else min(self._drive_cap, lvl))
+        cap = self._drive_cap
+        if cap is None or not hw.gen_on or hw.gen_amp <= cap:
+            return self.scope.configure(hw)
+        cur = self.scope.configure(replace(hw, gen_amp=cap) if cap > 0
+                                   else replace(hw, gen_on=False))
+        self.scope.drive_lowered = True
+        return cur
 
     def _grab(self):
         self._poll()
         self.scope.start()
-        fr = self.scope.fetch(self.stop_flag)
+        fr = self.scope.fetch(self.fetch_flag or self.stop_flag)
         if fr is None:
             raise Aborted
         self._poll()
+        if self._poll_enabled and getattr(self.scope, "drive_lowered", False):
+            # the generator was lowered during this capture for a change taken back
+            # before it was in: the capture is not at the set level, set up again (AMP10-5)
+            raise _Restart(self.s)
+        lvl = getattr(self.scope, "drive_level", None)
+        if not self._poll_enabled and lvl is not None:
+            # begin() no longer polls: the lowering's change waits for the capture loop,
+            # so keep the rest of this setup at or below the lowered level (AMP10-5)
+            self._drive_cap = lvl if self._drive_cap is None else min(self._drive_cap, lvl)
         return fr
 
     def _aborting(self):
@@ -267,7 +312,7 @@ class Runner:
         self.hw = replace(main_hw, ranges=tuple(ranges), N=self._autorange_N(), gen_freq=gf,
                           coherent=False)
         self._poll()
-        self.cur = self.scope.configure(self.hw)
+        self.cur = self._cfg(self.hw)
         try:
             return self._autorange_loop(rs, ranges)
         finally:                        # back to the main record (also on Stop)
@@ -285,7 +330,7 @@ class Runner:
                         pass
                 else:
                     self._poll()
-                    self.cur = self.scope.configure(self.hw)
+                    self.cur = self._cfg(self.hw)
 
     def _autorange_loop(self, rs, ranges):
         for _ in range(4):
@@ -304,7 +349,7 @@ class Runner:
             ranges = new
             self.hw = replace(self.hw, ranges=tuple(ranges))
             self._poll()
-            self.cur = self.scope.configure(self.hw)
+            self.cur = self._cfg(self.hw)
         return ranges
 
     # ---- device gain at the harmonics (reference mode, review B10) --------------- #
@@ -336,7 +381,7 @@ class Runner:
         level_cut = clipped_steps = 0
         f_err = 0.0
         fail1 = None
-        completed = False
+        completed = gen_off = False
         steps = [(k, k * f0, self._step_N(k * f0, fs, main["N"])) for k in range(1, K + 1)
                  if k * f0 <= config.GEN_FREQ_MAX]
         # least record time still to come (long records: one capture each, else two)
@@ -353,18 +398,29 @@ class Runner:
                 for _try in range(3):
                     hw = replace(main_hw, N=N, gen_freq=fk, gen_amp=amp, coherent=False)
                     self._poll()
-                    cur = self.scope.configure(hw)
+                    cur = self._cfg(hw)
+                    if not cur.get("gf"):
+                        break       # the generator was switched off (capped to off, AMP10-5)
                     N2 = self._step_N(cur["gf"], fs, main["N"])
                     if N2 > N:          # the generator's grid put the tone nearer Nyquist
                         N = N2
                         self._poll()
-                        cur = self.scope.configure(replace(hw, N=N))
+                        cur = self._cfg(replace(hw, N=N))
+                        if not cur.get("gf"):
+                            break
                     G, ok = self._gain_step(cur, a, b)
                     if ok != "clipped":
                         break
                     amp /= 2
                 else:
                     clipped_steps += 1
+                if not cur.get("gf"):
+                    # Once begin() stopped polling, switching the generator off caps _cfg()
+                    # to off (review AMP10-5): no tone to step any more. Stop the steps; the
+                    # capped configure left drive_lowered set, so the run sets up again with
+                    # the generator off before it uses a capture
+                    gen_off = True
+                    break
                 if ok == "ok":
                     H[k - 1] = G
                     f_err = max(f_err, abs(cur["gf"] - fk) / fk)
@@ -391,13 +447,21 @@ class Runner:
                     self.cur = self.scope.configure(replace(main_hw, gen_on=False))
                 else:
                     self._poll()
-                    self.cur = self.scope.configure(main_hw)
+                    self.cur = self._cfg(main_hw)
             except _Restart:
                 raise
             except Exception:
                 if completed and not aborted:
                     raise
                 # Stop pressed (Aborted) or a driver error: report that one, not this
+        if gen_off or self._drive_cap == 0.0:
+            # the steps measured so far are left out: the generator is off now (also when
+            # it went off during H1's capture, which then read 'small')
+            self.gains = None
+            self.gain_info = dict(ok=False, K=K, secs=time.time() - t0,
+                                  msg="the generator was switched off during the gain steps: "
+                                      "flat-gain model used at all harmonics")
+            return None
         if not np.isfinite(H[0]) or H[0] == 0:
             self.gains = None
             why = f" ({fail1})" if fail1 else ""
@@ -480,7 +544,9 @@ class Runner:
         device gain when reference mode now needs it for more harmonics than measured)."""
         old = self.s
         self.s = s
-        if s.hw_part() != old.hw_part():
+        # also when the generator was lowered during the last capture for a change that
+        # was taken back before it was in: it must play what s says again (AMP10-5)
+        if s.hw_part() != old.hw_part() or getattr(self.scope, "drive_lowered", False):
             self.begin(s)
             return "settings changed: average restarted"
         if s.ana_part() != old.ana_part():

@@ -109,6 +109,30 @@ class DianaWorker(QThread):
             p, self._pending = self._pending, None
             return p
 
+    def _peek_pending(self):
+        """The settings still pending, left pending (review AMP10-5)."""
+        with self._lock:
+            return self._pending
+
+    def _fetch_flag(self, scope):
+        """The poll scope.fetch() calls while a capture is in flight: True on Stop. Settings
+        still pending that lower the generator amplitude, or switch the generator off, reach
+        the generator at once, not after the record (2.7 s at 5 Hz; review AMP10-5). They
+        stay pending: the run applies them in full once the capture is in, and leaves that
+        capture out."""
+        lower = getattr(scope, "lower_drive", None)
+
+        def flag():
+            if self._stop:
+                return True
+            if lower is not None:
+                with self._lock:
+                    p = self._pending
+                if p is not None:
+                    lower(p.gen_amp, p.gen_on)
+            return False
+        return flag
+
     def run(self):
         scope = None
         try:
@@ -122,6 +146,8 @@ class DianaWorker(QThread):
             run.overlap = True                          # the next capture runs during process()
             run.stop_flag = lambda: self._stop         # Stop also interrupts auto range
             run.get_pending = self._take_pending       # limit / settings changes in setup
+            fetch_flag = run.fetch_flag = self._fetch_flag(scope)   # ... during a capture
+            run.peek_pending = self._peek_pending       # ... and caps the setup (AMP10-5)
             run.progress = lambda text: self.status.emit(f"{name}: {text}")
             self.status.emit(f"{name}: setting up (auto range)…")
             if self._stop:
@@ -136,12 +162,16 @@ class DianaWorker(QThread):
             last = 0.0
             waiting = ""                                # status shown while nothing is used
             while not self._stop:
-                fr = scope.fetch(lambda: self._stop)
+                fr = scope.fetch(fetch_flag)
                 if fr is None:
                     break
                 with self._lock:
                     pend, self._pending = self._pending, None
                     rst, self._reset = self._reset, False
+                if pend is None and getattr(scope, "drive_lowered", False):
+                    # the generator was lowered during a capture (AMP10-5) and not set up
+                    # since: configure the run's settings again before a capture is used
+                    pend = run.s
                 if run.setup_pending():
                     # nothing in flight: raise the range after clipping, measure the device
                     # gain again. The capture just fetched was taken before: left out. A

@@ -81,6 +81,36 @@ CH1_GEN_MAX = 1.5         # CH1 × its probe factor above this × the generator 
                           # the ratio would understate the primary 10 × (review BIC9-1). The
                           # secondary can only load the generator (CH1 below the set level),
                           # so 1.5 leaves room for the generator's and a probe's tolerance
+CH2_MIN_N = 0.5           # Output transformer: a primary below half the generator voltage at
+                          # every frequency of the low-level scan is no signal on CH2 (probe tip
+                          # or ground clip off the primary). The ceiling and the 100 V pk limit
+                          # take the primary voltage from CH2, and a dead CH2's noise made them
+                          # 10³–10⁵ V pk (review BIC10-1). An output transformer's primary
+                          # carries n ≥ 2 × its secondary; a dead CH2 reads ~0.02 at most
+CH2_HUM_HARMONICS = 40    # … but a reading within CH2_HUM_BINS of a mains harmonic up to this
+CH2_HUM_BINS = 3.0        # one (2 kHz at 50 Hz) does not vouch for CH2: a floating probe tip
+                          # picks up hum, and one sweep point near 50 Hz or 300 Hz made a dead
+                          # CH2 look live, and the full level ran (review BIC10-1). Beyond 3
+                          # bins an unfitted harmonic leaks at most ~1/(3π) into the sine fit
+CH2_FOLLOW_TOL = 0.3      # … and the reading that vouches must follow the generator: re-read
+CH2_FOLLOW_DEG = 20.0     # at the scan level, at half of it and at the scan level again, its
+CH2_FOLLOW_TRIES = 4      # primary per generator volt must agree within 30 % and the phase of
+                          # CH2 / CH1 within 20° (with the scan's too). Pickup does not scale
+                          # with the level: ~50 mV of an SMPS / LED-driver tone at a floating
+                          # tip near a sweep point above the hum zone read n ≈ 1 and the full
+                          # level put ~110 V pk on the primary (fix-verify of BIC10-1). Its
+                          # amplitude may still match by chance (a burst-mode SMPS, a tone's
+                          # leakage into the next sweep point), but its phase against the
+                          # generator is random from capture to capture; a linear transformer's
+                          # is the same at every level, at its resonances too (fix-verify of
+                          # BIC10-1, 2nd pass). The largest few readings ≥ CH2_MIN_N are tried,
+                          # as hum may sit on one
+CH2_LOST_FRACTION = 0.25  # a full-level capture below this × the low-level scan's primary per
+                          # generator volt at the same frequency: CH2 came off the primary
+CH2_DEAD_FRACTION = 1e-3  # Push-pull balance / Input impedance: CH2 below 1e-3 × CH1 (−60 dB)
+CH2_DEAD_VPK = 1e-3       # … and below 1 mV at the HS3 input is noise, crosstalk or pickup:
+                          # no signal at CH2 (review BIC10-5). A weak but live phase-splitter
+                          # half (−40 dB) is far above it
 INPUT_IMP_MAX_VPK = 0.5   # Input impedance is a small-signal check with the amplifier on
                           # and driven at its input: Start refuses a higher level (BIC6-5)
 BALANCE_MAX_VPK = 0.5     # Push-pull balance also drives a live amplifier's input (BIC7-5)
@@ -231,6 +261,51 @@ def point_dead(r):
         return not cmath.isfinite(h_from_point(r))
     except (OverflowError, ValueError, TypeError):
         return True
+
+
+def ch2_dead(v1, v2):
+    """CH2 at noise level in Push-pull balance and Input impedance: its fundamental below
+    CH2_DEAD_FRACTION × CH1's and below CH2_DEAD_VPK, both at the HS3 inputs (V pk, probe
+    factors not applied). A dead CH2 read as balance −89 dB / −100 % or Zin ≈ 1 Ω, 'Done'
+    (review BIC10-5); a weak but live channel is above either limit."""
+    return abs(v2) < min(CH2_DEAD_VPK, CH2_DEAD_FRACTION * abs(v1))
+
+
+def near_mains(f, record_s, mains):
+    """f lies within CH2_HUM_BINS (of a record of record_s seconds) of a mains harmonic up
+    to CH2_HUM_HARMONICS: mains pickup can pass for a signal there (review BIC10-1)."""
+    if not mains or not record_s or record_s <= 0:
+        return False
+    k = min(max(int(round(f / mains)), 1), CH2_HUM_HARMONICS)
+    return abs(k * mains - f) * record_s < CH2_HUM_BINS
+
+
+def ch2_live_n(n_low, near):
+    """The primary per generator volt that vouches for a live CH2 in the low-level scan: the
+    largest reading away from mains hum, or the median when every frequency is near hum.
+    A single reading must not vouch: hum near one sweep point made a dead CH2 look live
+    (review BIC10-1). A valid transformer reads ≥ 0.5 over its whole passband."""
+    clean = [n for n, h in zip(n_low, near) if not h]
+    if clean:
+        return max(clean)
+    return float(np.median(n_low)) if n_low else 0.0
+
+
+def no_ch2_advice(mode, calibrating=False):
+    """What to check when CH2 shows no signal in Push-pull balance or Input impedance."""
+    if mode == 1:
+        return ("check the CH2 probe and its ground clip, or that half of the phase splitter "
+                "has no signal")
+    if calibrating:
+        return "check the CH2 probe and its ground, at the far end of the series resistor"
+    return "check the CH2 probe and its ground (or the amplifier input is a short)"
+
+
+def freq_span(freqs):
+    """'N frequencies (a … b)' for a status line."""
+    n = len(freqs)
+    return (f"{n} frequenc{'y' if n == 1 else 'ies'} "
+            f"({fmt_freq(min(freqs))} … {fmt_freq(max(freqs))})")
 
 
 def finite(v):
@@ -432,6 +507,10 @@ class SweepWorker(QThread):
         self._new_amp = None
         self._restart_point = False
         self._mode3_ceiling = None      # largest full level from the low-level scan
+        self._n_low = []                # its primary per generator volt, per frequency
+        self._ph_low = []               # … and the phase of CH2 / CH1 there, rad (BIC10-1)
+        self._near_low = []             # … and whether it lay close to mains hum (BIC10-1)
+        self._n_typ = 0.0               # the scan's typical (median) reading away from hum
         self._low_restart = False
 
     def stop(self):
@@ -493,6 +572,9 @@ class SweepWorker(QThread):
         self._low_restart = False
         prng = list(rng)
         n_max = 0.0
+        self._n_low = []
+        self._ph_low = []
+        near = self._near_low = []      # per frequency: close to mains hum (BIC10-1)
 
         def check():
             nonlocal low_amp
@@ -561,13 +643,140 @@ class SweepWorker(QThread):
                     # depend on the CH1 probe setting (review BIC9-1); the ratio CH2 / CH1
                     # is kept as well: it is the larger one when the secondary loads the
                     # generator (CH1 below the set level)
-                    n_max = max(n_max, abs(h_from_point(r)) * c.probe2 / c.probe1,
-                                r["vout_pk"] * c.probe2 / low_amp)
+                    n_f = max(abs(h_from_point(r)) * c.probe2 / c.probe1,
+                              r["vout_pk"] * c.probe2 / low_amp)
+                    self._n_low.append(n_f)
+                    self._ph_low.append(cmath.phase(h_from_point(r)))
+                    fs_r = r.get("fs")
+                    near.append(near_mains(f_act, c.record_length / fs_r if fs_r
+                                           else c.periods / f_act, c.mains))
+                    n_max = max(n_max, n_f)
                     break
+            # both limits take the primary voltage from CH2: with no signal there (probe tip
+            # or ground clip off) its noise gave n ~1e-5 and a ceiling of 10³–10⁵ V pk, and
+            # the full level ran unchecked, e.g. 25 × 8 = 200 V pk on the plate leads (review
+            # BIC10-1). Fatal before full drive: the primary voltage is not known. Readings
+            # close to mains hum do not vouch for CH2: one point near 50 Hz made a floating
+            # probe look live
+            n_live = ch2_live_n(self._n_low, near)
+            clean = [n for n, h in zip(self._n_low, near) if not h] or self._n_low
+            self._n_typ = float(np.median(clean)) if clean else 0.0
+            if n_live < CH2_MIN_N:
+                reads = (f"at most {n_live:.2g} × the generator voltage away from mains hum"
+                         if not all(near) else
+                         f"{n_live:.2g} × the generator voltage at half of its frequencies "
+                         "or more (all of them close to mains hum)")
+                raise RuntimeError(
+                    f"No signal on CH2 (the primary): in the low-level scan ({low_amp:g} V "
+                    f"pk) CH2 reads {reads}, where the "
+                    "primary of an output transformer carries several times the secondary's. "
+                    "Readings close to mains hum or its harmonics do not count: a floating "
+                    "probe tip picks up hum. Check the CH2 probe tip and its ground clip on "
+                    "the primary (and the CH2 probe setting); the limits on the primary are "
+                    "taken from CH2. Nothing was driven at the full level.")
+            # … and a reading that vouches must be a response to the generator, in size and
+            # phase: pickup near a sweep point (an SMPS tone) passed for the primary, also
+            # when its size matched the level by chance (fix-verify of BIC10-1)
+            self._ch2_follows(dev, c, prng, near, lambda: low_amp, check)
         finally:
             for ch in (0, 1):
                 dev.set_range(ch, rng[ch])
         return n_max
+
+    def _ch2_follows(self, dev, c, prng, near, level, check):
+        """Re-read the largest readings of the low-level scan (≥ CH2_MIN_N, away from hum
+        unless every point is near it) at the scan level, at half of it and at the scan
+        level again, never above: the primary per generator volt must agree within
+        CH2_FOLLOW_TOL and the phase of CH2 / CH1 within CH2_FOLLOW_DEG, at every re-read
+        and with the scan. Pickup on a floating tip keeps its volts at half the level, so
+        its per-volt reading doubles; and its phase against the generator is random from
+        capture to capture, so a reading whose size matched by chance (a burst-mode SMPS,
+        the leakage of an off-grid tone into the next sweep point) does not hold its phase
+        (fix-verify of BIC10-1). A linear transformer's H has the same size and phase at
+        every level, near its resonances too. None agrees: no signal on CH2, refused before
+        full drive. level() is the scan's current level."""
+        n_low, ph_low = self._n_low, self._ph_low
+        idx = [i for i, n in enumerate(n_low) if n >= CH2_MIN_N
+               and (not near[i] or all(near))]
+        idx.sort(key=lambda i: -n_low[i])
+        tried = []
+        for i in idx[:CH2_FOLLOW_TRIES]:
+            while True:
+                if self._stop:
+                    raise Aborted
+                self._low_restart = False
+                amp = level()
+                f_act = dev.set_frequency(c.freqs[i])
+                levels = (amp, amp / 2.0, amp)
+                got, ph = [], []
+                try:
+                    for a in levels:
+                        dev.set_amplitude(a)
+                        wait(0.03 if c.simulate else 0.05 + 5.0 / f_act, check)
+                        r = bode_hs3.measure_point(dev, f_act, c, prng)
+                        if r["clip_ch1"] or r["clip_ch2"] or point_dead(r):
+                            got.append(math.nan)
+                            ph.append(math.nan)
+                        else:
+                            h = h_from_point(r)
+                            got.append(max(abs(h) * c.probe2 / c.probe1,
+                                           r["vout_pk"] * c.probe2 / a))
+                            ph.append(cmath.phase(h))
+                except Aborted:
+                    if self._stop or not self._low_restart:
+                        raise
+                    continue            # the level changed (Amplifier tab): read again
+                if level() != amp:
+                    continue
+                break
+            why = self._follow_fault(got, ph, n_low[i],
+                                     ph_low[i] if i < len(ph_low) else math.nan)
+            if why is None:
+                return
+            tried.append((f_act, levels, got, n_low[i], why))
+        f_t, levels, got, n_s, why = tried[0]
+
+        def num(v):
+            return f"{v:.2g}" if math.isfinite(v) else "nothing"
+
+        reads = (f"CH2 read {num(got[0])}, {num(got[1])} and {num(got[2])} × the generator "
+                 f"voltage at {levels[0]:g}, {levels[1]:g} and {levels[2]:g} V pk "
+                 f"({n_s:.2g} × in the low-level scan): {why}")
+        tail = ("" if not all(math.isfinite(v) for v in got) else
+                ": the reading does not follow the generator, so it is pickup (mains, a "
+                "switch-mode supply, a lamp driver) on a floating probe tip, not the primary")
+        raise RuntimeError(
+            f"No signal on CH2 (the primary): at {f_t:.4g} Hz {reads}{tail}"
+            + (f" (the same at {len(tried) - 1} more frequenc"
+               f"{'y' if len(tried) == 2 else 'ies'})" if len(tried) > 1 else "")
+            + ". Check the CH2 probe tip and its ground clip on the primary (and the CH2 "
+            "probe setting); the limits on the primary are taken from CH2. Nothing was "
+            "driven at the full level.")
+
+    @staticmethod
+    def _follow_fault(got, ph, n_scan, ph_scan):
+        """Why the re-reads got (primary per generator volt) with phases ph (rad) do not
+        vouch for the scan reading n_scan at phase ph_scan, or None when they agree."""
+        if not all(math.isfinite(v) for v in got + ph):
+            return ("a re-read clipped or showed no CH1 signal, so it is not shown to "
+                    "follow the generator")
+        vals = got + [n_scan]
+        if min(vals) < CH2_MIN_N:
+            return (f"below {CH2_MIN_N:g} × at a re-read, where the primary of an output "
+                    "transformer carries several times the secondary's")
+        if max(got) > (1.0 + CH2_FOLLOW_TOL) * min(got):
+            return f"the re-reads differ by more than {CH2_FOLLOW_TOL:.0%}"
+        if max(vals) > (1.0 + CH2_FOLLOW_TOL) * min(vals):
+            return (f"the re-reads agree, but differ from the scan by more than "
+                    f"{CH2_FOLLOW_TOL:.0%}")
+        phs = ph + ([ph_scan] if math.isfinite(ph_scan) else [])
+        spread = max(abs(math.degrees(cmath.phase(cmath.exp(1j * (a - b)))))
+                     for a in phs for b in phs)
+        if spread > CH2_FOLLOW_DEG:
+            return (f"its size agrees, but its phase against the generator moved by "
+                    f"{spread:.0f}° between the readings (a connected primary keeps its "
+                    f"phase within {CH2_FOLLOW_DEG:g}°)")
+        return None
 
     def run(self):
         c = self.cfg
@@ -628,6 +837,7 @@ class SweepWorker(QThread):
             k = c.probe2 / c.probe1
             stopped = False
             dead_freqs = []                 # points without a CH1 signal (BIC8-3)
+            no_ch2 = []                     # … without a CH2 signal (BIC10-5)
             for i, f in enumerate(c.freqs):
                 if self._stop:
                     stopped = True
@@ -683,6 +893,22 @@ class SweepWorker(QThread):
                                     raise RuntimeError(
                                         msg + " The sweep was stopped and the generator "
                                         "switched off.")
+                                # CH2 came off the primary at the full level: from here
+                                # on the checks above would read its noise (BIC10-1)
+                                # Close to mains hum the scan's reading may be hum (13 × on
+                                # a live 2:1 primary at 50 Hz): there at most the scan's
+                                # typical reading away from hum is expected (fix-verify)
+                                n_ref = self._n_low[i] if i < len(self._n_low) else 0.0
+                                if i < len(self._near_low) and self._near_low[i]:
+                                    n_ref = min(n_ref, self._n_typ)
+                                if n_ref >= CH2_MIN_N and n_cap < CH2_LOST_FRACTION * n_ref:
+                                    raise RuntimeError(
+                                        f"No signal on CH2 (the primary) at {f_act:.4g} Hz: "
+                                        f"it reads {n_cap:.2g} × the generator voltage, "
+                                        f"{n_ref:.3g} × in the low-level scan. The sweep "
+                                        "was stopped and the generator switched off: check "
+                                        "the CH2 probe tip and its ground clip on the "
+                                        "primary.")
                             H += h_from_point(r)
                             v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
                     except Aborted:
@@ -700,6 +926,12 @@ class SweepWorker(QThread):
                     break
                 if dead:
                     dead_freqs.append(f_act)
+                    self.progress.emit(i + 1, len(c.freqs))
+                    continue
+                # CH2 at noise level: not a balance of −89 dB / −100 % or a Zin of 1 Ω, and
+                # no open calibration from it (review BIC10-5). Left out, as a dead CH1
+                if c.mode in (1, 2) and ch2_dead(v1 / c.averages, v2 / c.averages):
+                    no_ch2.append(f_act)
                     self.progress.emit(i + 1, len(c.freqs))
                     continue
                 p = dict(run=c.run, mode=c.mode, freq=f_act, H=H, clip=clip,
@@ -728,13 +960,32 @@ class SweepWorker(QThread):
             if dead_freqs and not (self._stop or stopped) and \
                     len(dead_freqs) == len(c.freqs):
                 raise RuntimeError(f"{NO_CH1} (no signal at any frequency).")
+            if no_ch2 and not (self._stop or stopped) and \
+                    len(dead_freqs) + len(no_ch2) == len(c.freqs):
+                # nothing measured (review BIC10-5)
+                raise RuntimeError(
+                    f"No signal on CH2 at any frequency: {no_ch2_advice(c.mode, c.calibrating)}"
+                    + (f" (and no signal on CH1 at {freq_span(dead_freqs)})" if dead_freqs
+                       else "") + ".")
             if self._stop or stopped:
                 self.status.emit("Stopped")
+            elif no_ch2:
+                # not "Done" with CH2's noise as a result; an open calibration with holes is
+                # refused (review BIC10-5)
+                ch1 = (f" No signal at CH1 at {freq_span(dead_freqs)}: check the generator → "
+                       "CH1 wiring." if dead_freqs else "")
+                advice = no_ch2_advice(c.mode, c.calibrating)
+                if c.calibrating:
+                    self.status.emit(f"Calibration not stored: no signal at CH2 at "
+                                     f"{freq_span(no_ch2)}. {advice[0].upper()}{advice[1:]}."
+                                     + ch1)
+                else:
+                    self.status.emit(f"No signal at CH2 at {freq_span(no_ch2)}, left out: "
+                                     f"{advice}." + ch1)
             elif dead_freqs:
                 # not "Done" with NaN points; an open calibration with holes is refused
                 # (review BIC8-3)
-                where = (f"{len(dead_freqs)} frequenc{'y' if len(dead_freqs) == 1 else 'ies'}"
-                         f" ({fmt_freq(min(dead_freqs))} … {fmt_freq(max(dead_freqs))})")
+                where = freq_span(dead_freqs)
                 if c.calibrating:
                     self.status.emit(f"Calibration not stored: no signal at CH1 at {where}. "
                                      "Check the generator → CH1 wiring.")
@@ -767,6 +1018,10 @@ class BalanceTab(QWidget):
         self.reference = {1: None, 2: None, 3: None}
         self.open_cal = None
         self.open_cal_probe = 1.0         # CH2 probe the open calibration was measured with
+        self.open_cal_simulate = False    # … and whether in Simulate (review BIC10-6)
+        # settings of the run whose points are shown, per sweep mode: the key and the Result
+        # box describe those, not the settings changed since (review BIC10-8)
+        self.run_cfg = {1: None, 2: None, 3: None}
         self.history = deque(maxlen=400)
         self.last = None
         self.avg = {0: deque(maxlen=20), 1: deque(maxlen=20)}
@@ -860,6 +1115,7 @@ class BalanceTab(QWidget):
         self.resolution.setToolTip("Resolution of the sweep: 16 bit (up to 195 kSa/s) reaches\n"
                                    "about 20 kHz well; 12 bit (10 MSa/s) for higher frequencies.")
         self.simulate = QCheckBox("Simulate (no hardware)")
+        self.simulate.toggled.connect(self._update_cal_label)
         form = QFormLayout()
         rows = [("Mode", self.mode), ("CH1 resistor", self.r1), ("CH2 resistor", self.r2),
                 ("Plate voltage", self.ua), ("Max. dissipation", self.pmax),
@@ -1130,16 +1386,21 @@ class BalanceTab(QWidget):
             except ValueError as e:
                 QMessageBox.warning(self, "Invalid settings", str(e))
                 return
+            sim = self.simulate.isChecked()
+            # an open calibration measured in Simulate is not applied to HS3 sweeps, nor
+            # the other way round (review BIC10-6)
+            open_cal, cal_note = self._open_cal_for(sim)
             cfg = SimpleNamespace(
                 run=self._run, mode=mode, freqs=freqs,
                 amplitude=min(self.amplitude.value(), self.setup.gen_limit_vpk())
                 if self.setup is not None else self.amplitude.value(),
                 rs=self.rs.value(), c_in=self.c_in.value() * 1e-12,
-                open_cal=self.open_cal, open_cal_probe=self.open_cal_probe,
+                open_cal=open_cal, open_cal_probe=self.open_cal_probe,
+                open_cal_note=cal_note,
                 calibrating=calibrate, probe1=probes[0],
                 probe2=probes[1], averages=self.averages.value(),
                 resolution=int(self.resolution.currentText()), mains=self._mains(),
-                simulate=self.simulate.isChecked(), record_length=10000, periods=20)
+                simulate=sim, record_length=10000, periods=20)
             worker = SweepWorker(cfg)
             worker.point.connect(self._on_point)
             worker.progress.connect(lambda i, n: (self.progress.setRange(0, n),
@@ -1161,6 +1422,7 @@ class BalanceTab(QWidget):
             self._cal_points = []
         else:
             self.points[mode] = []
+            self.run_cfg[mode] = cfg          # what the shown points are computed with
         self.cfg = cfg
         self.progress.setValue(0)
         self._redraw()
@@ -1203,6 +1465,36 @@ class BalanceTab(QWidget):
                   self.resolution, self.simulate):
             w.setEnabled(not running)
 
+    def _open_cal_for(self, simulate):
+        """(open calibration, note) for a sweep in or out of Simulate. One measured in
+        Simulate (1 MΩ ∥ 103 pF) was applied to HS3 sweeps, ~10 % on |Zin| of a 100 kΩ
+        input at 20 kHz; it is not, nor one from the HS3 in Simulate. The model is used
+        instead and the note says so (review BIC10-6, as the Bode calibration, the Hum
+        floor HIS8-2 and the bias zero BIC9-6)."""
+        if not self.open_cal:
+            return None, ""
+        if bool(self.open_cal_simulate) != bool(simulate):
+            return None, ("the open calibration was measured in Simulate: not applied to "
+                          "HS3 sweeps" if self.open_cal_simulate else
+                          "the open calibration was measured on the HS3: not applied in "
+                          "Simulate")
+        return self.open_cal, ""
+
+    def _update_cal_label(self, *_):
+        """The stored open calibration, and whether it applies with the Simulate setting
+        (review BIC10-6)."""
+        pts = self.open_cal
+        if not pts or not hasattr(self, "cal_label"):
+            return
+        y = scope_admittance(1e3, 0, pts)
+        text = (f"Open calibration ({self.open_cal_probe:g}× probe"
+                + (", Simulate" if self.open_cal_simulate else "") + "): "
+                f"{fmt_freq(pts[0][0])} … {fmt_freq(pts[-1][0])}, at 1 kHz "
+                f"{fmt_ohm(1 / y.real) if y.real > 0 else 'open'} ∥ "
+                f"{y.imag / (2 * math.pi * 1e3) * 1e12:.0f} pF")
+        note = self._open_cal_for(self.simulate.isChecked())[1]
+        self.cal_label.setText(text + (f" ({note})" if note else ""))
+
     def _on_amplitude_changed(self, value):
         """The Amplifier tab lowered the generator limit mid-sweep: lower the drive too
         (review BOD4-2)."""
@@ -1236,12 +1528,9 @@ class BalanceTab(QWidget):
             if len(pts) >= 2 and self.status.text() == "Open calibration stored":
                 self.open_cal = pts
                 self.open_cal_probe = c.probe2
-                y = scope_admittance(1e3, 0, pts)
-                self.cal_label.setText(f"Open calibration ({c.probe2:g}× probe): "
-                                       f"{fmt_freq(pts[0][0])} … "
-                                       f"{fmt_freq(pts[-1][0])}, at 1 kHz "
-                                       f"{fmt_ohm(1 / y.real) if y.real > 0 else 'open'} ∥ "
-                                       f"{y.imag / (2 * math.pi * 1e3) * 1e12:.0f} pF")
+                # tagged: a simulated calibration is not applied to HS3 sweeps (BIC10-6)
+                self.open_cal_simulate = bool(getattr(c, "simulate", False))
+                self._update_cal_label()
         self._update_export()
         mode = self.mode.currentIndex()
         self.ref_btn.setEnabled(mode != 0 and (bool(self.points.get(mode)) or
@@ -1497,14 +1786,30 @@ class BalanceTab(QWidget):
         key = [f"<span style='color:{col}'>■ measured</span>"]
         if ref:
             key.append(f"<span style='color:{REF_COLOR}'>– – reference</span>")
-        key.append({1: "0 % and 0° = perfectly balanced (CH2 = −CH1)",
-                    2: "the HS3's own input (" + (
-                        "open calibration" if self.open_cal else
-                        f"1 MΩ × {self.probe2.currentData():g} ∥ CH2 capacitance") +
-                    ") taken out",
-                    3: f"reflected impedance = n² × {self._load():g} Ω (Amplifier tab load)"}[mode])
+        if mode == 1:
+            key.append("0 % and 0° = perfectly balanced (CH2 = −CH1)")
+        elif mode == 2:
+            hs3 = self._hs3_model(2)          # of the shown sweep (review BIC10-8)
+            key.append("the HS3's own input (" + (
+                "open calibration" if hs3.open_cal else
+                f"1 MΩ × {hs3.probe2:g} ∥ CH2 capacitance") + ") taken out")
+        else:
+            key.append(f"reflected impedance = n² × {self._load():g} Ω (Amplifier tab load)")
         self.key.setText(" &nbsp;&nbsp; ".join(key))
         self.summary.setText(self._sweep_summary(mode))
+
+    def _hs3_model(self, mode):
+        """How the HS3's own input was taken out of the shown sweep: its run's CH2 probe,
+        capacitance and open calibration, not the settings changed since (review BIC10-8).
+        Without a run (points set otherwise), the settings a sweep would use now."""
+        c = self.run_cfg.get(mode) if self.points.get(mode) else None
+        if c is not None:
+            return SimpleNamespace(probe2=c.probe2, c_in_pf=c.c_in * 1e12,
+                                   open_cal=bool(c.open_cal),
+                                   note=getattr(c, "open_cal_note", ""))
+        cal, note = self._open_cal_for(self.simulate.isChecked())
+        return SimpleNamespace(probe2=self.probe2.currentData(), c_in_pf=self.c_in.value(),
+                               open_cal=bool(cal), note=note)
 
     def _sweep_summary(self, mode):
         all_pts = [p for p in self.points[mode] if not p["calibrating"]]
@@ -1544,10 +1849,14 @@ class BalanceTab(QWidget):
                 lines.append("<b>Zin reads open at every frequency</b>: hardly any current "
                              "flows through the series resistor. Check that CH2 is on the "
                              "amplifier side of the resistor and the input is connected.")
-            if not self.open_cal:
+            hs3 = self._hs3_model(2)          # of the shown sweep (review BIC10-8)
+            if hs3.note:                      # (review BIC10-6)
+                lines.append(f"<b>⚠ {hs3.note}</b>: the HS3 input is taken as 1 MΩ ∥ "
+                             f"{hs3.c_in_pf:g} pF, scaled by the ×{hs3.probe2:g} CH2 probe")
+            elif not hs3.open_cal:
                 lines.append("<span style='color:gray'>no open calibration: the HS3 input is "
-                             f"taken as 1 MΩ ∥ {self.c_in.value():g} pF, scaled by the "
-                             f"×{self.probe2.currentData():g} CH2 probe</span>")
+                             f"taken as 1 MΩ ∥ {hs3.c_in_pf:g} pF, scaled by the "
+                             f"×{hs3.probe2:g} CH2 probe</span>")
             out = [p["freq"] for p in pts if p.get("outside_cal")]
             if out:                                   # (review BAL-R1)
                 lines.append(f"<b>⚠ {len(out)} point(s) outside the open calibration</b> "

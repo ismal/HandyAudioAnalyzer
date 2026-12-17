@@ -51,6 +51,14 @@ RESOLUTION = 16
 SETTLE = 0.5               # seconds after a level change
 CLIP_FRACTION = 0.99
 SWEEP_STOP = 0.10          # a power sweep ends once the IMD passes 10 % (past clipping)
+POWER_MARGIN = 1.2         # an output peak (equivalent sine) above 1.2 × Max. output power is
+                           # re-levelled (review HIS10-2): 0.8 dB, as compression near clipping
+                           # lowers the small f2 the level comes from more than the peak (up to
+                           # 1.13 × in the simulated amplifier); +6 dB more gain at f1 gave 3.2 ×
+POWER_TRIES = 3            # re-levels down per result, then the run stops
+MIN_GAIN = 0.1             # gain at the reference tone below this: no signal
+NO_SIGNAL = 0.01           # a channel below 1 % (−40 dB) of the louder one, or of what gain
+                           # MIN_GAIN gives, has no signal (review HIS10-3; power_tab's FFT9-2)
 MODES = ["Stereo (both outputs)", "Reference (CH1 = input)"]
 METHOD_KEYS = list(ia.METHODS)
 
@@ -164,6 +172,7 @@ class _LoadChanged(Exception):
 
 class ImdWorker(QThread):
     level = Signal(float, float, float)     # generator V pk, gain, equivalent-sine power
+    held = Signal(bool)     # sent before each level: the peak cap holds the drive (HIS10-2)
     result = Signal(object)
     progress = Signal(int, int)
     status = Signal(str)
@@ -184,6 +193,11 @@ class ImdWorker(QThread):
         self._base_power = None          # None: follow cfg.power; sweep: level power
         self._level_index = 0
         self._need_relevel = False       # target changed: gain must be re-measured
+        # output peak (peak_equivalent) per generator volt, the larger output's: the drive
+        # is held where it reaches Max. output power (review HIS10-2)
+        self._peak_gain = None
+        self._tones = None               # (frequencies, index of f_ref, crest or None)
+        self._dead = []                  # channels with no signal in the last result (HIS10-3)
 
     def stop(self):
         self._stop = True
@@ -220,6 +234,100 @@ class ImdWorker(QThread):
         c = self.cfg
         p = c.power if base_power is None else base_power
         return min(float(p), self._max_power())
+
+    def _outs(self):
+        return [1] if self.cfg.reference else [0, 1]
+
+    def _peak_cap(self, want):
+        """Generator V pk above which the output's peak (the tones together, as an equivalent
+        sine) would pass Max. output power: the tab levels on f2 (multitone: the tone
+        nearest 1 kHz), so with more gain at f1 a 1.5 W target peaked at 4.9 W (review
+        HIS10-2). inf while the peak at `want` stays within POWER_MARGIN of it (a flat
+        amplifier: the peak is the target's), else the drive that puts the peak at Max.
+        output power."""
+        c = self.cfg
+        mx, g = self._max_power(), self._peak_gain
+        if not g or not math.isfinite(mx) or (want * g) ** 2 / 2 / c.load <= POWER_MARGIN * mx:
+            return math.inf
+        return math.sqrt(2 * mx * c.load) / g
+
+    def _drive_for(self, gain, base_power):
+        """Generator V pk for the target power at this gain, within the generator limit and
+        the peak cap (review HIS10-2)."""
+        c = self.cfg
+        want = math.sqrt(2 * self._target_power(base_power) * c.load) / gain
+        return min(want, self._peak_cap(want), c.gen_limit)
+
+    def _held(self, gain, base_power, amp):
+        """(at the generator limit, held by the peak cap) for a drive `amp` below the one the
+        target needs."""
+        c = self.cfg
+        want = math.sqrt(2 * self._target_power(base_power) * c.load) / gain
+        if want <= amp * 1.0005:
+            return False, False
+        cap = self._peak_cap(want)
+        capped = cap < c.gen_limit and cap < want and amp >= cap * 0.999
+        return not capped, capped
+
+    def _emit_level(self, amp, gain, p, base_power):
+        """The level, preceded by whether the output's peak at Max. output power (not the
+        generator limit) holds the drive: a capped run read "Generator limit" while it
+        measured at 1.3 of 12 V pk (review HIS10-2 verifier)."""
+        self.held.emit(bool(self._held(gain, base_power, amp)[1]))
+        self.level.emit(amp, gain, p)
+
+    @staticmethod
+    def _peak(tones, x, crest):
+        """A channel's output peak (V): the tones together (peak_equivalent), but never more
+        than the peak captured. The tones alone over-read a compressing amplifier: levelled
+        on f2, which compresses most, its f1 grows while the real peak stays at the target
+        (review HIS10-2). The sample peak alone over-reads an asymmetric one (H2)."""
+        return min(ia.peak_equivalent(tones, crest), float(np.max(np.abs(x))))
+
+    def _levels(self, xs, fs):
+        """Per channel (reference tone amplitude, output peak) from a capture (HIS10-2)."""
+        freqs, i_ref, crest = self._tones
+        out = []
+        for x in xs:
+            a = np.abs(ia.phasors(x, fs, freqs))
+            out.append((float(a[i_ref]), self._peak(a, x, crest)))
+        return out
+
+    def _set_peak_gain(self, lv, driven):
+        if driven > 0:
+            self._peak_gain = max(lv[ch][1] for ch in self._outs()) / driven
+
+    @staticmethod
+    def _check_ch1(v0, driven, a_ref, f_ref):
+        """Reference mode: CH1 carries the generator itself, so it reads the generator's tone.
+        Far below it the lead is off: the gain CH2 ÷ CH1 was a ratio to noise (65 000), the
+        generator went to 60 µV and the result was labelled 1 W (review HIS10-3)."""
+        if v0 < 0.5 * driven * a_ref:
+            raise RuntimeError(
+                f"Hardly any signal at CH1 ({v0 * 1e3:.3f} mV at {fmt_freq(f_ref)} for "
+                f"{driven * a_ref * 1e3:.2f} mV pk from the generator). In Reference mode the "
+                "generator goes to the amplifier input and to CH1: check the wiring.")
+
+    def _no_signal(self, v, drive):
+        """Channels with hardly any signal in a result, from the reference tone (v per
+        channel; drive: the generator's own amplitude of that tone): an output below 0.1 mV,
+        or below NO_SIGNAL (1 %) of the louder output or of what the gain floor MIN_GAIN
+        gives (a lead off, a dead channel, pickup on an open input; a quieter but live
+        channel, a low-gain amplifier or f2 crushed by clipping stay well above it); in
+        Reference mode CH1 below half the generator's tone. Their noise read as ~1000 % IMD,
+        "Done", and ended a power sweep at its first level "past clipping" (review HIS10-3,
+        as HIS9-1)."""
+        outs = self._outs()
+        dead = [0] if self.cfg.reference and v[0] < 0.5 * drive else []
+        floor = NO_SIGNAL * max(max(v[ch] for ch in outs), MIN_GAIN * drive)
+        return dead + [ch for ch in outs if v[ch] < 1e-4 or v[ch] < floor]
+
+    def _note(self):
+        """The final status's note for channels without signal (review HIS10-3)."""
+        if not self._dead:
+            return ""
+        return (" · ⚠ Hardly any signal at " + ", ".join(f"CH{ch + 1}" for ch in self._dead)
+                + " (check the wiring)")
 
     def _adopt_pending(self):
         """Move the pending limits into cfg and detect a Load change. Raises _LoadChanged
@@ -267,10 +375,10 @@ class ImdWorker(QThread):
         c = self.cfg
         if dev is not None and self._amp is not None and self._amp > c.gen_limit:
             self._set_amp(dev, c.gen_limit)
-        # a lowered Max. output power / target lowers the applied drive at once
+        # a lowered Max. output power / target lowers the applied drive at once (also where
+        # the output's peak would pass it, review HIS10-2)
         if dev is not None and self._amp is not None and self._gain:
-            want = min(math.sqrt(2 * self._target_power(self._base_power) * c.load)
-                       / self._gain, c.gen_limit)
+            want = self._drive_for(self._gain, self._base_power)
             if self._amp > want * 1.0005:
                 self._set_amp(dev, want)
 
@@ -335,10 +443,11 @@ class ImdWorker(QThread):
             if self._need_relevel:
                 self._need_relevel = False
                 force_left = max(force_left, 4)
-            target_vpk = math.sqrt(2 * self._target_power(base_power) * c.load)
             amp = self._amp
-            want = target_vpk / gain
-            nxt = min(want, max(amp, PROBE_VPK) * MAX_STEP, c.gen_limit)
+            # the target at this gain, within the generator limit and below the drive at
+            # which the output's peak passes Max. output power (review HIS10-2)
+            want = self._drive_for(gain, base_power)
+            nxt = min(want, max(amp, PROBE_VPK) * MAX_STEP)
             need = abs(nxt - amp) > amp * 0.0005
             if not need and force_left <= 0:   # there: the caller measures
                 return nxt, gain
@@ -350,17 +459,20 @@ class ImdWorker(QThread):
             # the gain over the amplitude driven during the capture (review HIS9-2)
             fs, xs, driven = self._gain_capture(dev, rng, stop)
             amp = self._amp
-            v = [abs(ia.phasors(x, fs, [f_ref])[0]) for x in xs]
+            lv = self._levels(xs, fs)
+            v = [r for r, _ in lv]
             if c.reference:
+                self._check_ch1(v[0], driven, a_ref, f_ref)         # HIS10-3
                 g = v[1] / max(v[0], 1e-12)
             else:
                 g = max(v) / (driven * a_ref)
             if g > 0:
                 gain = g
                 self._gain = gain
+                self._set_peak_gain(lv, driven)                     # HIS10-2
                 if force_left > 0:
-                    new_nxt = min(math.sqrt(2 * self._target_power(base_power) * c.load)
-                                  / gain, max(amp, PROBE_VPK) * MAX_STEP, c.gen_limit)
+                    new_nxt = min(self._drive_for(gain, base_power),
+                                  max(amp, PROBE_VPK) * MAX_STEP)
                     if abs(new_nxt - amp) <= amp * 0.0005:
                         return amp, gain
         return amp, gain
@@ -383,15 +495,19 @@ class ImdWorker(QThread):
                 f_ref = min(counts, key=lambda k: abs(k * step - 1000.0)) * step
                 a_ref = a_tone
                 comps, freqs, f1a, f2a = None, None, counts[0] * step, counts[-1] * step
+                tone_f = np.array([k * step for k in counts])
+                self._tones = (tone_f, int(np.argmin(np.abs(tone_f - f_ref))), crest)
             else:
                 _, f1, f2, ratio = ia.METHODS[c.method]
-                # SMPTE's f1 kept clear of 60 Hz mains and its harmonics (review DSP9-3)
+                # the products kept clear of the mains harmonics: SMPTE on 60 Hz (DSP9-3),
+                # DIN and CCIF on 50 Hz mains (review DSP10-2)
                 c1, c2, f1a, f2a = ia.plan(f1, f2, dev.fa, N_BUF,
                                            mains=getattr(c, "mains", None))
                 buf, a1, a2 = ia.two_tone_buffer(c1, c2, ratio, N_BUF)
                 comps = ia.components(c.method, f1a, f2a)
                 freqs = [a * f1a + b * f2a for _, a, b in comps]
                 f_ref, a_ref, crest, counts = f2a, a2, None, None
+                self._tones = (np.array([f1a, f2a]), 1, None)
             dev.load(buf)
             rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
 
@@ -408,18 +524,22 @@ class ImdWorker(QThread):
             # the amplitude driven during the capture, not one re-read after a limit lowered
             # meanwhile (review HIS9-2)
             fs, xs, probe = self._gain_capture(dev, rng, stop)
-            v = [abs(ia.phasors(x, fs, [f_ref])[0]) for x in xs]
+            lv = self._levels(xs, fs)
+            v = [r for r, _ in lv]
             if c.reference:
+                # a CH1 lead off made the gain a ratio to noise (review HIS10-3)
+                self._check_ch1(v[0], probe, a_ref, f_ref)
                 gain = v[1] / max(v[0], 1e-12)
             else:
                 gain = max(v) / (probe * a_ref)
-            if gain < 0.1 or max(v) < 1e-4:
+            if gain < MIN_GAIN or max(v) < 1e-4:
                 raise RuntimeError(
                     f"Hardly any signal at the output ({max(v) * 1e3:.2f} mV at "
                     f"{fmt_freq(f_ref)} for {probe * 1e3:.0f} mV pk from the generator). "
                     "Check the wiring, and that the amplifier is on.")
 
             self._gain = gain
+            self._set_peak_gain(lv, probe)          # the output peak per volt (HIS10-2)
             levels = c.levels if c.sweep else [c.power]
             total = len(levels) * c.averages
             w = ia.bh4(N_REC)
@@ -439,15 +559,16 @@ class ImdWorker(QThread):
                 self._adopt_limit(dev)
                 target_power = self._target_power(base_power)
                 vpk_eq = math.sqrt(2 * target_power * c.load)
-                want = min(vpk_eq / gain, c.gen_limit)
+                want = self._drive_for(gain, base_power)        # peak cap: HIS10-2
                 if self._amp is not None and self._amp > want * 1.0005:
                     self._set_amp(dev, want)        # lowered Max. output power / target
                 if self._amp is not None:
                     amp = min(self._amp, c.gen_limit)
                 if amp != old_amp or c.gen_limit != old_lim or target_power != old_target:
-                    at_limit = vpk_eq / gain > c.gen_limit * 1.0001
+                    at_limit = (vpk_eq / gain > c.gen_limit * 1.0001
+                                and self._peak_cap(vpk_eq / gain) >= c.gen_limit)
                     p_act = (amp * gain) ** 2 / 2 / c.load
-                    self.level.emit(amp, gain, p_act)
+                    self._emit_level(amp, gain, p_act, base_power)
 
             for li in range(len(levels)):
                 if self._stop:
@@ -464,7 +585,8 @@ class ImdWorker(QThread):
                     if (prev_target is not None and mx < math.inf
                             and abs(prev_target - mx) <= 1e-6 * max(abs(mx), 1e-12)
                             and abs(tp - mx) <= 1e-6 * max(abs(mx), 1e-12)):
-                        self.status.emit(f"Done: power limit {fmt_w(mx)} reached.")
+                        self.status.emit(f"Done: power limit {fmt_w(mx)} reached."
+                                         + self._note())
                         return
                 else:
                     base_power = None
@@ -480,12 +602,13 @@ class ImdWorker(QThread):
                 self._adopt_limit(dev)
                 target_power = self._target_power(base_power)
                 vpk_eq = math.sqrt(2 * target_power * c.load)
-                want = min(vpk_eq / gain, c.gen_limit)
+                want = self._drive_for(gain, base_power)        # peak cap: HIS10-2
                 amp = min(amp, want, c.gen_limit)
                 amp = self._set_amp(dev, amp)
-                at_limit = vpk_eq / gain > c.gen_limit * 1.0001
+                at_limit = (vpk_eq / gain > c.gen_limit * 1.0001
+                            and self._peak_cap(vpk_eq / gain) >= c.gen_limit)
                 p_act = (amp * gain) ** 2 / 2 / c.load
-                self.level.emit(amp, gain, p_act)
+                self._emit_level(amp, gain, p_act, base_power)
                 if c.sweep:
                     self.status.emit(f"Level {li + 1} of {len(levels)}: {fmt_w(p_act)}…")
                 self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
@@ -505,12 +628,13 @@ class ImdWorker(QThread):
                         self._adopt_limit(dev)
                         target_power = self._target_power(base_power)
                         vpk_eq = math.sqrt(2 * target_power * c.load)
-                        want = min(vpk_eq / gain, c.gen_limit)
+                        want = self._drive_for(gain, base_power)    # HIS10-2
                         amp = min(amp, want, c.gen_limit)
                         amp = self._set_amp(dev, amp)
-                        at_limit = vpk_eq / gain > c.gen_limit * 1.0001
+                        at_limit = (vpk_eq / gain > c.gen_limit * 1.0001
+                                    and self._peak_cap(vpk_eq / gain) >= c.gen_limit)
                         p_act = (amp * gain) ** 2 / 2 / c.load
-                        self.level.emit(amp, gain, p_act)
+                        self._emit_level(amp, gain, p_act, base_power)
                     rnd += 1
                     if not c.sweep:
                         self.status.emit("Measuring…" if rnd == 1 else
@@ -518,10 +642,12 @@ class ImdWorker(QThread):
                     # Discard and restart a partial average if the applied amplitude changed
                     # in the middle (review LIM6-9): all captures of a result are then at
                     # one generator level and the point's labels describe that level.
+                    overs = 0
                     while True:
                         caps = {0: [], 1: []}
                         spec = [np.zeros(N_REC // 2 + 1), np.zeros(N_REC // 2 + 1)]
                         clipped = [False, False]
+                        peak_p = [0.0, 0.0]
                         amp_avg = None
                         restart = False
                         for k in range(c.averages):
@@ -536,11 +662,43 @@ class ImdWorker(QThread):
                                 restart = True       # limit changed during the capture
                                 break
                             amp_avg = a0
+                            pk = [0.0, 0.0]
                             for ch in (0, 1):
+                                sp = np.fft.rfft(xs[ch] * w)
                                 if not multi:
                                     caps[ch].append(ia.phasors(xs[ch], fs, freqs, w))
-                                spec[ch] += np.abs(np.fft.rfft(xs[ch] * w)) ** 2
+                                    tones = caps[ch][-1][:2]
+                                else:
+                                    # the tones sit on their own bins (whole buffers)
+                                    tones = sp[np.rint(self._tones[0] * N_REC / fs)
+                                               .astype(int)] * (2 / w.sum())
+                                pk[ch] = self._peak(tones, xs[ch], crest)
+                                peak_p[ch] = max(peak_p[ch], pk[ch] ** 2 / 2 / c.load)
+                                spec[ch] += np.abs(sp) ** 2
                                 clipped[ch] = clipped[ch] or clip[ch]
+                            # every capture's output peak against Max. output power: the
+                            # level comes from f2 alone (review HIS10-2)
+                            mx = self._max_power()
+                            over = [ch for ch in self._outs()
+                                    if pk[ch] ** 2 / 2 / c.load > POWER_MARGIN * mx]
+                            if over:
+                                overs += 1
+                                ch = max(over, key=lambda k: pk[k])
+                                if overs > POWER_TRIES:
+                                    raise RuntimeError(
+                                        f"The tones together peaked at {pk[ch]:.3g} V pk "
+                                        f"({fmt_w(pk[ch] ** 2 / 2 / c.load)} equivalent sine) "
+                                        f"at CH{ch + 1}, above the max. output power of the "
+                                        f"Amplifier tab ({fmt_w(mx)}), also after lowering "
+                                        f"the generator {POWER_TRIES} times: measurement "
+                                        "stopped, generator off.")
+                                # lower the drive to put the peak at Max. output power and
+                                # measure again there
+                                self._peak_gain = pk[ch] / a0
+                                self._set_amp(dev, min(self._drive_for(gain, base_power), a0))
+                                self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
+                                restart = True
+                                break
                             self.progress.emit(li * c.averages + k + 1, total)
                         if not restart:
                             break
@@ -554,12 +712,13 @@ class ImdWorker(QThread):
                         self._adopt_limit(dev)
                         target_power = self._target_power(base_power)
                         vpk_eq = math.sqrt(2 * target_power * c.load)
-                        want = min(vpk_eq / gain, c.gen_limit)
+                        want = self._drive_for(gain, base_power)    # HIS10-2
                         amp = min(amp, want, c.gen_limit)
                         amp = self._set_amp(dev, amp)
-                        at_limit = vpk_eq / gain > c.gen_limit * 1.0001
+                        at_limit = (vpk_eq / gain > c.gen_limit * 1.0001
+                                    and self._peak_cap(vpk_eq / gain) >= c.gen_limit)
                         p_act = (amp * gain) ** 2 / 2 / c.load
-                        self.level.emit(amp, gain, p_act)
+                        self._emit_level(amp, gain, p_act, base_power)
                         continue
                     chans = {}
                     scale = 2 / w.sum()
@@ -607,36 +766,65 @@ class ImdWorker(QThread):
                     target_power = self._target_power(base_power)
                     vpk_eq = math.sqrt(2 * target_power * c.load)
                     # labels describe the captures actually averaged (review LIM6-9); the
-                    # same 0.05 % tolerance as _level_to's "there" test
-                    at_limit = vpk_eq / gain > amp_avg * 1.0005
+                    # same 0.05 % tolerance as _level_to's "there" test. Held by the
+                    # output's peak at Max. output power is not the generator limit
+                    # (review HIS10-2).
+                    at_limit, capped = self._held(gain, base_power, amp_avg)
                     p_act = (amp_avg * gain) ** 2 / 2 / c.load
-                    self.level.emit(amp_avg, gain, p_act)
+                    self._emit_level(amp_avg, gain, p_act, base_power)
+                    # channels with hardly any signal: no IMD, not in the sweep's stop
+                    # test (review HIS10-3)
+                    dead = self._no_signal([chans[ch]["ref_amp"] for ch in (0, 1)],
+                                           amp_avg * a_ref)
+                    if 0 in dead and c.reference:
+                        # the CH1 lead came off during the run: CH2's result would keep the
+                        # generator's products and the gain comes from CH1 (review HIS10-3)
+                        self._check_ch1(chans[0]["ref_amp"], amp_avg, a_ref, f_ref)
+                    self._dead = dead
+                    for ch in (0, 1):
+                        chans[ch].update(no_signal=ch in dead, p_peak=peak_p[ch])
                     point = dict(power=target_power, vpk=amp_avg, at_limit=at_limit,
                                  p=[chans[ch]["p_eq"] for ch in (0, 1)],
                                  main=[chans[ch]["res"][key] for ch in (0, 1)],
-                                 clip=[chans[ch]["clip"] for ch in (0, 1)])
+                                 clip=[chans[ch]["clip"] for ch in (0, 1)],
+                                 dead=dead, power_capped=capped, p_peak=list(peak_p),
+                                 max_power=self._max_power())
                     self.result.emit(dict(
                         run=c.run, method=c.method, comps=comps, freqs=freqs, f1=f1a, f2=f2a,
                         fs=fs, spec_f=np.fft.rfftfreq(N_REC, 1 / fs), chans=chans,
                         averages=c.averages, round=rnd, crest=crest, counts=counts,
-                        point=point, level_index=li, n_levels=len(levels)))
+                        point=point, level_index=li, n_levels=len(levels), dead=dead))
                     if c.sweep or not c.repeat:
                         break
                 if c.sweep and not self._stop:
-                    outs = [1] if c.reference else [0, 1]
-                    v = max(point["main"][ch][0] for ch in outs)
+                    outs = self._outs()
+                    live = [ch for ch in outs if ch not in point["dead"]]
+                    if not live:
+                        self.status.emit("Done" + self._note())
+                        return
+                    v = max(point["main"][ch][0] for ch in live)
                     if any(point["clip"][ch] for ch in outs):
-                        self.status.emit(f"Done: the HS3 input clipped at {fmt_w(p_act)}.")
+                        self.status.emit(f"Done: the HS3 input clipped at {fmt_w(p_act)}."
+                                         + self._note())
                         return
                     if v > SWEEP_STOP:
                         self.status.emit(f"Done: {ia.pct(v):.1f} % at {fmt_w(p_act)}, past "
-                                         "clipping.")
+                                         "clipping." + self._note())
+                        return
+                    if point["power_capped"]:
+                        # the tones together reach Max. output power: the next levels
+                        # would be held at the same peak (review HIS10-2)
+                        self.status.emit(
+                            f"Done: power limit {fmt_w(self._max_power())} reached at "
+                            f"{fmt_w(p_act)}: the tones together peak at it (gain higher "
+                            "at f1, or compression near clipping)." + self._note())
                         return
                     if at_limit:
-                        self.status.emit(f"Done: generator limit reached at {fmt_w(p_act)}.")
+                        self.status.emit(f"Done: generator limit reached at {fmt_w(p_act)}."
+                                         + self._note())
                         return
                 prev_target = target_power
-            self.status.emit("Stopped" if self._stop else "Done")
+            self.status.emit("Stopped" if self._stop else "Done" + self._note())
         except Aborted:
             self.status.emit("Stopped")
         except _LoadChanged as e:
@@ -675,6 +863,8 @@ class ImdTab(QWidget):
         self.busy = busy
         self.setup = None
         self.worker = None
+        self._old_worker = None           # the previous run's worker (review HIS10-9)
+        self._capped = False              # the peak cap holds the drive (HIS10-2 verifier)
         self._holding = False
         self._run = 0
         self.cfg = None
@@ -689,9 +879,11 @@ class ImdTab(QWidget):
         self.method.setToolTip(
             "SMPTE: 60 Hz + 7 kHz at 4:1, sidebands of 7 kHz (the HS3 plays 59.6 + 6997.6 Hz;\n"
             "on 60 Hz mains 71.5 + 6997.6 Hz, so hum and ripple miss the products).\n"
-            "DIN: 250 Hz + 8 kHz at 4:1. Both show output-transformer and power-supply\n"
+            "DIN: 250 Hz + 8 kHz at 4:1 (250.3 + 7998.9 Hz; on 50 Hz mains 214.6 + 7998.9 Hz,\n"
+            "for the same reason). Both show output-transformer and power-supply\n"
             "modulation. CCIF / DFD: 19 + 20 kHz at equal level: high-frequency non-linearity,\n"
-            "the products fall at 1 kHz and around the tones.\n"
+            "the products fall at 1 kHz and around the tones (19 002 + 20 003 Hz; on 50 Hz\n"
+            "mains 19 002 + 19 991 Hz, so the 1 kHz product misses 20 × 50 Hz).\n"
             "Multitone: 27 equal tones from about 36 Hz to 17 kHz, like music, on a set\n"
             "where no tone sits on a difference product or a 3rd harmonic of the others:\n"
             "every product between them counts (total distortion, split into even and odd\n"
@@ -1000,12 +1192,16 @@ class ImdTab(QWidget):
         self._clear_result(note=None)
         self.progress.setRange(0, cfg.averages * (len(cfg.levels) if cfg.sweep else 1))
         self.progress.setValue(0)
+        # keep the previous worker alive: its signals still queued then carry it as sender()
+        # and are dropped (review HIS10-9, as amp_tab's AMP9-7)
+        self._old_worker = self.worker
         self.worker = ImdWorker(cfg)
+        self._capped = False
+        self.worker.held.connect(lambda h, r=cfg.run: self._on_held(r, h))
         self.worker.level.connect(lambda v, g, p, r=cfg.run: self._on_level(r, v, g, p))
         self.worker.result.connect(self._on_result)
-        self.worker.progress.connect(lambda i, n: (self.progress.setMaximum(n),
-                                                   self.progress.setValue(i)))
-        self.worker.status.connect(self.status.setText)
+        self.worker.progress.connect(lambda i, n, r=cfg.run: self._on_progress(r, i, n))
+        self.worker.status.connect(self._on_status)
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_finished)
         self._set_running(True)
@@ -1039,11 +1235,32 @@ class ImdTab(QWidget):
         if not running:
             self.repeat.setEnabled(not self.sweep.isChecked())
 
+    def _stale_sender(self):
+        """A signal from a worker that is no longer self.worker: the previous run's
+        `finished`, still queued when Start made a new worker, would release the new run's
+        HS3 guard and enable its controls (review HIS10-9, AMP9-7's pattern). A direct call
+        (no sender) counts."""
+        w = self.sender()
+        return w is not None and w is not self.worker
+
+    def _on_status(self, text):
+        if not self._stale_sender():
+            self.status.setText(text)
+
+    def _on_progress(self, run, i, n):
+        if run == self._run:
+            self.progress.setMaximum(n)
+            self.progress.setValue(i)
+
     def _on_failed(self, msg):
+        if self._stale_sender():
+            return
         self.status.setText(f"Error: {msg}")
         QMessageBox.critical(self, "IMD measurement failed", msg)
 
     def _on_finished(self):
+        if self._stale_sender():
+            return
         self._release()
         self._set_running(False)
         self.save_btn.setEnabled(self.last is not None)
@@ -1053,12 +1270,26 @@ class ImdTab(QWidget):
         r = self.last
         if r is not None and self._detail and self.cfg is not None and not self.cfg.sweep:
             # _fill_table's detail line was overwritten by the worker's final "Done": apply
-            # it here, once the final status is in (review FHI6-5)
-            st = st.split("  (")[0].rstrip() + "  " + self._detail
+            # it here, once the final status is in (review FHI6-5), before the worker's
+            # "· ⚠ Hardly any signal" note (HIS10-3)
+            base, sep, note = st.partition(" · ⚠")
+            st = base.split("  (")[0].rstrip() + "  " + self._detail + sep + note
+        pt = (r or {}).get("point") or {}
         if r is not None and any(c["clip"] for c in r["chans"].values()):
             st += "  ⚠ clipped: lower the power."
         elif r is not None and self.cfg is not None:
-            if not self.cfg.sweep and self.level is not None:
+            if not self.cfg.sweep and self.level is not None and pt.get("power_capped"):
+                # held where the tones together peak at Max. output power: not the
+                # generator limit (review HIS10-2). The cause is named neutrally: a flat
+                # amplifier compressing near clipping also gets here (HIS10-2 verifier)
+                want, got = self.cfg.power, self.level[2]
+                peaks = pt.get("p_peak") or [0.0, 0.0]
+                ch = max(self._sweep_channels(), key=lambda k: peaks[k])
+                st += (f"  ⚠ power limit: the tones together peak at the max. output power "
+                       f"({fmt_w(pt.get('max_power', peaks[ch]))} equivalent sine) at "
+                       f"CH{ch + 1}, so the level was held at {got:.3g} W instead of "
+                       f"{want:g} W (gain higher at f1, or compression near clipping).")
+            elif not self.cfg.sweep and self.level is not None:
                 # as crosstalk (XT-1): the worker's "Measuring…" / "Done" overwrote
                 # _on_level's warning, so a run held back by the generator limit ended
                 # "Done" and the sequence passed the step at the wrong power (IMD-R3-2)
@@ -1075,13 +1306,23 @@ class ImdTab(QWidget):
                        "raise the generator limit or lower the power.")
         self.status.setText(st)
 
+    def _on_held(self, run, capped):
+        if run == self._run:
+            self._capped = capped
+
     def _on_level(self, run, vpk, gain, p):
         if run != self._run:
             return
         self.level = (vpk, gain, p)
         if not self.cfg.sweep and p < self.cfg.power * 0.98:
-            self.status.setText(f"Generator limit: {p:.3g} W instead of "
-                                f"{self.cfg.power:g} W. Measuring…")
+            if self._capped:
+                # held by the output's peak, not the generator (review HIS10-2 verifier)
+                self.status.setText(
+                    "Power limit: the tones together peak at the max. output power, "
+                    f"{p:.3g} W instead of {self.cfg.power:g} W. Measuring…")
+            else:
+                self.status.setText(f"Generator limit: {p:.3g} W instead of "
+                                    f"{self.cfg.power:g} W. Measuring…")
 
     # ------------------------------------------------------------------ results
     def _on_result(self, r):
@@ -1117,8 +1358,10 @@ class ImdTab(QWidget):
                 self.scurves[ch].setData([], [])
                 self.slimits[ch].setData([])
                 continue
+            # a level where the channel had no signal is left out (review HIS10-3)
             pts = [(p["p"][ch], 100 * p["main"][ch][0], p["main"][ch][1])
-                   for p in self.points if p["p"][ch] > 0 and p["main"][ch][0] > 0]
+                   for p in self.points if p["p"][ch] > 0 and p["main"][ch][0] > 0
+                   and ch not in (p.get("dead") or ())]
             xs = [x for x, y, ok in pts]
             ys = [y for x, y, ok in pts]
             self.scurves[ch].setData(xs, ys,
@@ -1156,7 +1399,7 @@ class ImdTab(QWidget):
             # marked on the full plot (log x)
             pts, fpts = [], []
             for i, ((lab, a, b), fr) in enumerate(zip(r["comps"], r["freqs"])):
-                if i < 2:
+                if i < 2 or ch in (r.get("dead") or ()):     # no products: HIS10-3
                     continue
                 y, sym = ia.db(c["mags"][i] / ref), "o" if c["ok"][i] else "t1"
                 if lo <= fr <= hi:
@@ -1189,7 +1432,8 @@ class ImdTab(QWidget):
             self.marks[ch].setData([])
             sig = mt["prod_sig"]
             pts = [dict(pos=(math.log10(fr), ia.db(a / ref)), symbol="o")
-                   for fr, a in zip(mt["prod_f"][sig], mt["prod_amp"][sig])]
+                   for fr, a in zip(mt["prod_f"][sig], mt["prod_amp"][sig])
+                   if ch not in (r.get("dead") or ())]                  # HIS10-3
             self.fmarks[ch].setData(pts, pen=pg.mkPen(CH_COLORS[ch],
                                                       width=1.2), brush=None)
         if rezoom:
@@ -1237,6 +1481,7 @@ class ImdTab(QWidget):
                 "odd": "Products between the tones on odd multiples: 3rd, 5th … order",
                 "noise": "Noise 20 Hz – 20 kHz (hum lines not counted: Hum & noise tab)",
                 "tdn": "Total distortion and noise together"}
+        dead = r.get("dead") or ()
         for i, (lab, key) in enumerate(rows):
             it = QTableWidgetItem(lab)
             if multi and key in tips:
@@ -1246,7 +1491,8 @@ class ImdTab(QWidget):
             self.table.setItem(i, 0, it)
             for j, ch in enumerate(chs):
                 v, ok = r["chans"][ch]["res"][key]
-                it = QTableWidgetItem(fmt_val(v, ok))
+                # a channel without signal has no IMD, only its noise (review HIS10-3)
+                it = QTableWidgetItem("no signal" if ch in dead else fmt_val(v, ok))
                 if i == 0:
                     it.setFont(bold)
                 self.table.setItem(i, j + 1, it)
@@ -1342,6 +1588,7 @@ class ImdTab(QWidget):
                                         "yes" if c["ok"][i] else "upper limit"])
                 w.writerow([])
                 w.writerow(["channel", "result", "percent", "db", "measured"])
+                dead = r.get("dead") or ()
                 for ch in (0, 1):
                     for key, (v, ok) in r["chans"][ch]["res"].items():
                         # reference mode takes the generator's products out of the output,
@@ -1349,7 +1596,9 @@ class ImdTab(QWidget):
                         if (r["reference"] and key in ("2f1", "3f1")
                                 and not r["chans"][1].get("harm_subtracted", False)):
                             key += " (incl. generator)"
+                        # a channel without signal: its noise, not IMD (review HIS10-3)
                         w.writerow([names[ch], key, ia.pct(v), ia.db(v),
+                                    "no signal" if ch in dead else
                                     "yes" if ok else "upper limit"])
                 pts = r.get("points") or []
                 if r.get("sweep") and pts:
@@ -1362,7 +1611,8 @@ class ImdTab(QWidget):
                         for ch in (0, 1):
                             v, ok = p["main"][ch]
                             w.writerow([names[ch], p["p"][ch], p["gen_vpk"], ia.pct(v),
-                                        ia.db(v), "yes" if ok else "upper limit",
+                                        ia.db(v), "no signal" if ch in (p.get("dead") or ())
+                                        else "yes" if ok else "upper limit",
                                         "yes" if p["clip"][ch] else "no"])
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")

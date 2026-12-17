@@ -133,6 +133,39 @@ def relevel_amplitude(amp, err, v1, amp_avg, c):
     return new
 
 
+AT_CAP_TOL = 0.01        # a generator within 1 % of a cap is at it (a rounded readback)
+
+
+def low_cause(amp_avg, err, v1, c):
+    """Why a point stayed below its target after re-levelling (review BIC10-7: the status
+    named the generator limit for every low point). A cap is named only when the generator
+    was at it and the level the target needs at the gain just measured (amp_avg / err) is
+    above it: the generator limit ("gen") or the level that gives Max. output power at that
+    gain ("max"). A cap merely below the need while the generator was well under it did
+    not hold the point: raising it changes nothing (BIC10-7 verification). Else "tries":
+    the re-levels per point (RELEVEL_TRIES, at most RELEVEL_STEP each) ran out where the
+    gain falls steeply."""
+    need = amp_avg / err
+    caps = [("gen", c.gen_limit)]
+    max_w = getattr(c, "max_power", None)
+    if max_w and v1 > 0:
+        caps.append(("max", math.sqrt(2 * max_w * c.load) * amp_avg / v1))
+    for name, cap in sorted(caps, key=lambda t: t[1]):
+        if need > cap * (1 + 1e-3) and amp_avg >= cap * (1 - AT_CAP_TOL):
+            return name
+    return "tries"
+
+
+LOW_CAUSE_TEXT = {
+    "gen": "generator limit where the gain falls): raise the generator limit or lower the "
+           "power.",
+    "max": "held at Max. output power at the gain measured there): lower the power or raise "
+           "Max. output power.",
+    "tries": "the gain falls faster than the re-levelling per point follows; the generator "
+             "was below its limit): the crosstalk there is at a lower power.",
+}
+
+
 POWER_MARGIN = 1.05     # a capture above 1.05 × Max. output power is re-levelled (BIC9-4),
                         # the allowance THD vs power and THD vs frequency use
 POWER_TRIES = 3         # re-levels down after captures above it, per point, then stop
@@ -282,8 +315,12 @@ class CrosstalkWorker(QThread):
 
     def _adopt_power(self, dev, state):
         """Adopt a lowered Max. output power (and the target power if the box was clamped):
-        recompute the generator level and the output target at once (review LIM6-10).
-        Reading and clearing the pending tuple is one locked operation (review BIC7-10)."""
+        recompute the output target and lower the generator at once (review LIM6-10).
+        Reading and clearing the pending tuple is one locked operation (review BIC7-10).
+        The level applied now is scaled by the change of the output target and never
+        raised (review BIC10-3): it was set to the level from the 1 kHz gain, which raised
+        the generator where the gain is above it (3.3 W at a +6 dB peak after Max. output
+        power went from 1.5 to 0.9 W)."""
         with self._lock:
             pending = self._new_power
             self._new_power = None
@@ -301,9 +338,36 @@ class CrosstalkWorker(QThread):
         c.power = target_w
         if state["gain"] is not None:
             vpk, _ = generator_level(c.power, c.load, state["gain"], c.gen_limit)
-            vpk = min(vpk, c.gen_limit)
-            self._set_amp(dev, vpk)
-            state["target"] = vpk * state["gain"]
+            new_target = min(vpk, c.gen_limit) * state["gain"]
+            old_target = state["target"]
+            g_pt = state.get("g_pt")
+            if dev is not None and self._amp is not None and new_target > 0:
+                if g_pt:
+                    # the gain measured at this frequency gives the level of the new target
+                    # here; a level a lowered generator limit already holds below it is
+                    # kept, not scaled down a second time (BIC10-3 verification)
+                    new = min(self._amp, new_target / g_pt)
+                elif new_target < old_target:
+                    # no capture at this frequency yet: the output scales with the level,
+                    # so the same ratio brings the point to the new target, wherever the
+                    # gain is. The stale target also counts a lowered generator limit a
+                    # second time (0.1 -> 0.05 V pk), so the level of the new target at
+                    # the highest gain seen is a floor that keeps a level the limit
+                    # already holds (BIC10-3 re-verification). The level here may have
+                    # been bounded by start_level for the old Max. output power, not the
+                    # old target: the ratio alone left 0.75 W with Max. lowered to 0.5 W
+                    # at a gain already seen, so cap it at start_level's bound for the new
+                    # Max. (c.max_power is already lowered above; BIC10-3 verification)
+                    new = self._amp * new_target / old_target
+                    g_hi = state.get("g_hi")
+                    if g_hi and g_hi > 0:
+                        new = max(new, new_target / g_hi)
+                    new = min(self._amp, start_level(new, g_hi, c))
+                else:
+                    new = self._amp
+                if new < self._amp:
+                    self._set_amp(dev, new)
+            state["target"] = new_target
 
     def _adopt_load(self):
         """Adopt a changed Amplifier-tab load. A change mid-sweep stops the sweep with a
@@ -335,14 +399,20 @@ class CrosstalkWorker(QThread):
             state = {"gain": None, "target": 0.0}
 
             def adopt():
-                old = self._amp
+                old, old_target = self._amp, state["target"]
                 self._adopt_load()
                 if not self._load_error:
                     self._adopt_limit(dev)
                     self._adopt_power(dev, state)
-                if self._amp != old and state["gain"] is not None and not self._load_error:
-                    p = (self._amp * state["gain"]) ** 2 / 2 / c.load
-                    self.level.emit(self._amp, state["gain"], p)
+                if (self._amp != old or state["target"] != old_target) \
+                        and state["gain"] is not None and not self._load_error:
+                    # the level at the 1 kHz gain the start level was set from (what the
+                    # summary and the end status compare with the power), not the level
+                    # applied at this frequency × that gain: a level scaled down at a gain
+                    # peak read as a generator limit (review BIC10-3)
+                    vpk = min(state["target"] / state["gain"], c.gen_limit)
+                    p = (vpk * state["gain"]) ** 2 / 2 / c.load
+                    self.level.emit(vpk, state["gain"], p)
                 return self._amp
 
             def should_stop():
@@ -458,6 +528,10 @@ class CrosstalkWorker(QThread):
                             # nothing on CH1: no ratio, and the re-level would drive
                             # the generator to its limit (review BIC8-2)
                             raise RuntimeError(no_signal_message(f_act, r["vin_pk"]))
+                        if not r["clip_ch1"] and a0 > 0:
+                            # the gain here, for a Max. output power lowered while this
+                            # point is measured (BIC10-3 verification)
+                            state["g_pt"] = r["vin_pk"] / a0
                         if over_max_power(r["vin_pk"], c):
                             # above Max. output power (the gain here is above any seen
                             # before, e.g. a resonance): lower the generator to the target
@@ -492,6 +566,7 @@ class CrosstalkWorker(QThread):
                 start = start_level(self._amp, state["g_hi"], c)
                 if start < self._amp:
                     self._set_amp(dev, start)
+                state["g_pt"] = None              # no gain measured at this frequency yet
                 f_act = dev.set_frequency(f)
                 wait_here(0.03 if c.simulate else 0.05 + 5.0 / f_act)
                 # the gain falls at the band edges: re-level each frequency to the same
@@ -532,13 +607,20 @@ class CrosstalkWorker(QThread):
                     raise Aborted
                 if self._stop:
                     break
+                why = None
+                if not clip and c.direction != 2 and amp_avg and state["target"] > 0:
+                    err = v1 / state["target"]
+                    if 0 < err < 1 - RELEVEL_TOL:
+                        # what held the point below the target, for the end status: the
+                        # generator limit, Max. output power or the re-levels (BIC10-7)
+                        why = low_cause(amp_avg, err, v1, c)
                 xt_db, phase, measured = crosstalk_point(hs)
                 m, se = average_complex(hs)
                 self.point.emit(dict(
                     dir=c.direction, run=c.run, freq=f_act, db=xt_db, phase=phase,
                     measured=measured, H=m, se=se, v1=v1, gen_vpk=amp_avg,
                     power=v1 * v1 / 2 / c.load, load=c.load, clip=clip,
-                    captures=caps, range1=rng[0], range2=rng[1]))
+                    captures=caps, range1=rng[0], range2=rng[1], low_cause=why))
                 self.progress.emit(i + 1, len(c.freqs))
             if self._load_error:
                 self.status.emit(self._load_error)
@@ -836,10 +918,17 @@ class CrosstalkTab(QWidget):
                     self.status.text() + f"  ⚠ generator limit: {got:.3g} W instead of "
                     f"{want:g} W: raise the generator limit or lower the power.")
             elif low:
-                self.status.setText(
-                    self.status.text() + f"  ⚠ {len(low)} point(s) more than 1 dB below the "
-                    "power (generator limit where the gain falls): raise the generator limit "
-                    "or lower the power.")
+                # name what held each point low, as the worker recorded it: the generator
+                # limit was blamed also when the re-levels per point ran out with the
+                # generator at 0.8 V pk of 12 (review BIC10-7). A point without a recorded
+                # cause was below a target the generator limit already lowered.
+                text = self.status.text()
+                for cause in ("gen", "max", "tries"):
+                    n = sum(1 for p in low if (p.get("low_cause") or "gen") == cause)
+                    if n:
+                        text += (f"  ⚠ {n} point(s) more than 1 dB below the power ("
+                                 + LOW_CAUSE_TEXT[cause])
+                self.status.setText(text)
 
     def clear(self):
         self._runs = {}

@@ -31,6 +31,93 @@ def result_mode(r):
     return "stereo" if "gain2_db" in r else "transfer"
 
 
+# A loop-back (the generator straight to CH1 and CH2) reads within 0.12 dB / 0.4° in
+# transfer mode and within 1.4 dB in stereo mode up to 2 MHz (manual, Accuracy). A
+# calibration far from 0 dB measured something else - a device left in the loop, an open
+# lead, a probe factor that does not match the cables - and would be applied to every later
+# sweep (review BOD10-1). The limits leave a wide margin for a genuine loop-back.
+LOOPBACK_MAX_DB = 3.0
+# stereo near the top: the generator's own roll-off (−1.4 dB at 2 MHz), and at 14/16 bit
+# points close to half the sample rate
+LOOPBACK_MAX_DB_HF = 6.0
+LOOPBACK_HF_HZ = 1e6
+LOOPBACK_MAX_DEG = 30.0        # transfer mode: CH1 and CH2 see the same signal ...
+LOOPBACK_PHASE_FMAX = 100e3    # ... judged up to here (higher up, a long CH2 cable adds a
+                               # delay the calibration is there to remove)
+
+
+def _value(p, key):
+    try:
+        return float(p.get(key))
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def loopback_problem(mode, points):
+    """'' when `points` (a calibration sweep in `mode`) read like a loop-back, else what is
+    wrong: the point furthest out, how many are out, and the likely causes (BOD10-1).
+    Transfer mode: the gain CH2 / CH1 within LOOPBACK_MAX_DB of 0 dB and, up to
+    LOOPBACK_PHASE_FMAX, the phase within LOOPBACK_MAX_DEG of 0° (an inverting stage left in
+    the loop reads 0 dB). Stereo mode: each channel's gain against the set amplitude
+    within LOOPBACK_MAX_DB, LOOPBACK_MAX_DB_HF above LOOPBACK_HF_HZ or above a quarter of the
+    point's sample rate (the phase includes the trigger delay, so it is not judged)."""
+    if mode == "stereo":
+        chans = (("gain_db", None, "CH1"), ("gain2_db", None, "CH2"))
+    else:
+        chans = (("gain_db", "phase_deg", "CH2"),)
+    worst, n_out = None, 0
+    for p in points:
+        f = _value(p, "freq_hz")
+        fs = _value(p, "fs")
+        tol = LOOPBACK_MAX_DB
+        if mode == "stereo" and (f > LOOPBACK_HF_HZ
+                                 or (math.isfinite(fs) and fs > 0 and f > fs / 4)):
+            tol = LOOPBACK_MAX_DB_HF
+        out = False
+        for g, ph, ch in chans:
+            v = _value(p, g)
+            if not math.isfinite(v):
+                score, kind = math.inf, "nan"
+            else:
+                score, kind = abs(v) / tol, "gain"
+            if ph is not None and math.isfinite(v) and f <= LOOPBACK_PHASE_FMAX:
+                d = (_value(p, ph) + 180.0) % 360.0 - 180.0
+                if not math.isfinite(d):
+                    score, kind = math.inf, "nan"
+                elif abs(d) / LOOPBACK_MAX_DEG > max(score, 1.0):
+                    score, kind, v = abs(d) / LOOPBACK_MAX_DEG, "phase", d
+            if score > 1.0:
+                out = True
+                if worst is None or score > worst[0]:
+                    worst = (score, kind, ch, v, f, tol)
+        n_out += out
+    if worst is None:
+        return ""
+    _, kind, ch, v, f, tol = worst
+    at = fmt_freq(f)
+    what = "the gain CH2 / CH1" if mode == "transfer" else f"{ch} (against the set amplitude)"
+    count = (f" ({n_out} of {len(points)} points are out)" if n_out > 1 else "")
+    other = "CH1" if ch == "CH2" else "CH2"
+    if kind == "nan":
+        return (f"{what} has no valid value at {at}{count}. Check the loop-back connection "
+                "and the amplitude.")
+    if kind == "phase":
+        return (f"the phase CH2 − CH1 reads {v:+.0f}° at {at}{count}, but a loop-back (the "
+                "generator straight to CH1 and CH2) reads within a few degrees of 0°. Is a "
+                "device (an inverting stage, a filter) still between the generator and CH2?")
+    head = (f"{what} reads {v:+.1f} dB at {at}{count}, but a loop-back (the generator "
+            f"straight to CH1 and CH2, no device) reads within {tol:g} dB of 0 dB. ")
+    if v > 0:
+        why = (f"Is a device with gain still in the loop, or is {ch}'s probe factor "
+               "(Amplifier tab) ×10 for a direct cable"
+               + (f", or {other}'s ×1 for a 1:10 probe?" if mode == "transfer" else "?"))
+    else:
+        why = (f"Is {ch} connected to the generator, is a device still in the loop, or is "
+               f"{ch}'s probe factor (Amplifier tab) ×1 for a 1:10 probe"
+               + (f", or {other}'s ×10 for a direct cable?" if mode == "transfer" else "?"))
+    return head + why
+
+
 class Calibration:
     def __init__(self, mode, points, amplitude, resolution, created=None, simulated=False,
                  probes=None):

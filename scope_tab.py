@@ -10,6 +10,7 @@ changing e.g. the generator frequency doesn't reconfigure the scope.
 DeviceGuard is shared with the Bode tab so only one of them opens the HS3.
 """
 
+import math
 import threading
 import time
 import traceback
@@ -24,8 +25,8 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
-from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, driver_error, generator_off, hw_range,
-                        probe_factors, ramp_down, real_limits)
+from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, OFFSET_MIN, driver_error, generator_off,
+                        hw_range, probe_factors, ramp_down, ramp_offset, real_limits)
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
 import theme
@@ -56,6 +57,18 @@ WAVEFORMS = [("Sine", "ST_SINE", 1), ("Square", "ST_SQUARE", 4),
 GEN_FMIN = 1.0
 GEN_DEFAULT_LIMITS = dict(freq_min=GEN_FMIN, freq_max=2e6, amp_min=0.0, amp_max=12.0,
                           offset_min=-12.0, offset_max=12.0)
+
+
+def fmt_gen_freq(f, digits=9):
+    """A generator frequency as fmt_freq writes it, but with up to `digits` significant
+    digits (trailing zeros dropped): the Frequency field is parsed back for the generator,
+    and fmt_freq's 4 digits made 10001 Hz into 10 kHz, 12345 Hz into 12.35 kHz
+    (review BOD10-7)."""
+    for div, unit in ((1e6, "MHz"), (1e3, "kHz")):
+        if f >= div * 0.999999:
+            return f"{f / div:.{digits}g} {unit}"
+    return f"{f:.{digits}g} Hz"
+
 
 # Simulated HS3 limits (12/14/16 bit), as read from the HS3-10 with both channels on
 SIM_SR_MAX = dict(HS3_FS_MAX)
@@ -373,6 +386,9 @@ class HwScope:
         self.pre_ratio = 0.0
         self.trig_on = False
         self.k = (1.0, 1.0)            # probe factors: ranges and data in V at the tip
+        # set by the worker: true once Stop is asked for, so an offset ramp-up ends at once
+        # (the close then ramps down from there; review BOD10-2)
+        self.stop_requested = None
 
     def open(self):
         lt = self.lt
@@ -477,8 +493,9 @@ class HwScope:
         st = getattr(lt, dict((w, c) for w, c, _ in WAVEFORMS)[s.gen_wave])
         if gen.signal_type != st:
             if gen.is_running:
-                # type change: stop, set, restart; ramped down first, as when switching
-                # off, so the stop is no click into the amplifier (review BOD9-8)
+                # type change: stop, set, restart; ramped down first (amplitude and offset),
+                # as when switching off, so the stop is no click or DC step into the
+                # amplifier (reviews BOD9-8, BOD10-2)
                 ramp_down(gen)
                 gen.stop()
             gen.signal_type = st
@@ -488,6 +505,12 @@ class HwScope:
         amp = min(max(s.gen_amp, gen.amplitude_min), gen.amplitude_max) \
             if gen.has_amplitude else None
         off = min(max(s.gen_offset, gen.offset_min), gen.offset_max) if gen.has_offset else None
+        # a generator that starts now (switched on, or restarted after a type change) starts
+        # at 0 V offset and the offset is ramped up after the start, like the switch-off:
+        # no DC step of up to 12 V into the amplifier (review BOD10-2)
+        ramp_to = None
+        if off is not None and abs(off) >= OFFSET_MIN and not gen.is_running:
+            ramp_to, off = off, 0.0
         # on a running output, write the offset first when it shrinks or the amplitude
         # rises, so amplitude + |offset| never passes the limit in between (review BOD8-2)
         offset_first = False
@@ -505,6 +528,8 @@ class HwScope:
         gen.output_enable = True
         if not gen.is_running:
             gen.start()
+        if ramp_to is not None:
+            ramp_offset(gen, ramp_to, should_stop=getattr(self, "stop_requested", None))
         return dict(on=True, wave=s.gen_wave,
                     freq=gen.frequency if gen.has_frequency else None,
                     amp=gen.amplitude if gen.has_amplitude else None,
@@ -606,29 +631,43 @@ class ScopeWorker(QThread):
                 s = self._settings
             self.status.emit("Opening instrument…")
             dev = SimScope() if s.simulate else HwScope()
+            dev.stop_requested = self._stop.is_set      # ends an offset ramp-up (BOD10-2)
             self.info.emit(dev.open())
             applied, scope_key, gen_key = 0, None, None
             last_emit = last_frame = time.monotonic()
             waiting = False
+            no_trig_after = 0.5
             while not self._stop.is_set():
                 with self._lock:
                     s, ver = self._settings, self._version
                 if ver != applied:
                     if s.scope_key() != scope_key:
-                        self.configured.emit(dev.configure(s))
+                        cfg = dev.configure(s)
+                        self.configured.emit(cfg)
                         scope_key = s.scope_key()
+                        # a triggered capture of a long record lasts longer than 0.5 s:
+                        # "Waiting for trigger…" only after 1.5 × the record time, so it
+                        # does not flash up during every capture (review BOD10-3)
+                        try:
+                            no_trig_after = max(0.5, 1.5 * cfg["n"] / cfg["fs"] + 0.2)
+                        except Exception:
+                            no_trig_after = 0.5
                     if s.gen_key() != gen_key:
                         self.gen_state.emit(dev.set_generator(s))
                         if s.gen_on and gen_key is None:
                             time.sleep(0.05)            # let the generator start up
                         gen_key = s.gen_key()
                     applied = ver
+                    # the no-trigger check starts again from here: otherwise "Waiting
+                    # for trigger…" never came back after a change in Normal mode, though
+                    # still nothing triggered (review BOD10-3)
+                    waiting, last_frame = False, time.monotonic()
                     self.status.emit("Running…")
 
                 def abort(ver=ver, s=s):
                     nonlocal waiting
                     if not waiting and s.trig_source is not None and not s.trig_auto \
-                            and time.monotonic() - last_frame > 0.5:
+                            and time.monotonic() - last_frame > no_trig_after:
                         waiting = True
                         self.status.emit("Waiting for trigger…")
                     return self._stop.is_set() or self._version != ver
@@ -1244,9 +1283,10 @@ class ScopeTab(QWidget):
         notice = None
         if not lo <= f <= hi:
             f = min(max(f, lo), hi)
-            notice = (f"Generator frequency limited to {fmt_freq(f)} "
+            notice = (f"Generator frequency limited to {fmt_gen_freq(f)} "
                       f"(range {fmt_freq(lo)} … {fmt_freq(hi)}).")
-        self.gen_freq.setText(fmt_freq(f))
+        # all the digits typed: settings() parses this text for the generator (BOD10-7)
+        self.gen_freq.setText(fmt_gen_freq(f))
         ok = self._push()
         if notice and ok:
             self._set_status(notice, error=True)
@@ -1382,6 +1422,7 @@ class ScopeTab(QWidget):
             self.trig_line.setValue(self.trig_level.value())
 
     def _update_x_range(self, span):
+        self._x_span = span              # the span the time axis was last set to (BOD10-4)
         self.plot.setXRange(-span / 2, span / 2, padding=0)
 
     def _update_y_range(self, ch=None):
@@ -1519,6 +1560,11 @@ class ScopeTab(QWidget):
             self._holding_guard = False
         self._set_running(False)
         self._set_gen_button(False)                     # device released -> generator off
+        if self.trig_state.toPlainText().startswith("Waiting"):
+            # a stopped scope waits for nothing: the indicator goes back to the frame on
+            # screen (or is cleared without one) (review BOD10-3)
+            lf = self.last_frame
+            self._show_trig_state(lf.get("mode") if isinstance(lf, dict) else None)
         if not self._status_is_error():
             self._set_status("Single capture done" if single and self.last_frame else "Stopped")
         self._update_rate_estimate()
@@ -1545,6 +1591,11 @@ class ScopeTab(QWidget):
         (review BOD6-5)."""
         if self._stale_sender():
             return
+        if text.startswith("Waiting for trigger"):
+            # the indicator no longer shows the last frame's "Trig'd" (review BOD10-3)
+            self.trig_state.setText("Waiting for trigger")
+            self.trig_state.setColor("#b8860b")
+            self._place_trig_state()
         if not self._status_is_error():
             self._set_status(text)
 
@@ -1596,7 +1647,12 @@ class ScopeTab(QWidget):
         note = "  (max rate)" if fs >= cfg["sr_max"] * 0.999 else ""
         self.rate_label.setText(f"{fmt_rate(fs)}{note}\n{n:,} pts × {fmt_time(1 / fs)} "
                                 f"= {fmt_time(n / fs)}".replace(",", " "))
-        self._update_x_range(n / fs)
+        # only a new time on screen resets the time axis: a trigger, range, coupling or
+        # record-length change keeps the user's zoom (review BOD10-4, as BOD6-8 for Y).
+        # Rounding of n (0.04 % at 16 bit, 5 ms) is no new time on screen.
+        span = getattr(self, "_x_span", None)
+        if span is None or not math.isclose(n / fs, span, rel_tol=1e-3):
+            self._update_x_range(n / fs)
 
     def _on_gen_state(self, g):
         if self._stale_sender():
@@ -1606,12 +1662,20 @@ class ScopeTab(QWidget):
             return
         parts = [g["wave"]]
         if g.get("freq") is not None and g["wave"] not in ("DC", "Noise"):
-            parts.append(fmt_freq(g["freq"]))
+            # 6 digits: 10.001 kHz is not shown as 10 kHz (review BOD10-7)
+            parts.append(fmt_gen_freq(g["freq"], 6))
         if g.get("amp") is not None and g["wave"] != "DC":
             parts.append(f"{g['amp']:.3g} V pk")
         if g.get("offset") is not None:
             parts.append(f"offset {g['offset']:+.3g} V")
         self.gen_actual.setText("Output: " + ", ".join(parts))
+
+    def _show_trig_state(self, mode):
+        """Plot indicator for the frame on screen: Trig'd / Auto / Free run; None clears it."""
+        self.trig_state.setText({"trig": "Trig'd", "auto": "Auto (no trigger)",
+                                 "free": "Free run"}.get(mode, ""))
+        self.trig_state.setColor("#2ca02c" if mode == "trig" else "#b8860b")
+        self._place_trig_state()
 
     def _on_frame(self, fr):
         worker = self.sender()
@@ -1626,10 +1690,7 @@ class ScopeTab(QWidget):
                     continue
                 t = (np.arange(len(y)) - k) / fs
                 self.curves[i].setData(t, y)
-            self.trig_state.setText({"trig": "Trig'd", "auto": "Auto (no trigger)",
-                                     "free": "Free run"}[fr["mode"]])
-            self.trig_state.setColor("#2ca02c" if fr["mode"] == "trig" else "#b8860b")
-            self._place_trig_state()
+            self._show_trig_state(fr["mode"])
             self._show_meas(fr)
             if not self._status_is_error():
                 self._set_status("Running" if worker and not worker.single else "Captured")

@@ -19,6 +19,7 @@ program gains or loses settings.
 import datetime
 import math
 import os
+import re
 import xml.etree.ElementTree as ET
 
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox,
@@ -34,6 +35,60 @@ except ImportError:                                  # pragma: no cover
 
 # never saved or restored: a run that starts simulated would give results that look real
 NOT_SAVED = {"simulate"}
+
+# characters XML 1.0 does not allow: C0 controls other than tab, LF and CR (Word's manual
+# line break U+000B pasted into Device or Notes), lone surrogates, U+FFFE/U+FFFF.
+# ElementTree writes them as they are and then can't read the file back, so every
+# setting, the generator limit included, fell back to the defaults (review SH10-1)
+_XML_BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+# the same in the bytes of a UTF-8 file written before: raw C0 bytes, U+FFFE/U+FFFF and
+# encoded surrogates, and character references to any of them (a surrogate was written
+# as '&#55296;')
+_XML_BAD_BYTES = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]|\xef\xbf[\xbe\xbf]"
+                            rb"|\xed[\xa0-\xbf][\x80-\xbf]|&#(x[0-9a-fA-F]+|[0-9]+);")
+
+
+def _xml_safe(text):
+    """`text` with the characters XML can't hold replaced by a space (review SH10-1)."""
+    return _XML_BAD.sub(" ", text)
+
+
+def _xml_char_ok(cp):
+    return (cp in (0x9, 0xA, 0xD) or 0x20 <= cp <= 0xD7FF or 0xE000 <= cp <= 0xFFFD
+            or 0x10000 <= cp <= 0x10FFFF)
+
+
+def _repair_bytes(data):
+    """The bytes of a settings file with the characters XML can't hold replaced by a space;
+    valid character references are kept."""
+    def repl(m):
+        ref = m.group(1)
+        if ref is None:
+            return b" "
+        try:
+            cp = int(ref[1:], 16) if ref[:1] == b"x" else int(ref)
+        except ValueError:                    # thousands of digits
+            return b" "
+        return m.group(0) if _xml_char_ok(cp) else b" "
+    return _XML_BAD_BYTES.sub(repl, data)
+
+
+def _parse(path):
+    """The root element of a settings file. A file written before SH10-1 with a control
+    character in a text field is read with those characters replaced by a space, so the
+    limits saved in it come back instead of the defaults."""
+    try:
+        return ET.parse(path).getroot()
+    except ET.ParseError as e:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        fixed = _repair_bytes(data)
+        if fixed == data:
+            raise
+        try:
+            return ET.fromstring(fixed)
+        except ET.ParseError:
+            raise e from None                 # broken in some other way: the first error
 
 
 def _kind(w):
@@ -83,6 +138,13 @@ def _get(w, kind):
     if kind == "bool":
         return w.isChecked()
     if kind == "choice":
+        # an editable box whose tab uses typed text only once it is committed (Enter or
+        # leaving the field: the Amplifier tab's Load) names that text in "committedText":
+        # Ctrl+S during typing stores the value in use, not the half-typed one (SH10-6)
+        if w.isEditable():
+            committed = w.property("committedText")
+            if isinstance(committed, str):
+                return committed
         return w.currentText()
     if kind in ("int", "float"):
         return w.value()
@@ -169,16 +231,19 @@ def snapshot(window):
 def save(window, path):
     root = ET.Element(app_info.NAME, version=app_info.VERSION,
                       saved=datetime.datetime.now().isoformat(timespec="seconds"))
-    ET.SubElement(root, "window", tab=window.tabs.tabText(window.tabs.currentIndex()),
+    ET.SubElement(root, "window",
+                  tab=_xml_safe(window.tabs.tabText(window.tabs.currentIndex())),
                   width=str(window.width()), height=str(window.height()))
     tmp = _user_values(window)
     for title, tab in _tabs(window):
-        el = ET.SubElement(root, "tab", name=title)
+        el = ET.SubElement(root, "tab", name=_xml_safe(title))
         for name, w, kind in _widgets(tab):
             p = ET.SubElement(el, "param", name=name, type=kind)
             v = tmp.get(id(w), _get(w, kind))
-            p.text = ("true" if v else "false") if kind == "bool" else \
-                     repr(v) if kind == "float" else str(v)
+            # a control character pasted into a text field must not make the file
+            # unreadable (review SH10-1)
+            p.text = _xml_safe(("true" if v else "false") if kind == "bool" else
+                               repr(v) if kind == "float" else str(v))
     ET.indent(root)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
@@ -189,7 +254,7 @@ OLD_TAB_NAMES = {"THD": "FFT"}       # tabs renamed since: files saved before st
 
 def load(window, path):
     """Apply a settings file. Returns a list of entries that could not be applied."""
-    root = ET.parse(path).getroot()
+    root = _parse(path)                       # also a file with control characters (SH10-1)
     if root.tag != app_info.NAME:
         raise ValueError(f"Not a {app_info.NAME} settings file.")
     tabs = dict(_tabs(window))

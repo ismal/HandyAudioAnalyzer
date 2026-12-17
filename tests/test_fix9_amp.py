@@ -149,7 +149,8 @@ def test_amp9_2_point_lowered_for_the_limit_is_not_labelled_above_target(monkeyp
     w, rec = _setup(monkeypatch, _cfg(max_power=1.3), model)
     w.run()
     assert not rec.failed, rec.failed
-    assert rec.statuses[-1] == "Done", rec.statuses
+    # the 1.69 W capture is named in the final status (review AMP10-1)
+    assert rec.statuses[-1].startswith("Done"), rec.statuses
     hit = [s for s in rec.steps if s["label"] == "1 W"]
     assert hit, [s["label"] for s in rec.steps]
     p = max(hit[-1]["power"])
@@ -229,7 +230,8 @@ def test_amp9_5_rising_gain_does_not_overshoot_max_power(monkeypatch, g0, g1, v0
     assert not rec.failed, rec.failed
     worst = max(_true_power(model, d) for d in rec.drives)
     assert worst <= maxp * 1.12, (worst / maxp, rec.drives)
-    assert rec.statuses[-1] == "Done", rec.statuses
+    # a capture above 1.05x Max. is named in the final status (review AMP10-1)
+    assert rec.statuses[-1].startswith("Done"), rec.statuses
     target = min(1.0, maxp)
     assert rec.steps[-1]["label"] == amp_tab.fmt_w(target)
 

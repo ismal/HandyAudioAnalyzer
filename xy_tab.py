@@ -194,9 +194,11 @@ class XYWorker(StepWorker):
                 f"{probe * 1e3:.0f} mV pk). Check the wiring.")
         # "Both outputs": a channel with hardly any signal (the same criterion as
         # _check_gain, per channel) is named and left out: its own fundamental as the
-        # reference is zero and the transfer divides by zero (review XY5-1)
-        dead = [ch for ch in outs if c.mode == 1
-                and (amps[ch] < 2e-3 or amps[ch] / probe < 0.05)]
+        # reference is zero and the transfer divides by zero (review XY5-1). Also one below
+        # 5 % of the louder channel, as in Square & stability: pickup on an open input, or a
+        # dead channel's crosstalk, was shown as a transfer curve, a copy of the other
+        # channel's (review HIS10-6, as HIS9-1)
+        dead = self._no_signal(amps, probe) if c.mode == 1 else []
         self._dead = dead
         self._adopt_limit()
         target = math.sqrt(2 * min(c.power, c.max_power) * c.load)
@@ -212,6 +214,7 @@ class XYWorker(StepWorker):
         self._check_xy_power(xs, [xa.fold(x, fs, f, m) for x in xs], dead,
                              max(mp0, c.max_power))
         amp = self._sync_after_capture(dev, amp, gain)
+        amp_rng = amp                     # the drive the HS3 ranges were set for (HIS10-5)
         rnd = 0
         while not self._stop:
             rnd += 1
@@ -223,6 +226,21 @@ class XYWorker(StepWorker):
             while not self._stop:
                 amp = self._sync_xy_amp(dev, gain, amp, force=True)
                 setup0 = (c.power, c.load, c.max_power, c.gen_limit)
+                if amp != amp_rng:
+                    # The level changed since the ranges were set: a raised limit (followed
+                    # here, force=True) clipped every capture of the average on the old
+                    # ranges, judged as the amplifier's clipping and by the power check.
+                    # Autorange once at the new level; the average keeps one range set
+                    # (review HIS10-5).
+                    fs, xs, _ = self._capture(dev, fs, N_REC, rng)
+                    a1 = self._sync_after_capture(dev, amp, gain)
+                    self._adopt_limit()
+                    if a1 != amp or (c.power, c.load, c.max_power, c.gen_limit) != setup0:
+                        amp = a1                       # changed meanwhile: range again
+                        continue
+                    self._check_xy_power(xs, [xa.fold(x, fs, f, m) for x in xs], dead,
+                                         c.max_power)                     # HIS8-1
+                    amp_rng = amp
                 sums = [np.zeros(m), np.zeros(m)]
                 clipped = [False, False]
                 amp_avg = None
@@ -280,6 +298,7 @@ class XYTab(QWidget):
         self.busy = busy
         self.setup = None
         self.worker = None
+        self._old_worker = None           # the previous run's worker (review HIS10-9)
         self._holding = False
         self._run = 0
         self.result = None
@@ -453,6 +472,9 @@ class XYTab(QWidget):
             averages=self.averages.value(), repeat=self.repeat.isChecked(),
             channels=[1] if mode == 0 else [0, 1], load=load, max_power=max_p,
             gen_limit=gen_lim, simulate=self.simulate.isChecked())
+        # a previous run whose `finished` is still queued (dropped as stale, below): its
+        # worker is done, so its hold on the HS3 ends here (review HIS10-9, as AMP9-7)
+        self._release()
         if not cfg.simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
                 msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
@@ -471,12 +493,14 @@ class XYTab(QWidget):
         self.summary.setText("")
         self.key.setText(" ")
         self.ref_btn.setEnabled(self.reference is not None)
+        # keep the previous worker alive: its signals still queued then carry it as sender()
+        # and are dropped (review HIS10-9, as AMP9-7)
+        self._old_worker = self.worker
         self.worker = XYWorker(cfg)
         self.worker.result.connect(lambda r: self._on_result(r) if r["run"] == self._run else None)
         self.worker.level.connect(lambda a, g, r=cfg.run: self._on_level(r, a, g))
-        self.worker.progress.connect(lambda i, n: (self.progress.setRange(0, n),
-                                                  self.progress.setValue(i)))
-        self.worker.status.connect(self.status.setText)
+        self.worker.progress.connect(self._on_progress)
+        self.worker.status.connect(self._on_status)
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_finished)
         self._set_running(True)
@@ -507,11 +531,32 @@ class XYTab(QWidget):
         for w in (self.mode, self.freq, self.power, self.averages, self.repeat, self.simulate):
             w.setEnabled(not running)
 
+    def _stale_sender(self):
+        """A signal from a worker that is no longer self.worker: the previous run's
+        `finished`, still queued when Start made a new worker, released the new run's HS3
+        guard and enabled its controls; its status or error overwrote the new run's
+        (review HIS10-9, the AMP9-7 pattern). A direct call (no sender) is not stale."""
+        w = self.sender()
+        return w is not None and w is not self.worker
+
+    def _on_status(self, text):
+        if not self._stale_sender():
+            self.status.setText(text)
+
+    def _on_progress(self, i, n):
+        if not self._stale_sender():
+            self.progress.setRange(0, n)
+            self.progress.setValue(i)
+
     def _on_failed(self, msg):
+        if self._stale_sender():
+            return
         self.status.setText(f"Error: {msg}")
         QMessageBox.critical(self, "Measurement failed", msg)
 
     def _on_finished(self):
+        if self._stale_sender():
+            return
         self._release()
         self._set_running(False)
         self.export_btn.setEnabled(self.result is not None)

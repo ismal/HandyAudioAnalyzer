@@ -76,26 +76,61 @@ def plan(f1, f2, fa, n_buf, mains=None):
     """Whole numbers of cycles in a buffer of n_buf samples played at fa: (c1, c2, f1 actual,
     f2 actual). The actual frequencies are c·fa / n_buf.
 
-    mains: the supply frequency. When f1 is the mains frequency itself (SMPTE's 60 Hz on
-    60 Hz mains), the 11.92 Hz buffer grid put it at 59.60 Hz, 0.4 Hz (0.53 bin) from the
-    mains: the supply's sidebands f2 ± k·60 Hz and the 120 / 180 Hz ripple then fall in the
-    window's main lobe of the products f2 ± n·f1 and of 2·f1, 3·f1. f1 then moves to the
-    nearest count whose f1 … 4·f1 all clear every mains harmonic by MAINS_CLEAR_HZ (71.53 Hz
-    at 3.125 MSa/s, 11.5 Hz from them; review DSP9-3). Otherwise (50 Hz mains, DIN, CCIF)
-    nothing changes."""
+    mains: the supply frequency. The products must not share a window main lobe with a mains
+    harmonic: neither with the hum and ripple lines themselves nor with the supply's sidebands
+    of a tone (tone ± k·mains). Both are met when the offsets of the products from the tones
+    and from 0 Hz clear every mains harmonic by MAINS_CLEAR_HZ:
+      a low tone (SMPTE, DIN): f1 … 4·f1 (the offsets of f2 ± n·f1, and 2·f1, 3·f1). On the
+        11.92 Hz buffer grid SMPTE's f1 is 59.60 Hz, 0.4 Hz (0.53 bin) from 60 Hz mains (review
+        DSP9-3), and DIN's 250.34 Hz is 0.34 Hz from 5 × 50 Hz, its 2·f1 … 4·f1 0.7 … 1.4 Hz
+        from 500 … 1000 Hz (review DSP10-2). f1 then moves to the nearest count that clears:
+        71.53 Hz for SMPTE on 60 Hz mains (11.5 Hz clear), 214.58 Hz for DIN on 50 Hz mains
+        (6.3 Hz clear); f2 stays.
+      two high tones (CCIF): f2 − f1 and 2·(f2 − f1) (the d2 product itself, and the offsets
+        of d3, d5 from the tones). 1001.36 Hz is 1.36 Hz from 20 × 50 Hz, so on 50 Hz mains
+        f2 moves one count down to 19 991.40 Hz (f2 − f1 = 989.44 Hz, 10.6 Hz clear; review
+        DSP10-2); f1 stays.
+    SMPTE on 50 Hz mains (9.6 Hz clear), DIN and CCIF on 60 Hz mains (10.3 and 18.6 Hz) are
+    clear as they are and do not change."""
     c1 = max(1, int(round(f1 * n_buf / fa)))
     c2 = max(1, int(round(f2 * n_buf / fa)))
-    if mains and mains > 0 and abs(f1 - mains) < MAINS_CLEAR_HZ:
-        step = fa / n_buf
-        span = max(8, c1 // 2)
-        for c in sorted(range(max(1, c1 - span), c1 + span + 1),
-                        key=lambda k: (abs(k * step - f1), -k)):
-            if c != c2 and mains_gap(c * step, mains) >= MAINS_CLEAR_HZ:
-                c1 = c
-                break
+    step = fa / n_buf
+    if mains and mains > 0:
+        if f2 - f1 >= f1:
+            # a low tone: its multiples are the products' offsets (SMPTE, DIN)
+            if mains_gap(c1 * step, mains) < MAINS_CLEAR_HZ:
+                span = max(8, c1 // 2)
+                for c in sorted(range(max(1, c1 - span), c1 + span + 1),
+                                key=lambda k: (abs(k * step - f1), -k)):
+                    if c != c2 and mains_gap(c * step, mains) >= MAINS_CLEAR_HZ:
+                        c1 = c
+                        break
+        elif c2 > c1 and mains_gap((c2 - c1) * step, mains, orders=2) < MAINS_CLEAR_HZ:
+            # two high tones: the difference frequency is the d2 product and the offset of
+            # the odd-order ones (CCIF)
+            span = max(8, (c2 - c1) // 2)
+            for c in sorted(range(max(c1 + 1, c2 - span), c2 + span + 1),
+                            key=lambda k: (abs(k * step - f2), -k)):
+                if mains_gap((c - c1) * step, mains, orders=2) >= MAINS_CLEAR_HZ:
+                    c2 = c
+                    break
     if c2 == c1:
         c2 += 1
     return c1, c2, c1 * fa / n_buf, c2 * fa / n_buf
+
+
+def peak_equivalent(amps, crest=None):
+    """The output peak the tab's level stands for, from the tones' peak amplitudes at the
+    output (V pk): the power of a sine with this peak is the "equivalent sine" power. Two
+    tones (crest None): |V(f1)| + |V(f2)|, the peak they reach together (the buffer has its
+    peak where both are at theirs). Multitone: the tones' rms × the crest factor of the
+    played buffer. For a flat amplifier both equal the gain × the generator peak, the level
+    the tab sets from the reference tone; with more gain at f1 than at f2 they are higher
+    (review HIS10-2)."""
+    a = np.abs(np.asarray(amps, dtype=complex))
+    if crest is None:
+        return float(a[0] + a[1])
+    return float(math.sqrt(float(np.sum(a * a)) / 2) * crest)
 
 
 def two_tone_buffer(c1, c2, ratio, n_buf):

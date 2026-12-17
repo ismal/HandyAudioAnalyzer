@@ -155,11 +155,12 @@ def table_csv(tw, path, extra_rows=()):
 
 
 def step_ok(status):
-    """False when the tab's status shows a problem: the step is marked 'check'."""
+    """False when the tab's status shows a problem: the step is marked 'check'. "No signal
+    on CHn (check the wiring)" is one, also without a '⚠' (review FFT10-1)."""
     s = status.lower()
     return not any(k in s for k in ("stop", "error", "fail", "busy", "invalid", "hardly any",
-                                    "⚠", "clip", "not measured", "not valid", "reads open",
-                                    "above the"))
+                                    "no signal", "⚠", "clip", "not measured", "not valid",
+                                    "reads open", "above the"))
 
 
 def step_halts(status):
@@ -167,10 +168,11 @@ def step_halts(status):
     (the tab may also show a message box) instead of driving the amplifier on. A user stop
     and a clipped input halt it too (review SEQ4-1); "above the limit" alone does not: the
     gain test's benign "Not measured at 1 W: … above the limit" keeps the valid small-signal
-    gain and must not stop the sequence (review SEQ4-3)."""
+    gain and must not stop the sequence (review SEQ4-3). A channel with no signal (lead off,
+    dead channel) halts it like "hardly any signal" (review FFT10-1, manual §6)."""
     s = status.lower()
-    return any(k in s for k in ("error", "fail", "hardly any", "above the max", "stopped",
-                                "input clipped"))
+    return any(k in s for k in ("error", "fail", "hardly any", "no signal", "above the max",
+                                "stopped", "input clipped"))
 
 
 def result_warning(tab, widgets):
@@ -343,6 +345,10 @@ class SequenceTab(QWidget):
         self._restore = []
         self._records = []
         self._gain = None                # gain measured by this run's gain step, for Bode
+        self._bode_gain = None           # the running Bode step's level came from this gain
+        self._bode_note0 = None          # its note before a lowered limit changed the level
+        self._bode_vin = None            # the level it was configured / last lowered for
+        self._bode_lowered = []          # the levels it was lowered to, in order
         self._t_step = 0.0
         self.folder = None
         self.report_path = None
@@ -503,11 +509,53 @@ class SequenceTab(QWidget):
             # a Max. output power lowered during a sequence caps its test power (the
             # fixed-level steps, the Bode step and the report; review AMP7-9)
             self._test_power = min(self._test_power, maxp)
+            self._lower_bode_level()
         name = s.dut_name() or "<i>no name</i>"
         self.dut_label.setText(f"<b>Device</b>: {name}<br><span style='color:gray'>Load "
                                f"{s.load_ohm():g} Ω, rated {s.rated_w():g} W, max. "
                                f"{s.max_power_w():g} W, generator ≤ {s.gen_limit_vpk():g} V pk "
                                "(Amplifier tab)</span>")
+
+    def _lower_bode_level(self):
+        """The running Bode step, levelled from the measured gain for the test power,
+        follows a lowered Max. output power (or load) at once: the Bode tab is not
+        power-aware, so the sequence lowers its amplitude, and the Bode worker redoes the
+        point at the new level. Never raised; the note says what the sweep ran at
+        (review AMP10-6)."""
+        g = self._bode_gain
+        if g is None or not self._active or self.setup is None:
+            return
+        tab = self._tab("bode")
+        P, R = self._test_power, self.setup.load_ohm()
+        vin = math.sqrt(2 * P * R) / max(g, 1e-6)
+        # act only when the target itself fell: the box shows round(vin, 3), which can be
+        # above vin, and any Amplifier-tab edit (a keystroke in the name) calls this
+        if self._bode_vin is None or not vin < self._bode_vin * (1 - 1e-9):
+            return
+        self._bode_vin = vin
+        old = tab.amplitude.value()
+        if not vin < old:
+            return
+        # rounded down to the box's decimals: never above the new limit
+        q = 10 ** tab.amplitude.decimals()
+        tab.amplitude.setValue(max(math.floor(vin * q + 1e-6) / q, tab.amplitude.minimum()))
+        new = tab.amplitude.value()
+        if not new < old:
+            return                      # already at the box's minimum
+        if self._bode_note0 is None:
+            self._bode_note0 = getattr(self, "_note", "") or ""
+            self._bode_lowered = []
+        self._bode_lowered.append(new)
+        base = self._bode_note0.lstrip("⚠ ")
+        p_new = (new * g) ** 2 / (2 * R)
+        # '⚠': the points before ran at the higher level, so the step reads 'check'
+        self._note = ("⚠ " + (f"{base}; " if base else "") + "lowered to "
+                      + ", then ".join(f"{a:.3g}" for a in self._bode_lowered)
+                      + f" V pk during the sweep (Amplifier tab: max. output power "
+                      f"{self.setup.max_power_w():g} W, load {R:g} Ω): about {fmt_w(p_new)} "
+                      "from then on")
+        if new > vin * 1.02:
+            self._note += f" (the Bode amplitude box cannot set {vin:.3g} V pk)"
 
     def _intro(self):
         self.log.setHtml(
@@ -553,6 +601,8 @@ class SequenceTab(QWidget):
             else:
                 w.setValue(v)
         self._restore = []
+        # the step is over: its Bode level no longer follows Max. output power (AMP10-6)
+        self._bode_gain = self._bode_note0 = self._bode_vin = None
 
     def _configure_step(self, key, tab):
         """_configure, also remembering the widgets it changed only as a side effect (the
@@ -810,6 +860,9 @@ class SequenceTab(QWidget):
                         "volume up? Check the wiring.")
                 vin = math.sqrt(2 * P * self.setup.load_ohm()) / max(g, 1e-6)
                 self._set(tab.amplitude, min(vin, tab.amplitude.maximum()))
+                # a Max. output power lowered while it runs lowers this level (AMP10-6)
+                self._bode_gain = g
+                self._bode_vin = vin
                 if vin > tab.amplitude.maximum():
                     # the generator limit cut the level: say what the sweep really ran at,
                     # and the '⚠' marks the step 'check' (review SEQ-3)

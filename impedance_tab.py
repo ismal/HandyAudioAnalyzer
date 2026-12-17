@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
 import bode_hs3
 import theme
 from dut_info import dut_rows
-from bode_refs import _NUMERIC, _number, uses_decimal_comma
+from bode_refs import _looks_numeric, _number, number_format
 from hs3_common import Aborted, driver_error, generator_off, wait
 from power_tab import LogAxis
 from scope_tab import CH_COLORS
@@ -194,7 +194,9 @@ def load_speaker(path):
     (sorted list of (f, complex Z), has_phase)."""
     with open(path, encoding="utf-8-sig", errors="replace") as fh:
         lines = [ln.strip() for ln in fh.read().splitlines()]
-    lines = [ln for ln in lines if ln and ln[0] not in "*#;!\"'"]
+    # a line starting with '"' may be a quoted comma-separated row ("1,000",6.1,-3): kept,
+    # it is skipped below when it does not start with numbers (review SH10-2)
+    lines = [ln for ln in lines if ln and ln[0] not in "*#;!'"]
     rows = []
     for ln in lines:
         # "20 6.1 -3", "20;6,1;-3", "20,6.1,-3", "20, 6.1, -3", "20\t6,1": spaces, tabs and
@@ -202,22 +204,34 @@ def load_speaker(path):
         cells = [c.strip(",") for c in ln.replace(";", " ").replace("\t", " ").split()]
         comma_decimal = len(cells) >= 2
         if not comma_decimal:
-            cells = ln.split(",")
+            cells = next(csv.reader([ln]), [])      # a quoted cell keeps its comma
         rows.append((cells, comma_decimal))
+
+    def data_cells(kind, first=0):
+        # the cells read (frequency, |Z|, phase; from `first`) of the data lines (frequency
+        # and |Z| shaped like numbers) of one kind: a 'Datum 16.12.2026' line tells nothing
+        # about the numbers (review SH10-3), nor does a fourth column such as a time '15.30'
+        return [c for cells, cd in rows if cd == kind and len(cells) >= 2 and
+                _looks_numeric(cells[0]) and _looks_numeric(cells[1]) for c in cells[first:3]]
+
     # '20.000' is 20000 only in a file that really uses decimal commas, decided per file from
-    # its data lines: a .zma written with '%.3f' ('20.000 45.125') read 20 kHz, 45 kΩ (SH9-1)
-    dot_groups = uses_decimal_comma(c for cells, cd in rows if cd and _NUMERIC.fullmatch(
-        cells[0].strip()) for c in cells)
+    # its data lines: a .zma written with '%.3f' ('20.000 45.125') read 20 kHz, 45 kΩ (SH9-1);
+    # '1,000' is 1000 in a file that writes decimal points ('1,000 6.1 -3' read 1 Hz, SH10-2)
+    fmt = {kind: number_format(data_cells(kind), kind, data_cells(kind, 1))
+           for kind in (True, False)}
+    # |Z| and phase: '1,000' grouped only when the |Z| and phase cells write decimal points,
+    # not in a comma-separated file of quoted decimal commas ("6,125" read 6125 ohm) nor when
+    # only the frequencies have a point ('20.5;6,125;-12,500') (SH10-2 verification)
     out, has_phase = [], True
     for cells, comma_decimal in rows:
-        groups = comma_decimal and dot_groups
+        dot_groups, comma_groups, value_groups = fmt[comma_decimal]
         try:
-            f = _number(cells[0], comma_decimal, groups)
-            m = _number(cells[1], comma_decimal, groups)
+            f = _number(cells[0], comma_decimal, dot_groups, comma_groups)
+            m = _number(cells[1], comma_decimal, dot_groups, value_groups)
         except (ValueError, IndexError):
             continue
         try:
-            ph = _number(cells[2], comma_decimal, groups)
+            ph = _number(cells[2], comma_decimal, dot_groups, value_groups)
         except (ValueError, IndexError):
             ph, has_phase = 0.0, False
         if f > 0 and m > 0:
@@ -324,6 +338,7 @@ class ZoutWorker(QThread):
         self._restart_point = False
         self._power_cap = None          # two loads: cap from the measured output power (BIC9-3)
         self._power_what = self._power_note = ""
+        self._ch2_seen = False          # two loads: CH2 has shown the output (BIC10-2)
 
     def stop(self):
         self._stop = True
@@ -401,6 +416,25 @@ class ZoutWorker(QThread):
         self.status.emit(f"⚠ {self._power_note}")
         return True
 
+    def _check_ch2(self, r, f):
+        """Two loads, sweep 1 (review BIC10-2): Max. output power is checked on CH2, the
+        amplifier output, so with CH2 dead a ×60 amplifier ran the whole first sweep at 7×
+        Max. output power before the BIC9-5 stop. Until CH2 has shown a signal, a capture
+        without one stops the run at once (against CH1, or the generator level when CH1 is
+        dead too). A CH2 lost later in the sweep is marked per point as before."""
+        if self._ch2_seen:
+            return
+        c = self.cfg
+        v1 = r["vin_pk"] if cmath.isfinite(h_from_point(r)) else c.amplitude
+        if ch2_signal(v1, r["vout_pk"], TWO_LOADS_CH2_MIN):
+            self._ch2_seen = True
+            return
+        raise RuntimeError(
+            f"No signal at CH2 in sweep 1 (load R1 = {c.r1:g} Ω, {fmt_freq(f)}): check the "
+            "CH2 probe and ground, and that CH2 is on the amplifier output. Without it the "
+            "output cannot be checked against Max. output power, so the sweep stopped at its "
+            "first measurement.")
+
     def _take_new_amp(self, dev=None):
         """Adopt a pending amplitude now; True when the applied amplitude changed."""
         a = self._new_amp
@@ -426,8 +460,10 @@ class ZoutWorker(QThread):
 
     def _sweep(self, dev, rng, power_sweep=None):
         """One sweep: (f, H, v1, v2, clip, captures) per frequency; ends early on Stop.
-        power_sweep (two loads: 1 or 2): each point's output is checked against Max. output
-        power and measured again at a lowered level when above it (review BIC9-3)."""
+        power_sweep (two loads: 1 or 2): each capture's output is checked against Max. output
+        power and the point measured again at a lowered level when above it (review BIC9-3),
+        at the capture, not after all Averages of the point (review BIC10-4); in sweep 1 a
+        dead CH2 stops the run at once (_check_ch2, review BIC10-2)."""
         c = self.cfg
         for f in c.freqs:
             lowered = 0
@@ -437,6 +473,7 @@ class ZoutWorker(QThread):
                 self._restart_point = False
                 self._take_new_amp(dev)
                 f_act = dev.set_frequency(f)
+                over = False
                 try:
                     wait(0.03 if c.simulate else 0.05 + 5.0 / f_act,
                          lambda: self._abort_check(dev))
@@ -449,6 +486,14 @@ class ZoutWorker(QThread):
                         if self._take_new_amp(dev):
                             self._restart_point = True
                             raise Aborted
+                        if power_sweep == 1:
+                            self._check_ch2(r, f_act)
+                        # every capture: with Averages 16 a ×60 amplifier ran 16 captures at
+                        # 6× Max. output power before the check after the point (BIC10-4)
+                        if power_sweep and self._check_power(dev, f_act, r["vout_pk"],
+                                                             power_sweep):
+                            over = True
+                            break
                         H += h_from_point(r)
                         v1, v2 = v1 + r["vin_pk"], v2 + r["vout_pk"]
                         clip = clip or r["clip_ch1"] or r["clip_ch2"]
@@ -461,7 +506,7 @@ class ZoutWorker(QThread):
                     continue
                 if self._take_new_amp(dev):
                     continue
-                if power_sweep and self._check_power(dev, f_act, v2 / c.averages, power_sweep):
+                if over:
                     lowered += 1                   # bounded: no endless re-measuring
                     if lowered > TWO_LOADS_POWER_TRIES:
                         raise RuntimeError(

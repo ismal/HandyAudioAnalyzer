@@ -185,7 +185,7 @@ def test_fft9_2_fixed_power_dead_output_is_no_signal(app, monkeypatch, dead, tex
     cfg = _cfg(mode=0, freqs=[100.0, 200.0, 1000.0], power=1.0)
     w = freq_tab.FreqSweepWorker(cfg)
     pts, st = _run(w, monkeypatch, _dead(dead, dead_f=500.0))
-    assert st[-1] == f"Done — 1 kHz: No signal on {text} (check the wiring)", st[-1]
+    assert st[-1] == f"Done — ⚠ 1 kHz: No signal on {text} (check the wiring)", st[-1]
     assert [p["freq"] for p in pts] == [100.0, 200.0]
     assert "lower the power" not in st[-1]
 
@@ -197,7 +197,7 @@ def test_fft9_2_fixed_power_dead_from_the_first_frequency(app, monkeypatch):
     cfg = _cfg(mode=0, freqs=[997.0, 2000.0], power=1.0)
     w = freq_tab.FreqSweepWorker(cfg)
     pts, st = _run(w, monkeypatch, amp)
-    assert st[-1] == "Done — 997 Hz: No signal on CH2 (check the wiring)", st[-1]
+    assert st[-1] == "Done — ⚠ 997 Hz: No signal on CH2 (check the wiring)", st[-1]
     assert pts == []
     assert amp.peak <= power_tab.PROBE_VRMS * math.sqrt(2) * 1.001
 
@@ -318,7 +318,7 @@ def test_fft9_5_power_bandwidth_says_why_the_level_was_not_reached(app, monkeypa
     tab = freq_tab.FreqTab()
     tab.cfg, tab.mode_of_points, tab.points = cfg, 1, pts
     tab._update_summary()
-    assert "or the output no longer followed the drive" in tab.summary.text()
+    assert "the output no longer followed the drive" in tab.summary.text()
 
 
 @pytest.mark.parametrize("p_start", [1e-4, 0.01])

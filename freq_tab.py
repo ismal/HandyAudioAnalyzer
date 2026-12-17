@@ -36,9 +36,11 @@ import theme
 from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
-from power_tab import (CHANNEL_CHOICES, MAX_STEP, PROBE_VRMS, check_probe_gain, QUANTITIES, LogAxis, PowerSweepWorker,
+from power_tab import (CHANNEL_CHOICES, FOLLOW_FRAC, FOLLOW_MIN, MAX_STEP, PROBE_VRMS,
+                       check_probe_gain, QUANTITIES, LogAxis, PowerSweepWorker,
                        SimAmp, check_band, check_band_low, dead_channels, finite_max,
-                       fmt_pct_axis, fmt_w, no_signal_reason, no_thd_stop, power_at_thd)
+                       fmt_pct, fmt_pct_axis, fmt_w, no_signal_reason, no_thd_stop,
+                       power_at_thd)
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, NOMINAL_RATES, Hs3Backend
 
@@ -48,6 +50,9 @@ THD_LEVELS = (1.0, 3.0, 5.0, 10.0)
 LEVEL_TOL = 0.03          # re-level until within 3 % of the target power
 LEVEL_TRIES = 4           # corrections at the target (steps held back by MAX_STEP don't count)
 LEVEL_STEPS_MAX = 12      # all levelling steps of a frequency (10 mV to 12 V pk takes 6)
+# after a step that gave under half the rise asked for (in dB), the next asks at most 2x the
+# power, not MAX_STEP**2: a stuck output then shows at a small drive (review FFT10-3)
+FOLLOW_STEP = 2.0
 REPORT_FREQS = (20.0, 1e3, 20e3)
 REF_COLOR = "#7f7f7f"
 NAN = float("nan")
@@ -158,6 +163,35 @@ def _below(p, ch):
     return (p.get("below") or (None, None))[ch]
 
 
+MISS_CAUSES = (("an input clipped", "an input clipped"),
+               ("output no longer", "the output no longer followed the drive"),
+               ("power limit", "power limit"), ("generator limit", "generator limit"),
+               ("no THD", "no harmonic in the band"), ("load changed", "load changed"))
+
+
+def miss_cause(p, ch):
+    """Why the ramp of Power bandwidth point p ended before channel ch reached the THD
+    level, for the Result box. Every such end was put down to the "power or generator
+    limit", also one ended by the other channel at Max. THD (3.94 W of 15 W) or by a
+    clipped input (review FFT10-2)."""
+    r = str(p.get("reason", ""))
+    if r.startswith("THD limit"):
+        others = [o for o in p["chs"] if o != ch]
+        ramp = p.get("ramp") or []
+        if others and ramp:
+            t = ramp[-1]["thd"]
+            hi = max(others, key=lambda o: t[o] if t[o] == t[o] else -1.0)
+            if t[hi] == t[hi] and not t[ch] >= t[hi]:
+                return f"CH{hi + 1} reached Max. THD first"
+        elif others:
+            return "the other channel reached Max. THD first"
+        return "Max. THD reached"
+    for start, text in MISS_CAUSES:
+        if r.startswith(start):
+            return text
+    return "power or generator limit"
+
+
 # --------------------------------------------------------------------------- #
 # Worker
 # --------------------------------------------------------------------------- #
@@ -220,6 +254,7 @@ class FreqSweepWorker(PowerSweepWorker):
         chs = list(c.channels)
         gain = self._gain = None
         off = 0                                         # points still off the set power
+        n_follow = 0                    # points where the output no longer followed (FFT10-3)
         gen_limited_any = False
         vin = PROBE_VRMS
         rng = [dev.set_range(0.8, ch) for ch in chs]   # kept from frequency to frequency
@@ -257,10 +292,11 @@ class FreqSweepWorker(PowerSweepWorker):
                 # them with a limit lowered after the capture (review LIM6-4)
                 vin = p["vin"]
                 # one channel far below the other: no signal there; its noise read as THD
-                # 200 % and the run ended "lower the power" (review FFT9-2)
+                # 200 % and the run ended "lower the power" (review FFT9-2). '⚠': without
+                # it the sequence recorded the step as a clean "done" (review FFT10-1)
                 dead = dead_channels(p, chs)
                 if dead:
-                    return f"{fmt_freq(f_act)}: {no_signal_reason(dead)}"
+                    return f"⚠ {fmt_freq(f_act)}: {no_signal_reason(dead)}"
                 gain = max(p["v1"][ch] for ch in chs) / vin
                 check_probe_gain(gain)
                 self._gain = gain
@@ -288,7 +324,7 @@ class FreqSweepWorker(PowerSweepWorker):
                 # power"); the point is not plotted and the run ends (review FFT9-2)
                 dead = dead_channels(p, chs, gain * vin)
                 if dead:
-                    return f"{fmt_freq(f_act)}: {no_signal_reason(dead)}"
+                    return f"⚠ {fmt_freq(f_act)}: {no_signal_reason(dead)}"     # (FFT10-1)
                 g = max(p["v1"][ch] for ch in chs) / vin
                 if g > 0:
                     gain = g
@@ -308,6 +344,15 @@ class FreqSweepWorker(PowerSweepWorker):
                     # may be below the 10 mV probe level: a very low Max. output power
                     # needs levelling downwards from the probe (review FFT7-1 follow-up)
                     prelevel = vin * min(step, MAX_STEP if not over else 1.0)
+            # drive and power of the capture before: does the output still follow the drive?
+            # An output stage or limiter at its end with THD still low was levelled on and
+            # each frequency started higher, up to the generator limit (12 V pk for a flat
+            # 2 W; review FFT10-3, as FFT9-5 on the power ramp). Levelling ends there, the
+            # point is off target, and the next frequency starts from follow_vin, the last
+            # drive that still raised the output
+            prev_vin, prev_power = vin, finite_max(p["power"][ch] for ch in chs)
+            stuck, no_follow, follow_vin = 0, False, vin
+            slow = False                        # last step compressed: small next step
             limited = False
             tries = 0
             for _step in range(LEVEL_STEPS_MAX):
@@ -332,7 +377,11 @@ class FreqSweepWorker(PowerSweepWorker):
                 if _step == 0 and prelevel is not None:
                     vin = prelevel
                 else:
-                    vin = min(want, vin * MAX_STEP)
+                    # past a step that gave under half the rise asked for, ask at most
+                    # FOLLOW_STEP x the power: x16 steps took a stuck 2 W output from 0.8 to
+                    # 6 V pk and to the 12 V pk generator limit before two of them had shown
+                    # it (review FFT10-3)
+                    vin = min(want, vin * (math.sqrt(FOLLOW_STEP) if slow else MAX_STEP))
                 held = vin < want * 0.999          # held back by MAX_STEP: a step on the way
                 limited = vin * math.sqrt(2) > lim * (1 + 1e-9)
                 if limited:
@@ -375,7 +424,7 @@ class FreqSweepWorker(PowerSweepWorker):
                 vin = p["vin"]
                 dead = dead_channels(p, chs, gain * vin)      # (review FFT9-2)
                 if dead:
-                    return f"{fmt_freq(f_act)}: {no_signal_reason(dead)}"
+                    return f"⚠ {fmt_freq(f_act)}: {no_signal_reason(dead)}"     # (FFT10-1)
                 pw = max(p["power"][ch] for ch in chs)
                 target_p = min(c.power, c.max_power)
                 if target_p <= 0:
@@ -385,7 +434,18 @@ class FreqSweepWorker(PowerSweepWorker):
                     gain = g
                     self._gain = gain
                 last_p = p
-                if limited or abs(pw / target_p - 1) <= LEVEL_TOL or any(p["clip"]):
+                # a step that asked FOLLOW_MIN x the power or more and gave under FOLLOW_FRAC
+                # of that rise in dB did not follow; two in a row end the levelling (FFT10-3)
+                asked = (vin / prev_vin) ** 2 if prev_vin > 0 else 1.0
+                slow = False
+                if (asked >= FOLLOW_MIN and prev_power > 0 and math.isfinite(prev_power)
+                        and math.isfinite(pw)):
+                    stuck = 0 if pw / prev_power >= asked ** FOLLOW_FRAC else stuck + 1
+                    slow = pw / prev_power < asked ** 0.5           # (review FFT10-3)
+                if not stuck:
+                    follow_vin = vin
+                prev_vin, prev_power = vin, pw
+                if abs(pw / target_p - 1) <= LEVEL_TOL or any(p["clip"]):
                     break
                 if pw > c.max_power * 1.05:
                     break
@@ -394,6 +454,15 @@ class FreqSweepWorker(PowerSweepWorker):
                 # into clipping (15.8 % -> 32 % at 20 Hz; review DPF3-2). The THD check
                 # after the loop then ends the sweep
                 if finite_max(p["thd"][ch] for ch in chs) > c.max_thd:
+                    break
+                # once the output did not follow at a frequency, one such step is enough at
+                # the next ones: two more doubled the drive at each of them again. Checked
+                # before the generator limit: a confirming step clamped there was labelled
+                # 'generator limit' only, and the next frequency needed two more (FFT10-3)
+                if stuck >= (1 if n_follow else 2):
+                    no_follow = True
+                    break
+                if limited:
                     break
                 # only real tries at the target count: from the 10 mV probe the steps held
                 # back by MAX_STEP used up all tries, and the first frequency of a high
@@ -408,7 +477,9 @@ class FreqSweepWorker(PowerSweepWorker):
             p["power_ratio"] = pw / target_p if target_p > 0 else float("inf")
             p["off_target"] = (not limited and target_p > 0
                                and abs(pw / target_p - 1) > LEVEL_TOL)
+            p["no_follow"] = no_follow          # levelling ended there (review FFT10-3)
             off += p["off_target"]
+            n_follow += no_follow
             gen_limited_any = gen_limited_any or limited
             # the powers the points were really levelled to: Max. output power lowered
             # mid-run changes the target, and the tab's CSV header, reference label and
@@ -417,6 +488,7 @@ class FreqSweepWorker(PowerSweepWorker):
             c.run_powers = (min(lo, target_p), max(hi, target_p))
             self.point.emit(p)
             last_p = p
+            vin = min(vin, follow_vin)          # the next frequency starts from it (FFT10-3)
             if limited and self._limit_lowered:
                 return (f"⚠ {fmt_freq(f_act)}: generator limit {c.gen_limit:g} V pk "
                         "reached")
@@ -434,6 +506,8 @@ class FreqSweepWorker(PowerSweepWorker):
         notes = []
         if off:
             notes.append(f"{off} of them more than {100 * LEVEL_TOL:g} % off it")
+        if n_follow:
+            notes.append(f"output no longer followed the drive at {n_follow} of them")  # FFT10-3
         if gen_limited_any:
             notes.append(f"generator limit {c.gen_limit:g} V pk reached")
         if notes:
@@ -462,8 +536,10 @@ class FreqSweepWorker(PowerSweepWorker):
             for ch in p["chs"]:
                 if not p["n_avail"][ch]:
                     p["thd"][ch] = float("nan")
+            # '–' / '< x' as the table: "THD nan %" at every step at 12 kHz (FFT10-4)
             self.status.emit(f"{where}: " + ", ".join(
-                f"CH{ch + 1} {fmt_w(p['power'][ch])} THD {p['thd'][ch]:.3g} %" for ch in chs))
+                f"CH{ch + 1} {fmt_w(p['power'][ch])} THD "
+                f"{fmt_pct(p['thd'][ch], p['thd_limit'][ch])}" for ch in chs))
         return p
 
     # ---- power bandwidth
@@ -484,8 +560,12 @@ class FreqSweepWorker(PowerSweepWorker):
 
     def _on_step(self, p):
         self._ramp.append(p)                       # levelling steps too: real measurements
+        # the highest THD, '–' when no channel has one, not "THD nan %" (review FFT10-4)
+        lims = p.get("thd_limit", [False, False])
+        thd, lim = max(((p["thd"][ch], lims[ch]) for ch in p["chs"]
+                        if p["thd"][ch] == p["thd"][ch]), default=(NAN, False))
         self.status.emit(f"{fmt_freq(p['freq'])}: {fmt_w(max(p['power'][ch] for ch in p['chs']))}"
-                         f", THD {finite_max(p['thd'][ch] for ch in p['chs']):.3g} %")
+                         f", THD {fmt_pct(thd, lim)}")
 
     def _power_bandwidth(self, dev, rates):
         c = self.cfg
@@ -521,9 +601,10 @@ class FreqSweepWorker(PowerSweepWorker):
                 return f"⚠ {fmt_freq(f)}: {reason}"
             # a ramp stopped by a limit warns in the final status too, also when the limit
             # was already in force at Start (review FFT7-3), and so does one stopped by a
-            # channel without signal or an output that no longer follows (FFT9-2, FFT9-5)
+            # channel without signal or an output that no longer follows (FFT9-2, FFT9-5),
+            # or by a clipped input: that one ended in a plain "Done" (FFT10-2)
             if reason.startswith(("generator limit", "power limit", "THD limit", "No signal",
-                                  "output no longer")):
+                                  "output no longer", "an input clipped")):
                 warns.append(f"{fmt_freq(f)}: {reason}")
         if warns:
             return f"⚠ {len(c.freqs)} frequencies, " + "; ".join(warns)
@@ -1112,10 +1193,8 @@ class FreqTab(QWidget):
                         and not str(p.get("reason", "")).startswith("No signal")]
                 if miss:
                     top = max(p["reached"][ch] or 0 for p in miss)
-                    why = "power or generator limit"
-                    if any(str(p.get("reason", "")).startswith("output no longer")
-                           for p in miss):
-                        why += ", or the output no longer followed the drive"   # (FFT9-5)
+                    # the reasons the ramps really ended (FFT9-5, FFT10-2)
+                    why = ", ".join(dict.fromkeys(miss_cause(p, ch) for p in miss))
                     lines.append(f"&nbsp;&nbsp;⚠ {c_level:g} % not reached at {len(miss)} "
                                  f"frequencies (up to {fmt_w(top)}: {why})")
         if mode == 0 and any(p.get("gen_limited") for p in self.points):
@@ -1151,6 +1230,13 @@ class FreqTab(QWidget):
             lines.append(f"⚠ not levelled to within {100 * LEVEL_TOL:g} % of the set power: "
                          + ", ".join(f"{fmt_freq(p['freq'])} ({100 * (p['power_ratio'] - 1):+.0f} %)"
                                      for p in off[:4]) + (" …" if len(off) > 4 else ""))
+        stuck = [p for p in self.points if p.get("no_follow")] if mode == 0 else []
+        if stuck:                                                       # (review FFT10-3)
+            lines.append(f"⚠ output no longer followed the drive at {len(stuck)} frequencies ("
+                         + ", ".join(f"{fmt_freq(p['freq'])} "
+                                     f"{fmt_w(finite_max(p['power'][ch] for ch in p['chs']))}"
+                                     for p in stuck[:4]) + (" …" if len(stuck) > 4 else "")
+                         + "): the output is at its limit there, lower the power")
         self.summary.setText("<br>".join(lines))
 
     def _on_mouse(self, pos):
@@ -1166,10 +1252,12 @@ class FreqTab(QWidget):
         for ch in p["chs"]:
             if self.mode_of_points == 0:
                 h = p["h"][ch]
-                lim = "< " if p.get("thd_limit", [0, 0])[ch] else ""
-                parts.append(f"CH{ch + 1} {fmt_w(p['power'][ch])} THD {lim}{p['thd'][ch]:.3g} % "
-                             f"THD+N {p['thdn'][ch]:.3g} % H2 {h.get(2, float('nan')):.3g} % "
-                             f"H3 {h.get(3, float('nan')):.3g} %")
+                lim = bool(p.get("thd_limit", [0, 0])[ch])
+                # '–' for no value (no harmonic in the band, one under the noise): it read
+                # "THD nan %" (review FFT10-4)
+                parts.append(f"CH{ch + 1} {fmt_w(p['power'][ch])} THD {fmt_pct(p['thd'][ch], lim)} "
+                             f"THD+N {fmt_pct(p['thdn'][ch])} H2 {fmt_pct(h.get(2, NAN))} "
+                             f"H3 {fmt_pct(h.get(3, NAN))}")
             else:
                 v, b = p["pmax"][ch], _below(p, ch)
                 parts.append(f"CH{ch + 1} " + (fmt_w(v) if v else f"< {fmt_w(b)}" if b else

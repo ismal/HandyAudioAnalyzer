@@ -7,6 +7,7 @@ current measurement), and a menu with Load CSV…, Export CSV… and Clear.
 """
 
 import csv
+import io
 import math
 import os
 import re
@@ -35,6 +36,8 @@ _PHASE_COLS = ("phase_deg", "phase", "phase_degrees", "deg")
 # '.' between groups of three digits, the first digit 1-9 as in si_units._GROUPED: '1.000',
 # '20.000', '-1.234.567' (never '0.125' or '-0.512')
 _DOT_GROUPED = re.compile(r"[-+]?[1-9]\d{0,2}(?:\.\d{3})+")
+# the same with ',' (an English spreadsheet's '#,##0'): '1,000', '20,000' (never '0,125')
+_COMMA_GROUPED = re.compile(r"[-+]?[1-9]\d{0,2}(?:,\d{3})+")
 _NUMERIC = re.compile(r"[-+]?(?=[\d.,]*\d)[\d.,]+(?:[eE][-+]?\d+)?")
 
 
@@ -42,36 +45,79 @@ def _clean(s):
     return s.strip().replace("\u2212", "-").replace(" ", "").replace("\u00a0", "")
 
 
-def uses_decimal_comma(cells):
-    """True when a file's number cells really use decimal commas: some cell has a comma
-    between digits ('-0,5', '1.000,5') and none has a shape only a decimal point gives
-    ('-0.512', '20.5', '1000.000', '1,000.5', '2.5e3'). Decided per file: only then is
-    '1.000' thousands-grouped. A tab or ';' Bode file or a .zma written with '%.3f'
-    ('20.000  45.125') was read 1000x too large (review SH9-1)."""
-    comma = False
+def _looks_numeric(s):
+    """A cell shaped like a number (before deciding how to read it)."""
+    return bool(_NUMERIC.fullmatch(_clean(s)))
+
+
+def _decimal_marks(cells):
+    """(comma, point) for a file's number cells: some cell has a comma between digits
+    ('-0,5', '1.000,5', '1,000'); some has a shape only a decimal point gives ('-0.512',
+    '20.5', '1000.000', '1,000.5', '2.5e3'). A cell with several dots that are not
+    thousands groups is a date or a version number ('16.12.2026', '2.1.3'), not a number:
+    it tells nothing (review SH10-3)."""
+    comma = point = False
     for c in cells:
         s = _clean(c)
         if not _NUMERIC.fullmatch(s):
             continue                              # a header or text cell
         if "," in s and "." in s:
             if s.rfind(".") > s.rfind(","):
-                return False                      # '1,000.5'
-            comma = True                          # '1.000,5'
+                point = True                      # '1,000.5'
+            else:
+                comma = True                      # '1.000,5'
         elif "." in s:
-            if not _DOT_GROUPED.fullmatch(s):
-                return False                      # '-0.512', '20.5', '1000.000'
+            if not _DOT_GROUPED.fullmatch(s) and s.count(".") == 1:
+                point = True                      # '-0.512', '20.5', '1000.000'
         elif re.search(r"\d,\d", s):
             comma = True
-    return comma
+    return comma, point
 
 
-def _number(s, comma_decimal, dot_groups=None):
+def uses_decimal_comma(cells):
+    """True when a file's number cells really use decimal commas: some cell has a comma
+    between digits ('-0,5', '1.000,5') and none has a shape only a decimal point gives
+    ('-0.512', '20.5', '1000.000', '1,000.5', '2.5e3'). Decided per file: only then is
+    '1.000' thousands-grouped. A tab or ';' Bode file or a .zma written with '%.3f'
+    ('20.000  45.125') was read 1000x too large (review SH9-1). Pass the cells of the data
+    rows only: a 'Datum;16.12.2026' or 'Version;2.1' row vetoed it (review SH10-3)."""
+    comma, point = _decimal_marks(cells)
+    return comma and not point
+
+
+def number_format(cells, comma_decimal, value_cells=None):
+    """(dot_groups, comma_groups, value_comma_groups) for _number, decided per file from the
+    cells of the columns it reads in its data rows (`comma_decimal`: a ';', tab or space
+    separated file; `value_cells`: the cells of the value columns among them, default all).
+    dot_groups: '1.000' / '20.000' are 1000 / 20000, in a file that really uses decimal
+    commas (uses_decimal_comma; review SH8-1, SH9-1).
+    comma_groups (the frequency column): '1,000' / '20,000' (English '#,##0') are 1000 /
+    20000 \u2014 in a ';' / tab / space file that writes decimal points ('-0.50'), where a
+    lone comma was read as the decimal mark (1 / 20 Hz), and in a comma-separated file (the
+    cell quoted, "1,000"), whose rows were skipped. Never when another cell has a comma only
+    a decimal comma gives ('-0,5', '0,125', '1.000,5') (review SH10-2).
+    value_comma_groups (gain, phase, |Z|): as comma_groups, but only when the value cells
+    themselves write decimal points: a comma-separated file with quoted decimal-comma cells
+    that all have the grouped shape ("-1,250", "-12,500") read -1250 dB, and so did a ';'
+    file whose frequencies alone have a point ('20.5;-1,250;-12,500') (review SH10-2
+    verification)."""
+    cells = list(cells)
+    comma, point = _decimal_marks(cells)
+    decimal_comma = _decimal_marks(c for c in cells if not _COMMA_GROUPED.fullmatch(_clean(c)))[0]
+    comma_groups = not decimal_comma and (point or not comma_decimal)
+    value_point = point if value_cells is None else _decimal_marks(value_cells)[1]
+    return comma_decimal and comma and not point, comma_groups, comma_groups and value_point
+
+
+def _number(s, comma_decimal, dot_groups=None, comma_groups=False):
     """A number as written in a CSV cell. With `comma_decimal` (a ';' or tab separated file)
     a lone comma is the decimal mark; when a cell has both '.' and ',' the later one is the
     decimal mark and the other a thousands separator ('1.000,5' and '1,000.5').
     `dot_groups`: '1.000' / '20.000' are thousands-grouped (1000 / 20000), not 1 / 20 \u2014 only
     in a file that really uses decimal commas (uses_decimal_comma; review SH8-1, SH9-1).
-    None: as `comma_decimal` (a cell known to come from a decimal-comma file)."""
+    None: as `comma_decimal` (a cell known to come from a decimal-comma file).
+    `comma_groups`: '1,000' / '20,000' are thousands-grouped, in a file that writes decimal
+    points (number_format; review SH10-2)."""
     s = _clean(s)
     if dot_groups is None:
         dot_groups = comma_decimal
@@ -80,6 +126,8 @@ def _number(s, comma_decimal, dot_groups=None):
             s = s.replace(".", "").replace(",", ".")
         else:
             s = s.replace(",", "")
+    elif "," in s and comma_groups and _COMMA_GROUPED.fullmatch(s):
+        s = s.replace(",", "")                   # '1,000' in a dot-decimal file (SH10-2)
     elif "," in s and comma_decimal:
         s = s.replace(",", ".")
     elif dot_groups and _DOT_GROUPED.fullmatch(s):
@@ -108,30 +156,56 @@ def load_bode_csv(path):
     (European spreadsheets: '1,5;-3,2'). A file with only frequency and gain gives a gain
     curve without phase. Returns a list of dicts (phase_deg None when there is none)."""
     with open(path, newline="", encoding="utf-8-sig") as fh:
-        lines = [ln for ln in fh.read().splitlines() if ln.strip() and
-                 not ln.lstrip().startswith("#")]
+        text = fh.read()
+    # physical lines split at CR / LF only (str.splitlines also splits at VT, FF, ...)
+    lines = [ln for ln in re.split(r"\r\n|\r|\n", text) if ln.strip() and
+             not ln.lstrip().startswith("#")]
     if not lines:
         raise ValueError("File is empty.")
     delim = _delimiter(lines[:50])
+    # comment rows are dropped per CSV row, not per line: a '# Notes' cell with a line break
+    # is quoted over two lines, and its second line was taken for the header, so the
+    # program's own stereo CSV lost its CH2 columns and mode (review SH10-4). The per-line
+    # reading as before is the fallback, kept when it finds more points (a '#' line with
+    # an unclosed quote would otherwise swallow the rows after it).
+    found, error = [], None
+    for source in (io.StringIO(text, newline=""), lines):
+        try:
+            found.append(_bode_points(_csv_rows(source, delim), delim))
+        except (ValueError, csv.Error) as e:
+            error = error or e
+    if not found:
+        raise error if isinstance(error, ValueError) else ValueError(str(error))
+    return max(found, key=len)                  # the first on a tie
+
+
+def _csv_rows(source, delim):
+    """CSV rows of `source` (a file or a list of lines) without '#' comment rows, empty
+    rows and trailing empty cells."""
     rows = []
-    for r in csv.reader(lines, delimiter=delim):
+    for r in csv.reader(source, delimiter=delim):
+        if r and r[0].lstrip().startswith("#"):
+            continue                              # a comment row (one or more lines)
         while r and not r[-1].strip():            # a trailing separator
             r = r[:-1]
         if r:
             rows.append(r)
+    return rows
+
+
+def _bode_points(rows, delim):
+    """The points of load_bode_csv from the CSV rows of a file."""
     if not rows:
         raise ValueError("File is empty.")
     comma_decimal = delim != ","
-    # '.' as a thousands separator only in a file that really uses decimal commas: a tab or
-    # ';' file written with '%.3f' ('20.000\t-0.512') is dot-decimal (review SH9-1)
-    dot_groups = comma_decimal and uses_decimal_comma(c for r in rows for c in r)
+    dot_groups = comma_groups = False             # decided below, from the data rows
 
     def num(s):
-        return _number(s, comma_decimal, dot_groups)
+        return _number(s, comma_decimal, dot_groups, comma_groups)
 
     def is_num(s):
         try:
-            num(s)
+            _number(s, comma_decimal, False, True)   # parses as a number in some reading
             return True
         except ValueError:
             return False
@@ -171,13 +245,29 @@ def load_bode_csv(path):
     g2 = header.index("gain2_db") if header and "gain2_db" in header else None
     p2 = header.index("phase2_deg") if header and "phase2_deg" in header else None
     mi = header.index("mode") if header and "mode" in header else None
+    # how the numbers are written, decided per file from its data rows (frequency and gain
+    # cells shaped like numbers): '1.000' is 1000 only in a file that really uses decimal
+    # commas (a tab or ';' file written with '%.3f', '20.000\t-0.512', is dot-decimal; SH9-1)
+    # and a 'Datum;16.12.2026' or 'Version;2.1' row no longer vetoes that (SH10-3); '1,000'
+    # is 1000 in a file that writes decimal points (SH10-2). Only the columns read count: a
+    # time column '15.30' turned the grouping on for the gains '-1,250', and so did a point in
+    # the frequency column ('20.5;-1,250'): the gains decide it alone (SH10-2 verification)
+    cols = [i for i in (fi, gi, pi, g2, p2) if i is not None]
+    rows_read = [r for r in data if len(r) > max(fi, gi) and _looks_numeric(r[fi])
+                 and _looks_numeric(r[gi])]
+    dot_groups, comma_groups, value_groups = number_format(
+        [r[i] for r in rows_read for i in cols if i < len(r)], comma_decimal,
+        [r[i] for r in rows_read for i in cols if i != fi and i < len(r)])
+
+    def val(s):                                   # gain / phase: '1,000' grouped only in
+        return _number(s, comma_decimal, dot_groups, value_groups)   # a dot-decimal file
     out = []
     for r in data:
         try:
-            d = {"freq_hz": num(r[fi]), "gain_db": num(r[gi]), "phase_deg": None}
+            d = {"freq_hz": num(r[fi]), "gain_db": val(r[gi]), "phase_deg": None}
             if pi is not None:
                 try:
-                    d["phase_deg"] = num(r[pi])
+                    d["phase_deg"] = val(r[pi])
                 except (ValueError, IndexError):
                     pass
             if mi is not None:
@@ -189,11 +279,11 @@ def load_bode_csv(path):
                     d["mode"] = mode
             if g2 is not None and p2 is not None:
                 try:                              # a bad CH2 cell keeps the CH1 point
-                    d["gain2_db"] = num(r[g2])
+                    d["gain2_db"] = val(r[g2])
                 except (ValueError, IndexError):
                     pass
                 try:
-                    d["phase2_deg"] = num(r[p2])
+                    d["phase2_deg"] = val(r[p2])
                 except (ValueError, IndexError):
                     pass
             if d["freq_hz"] > 0:

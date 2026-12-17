@@ -2,7 +2,8 @@
 HandyAudioAnalyzer: GUI for the TiePie Handyscope HS3.
 
 Tabs: Amplifier (amp_tab.py), Oscilloscope (scope_tab.py), Bode plot (here + bode_hs3.py,
-reference traces in bode_refs.py), Square & stability (step_tab.py), XY transfer (xy_tab.py), Bias & balance (balance_tab.py), Output impedance (impedance_tab.py), Crosstalk
+reference traces in bode_refs.py), Feedback loop (loop_tab.py + loop_gain.py),
+Square & stability (step_tab.py), XY transfer (xy_tab.py), Bias & balance (balance_tab.py), Output impedance (impedance_tab.py), Crosstalk
 (crosstalk_tab.py), FFT (thd_tab.py), THD vs power (power_tab.py), THD vs frequency
 (freq_tab.py), IMD (imd_tab.py),
 Distortion (diana/), Hum & noise (hum_tab.py).
@@ -54,6 +55,7 @@ from freq_tab import FreqTab
 from step_tab import StepTab
 from xy_tab import XYTab
 from balance_tab import BalanceTab
+from loop_tab import LoopTab
 from sequence_tab import SequenceTab
 from dut_info import dut_rows
 from si_units import fmt_freq, parse_freq   # shared with the scope tab
@@ -123,6 +125,32 @@ class FreqAxis(pg.AxisItem):
 # --------------------------------------------------------------------------- #
 # Sweep worker (runs in its own thread so the GUI stays responsive)
 # --------------------------------------------------------------------------- #
+class _SimLoopback:
+    """Mixed into the simulated device for Simulate's calibration sweep: the generator
+    straight to CH1 and CH2, as the calibration asks for, not the simulated device - so a
+    simulated calibration reads flat, as a real loop-back does, and is not refused as a
+    device left in the loop (review BOD10-1). Noise, ranges, quantisation and clipping are
+    the simulated device's."""
+
+    def transfer_h(self, f):
+        return 1.0
+
+    def acquire(self, fs, n):
+        if not self.stereo:
+            return super().acquire(fs, n)       # transfer: CH2 = CH1 = the generator
+        if self.should_stop is not None and self.should_stop():
+            raise Aborted
+        fs = min(fs, self.sample_rate_max)
+        x = self.amp * np.sin(2 * np.pi * self.f * np.arange(n) / fs)  # from the period start
+        out = []
+        for ch in (0, 1):
+            r = self.rng_v[ch]
+            q = 2 * r / 2 ** self.resolution
+            y = x + self.rng.normal(0, self.noise, n)
+            out.append(np.clip(np.round(y / q) * q, -r, r))
+        return fs, out[0], out[1]
+
+
 class SweepWorker(QThread):
     point = Signal(object)          # dict: Signal(object) keeps the key order (CSV, BOD4-6)
     progress = Signal(int, int)
@@ -173,7 +201,10 @@ class SweepWorker(QThread):
             self.status.emit("Opening instrument…")
             probes = getattr(c, "probes", None)          # sweep snapshot (BOD7-3)
             if c.simulate:
-                dev = bode_hs3.Simulated(resolution=c.resolution)
+                sim = bode_hs3.Simulated
+                if getattr(c, "loopback", False) and isinstance(sim, type):  # BOD10-1
+                    sim = type("SimulatedLoopback", (_SimLoopback, sim), {})
+                dev = sim(resolution=c.resolution)
             elif probes is not None:
                 dev = bode_hs3.HS3(c.resolution, probes=probes)
             else:
@@ -292,6 +323,7 @@ class BodeTab(QWidget):
         self.worker = None
         self.raw_results = []                   # as measured; self.results = calibrated
         self.cal = {}                            # mode (+ "-sim") -> bode_cal.Calibration
+        self._ignored_cal = {}                   # mode -> saved file not loaded (BOD10-1)
         self.cal_folder = settings_store.default_folder()
         self._calibrating = False
         self._cfg = None
@@ -699,6 +731,7 @@ class BodeTab(QWidget):
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
             return
+        cfg.loopback = calibrate                # Simulate: a loop-back, not the device
         nyq = self._nyquist_note(cfg)
         if nyq and cfg.mode == "stereo":
             QMessageBox.warning(self, "Stop frequency too high", nyq)
@@ -741,6 +774,7 @@ class BodeTab(QWidget):
         self.progress.setRange(0, len(cfg.freqs))
         self.progress.setValue(0)
         self.readout.setText("")
+        self._show_hover("")           # not the previous sweep's nearest point (BOD10-8)
         self.save_btn.setEnabled(False)
         for m in (*self.clip_marks.values(), *self.clip_marks_norm.values()):
             m.setData([], [])
@@ -812,22 +846,30 @@ class BodeTab(QWidget):
                 f"its largest range: point not valid (orange ×). Lower the amplitude, "
                 f"or use a 1:10 probe (max ±80 V without one).")
             cal += "\n⚠ clipped: " + " ".join(clipped)
+
+        def num(key, spec, unit="", invalid="–"):
+            # a dead-CH1 or trigger-failed point has NaN values: say so, no "nan" (BOD10-5)
+            return f"{r[key]:{spec}}{unit}" if _finite(r, key) else invalid
+
         if "gain2_db" in r:
+            def side(g, p):
+                return (f"{r[g]:+.3f} dB  {r[p]:+.2f}°" if _finite(r, g, p)
+                        else "not valid")
             self.readout.setText(
                 f"f       {fmt_freq(r['freq_hz'])}\n"
-                f"CH1     {r['gain_db']:+.3f} dB  {r['phase_deg']:+.2f}°\n"
-                f"CH2     {r['gain2_db']:+.3f} dB  {r['phase2_deg']:+.2f}°\n"
+                f"CH1     {side('gain_db', 'phase_deg')}\n"
+                f"CH2     {side('gain2_db', 'phase2_deg')}\n"
                 f"Vgen    {r['vin_pk']:.3f} V pk (ideal)\n"
-                f"Vout    {r['vout_pk']:.4f} / {r['vout2_pk']:.4f} V pk\n"
+                f"Vout    {num('vout_pk', '.4f')} / {num('vout2_pk', '.4f')} V pk\n"
                 f"range   {r['range_ch1']:g} / {r['range_ch2']:g} V\n"
                 f"captures {r['captures']}\n{cal}")
         else:
             self.readout.setText(
                 f"f     {fmt_freq(r['freq_hz'])}\n"
-                f"gain  {r['gain_db']:+.3f} dB\n"
-                f"phase {r['phase_deg']:+.2f}°\n"
-                f"Vin   {r['vin_pk']:.3f} V pk\n"
-                f"Vout  {r['vout_pk']:.4f} V pk\n"
+                f"gain  {num('gain_db', '+.3f', ' dB', 'not valid')}\n"
+                f"phase {num('phase_deg', '+.2f', '°', 'not valid')}\n"
+                f"Vin   {num('vin_pk', '.3f')} V pk\n"
+                f"Vout  {num('vout_pk', '.4f')} V pk\n"
                 f"range {r['range_ch1']:g} / {r['range_ch2']:g} V\n"
                 + cal.replace("cal     ", "cal   "))
 
@@ -1173,13 +1215,29 @@ class BodeTab(QWidget):
 
     def _load_calibrations(self):
         """Calibrations of earlier sessions (simulated ones are never saved)."""
+        notes = []
         for mode in ("transfer", "stereo"):
             path = self._cal_path(mode)
             if os.path.exists(path):
                 try:
-                    self.cal[mode] = bode_cal.Calibration.load(path)
+                    cal = bode_cal.Calibration.load(path)
                 except Exception as e:                  # a broken file must not stop the app
-                    self.status.setText(f"Ignored calibration file {path}: {e}")
+                    self._ignored_cal[mode] = path
+                    notes.append(f"Ignored calibration file {path}: {e}")
+                    continue
+                # one stored before BOD10-1 that did not measure a loop-back (a device left
+                # in the loop, an open lead) is not applied to every sweep
+                problem = bode_cal.loopback_problem(cal.mode, cal.points)
+                if problem:
+                    self._ignored_cal[mode] = path
+                    notes.append(f"Ignored calibration file {path}: {problem}")
+                    continue
+                self.cal[mode] = cal
+        if notes:
+            # the file stays on disk: say how to get rid of it, or the note comes back at
+            # every start (review BOD10-1)
+            self.status.setText(" ".join(notes) + " A new calibration of that mode replaces "
+                                "the file; Clear deletes it.")
 
     def measure_calibration(self):
         stereo = self.mode.currentText() == MODE_STEREO
@@ -1221,6 +1279,12 @@ class BodeTab(QWidget):
                 f"or CH1 had no signal (first at {fmt_freq(bad[0])}). Check the loop-back "
                 "connection and the amplitude, and calibrate again.")
             return
+        # a loop-back reads about 0 dB: anything else would be stored, applied to every
+        # later sweep and shown flat by its own correction (review BOD10-1)
+        problem = bode_cal.loopback_problem(cfg.mode, self.raw_results)
+        if problem:
+            self.status.setText(f"Calibration not stored: {problem} Then calibrate again.")
+            return
         probes = ((1.0, 1.0) if cfg.simulate else
                   self._sweep_probes if self._sweep_probes is not None else probe_factors())
         cal = bode_cal.Calibration(cfg.mode, self.raw_results, cfg.amplitude, cfg.resolution,
@@ -1228,6 +1292,7 @@ class BodeTab(QWidget):
         self.cal[self._cal_key(cfg.mode, cfg.simulate)] = cal
         note = ""
         if not cfg.simulate:
+            self._ignored_cal.pop(cfg.mode, None)
             try:
                 cal.save(self._cal_path(cfg.mode))
                 note = f" and saved to {self._cal_path(cfg.mode)}"
@@ -1240,6 +1305,23 @@ class BodeTab(QWidget):
 
     def clear_calibration(self):
         key = self._cal_key()
+        ignored = self._ignored_cal.get(key)
+        if key not in self.cal and ignored:
+            # a saved file that was not loaded at start can be deleted too, or it would be
+            # ignored again at every start (review BOD10-1)
+            if QMessageBox.question(self, "Clear calibration",
+                                    f"Delete the ignored calibration file {ignored}?",
+                                    QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                return
+            try:
+                os.remove(ignored)
+            except OSError as e:
+                self.status.setText(f"Could not delete {ignored}: {e}")
+                return
+            del self._ignored_cal[key]
+            self.status.setText(f"Deleted the ignored calibration file {ignored}.")
+            self._update_cal_label()
+            return
         if key not in self.cal:
             return
         if QMessageBox.question(self, "Clear calibration",
@@ -1270,11 +1352,18 @@ class BodeTab(QWidget):
 
     def _update_cal_label(self):
         cal = self.cal.get(self._cal_key())
-        self.cal_clear_btn.setEnabled(cal is not None and not self._busy_sweep())
+        ignored = self._ignored_cal.get(self._cal_key())
+        self.cal_clear_btn.setEnabled((cal is not None or bool(ignored))
+                                      and not self._busy_sweep())
         self.apply_cal.setEnabled(cal is not None and not self._busy_sweep())
         if cal is None:
-            self.cal_label.setText("None for this mode. Measure one with the generator "
-                                   "connected straight to CH1 and CH2.")
+            text = ("None for this mode. Measure one with the generator "
+                    "connected straight to CH1 and CH2.")
+            if ignored:                          # review BOD10-1
+                text += (f"\n⚠ The saved file {os.path.basename(ignored)} was ignored at "
+                         "start (see the status line); a new calibration replaces it, "
+                         "Clear deletes it.")
+            self.cal_label.setText(text)
             return
         text = cal.describe()
         if abs(cal.amplitude - self.amplitude.value()) > 1e-6:
@@ -1474,11 +1563,12 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{app_info.NAME} {app_info.VERSION}")
-        self.resize(1400, 860)          # all tabs and Stop all fit in one row
+        self.resize(1520, 860)          # all tabs and Stop all fit in one row
         tabs = QTabWidget()
         self.guard = DeviceGuard()          # only one tab may hold the HS3 at a time
         self.scope = ScopeTab(self.guard)
         self.bode = BodeTab(self.guard)
+        self.loop = LoopTab(self.guard)
         self.thd = ThdTab(self.guard)
         self.dist = DistortionTab(self.guard)
         self.hum = HumTab(self.guard)
@@ -1496,6 +1586,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self.seq, "Sequence")
         tabs.addTab(self.scope, "Oscilloscope")
         tabs.addTab(self.bode, "Bode plot")
+        tabs.addTab(self.loop, "Feedback loop")
         tabs.addTab(self.step, "Square && stability")
         tabs.addTab(self.xy, "XY transfer")
         tabs.addTab(self.balance, "Bias && balance")
@@ -1527,9 +1618,10 @@ class MainWindow(QMainWindow):
         tabs.setCornerWidget(corner, Qt.TopRightCorner)
         QShortcut(QKeySequence("F12"), self, self.stop_all, context=Qt.ApplicationShortcut)
         # the Amplifier tab's setup is used by the others
-        for t in (self.seq, self.bode, self.step, self.xy, self.balance, self.zout, self.xtalk, self.imd, self.freq, self.thd,
+        for t in (self.seq, self.bode, self.loop, self.step, self.xy, self.balance, self.zout, self.xtalk, self.imd, self.freq, self.thd,
                   self.power, self.dist, self.hum):
             t.setup = self.amp
+        self.loop.bode_tab, self.loop.step_tab = self.bode, self.step   # for its predictions
         self.amp.changed.connect(self._apply_setup)
         self._apply_setup()
         self.setCentralWidget(tabs)
@@ -1566,7 +1658,7 @@ class MainWindow(QMainWindow):
         return self._values(settings_store.snapshot(self)) != self._values(self._saved)
 
     def _measuring_tabs(self):
-        return (self.amp, self.seq, self.scope, self.bode, self.step, self.xy, self.balance, self.zout, self.xtalk, self.thd,
+        return (self.amp, self.seq, self.scope, self.bode, self.loop, self.step, self.xy, self.balance, self.zout, self.xtalk, self.thd,
                 self.power, self.freq, self.imd, self.dist, self.hum)
 
     def _busy(self):
@@ -1578,6 +1670,7 @@ class MainWindow(QMainWindow):
         running = [t for t in self._measuring_tabs() if t.is_running()]
         # one failing stop must not keep the others (or the close) from running
         for fn in (lambda: self.scope.stop_acquisition(wait=False), self.bode.request_stop,
+                   self.loop.stop,
                    self.thd.stop, self.dist.stop_measurement, self.hum.stop, self.amp.stop,
                    self.power.stop, self.zout.stop, self.xtalk.stop, self.imd.stop,
                    self.freq.stop, self.step.stop, self.xy.stop, self.balance.stop,
@@ -1606,6 +1699,7 @@ class MainWindow(QMainWindow):
                    self.bode._calibration_context_changed,       # probes/limit changed (BOD7-5)
                    getattr(self.dist, "update_from_setup", lambda: None),   # load/limits -> tiles
                    self.hum.update_from_setup, self.power.update_from_setup,
+                   lambda: self.loop.update_from_setup(),        # looked up in the try
                    self.zout.update_from_setup, self.xtalk.update_from_setup,
                    self.imd.update_from_setup, self.freq.update_from_setup,
                    self.step.update_from_setup, self.xy.update_from_setup,
@@ -1624,6 +1718,11 @@ class MainWindow(QMainWindow):
 
     def _remember(self, path):
         self.settings_file = path
+        # a file is now loaded or saved: the start-up warning that defaults are used is no
+        # longer true (review SH10-1)
+        warn, self._startup_warning = getattr(self, "_startup_warning", None), None
+        if warn and self.statusBar().currentMessage() == warn:
+            self.statusBar().clearMessage()
         self._saved = settings_store.snapshot(self)
         self.qsettings.setValue("settings_file", path)
         self._update_title()
@@ -1635,6 +1734,13 @@ class MainWindow(QMainWindow):
             if not quiet:
                 QMessageBox.warning(self, "Can't open settings",
                                     f"{os.path.basename(path)}:\n{e}")
+            else:
+                # at start-up: no dialog, but not silently either - the generator limit
+                # and Max. output power are back at their defaults (review SH10-1)
+                self._startup_warning = (
+                    f"⚠ {os.path.basename(path)} could not be read ({e}): defaults are "
+                    "used, also for the generator limit and Max. output power.")
+                self.statusBar().showMessage(self._startup_warning)
             return False
         self._remember(path)
         if problems and not quiet:
@@ -1743,6 +1849,8 @@ class MainWindow(QMainWindow):
             self.imd.stop()             # "Repeat until Stop" would otherwise run on unseen
         if w is not self.freq and self.freq.is_running():
             self.freq.stop()            # drives the amplifier hard: never unattended
+        if w is not self.loop and self.loop.live():
+            self.loop.stop()            # live trim repeats until Stop: never unattended
         if w is not self.step and self.step.is_running():
             self.step.stop()            # repeats, or overdrives the amplifier
         if w is not self.xy and self.xy.is_running():

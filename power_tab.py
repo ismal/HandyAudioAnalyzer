@@ -213,6 +213,15 @@ def fmt_pct_axis(p):
     return f"{p:.3g} %"
 
 
+def fmt_pct(v, limit=False, unit=" %"):
+    """A percentage for a table cell or readout: '–' when there is none (NaN: no harmonic in
+    the band, or one under the noise), '< x' for an upper limit. Raw "nan" showed in the
+    H2 / H3 cells and the THD vs frequency readout (review FFT10-4)."""
+    if not math.isfinite(v):
+        return "–"
+    return f"{'< ' if limit else ''}{v:.3g}{unit}"
+
+
 class LogAxis(pg.AxisItem):
     """Log axis with decade ticks labelled in real units (and 2 / 5 when there is room)."""
 
@@ -926,7 +935,10 @@ class PowerSweepWorker(QThread):
             for key in ("v1", "power", "thd", "thdn", "h", "clip", "range", "thd_limit",
                         "n_avail", "f_high"):
                 out[key][ch] = p[key][i]
-        self.status.emit(f"{fmt_freq(f)}: {', '.join(f'CH{ch + 1} {fmt_w(out['power'][ch])} THD {out['thd'][ch]:.3g} %' for ch in chs)}")
+        # '–' / '< x' as the table, not "THD nan %" (review FFT10-4)
+        self.status.emit(f"{fmt_freq(f)}: " + ", ".join(
+            f"CH{ch + 1} {fmt_w(out['power'][ch])} THD "
+            f"{fmt_pct(out['thd'][ch], out['thd_limit'][ch])}" for ch in chs))
         return out
 
 
@@ -1233,9 +1245,14 @@ class PowerTab(QWidget):
             h = p["h"][ch]
             h2, h3 = h.get(2, float("nan")), h.get(3, float("nan"))
             ratio = 20 * math.log10(h2 / h3) if h2 > 0 and h3 > 0 else float("nan")
+            # '–' for a value there is none of, '<' for a THD under the noise (an upper
+            # limit, hollow on the THD vs frequency plot): cells read "nan" (FFT10-4)
+            lim = bool(p.get("thd_limit", [0, 0])[ch])
             cells = [fmt_freq(p["freq"]), f"CH{ch + 1}", f"{p['vin']:.4g}", f"{p['v1'][ch]:.4g}",
-                     fmt_w(p["power"][ch]), f"{p['thd'][ch]:.3g}", f"{p['thdn'][ch]:.3g}",
-                     f"{h2:.3g}", f"{h3:.3g}", "–" if ratio != ratio else f"{ratio:+.1f}",
+                     fmt_w(p["power"][ch]), fmt_pct(p["thd"][ch], lim, ""),
+                     fmt_pct(p["thdn"][ch], unit=""),
+                     fmt_pct(h2, unit=""), fmt_pct(h3, unit=""),
+                     "–" if ratio != ratio else f"{ratio:+.1f}",
                      f"±{p['range'][ch]:g} V" + (" ⚠" if p["clip"][ch] else "")]
             r = self.table.rowCount()
             self.table.insertRow(r)

@@ -301,6 +301,7 @@ class HumTab(QWidget):
         super().__init__()
         self.busy = busy
         self.worker = None
+        self._old_worker = None         # the previous run's worker (review HIS10-9)
         self.last = None
         self._holding = False
         self._stopping = False          # Stop pressed: keep the status until "Stopped"
@@ -608,6 +609,9 @@ class HumTab(QWidget):
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
             return
+        # a previous run whose `finished` is still queued (dropped as stale, below): its
+        # worker is done, so its hold on the HS3 ends here (review HIS10-9, as AMP9-7)
+        self._release()
         if not cfg.simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
                 msg = f"The HS3 is in use by the {self.busy.owner}. Stop it there first."
@@ -619,11 +623,14 @@ class HumTab(QWidget):
             # a failed or stopped run must not leave the old result to see or export
             # (review HIS8-4; the floor measurement shows no result and keeps it)
             self._clear_results()
+        # keep the previous worker alive: its signals still queued then carry it as sender()
+        # and are dropped (review HIS10-9, as AMP9-7)
+        self._old_worker = self.worker
         self.worker = HumWorker(cfg)
-        self.worker.result.connect(self._on_result)
+        self.worker.result.connect(self._on_worker_result)
         self.worker.floor.connect(self._on_floor)
-        self.worker.status.connect(self.status.setText)
-        self.worker.info.connect(self.acq_label.setText)
+        self.worker.status.connect(self._on_status)
+        self.worker.info.connect(self._on_info)
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_finished)
         self._set_running(True)
@@ -687,11 +694,36 @@ class HumTab(QWidget):
                   self.n_lines, self.resolution, self.n_avg, self.simulate):
             w.setEnabled(not running)
 
+    def _stale_sender(self):
+        """A signal from a worker that is no longer self.worker: the previous run's
+        `finished`, still queued when Start made a new worker, released the new run's HS3
+        guard and enabled its controls; its status, result or error overwrote the new run's
+        (review HIS10-9, the AMP9-7 pattern). A direct call (no sender) is not stale."""
+        w = self.sender()
+        return w is not None and w is not self.worker
+
+    def _on_status(self, text):
+        if not self._stale_sender():
+            self.status.setText(text)
+
+    def _on_info(self, text):
+        if not self._stale_sender():
+            self.acq_label.setText(text)
+
+    def _on_worker_result(self, d):
+        # a slot of its own: _on_result is also called directly to recolour (changeEvent)
+        if not self._stale_sender():
+            self._on_result(d)
+
     def _on_failed(self, msg):
+        if self._stale_sender():
+            return
         self.status.setText(f"Error: {msg}")
         QMessageBox.critical(self, "Hum & noise measurement failed", msg)
 
     def _on_finished(self):
+        if self._stale_sender():
+            return
         self._release()
         self._set_running(False)
         self.export_btn.setEnabled(self.last is not None)
@@ -703,6 +735,8 @@ class HumTab(QWidget):
         self._stopping = False
 
     def _on_floor(self, data):
+        if self._stale_sender():                    # review HIS10-9
+            return
         self.floor_data.update(data)
         chs = sorted({ch for ch, _ in data})
         parts = []

@@ -17,10 +17,16 @@ from dataclasses import dataclass, field
 import numpy as np
 
 try:
-    from hs3_common import generator_off, hw_range, probe_factors
+    from hs3_common import generator_off, hw_range, probe_factors, ramp_down
 except ImportError:                     # diana used on its own
     def probe_factors():
         return (1.0, 1.0)
+
+    def ramp_down(gen):                 # no ramp here: straight to the lowest amplitude
+        try:
+            gen.amplitude = gen.amplitude_min
+        except Exception:
+            pass
 
     def generator_off(gen):
         for step in (gen.stop, lambda: setattr(gen, "output_enable", False)):
@@ -131,6 +137,13 @@ def coherent_candidates(f, fs, N, n_try=60, rel_tol=config.COHERENT_MAX_REL):
 
 
 class _Base:
+    # True after lower_drive() changed the generator, until the next configure(): the run
+    # must configure again before it uses a capture (review AMP10-5)
+    drive_lowered = False
+    # the level lower_drive() set (0.0: off), None after configure(): Runner caps its
+    # setup configures to it once begin() stopped polling (review AMP10-5)
+    drive_level = None
+
     def configure(self, s: HwSettings):
         raise NotImplementedError
 
@@ -239,7 +252,28 @@ class HS3Scope(_Base):
             generator_off(gen)
             self._amp_on = None
         self.cur = dict(fs=fs, N=N, ranges=ranges, res=s.resolution, gf=gf, M=M, key=s.key())
+        self.drive_lowered = False                  # the generator plays what s says
+        self.drive_level = None
         return self.cur
+
+    def lower_drive(self, amp, on=True):
+        """Called while a capture is in flight (review AMP10-5): a lower generator
+        amplitude, or the generator switched off (on=False), reaches the generator at once
+        instead of after the record (2.7 s at 5 Hz). Off is ramped down here; the stop and
+        output off follow in configure() once the capture is in. Never raises the drive.
+        Returns True when it lowered the generator."""
+        now = getattr(self, "_amp_on", None)        # amplitude playing now, None if off
+        target = amp if on else 0.0
+        if now is None or self.gen is None or not target < now:
+            return False
+        if on:
+            self.gen.amplitude = amp
+        else:
+            ramp_down(self.gen)
+        self._amp_on = target
+        self.drive_lowered = True                   # until the next configure()
+        self.drive_level = target
+        return True
 
     def _set_freq(self, f):
         self.gen.frequency = f
@@ -386,11 +420,25 @@ class FakeScope(_Base):
                     f_try *= 2
         self.cur = dict(fs=fs, N=s.N, ranges=ranges, res=s.resolution, gf=gf, M=M,
                         key=s.key(), amp=s.gen_amp, on=s.gen_on)
+        self.drive_lowered = False
+        self.drive_level = None
         return self.cur
 
     def start(self):
         self._pending = True
         self._t_ready = time.time() + self.cur["N"] / self.cur["fs"] * 0.25 + 0.01
+
+    def lower_drive(self, amp, on=True):
+        """As HS3Scope.lower_drive: the simulated generator follows a lower amplitude (or
+        off) during the capture in flight (review AMP10-5)."""
+        c = self.cur
+        target = amp if on else 0.0
+        if c is None or not c["on"] or not target < c["amp"]:
+            return False
+        c["amp"] = target
+        self.drive_lowered = True
+        self.drive_level = target
+        return True
 
     def fetch(self, stop_flag=lambda: False):
         while time.time() < self._t_ready:
