@@ -126,7 +126,8 @@ DRIVE_NAMES = ("at X", "injected", "at the foot")
 DRIVE_LABELS = ("Vx max", "Injection max", "Vf max")
 FIRST_VY = 10 * FIRST_VX    # V pk: the first point aims at this output (|T| taken as 10)
 T_GUESS = 10.0
-SIM_KTR = 1.0               # Simulate, series injection: injected voltage / generator
+SIM_KTR = 1.0
+REPORT_FONT_SCALE = 1.15        # the result, what-if and Suggest Cfb texts               # Simulate, series injection: injected voltage / generator
 WIRING_TEXTS = (
     "<b>Wiring</b> (power off to rewire): lift the secondary end of Rfb (with Cfb) = X; "
     "R_keep 47 Ω from X to ground; generator → X and CH1; CH2 → the secondary tap Rfb came "
@@ -1565,6 +1566,11 @@ class LoopTab(QWidget):
         self.cfb_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.cfb_table.verticalHeader().setVisible(False)
         self.cfb_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        rf = QFont(self.font())                 # the report: a little larger than the controls
+        rf.setPointSizeF(rf.pointSizeF() * REPORT_FONT_SCALE)
+        for w in (self.result, self.whatif_text, self.bode_text, self.cfb_reason,
+                  self.cfb_table):
+            w.setFont(rf)
 
         def scroll(w):
             sa_ = QScrollArea()
