@@ -12,7 +12,12 @@ Per record (both channels, DC coupled)
   × its own sigma holds an event and does not count. Each block's noise is the median of the
   clean blocks within LOCAL_BLOCKS of it, so the threshold follows a real change of the noise
   at once (an amplifier switched on, standby to operate: review HN11-1), while crackle,
-  however dense, does not raise its own threshold. A record with no clean block, or whose
+  however dense, does not raise its own threshold. A noise-like or ringing burst (a frying
+  resistor, a parasitic oscillation) peaks at only a few of its own sigmas, so its blocks look
+  clean: a run of blocks more than LOUD_K × the noise around it that ends within the record
+  and comes back to the noise is a burst, its blocks not clean, its level the noise around it
+  (review HB12-1); a run that lasts to the record's end is a new noise level. A record with
+  no clean block, or whose
   clean blocks have far more peaks beyond TAIL_K sigmas than noise has (many small pops), is
   held: the noise is the smaller of its own and the running median of the last records'.
   Samples less than GAP_S apart are one event: its time, peak (high-passed), duration; a
@@ -49,6 +54,11 @@ CLEAN_K = 6.0               # a block with a peak beyond this many of its sigmas
 TAIL_K = 4.0                # noise: P(|z| > 4) = 6.3e-5; a record of clean blocks with more
 TAIL_P = 6.334e-5           # than TAIL_EXCESS × that (and TAIL_MIN) samples beyond 4 sigmas
 TAIL_EXCESS, TAIL_MIN = 10.0, 20    # ... is not noise but many small pops: held
+LOUD_K = 2.5                # a block whose sigma is this many times the noise around it is
+BASE_BLOCKS = 50            # loud: the BASE_Q percentile of the blocks within this many
+BASE_Q = 25                 # (±250 ms); a run of loud blocks that ends before the record does
+GAP_BLOCKS = 2              # (runs this close are one) and rises LOUD_K above the noise on
+                            # both sides is a burst, not a new noise level (review HB12-1)
 DEFAULT_FACTOR = 8.0
 SNIP_PRE_S, SNIP_POST_S = 0.010, 0.040
 SETTLE_DB = 1.0
@@ -81,13 +91,65 @@ def robust_sigma(y):
     return float(MAD_K * np.median(np.abs(y - np.median(y))))
 
 
+def _median_or_none(v):
+    return float(np.median(v)) if len(v) else None
+
+
+def burst_blocks(bs, sigma_ref=None):
+    """The blocks inside a burst (review HB12-1): a noise-like or ringing burst (a frying
+    resistor, a parasitic oscillation) peaks at only 1-4.5 × its own sigma, so its blocks
+    look clean and would set the threshold to the burst's own level. A block is loud when its
+    sigma bs is more than LOUD_K × the noise around it (the BASE_Q percentile of the blocks
+    within BASE_BLOCKS). A run of loud blocks is a burst when it ends before the record does
+    and rises more than LOUD_K above the noise after it and before it (before the record:
+    sigma_ref, the last records' noise; without one it is not a burst). A run that lasts to
+    the record's end is a new noise level (an amplifier switched on, warm-up: review HN11-1),
+    as is one that does not rise above the level on both sides (a rise in steps).
+    Returns (mask, level): the burst blocks and the noise to use for them (the higher of the
+    two sides)."""
+    bs = np.asarray(bs, float)
+    nb = len(bs)
+    burst = np.zeros(nb, bool)
+    blev = np.full(nb, np.nan)
+    ok = bs > 0
+    if nb < 3 or not ok.any():
+        return burst, blev
+    w = BASE_BLOCKS
+    v = np.pad(np.where(ok, bs, np.nan), w, constant_values=np.nan)
+    win = np.lib.stride_tricks.sliding_window_view(v, 2 * w + 1)
+    have = np.isfinite(win).any(axis=1)
+    base = np.full(nb, np.inf)
+    base[have] = np.nanpercentile(win[have], BASE_Q, axis=1)
+    loud = ok & (bs > LOUD_K * base)
+    idx = np.flatnonzero(loud)
+    if idx.size == 0:
+        return burst, blev
+    quiet = ok & ~loud
+    for run in np.split(idx, np.flatnonzero(np.diff(idx) > GAP_BLOCKS + 1) + 1):
+        a, b = int(run[0]), int(run[-1]) + 1
+        if b >= nb:
+            continue                            # lasts to the end: a new noise level
+        # the noise after and before the run: the nearest BASE_BLOCKS quiet blocks
+        after = _median_or_none(bs[b:][quiet[b:]][:BASE_BLOCKS])
+        before = (sigma_ref if a == 0 else
+                  _median_or_none(bs[:a][quiet[:a]][-BASE_BLOCKS:]))
+        if after is None or before is None or not before > 0:
+            continue
+        side = max(before, after)
+        if bs[a:b].max() > LOUD_K * side:
+            burst[a:b] = True
+            blev[a:b] = side
+    return burst, blev
+
+
 def noise_level(y, fs, sigma_ref=None):
     """The noise of the high-passed record y at each sample (review HN11-1). Returns (level,
     sigma, held): level an array like y; sigma the record's noise (the median of its clean
     blocks, or the whole record's MAD sigma when no block is clean); held when the record
     looks like crackle rather than noise (no clean block, or too many peaks beyond TAIL_K
     in the clean ones): then the level is at most sigma_ref, the running median of the last
-    records', so crackle does not raise its own threshold."""
+    records', so crackle does not raise its own threshold. The blocks of a burst (see
+    burst_blocks, review HB12-1) are not clean: their level is the noise around the burst."""
     y = np.asarray(y, float)
     n = len(y)
     bl = max(16, int(round(BLOCK_S * fs)))
@@ -98,6 +160,8 @@ def noise_level(y, fs, sigma_ref=None):
     dev = np.abs(b - np.median(b, axis=1, keepdims=True))
     bs = MAD_K * np.median(dev, axis=1)
     clean = (bs > 0) & (dev.max(axis=1) < CLEAN_K * bs)
+    burst, blev = burst_blocks(bs, sigma_ref)
+    clean &= ~burst
     if clean.any():
         sigma = float(np.median(bs[clean]))
         w = LOCAL_BLOCKS
@@ -114,6 +178,7 @@ def noise_level(y, fs, sigma_ref=None):
         sigma = robust_sigma(y)
         lev = np.full(nb, sigma)
         held = True
+    lev[burst] = blev[burst]
     if held and sigma_ref is not None:
         lev = np.minimum(lev, sigma_ref)
     level = np.repeat(lev, bl)

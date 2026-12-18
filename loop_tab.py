@@ -98,6 +98,10 @@ DEAD_IN_ROW = 3             # points in a row without a signal at CH1 (or CH2) s
 MIN_T_FIRST_DB = -26.0      # |T(1 kHz)| below this: no loop gain at CH2 (dead / not connected)
 CH2_MIN = 2e-5              # Vy below this × Vx (or CH2_FLOOR_V): no signal at CH2
 CH2_FLOOR_V = 1e-5
+CH2_SEEN = 10.0             # a point without CH2 signal counts towards the DEAD_IN_ROW stop only
+                            # when the output expected from the last valid T is this many times
+                            # CH2's floor; below it is a band end under the noise, left out
+                            # (review FL12-1)
 DIST_MAX = 0.10             # CH2 fit residual above this share of the fundamental: distorted
 DIST_MIN_V = 0.02           # … checked from this output level up (V pk; below it is noise)
 OPEN_VY_MAX = 0.5           # V rms: highest Vy target with the load open (small signal only)
@@ -327,6 +331,15 @@ def run_load(points):
     for p in points:
         if _finite(p.get("load_r")):
             return float(p["load_r"]), float(p.get("load_c") or 0.0)
+    return None
+
+
+def sim_tag(points):
+    """Whether the points were measured in Simulate (True) or on the HS3 (False); None when
+    not recorded (T from the Bode tab, a file) (reviews FL11-7, XC12-1)."""
+    for p in points or ():
+        if p.get("simulate") is not None:
+            return bool(p["simulate"])
     return None
 
 
@@ -726,11 +739,32 @@ class LoopWorker(QThread):
         _, sigma = bode_hs3._fit_sine(x2, fs, f, hum)
         return bode_hs3.DEAD_INPUT_SIGMAS * sigma * math.sqrt(2.0 / max(len(x2), 1))
 
-    def _measure(self, dev, f, vx_want, kind, rng, first=False):
-        """One point with the injected level vx_want (X, the injection or the foot)."""
+    def _expected_vy(self, t_exp, f, amp):
+        """The output (V pk) a point should give with the generator at amp when the loop gain
+        is t_exp (the last valid T, or T interpolated): the injected level from the last valid
+        generator scale. inf when t_exp is not known (a dead CH2 then always counts)."""
+        if t_exp is None:
+            return math.inf
+        t_exp = complex(t_exp)
+        if not cmath.isfinite(t_exp):
+            return math.inf
+        zr = self._zr(f) if self.wiring == FOOT_W else 1.0
+        return drive_gain(self.wiring, t_exp, zr) * amp * self.kdiv
+
+    def _first_at_ref(self):
+        """The sweep's first point is f_ref (1 kHz), where the loop gain must be large."""
+        first = getattr(self.cfg, "first", F_REF)
+        return abs(first / F_REF - 1) < 1e-9
+
+    def _measure(self, dev, f, vx_want, kind, rng, first=False, t_exp=None):
+        """One point with the injected level vx_want (X, the injection or the foot); t_exp the
+        loop gain the level was chosen for (None: not known)."""
         c = self.cfg
         target = c.vy_target_pk
         down, up, relevels = 0, False, 0
+        # the first point of a sweep that does not start at 1 kHz is re-levelled up once like
+        # the others: its loop gain may be far below the |T| = 10 it was driven for (FL12-3)
+        may_up = not first or not self._first_at_ref()
         while True:
             if self._stop:
                 raise Aborted
@@ -763,7 +797,14 @@ class LoopWorker(QThread):
             # no signal at CH2 (a lead off the secondary): the output is not watched there,
             # so it is never measured again higher, and the generator scale is kept (series
             # injection would read Vx − Vy as Vx alone) (review FL11-1)
-            dead2 = ch2_dead(float(r["vin_pk"]), vy) or vy <= self._ch2_noise(dev, f_act)
+            vin = float(r["vin_pk"])
+            noise2 = self._ch2_noise(dev, f_act)
+            dead2 = ch2_dead(vin, vy) or vy <= noise2
+            # … but only where CH2 should clearly have seen a signal does it count towards the
+            # stop: at a band end driven at Vx max an output below the floor is the expected
+            # small signal, left out as before (review FL12-1)
+            lost2 = dead2 and (self._expected_vy(t_exp, f_act, amp)
+                               >= CH2_SEEN * max(CH2_FLOOR_V, CH2_MIN * vin, noise2))
             if amp > 0 and vx > 0 and math.isfinite(vx) and not dead2:
                 self.kdiv = vx / amp
             if vy > c.vy_cap_pk:
@@ -799,21 +840,26 @@ class LoopWorker(QThread):
                 vx_want = max(VX_MIN_RELEVEL, vx * factor)
                 self.status.emit(f"{fmt_freq(f_act)}: output {why}, measured again lower…")
                 continue
-            if (not first and not up and not dead2 and 0 < vy < target / VY_LOW
+            if (may_up and not up and not dead2 and 0 < vy < target / VY_LOW
                     and vx < 0.7 * c.vx_max):
                 up = True
                 relevels += 1
                 vx_want = min(c.vx_max, vx * target / vy)
                 continue
-            return self._point(r, f_act, amp, kind, relevels, dist=dist, dead2=dead2)
+            return self._point(r, f_act, amp, kind, relevels, dist=dist, dead2=dead2,
+                               lost2=lost2)
 
-    def _point(self, r, f, amp, kind, relevels, dead1=False, dist=0.0, dead2=None):
+    def _point(self, r, f, amp, kind, relevels, dead1=False, dist=0.0, dead2=None,
+               lost2=None):
+        """The point's dict; lost2: a dead CH2 that counts towards the in-a-row stop (None:
+        every dead CH2 counts)."""
         c = self.cfg
         vx, vy = float(r["vin_pk"]), float(r["vout_pk"])
         H = _h_of(r)
         if dead2 is None:
             dead2 = ch2_dead(vx, vy)
         dead2 = (not dead1) and bool(dead2)
+        lost2 = dead2 if lost2 is None else dead2 and bool(lost2)
         ok = not (dead1 or dead2 or r["clip_ch1"] or r["clip_ch2"])
         t_db = t_deg = float("nan")
         if ok and H is not None:
@@ -829,8 +875,12 @@ class LoopWorker(QThread):
                 f"check the generator connection and the CH1 probe and ground "
                 f"({self._hint()}).")
         # CH2 lost mid-run: the output is no longer watched, so the run stops as for CH1
-        # (review FL11-1)
-        self._dead2_row = self._dead2_row + 1 if dead2 else 0
+        # (review FL11-1). A dead CH2 where only a signal below the floor was expected (a band
+        # end at Vx max) neither counts nor ends a row (review FL12-1)
+        if not dead2:
+            self._dead2_row = 0
+        elif lost2:
+            self._dead2_row += 1
         if self._dead2_row >= DEAD_IN_ROW:
             raise LoopStop(
                 f"No signal at CH2 at {DEAD_IN_ROW} points in a row (last {fmt_freq(f)}): "
@@ -900,11 +950,18 @@ class LoopWorker(QThread):
             raise LoopStop(
                 f"No signal at CH1 at {fmt_freq(p['freq_hz'])}: check that the generator "
                 f"drives {where}, with its ground on the amplifier ground.")
-        if p["dead_ch2"] or not _finite(p["gain_db"]) or p["gain_db"] < MIN_T_FIRST_DB:
+        # the −26 dB 'no loop gain' test only at 1 kHz: a sweep that starts elsewhere (wholly
+        # above or below 1 kHz) may start where |T| is already small, so there only CH2's
+        # signal is checked (review FL12-3)
+        at_ref = self._first_at_ref()
+        if (p["dead_ch2"] or not _finite(p["gain_db"])
+                or (at_ref and p["gain_db"] < MIN_T_FIRST_DB)):
             g = _fmt(p["gain_db"], ".1f", " dB", "no signal")
             raise LoopStop(
-                f"Hardly any loop gain at CH2: |T| at {fmt_freq(p['freq_hz'])} is {g} "
-                f"(Vy {p['vy_pk'] * 1e3:.3g} mV pk for CH1 {p['vx_pk'] * 1e3:.3g} mV pk). "
+                (f"Hardly any loop gain at CH2: |T| at {fmt_freq(p['freq_hz'])} is {g} "
+                 if at_ref else f"No signal at CH2 at {fmt_freq(p['freq_hz'])}, the first "
+                 "point ")
+                + f"(Vy {p['vy_pk'] * 1e3:.3g} mV pk for CH1 {p['vx_pk'] * 1e3:.3g} mV pk). "
                 + ("Check that CH2 is on the secondary tap Rfb came from, that the amplifier "
                    "is on and warmed up, and that X feeds the cathode through Rfb."
                    if self.wiring == OPEN_W else
@@ -943,7 +1000,7 @@ class LoopWorker(QThread):
             for f in seq:
                 tp = 10 ** (prev["gain_db"] / 20) * cmath.exp(1j * math.radians(
                     prev["phase_deg"])) if _finite(prev["gain_db"], prev["phase_deg"]) else T_GUESS
-                q = self._measure(dev, f, self._drive_for(tp, f), "sweep", rng)
+                q = self._measure(dev, f, self._drive_for(tp, f), "sweep", rng, t_exp=tp)
                 pts.append(q)
                 done += 1
                 self._emit(q, done, total)
@@ -960,7 +1017,8 @@ class LoopWorker(QThread):
             self.status.emit(f"Refining the crossings (pass {k + 1}, {len(new)} points)…")
             for fn in new:
                 tn = lg.interp_t(f, T, [fn])[0]
-                q = self._measure(dev, float(fn), self._drive_for(tn, fn), "refine", rng)
+                q = self._measure(dev, float(fn), self._drive_for(tn, fn), "refine", rng,
+                                  t_exp=tn)
                 pts.append(q)
                 done += 1
                 self._emit(q, done, total)
@@ -983,7 +1041,8 @@ class LoopWorker(QThread):
             pts = []
             for i, f in enumerate(freqs):
                 tn = lg.interp_t(lf_, lT, [f])[0]
-                pts.append(self._measure(dev, f, self._drive_for(tn, f), "trim", rng))
+                pts.append(self._measure(dev, f, self._drive_for(tn, f), "trim", rng,
+                                         t_exp=tn))
                 self.progress.emit(i + 1, len(freqs))
             self.trim_pass.emit(dict(n=k, points=pts))
             # the next pass is levelled with this one (T follows the trimmer)
@@ -2066,6 +2125,8 @@ class LoopTab(QWidget):
             return
         if self.correct.isChecked() or (self.points and self._points_wiring() == FOOT_W):
             self._analyse()
+        else:
+            self._check_basis()                 # a typed Zs (review FL12-2)
 
     # ------------------------------------------------------------------ results
     def _on_point(self, p, run):
@@ -2159,6 +2220,19 @@ class LoopTab(QWidget):
             if run_load(pts) is None:
                 return None, (f"{name} has no load recorded (loaded from a file, or T from "
                               "the Bode tab?): store a sweep of this tab there")
+        # never mix a sweep measured in Simulate with one on the HS3, nor apply Zs from two
+        # runs of one kind to a sweep of the other (as for the transformer model, XC11-6;
+        # review XC12-1)
+        tagged = list(runs) + ([(self.points, "the sweep shown")] if src == 3 else [])
+        kinds = [(name, sim_tag(pts)) for pts, name in tagged]
+        sims = [n for n, s in kinds if s is True]
+        hs3 = [n for n, s in kinds if s is False]
+        if sims and hs3:
+            def names(ns):
+                return " and ".join(ns)
+            why = (f"{names(sims)} {'was' if len(sims) == 1 else 'were'} measured in Simulate, "
+                   f"{names(hs3)} on the HS3: Zs needs runs of the same kind")
+            return None, why[0].upper() + why[1:]
         (pa, na), (pb, nb) = runs
         la, lb = run_load(pa), run_load(pb)
         fa, Ta = points_t(pa)
@@ -2213,6 +2287,7 @@ class LoopTab(QWidget):
         self.margins = lg.margins(f, T, polarity_check=wiring != FOOT_W)
         if wiring == FOOT_W:
             foot_reference(self.margins)
+        self._check_basis(redraw=False)          # (review FL12-2)
         self._redraw()
         self._show_result()
         self.results_btn.setEnabled(not self.is_running())
@@ -2223,6 +2298,8 @@ class LoopTab(QWidget):
         if (self.zs_src.currentIndex() == ZS_MODEL and self.correct.isChecked()
                 and self.points and not self.is_running()):
             self._analyse()
+        elif self.zs_src.currentIndex() == ZS_MODEL and not self.is_running():
+            self._check_basis()                 # (review FL12-2)
 
     def _foot_refresh(self):
         """Divider foot: T of each point again from its H (CH2/CH1) with Rk, Rfb and Cfb as now
@@ -2253,10 +2330,7 @@ class LoopTab(QWidget):
     def _points_simulate(self):
         """Whether the shown sweep was measured in Simulate; None when not known (T from the
         Bode tab) (reviews FL11-7, XC11-8, XC11-6)."""
-        for p in self.points:
-            if p.get("simulate") is not None:
-                return bool(p["simulate"])
-        return None
+        return sim_tag(self.points)
 
     def _side_html(self, name, s):
         def v(x, spec, unit):
@@ -2428,6 +2502,8 @@ class LoopTab(QWidget):
         self._redraw()
         if self.correct.isChecked() and self.zs_src.currentIndex():
             self._analyse()
+        elif not self.is_running():
+            self._check_basis()                 # Zs from a Ref slot (review FL12-2)
 
     def _fit_axes(self):
         for p in (self.mag_plot, self.ph_plot, self.ny_plot, self.ni_plot, self.cl_plot,
@@ -2564,14 +2640,62 @@ class LoopTab(QWidget):
             parts.append(f"load {load_text(self._run_load())} → {ld.label}")
         return kw, ", ".join(parts)
 
-    def _drop_prediction(self, why):
+    def _drop_prediction(self, why, show=True, redraw=True):
         """A Predict that cannot be made: the earlier prediction is taken off the plots and
         out of Save results, and the reason shown (review FL11-4)."""
         if self.pred is not None:
             self.pred = None
-            self._redraw()
+            if redraw:
+                self._redraw()
         self.whatif_text.setText(why)
-        self.out_tabs.setCurrentIndex(1)
+        if show:
+            self.out_tabs.setCurrentIndex(1)
+
+    def _basis(self, search=False):
+        """What a prediction (search: Suggest Cfb) was computed from: the shown T (after the
+        foot refresh and the loading correction) and the Zs it takes, on T's frequencies
+        (review FL12-2)."""
+        if self._base is None:
+            return None
+        f, T = self._base
+        zs = None
+        if not (search and self.zs_src.currentIndex() == 0):   # Suggest Cfb: no typed Zs
+            zs, _ = self._zs(f)
+        net = np.array([self.rk.value(), self.rfb.value(), self.cfb.value()], float)
+        return (np.array(f, float), np.array(T, complex),
+                None if zs is None else np.array(zs, complex), net)
+
+    @staticmethod
+    def _same_basis(a, b):
+        if a is None or b is None:
+            return a is b
+        for x, y in zip(a, b):
+            if x is None or y is None:
+                if x is not y:
+                    return False
+                continue
+            if x.shape != y.shape or not np.allclose(x, y, rtol=1e-9, atol=0.0,
+                                                     equal_nan=True):
+                return False
+        return True
+
+    def _check_basis(self, redraw=True):
+        """The what-if and Suggest Cfb belong to the T, Zs and Rk/Rfb/Cfb they were computed
+        from: when one changes (Rk, Rfb or Cfb entered anew, which also rewrites a divider-foot
+        sweep's T; the loading correction or its Zs) they are dropped, never saved with
+        margins of another T (review FL12-2)."""
+        if self.pred is not None and not self._same_basis(
+                getattr(self, "_pred_basis", None), self._basis()):
+            self._drop_prediction(
+                "The what-if was cleared: the T shown changed since it was made (Rk, Rfb or "
+                "Cfb, the loading correction or Zs). Click Predict again.", show=False,
+                redraw=redraw)
+        if self.search is not None and not self._same_basis(
+                getattr(self, "_search_basis", None), self._basis(search=True)):
+            self._clear_search()
+            self.cfb_reason.setText("Suggest Cfb was cleared: the T shown changed since it ran "
+                                    "(Rk, Rfb or Cfb, the loading correction or Zs). Click "
+                                    "Suggest Cfb again.")
 
     def predict(self):
         if self._base is None or self.margins is None or not len(self.margins["f"]):
@@ -2593,6 +2717,7 @@ class LoopTab(QWidget):
         ratio = lg.closed_loop_ratio(T, res["T"], res["fwd"])
         self.pred = dict(f=f, T0=T, T=res["T"], fwd=res["fwd"], ratio=ratio, compare=cmp_,
                          label=label, kw=kw)
+        self._pred_basis = self._basis()
         self._redraw()                      # also the square-wave note for the text
         self._whatif_html()
         self.out_tabs.setCurrentIndex(1)
@@ -2744,6 +2869,7 @@ class LoopTab(QWidget):
             note = f"Only the measured load ({why})."
         res = lg.search_cfb(f, T, zs, rk, rfb, cfb, loads=loads)
         self.search = res
+        self._search_basis = self._basis(search=True)
         self._fill_cfb_table(res, note)
         self.use_cfb_btn.setEnabled(res["proposed"] is not None and not self.is_running())
         self.out_tabs.setCurrentIndex(2)

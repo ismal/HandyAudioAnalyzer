@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
@@ -232,6 +232,31 @@ EV_COLS = ["Time", "Ch", "Peak", "Duration", "Kind"]
 SNIP_HINT = "Click an event for its waveform."
 
 
+class _Span(pg.GraphicsObject):
+    """Draws nothing; gives the events plot's x auto-range the whole log (0 to the elapsed
+    time), so the events, hum/noise and DC plots (x-linked to it) show all of it, not just
+    the span of the events (review HB12-2). No y bounds: the y auto-range is the events'."""
+
+    def __init__(self):
+        super().__init__()
+        self._x = None
+
+    def set_span(self, x1):
+        x = None if x1 is None or not x1 > 0 else (0.0, float(x1))
+        if x != self._x:
+            self._x = x
+            self.informViewBoundsChanged()
+
+    def dataBounds(self, ax, frac=1.0, orthoRange=None):
+        return self._x if ax == 0 and self._x is not None else (None, None)
+
+    def boundingRect(self):
+        return QRectF()
+
+    def paint(self, p, *args):
+        pass
+
+
 class CracklePage(QWidget):
     def __init__(self):
         super().__init__()
@@ -358,6 +383,8 @@ class CracklePage(QWidget):
         for p in (self.ev_plot, self.hn_plot, self.dc_plot):
             p.clear()
         self._items = {}
+        self._span = _Span()
+        self.ev_plot.addItem(self._span)
         keys = []
         for ch in self.channels:
             col = CH_COLORS[ch]
@@ -400,6 +427,7 @@ class CracklePage(QWidget):
             for both in (False, True):
                 xs, ys = self._ev_pts[(ch, both)]
                 self._items[(ch, both)].setData(xs, ys)
+        self._span.set_span(self.elapsed / 60 if self.records else None)
         self._fill_table()
         self.summary.setText(summary_html(self.records, self.events, self.channels,
                                           self.duration, self.series))

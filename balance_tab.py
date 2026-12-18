@@ -77,6 +77,32 @@ OPT_LIVE_MIN = 3          # at all but OPT_LIVE_MIN - 1 frequencies is no signal
                           # Feedback loop (review XC11-6). A secondary reads ≥ 0.02 at its
                           # Lp-C peak even with a shorted turn of 2 Ω; one or two frequencies
                           # may be hum on a floating tip and do not vouch for CH2 (as BIC10-1)
+OPT_DEAD_RS = 100.0       # OPT_DEAD_H holds up to this series resistor; above it the bar is
+                          # |Z| ≥ 1 Ω, i.e. OPT_DEAD_H × OPT_DEAD_RS / Rs, but never below CH2's
+                          # own floor: CH2_DEAD_FRACTION of CH1 at the HS3 inputs (noise,
+                          # crosstalk, pickup, as ch2_dead) and OPT_CH2_MIN_VPK. A fixed 1 %
+                          # refused every valid sweep through 47 kΩ ("No signal on CH2" at 52 of
+                          # 53 points, CH2 up to 5 mV pk; review OD12-1)
+OPT_CH2_MIN_VPK = 20e-6   # … the sine fit's standard error over 10,000 samples is ~3 µV on the
+                          # smallest range (12 bit): 20 µV at the HS3 input is a signal
+OPT_FOLLOW_TOL = 0.3      # a point vouches for CH2 only when it follows the generator: a
+OPT_FOLLOW_LEVEL = 0.5    # re-read at the end of the sweep, at half the level, gives the same
+OPT_FOLLOW_TRIES = 6      # CH2 / CH1 within 30 % of |H| (size and phase, ~17°). Hum and pickup
+                          # on a floating tip keep their volts at half the level (CH2 / CH1
+                          # doubles) and have a random phase against the generator; a passive
+                          # secondary's H is the same at both levels. 1 V pk of hum read as 3
+                          # "live" points (14.6, 98.3, 143.9 Hz) and the sweep ended "Done"
+                          # (review OD12-3). Leaving out the frequencies near mains (near_mains)
+                          # is not enough: within 3 bins of a harmonic up to 2 kHz is every
+                          # point from ~330 Hz to 2 kHz, the Lp-C peak through 100 kΩ. The
+                          # largest OPT_FOLLOW_TRIES readings, those away from hum first, are
+                          # re-read until OPT_LIVE_MIN agree
+OPT_PROBE_RS_MAX = 1e3    # the OT11-4 check sees a CH2 setting 10 × the wiring only where the
+                          # secondary reads above OPT_H_MAX / 10 = 0.15 of CH1, i.e. |Z| at its
+                          # Lp-C peak above 0.18 × Rs: 176 Ω through 1 kΩ (the simulator's 480 Ω
+                          # peak was caught up to 2.7 kΩ). Above it a CH2 probe setting above 1×
+                          # cannot be checked: 4.7 kΩ with ×10 on a 1:1 lead gave a green fit
+                          # with every value 10 × off, so Start refuses it (review OD12-2)
 # a value measured in (or out of) Simulate is not used for runs of the other kind (review
 # OS11-2 / XC11-2 / OT11-5 / XC11-6, the pattern of the open calibration BIC10-6)
 TURNS_SIM_WHY = {
@@ -315,11 +341,34 @@ def ch2_dead(v1, v2):
     return abs(v2) < min(CH2_DEAD_VPK, CH2_DEAD_FRACTION * abs(v1))
 
 
-def opt_dead(hs):
-    """Output transformer model: |CH2 / CH1| of a sweep's points at noise level, below
-    OPT_DEAD_H at all but OPT_LIVE_MIN - 1 of them (review XC11-6)."""
-    hs = [h for h in hs if h is not None and math.isfinite(h)]
-    return bool(hs) and sum(h >= OPT_DEAD_H for h in hs) < min(OPT_LIVE_MIN, len(hs))
+def opt_h_min(rs):
+    """Output transformer model: the |CH2 / CH1| a live secondary reads at least at some
+    frequencies through the series resistor rs: OPT_DEAD_H up to OPT_DEAD_RS, then |Z| ≥ 1 Ω
+    (review OD12-1). CH2's own floor applies as well (opt_live)."""
+    if not rs or not math.isfinite(rs) or rs <= OPT_DEAD_RS:
+        return OPT_DEAD_H
+    return OPT_DEAD_H * OPT_DEAD_RS / rs
+
+
+def opt_live(h, k, v2, rs):
+    """One Output transformer model point reads a signal on CH2: |H| (probe factors applied,
+    k = CH2 / CH1 probe) at least opt_h_min(rs), and CH2 at the HS3 input (v2, V pk) above
+    its own floor, CH2_DEAD_FRACTION of CH1 and OPT_CH2_MIN_VPK (review OD12-1). Whether it
+    is the generator's signal and not hum, the sweep's re-reads tell (_optm_vouch, OD12-3)."""
+    try:
+        h = abs(h)
+    except TypeError:
+        return False
+    if not math.isfinite(h) or not k:
+        return False
+    return h >= opt_h_min(rs) and h / k >= CH2_DEAD_FRACTION and v2 >= OPT_CH2_MIN_VPK
+
+
+def opt_dead(live):
+    """Output transformer model: a sweep whose points (live flags, opt_live) carry a signal
+    on CH2 at fewer than OPT_LIVE_MIN of them is no signal on CH2 (review XC11-6)."""
+    live = [bool(x) for x in live if x is not None]
+    return bool(live) and sum(live) < min(OPT_LIVE_MIN, len(live))
 
 
 def near_mains(f, record_s, mains):
@@ -859,6 +908,73 @@ class SweepWorker(QThread):
                 "For direct leads set both probes to 1× (a 10× kept from Output transformer "
                 "(unpowered)?).")
 
+    def _optm_reread(self, dev, c, rng, k, f):
+        """One more reading of H (probe factors applied) at sweep frequency f, at
+        OPT_FOLLOW_LEVEL × the current level; NaN when it clipped or had no CH1 signal. A
+        level change from the Amplifier tab reads again; Stop raises Aborted."""
+        while True:
+            if self._stop:
+                raise Aborted
+            self._restart_point = False
+            self._adopt_amp(dev)
+            dev.set_amplitude(c.amplitude * OPT_FOLLOW_LEVEL)
+            f_act = dev.set_frequency(f)
+            try:
+                wait(0.03 if c.simulate else 0.05 + 5.0 / f_act,
+                     lambda: self._abort_check(dev))
+                r = bode_hs3.measure_point(dev, f_act, c, rng)
+            except Aborted:
+                if self._stop or not self._restart_point:
+                    raise
+                continue
+            if self._adopt_amp(dev):
+                continue
+            if r["clip_ch1"] or r["clip_ch2"] or point_dead(r):
+                return complex(math.nan, math.nan)
+            self._optm_check(r, c, k, f_act)
+            return h_from_point(r) * k
+
+    def _optm_vouch(self, dev, c, rng, k, pts):
+        """Output transformer model, at the end of a complete sweep: CH2 must carry the
+        generator's signal at OPT_LIVE_MIN frequencies (all of them on a shorter sweep). A
+        point counts when it is live (opt_live: its level against CH2's floor and the series
+        resistor) and a re-read at OPT_FOLLOW_LEVEL × the level agrees with it within
+        OPT_FOLLOW_TOL × |H|, size and phase: hum or pickup on a floating tip keeps its volts
+        and has a random phase against the generator (review XC11-6, OD12-1, OD12-3). The
+        points away from mains hum are tried first. Otherwise RuntimeError, with c.invalid."""
+        need = min(OPT_LIVE_MIN, len(pts))
+        cand = sorted((q for q in pts if q["live"]), key=lambda q: (q["near"], -abs(q["H"])))
+        moved = []
+        if len(cand) >= need:
+            self.status.emit("Checking that CH2 follows the generator…")
+            agree = 0
+            for q in cand[:OPT_FOLLOW_TRIES]:
+                h2 = self._optm_reread(dev, c, rng, k, q["f"])
+                if cmath.isfinite(h2) and abs(h2 - q["H"]) <= OPT_FOLLOW_TOL * abs(q["H"]):
+                    agree += 1
+                    if agree >= need:
+                        dev.set_amplitude(c.amplitude)
+                        return
+                else:
+                    moved.append(q["f_act"])
+        c.invalid = ("no signal on CH2: check its probe tip and ground clip on the "
+                     "secondary and run the sweep again")
+        h_min = max(opt_h_min(c.rs), CH2_DEAD_FRACTION * k)
+        quiet = sum(not q["live"] for q in pts)
+        tail = (" A secondary reads far more at its primary-inductance peak. Check the CH2 "
+                "probe tip and its ground clip on the secondary.")
+        if not moved:
+            raise RuntimeError(
+                f"No signal on CH2: it reads below {h_min * 100:.2g} % of CH1 at {quiet} of "
+                f"{len(pts)} frequencies." + tail)
+        raise RuntimeError(
+            f"No signal on CH2: it reads below {h_min * 100:.2g} % of CH1 at {quiet} of "
+            f"{len(pts)} frequencies, and the readings above that at "
+            f"{', '.join(f'{f:.4g}' for f in sorted(moved))} Hz do not follow the generator "
+            f"(re-read at {OPT_FOLLOW_LEVEL:.0%} of the level, CH2 / CH1 changed by more than "
+            f"{OPT_FOLLOW_TOL:.0%} in size or phase): pickup such as mains hum on a floating "
+            "probe tip, not the secondary." + tail)
+
     def run(self):
         c = self.cfg
         dev = None
@@ -919,7 +1035,7 @@ class SweepWorker(QThread):
             stopped = False
             dead_freqs = []                 # points without a CH1 signal (BIC8-3)
             no_ch2 = []                     # … without a CH2 signal (BIC10-5)
-            opt_h = []                      # OPTM: |CH2 / CH1| per point (review XC11-6)
+            opt_pts = []                    # OPTM: per point f, H, live (review XC11-6, OD12-1/3)
             for i, f in enumerate(c.freqs):
                 if self._stop:
                     stopped = True
@@ -1046,7 +1162,13 @@ class SweepWorker(QThread):
                     # 200 kHz against a secondary of ohms
                     p["z"] = opt_model.z_from_h(H, c.rs, scope_admittance(
                         f_act, c.c_in, None, c.probe2))
-                    opt_h.append(abs(H))
+                    # CH2 judged on its own level (OD12-1); the end of the sweep re-reads the
+                    # live points, those away from mains hum first (_optm_vouch, OD12-3)
+                    fs_r = r.get("fs")
+                    near = near_mains(f_act, c.record_length / fs_r if fs_r
+                                      else c.periods / f_act, c.mains)
+                    p["live"] = not clip and opt_live(H, k, v2 / c.averages, c.rs)
+                    opt_pts.append(dict(f=f, f_act=f_act, H=H, live=p["live"], near=near))
                 self.point.emit(p)
                 self.progress.emit(i + 1, len(c.freqs))
             if dead_freqs and not (self._stop or stopped) and \
@@ -1059,16 +1181,10 @@ class SweepWorker(QThread):
                     f"No signal on CH2 at any frequency: {no_ch2_advice(c.mode, c.calibrating)}"
                     + (f" (and no signal on CH1 at {freq_span(dead_freqs)})" if dead_freqs
                        else "") + ".")
-            if c.mode == OPTM and not (self._stop or stopped) and opt_h and \
-                    opt_dead(opt_h):
-                # CH2 off the secondary: not "Done" with a model of its noise (XC11-6)
-                c.invalid = ("no signal on CH2: check its probe tip and ground clip on the "
-                             "secondary and run the sweep again")
-                raise RuntimeError(
-                    f"No signal on CH2: it reads below {OPT_DEAD_H * 100:g} % of CH1 at "
-                    f"{sum(h < OPT_DEAD_H for h in opt_h)} of {len(opt_h)} frequencies. A "
-                    "secondary reads far more at its primary-inductance peak. Check the CH2 "
-                    "probe tip and its ground clip on the secondary.")
+            if c.mode == OPTM and not (self._stop or stopped) and opt_pts:
+                # CH2 off the secondary: not "Done" with a model of its noise (XC11-6), nor
+                # of mains hum on a floating tip (OD12-3)
+                self._optm_vouch(dev, c, rng, k, opt_pts)
             if self._stop or stopped:
                 self.status.emit("Stopped")
             elif no_ch2:
@@ -1652,6 +1768,20 @@ class BalanceTab(QWidget):
                 f"Output transformer model: the primary carries up to n × the generator "
                 f"voltage; the level is limited to {OPT_MODEL_MAX_VPK:g} V pk (0.5 V pk "
                 f"default), plenty for the impedance of a secondary.")
+            return
+        if mode == OPTM and not calibrate and probes[1] > 1 and \
+                self.opt_rs.value() > OPT_PROBE_RS_MAX:
+            # the probe check cannot see a CH2 setting 10 × the wiring through a large
+            # series resistor: a green fit with every value 10 × off (review OD12-2)
+            QMessageBox.warning(
+                self, "Probe setting",
+                f"Output transformer model: CH2 is set to {probes[1]:g}×, and with a series "
+                f"resistor of {opt_model.fmt_r(self.opt_rs.value())} the sweep cannot check "
+                f"that setting: above {opt_model.fmt_r(OPT_PROBE_RS_MAX)} the secondary reads "
+                f"too little for a {probes[1]:g}× setting on a 1:1 lead to show, and every "
+                "value of the model would then be 10 × off. Set CH2 to 1× for the direct lead "
+                f"(the wiring of this mode), or use a series resistor of at most "
+                f"{opt_model.fmt_r(OPT_PROBE_RS_MAX)}.")
             return
         if mode == 2 and self.amplitude.value() > INPUT_IMP_MAX_VPK:
             QMessageBox.warning(
@@ -2266,9 +2396,12 @@ class BalanceTab(QWidget):
             # a probe setting that does not match the wiring, or no signal on CH2: the
             # points are no measurement of the secondary (review OT11-4, XC11-6)
             return bad
-        if all("H" in p for p in pts) and opt_dead([abs(p["H"]) for p in pts]):
-            return (f"no signal on CH2 (below {OPT_DEAD_H * 100:g} % of CH1 at nearly every "
-                    "frequency): check the CH2 probe on the secondary")
+        # each point's own verdict (opt_live: CH2's level against its floor and the series
+        # resistor, away from mains hum; review OD12-1, OD12-3); points without one: 1 %
+        if all("live" in p or "H" in p for p in pts) and opt_dead(
+                [p["live"] if "live" in p else abs(p["H"]) >= OPT_DEAD_H for p in pts]):
+            return ("no signal on CH2 (at its noise floor, or only close to mains hum, at "
+                    "nearly every frequency): check the CH2 probe on the secondary")
         key = (id(self.points[OPTM]), len(pts))
         if self._opt_cache[0] == key:
             return self._opt_cache[1]

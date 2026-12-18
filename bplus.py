@@ -1123,21 +1123,32 @@ class SagWorker(QThread):
             capped = a_want > c.gen_limit * (1 + 1e-9)
             amp, _, res = ba.sine_fit(x1, fs, f)
             v_rms = amp / math.sqrt(2)
+            expect = gain * a / math.sqrt(2)
+            ch1_dead = dead_channels(dict(v1=[v_rms]), [0], expect=expect)
+            sp = ba.supply_point(x2, fs, c.mains, f)
+            # B+ lead off mid-run (or the supply collapsed): CH2 reads about 0 V, which
+            # would be stored as a sag of nearly 100 % and judged "check the rectifier"
+            b0 = idle["b_plus"]
+            b_lost = not (sp["b_plus"] * b0 > 0 and abs(sp["b_plus"]) >= B_LOST * abs(b0))
+            if ch1_dead and b_lost:
+                # a blown HT fuse or a failed rectifier takes the output with it: not "check
+                # the CH1 wiring" (review XC12-2)
+                raise SettingsError(
+                    f"No output and no B+: CH1 reads {fmt_v(v_rms)} rms where the drive gives "
+                    f"about {fmt_v(expect)}, and B+ reads {fmt_dc(sp['b_plus'])} where it was "
+                    f"{fmt_dc(b0)}. The supply failed under load (HT fuse, rectifier), or both "
+                    "leads came off: switch off and check. B+ sag stopped; the levels before "
+                    "are kept.")
             # CH1 lost on the way (lead off): its noise read as THD+N 10⁶ % at 0 W, ended
             # "Done" and gave a green sag verdict (review BP11-1, as dead_channels there)
-            expect = gain * a / math.sqrt(2)
-            if dead_channels(dict(v1=[v_rms]), [0], expect=expect):
+            if ch1_dead:
                 raise SettingsError(
                     f"{no_signal_reason([0])}: CH1 reads {fmt_v(v_rms)} rms where the drive "
                     f"gives about {fmt_v(expect)}. B+ sag stopped; the levels before are "
                     "kept.")
             p_w = v_rms ** 2 / c.load
             thdn = 100 * res / v_rms if v_rms > 0 else float("nan")
-            sp = ba.supply_point(x2, fs, c.mains, f)
-            # B+ lead off mid-run (or the supply collapsed): CH2 reads about 0 V, which
-            # would be stored as a sag of nearly 100 % and judged "check the rectifier"
-            b0 = idle["b_plus"]
-            if not (sp["b_plus"] * b0 > 0 and abs(sp["b_plus"]) >= B_LOST * abs(b0)):
+            if b_lost:
                 raise SettingsError(
                     f"No B+ at CH2: it reads {fmt_dc(sp['b_plus'])} where it was "
                     f"{fmt_dc(b0)} with no signal. Is the CH2 probe still on B+, its ground "

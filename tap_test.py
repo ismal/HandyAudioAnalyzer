@@ -475,6 +475,19 @@ def same_kind(a, b):
     return bool(a.get("simulate")) == bool(b.get("simulate"))
 
 
+def sim_kind(taps):
+    """'all' when every tap is simulated, 'some' when the list mixes simulated and real taps
+    (armed in Simulate, then on the HS3 without Clear taps), '' when none is (review
+    HB12-3). The tag comes from the taps, not from the last arming."""
+    sims = [bool(t.get("simulate")) for t in taps]
+    return "all" if sims and all(sims) else "some" if any(sims) else ""
+
+
+def sim_tag(t, taps_kind):
+    """' (sim.)' after a simulated tap in a mixed list (review HB12-3)."""
+    return " (sim.)" if taps_kind == "some" and t.get("simulate") else ""
+
+
 def short_verdict(t):
     m = t["metrics"][main_channel(t)]
     return ta.verdict(m) + ("" if m["kind"] != "quiet" else f" · {fmt_volt(m['peak_v'])} pk")
@@ -483,7 +496,7 @@ def short_verdict(t):
 CSV_HEADER = ["tap", "name", "channel", "peak_v", "peak_db_re_idle_noise", "ring_hz",
               "tonal_fraction", "decay_s", "decay_to", "still_above_at_record_end", "bursts",
               "burst_span_s", "kind", "verdict", "range_clipped", "marked", "ref_tap",
-              "ref_verdict", "ref_ring_hz", "ref_decay_s", "ref_peak_v"]
+              "ref_verdict", "ref_ring_hz", "ref_decay_s", "ref_peak_v", "simulated"]
 
 
 def _v(x):
@@ -507,7 +520,8 @@ def csv_rows(taps, ref=None):
                          "; ".join(marks) if i == main_channel(t) else "",
                          tap_name(r) if r is not None else "",
                          ta.verdict(rm) if rm else "", _v(rm["ring_hz"]) if rm else "",
-                         rm["decay_s"] if rm else "", rm["peak_v"] if rm else ""])
+                         rm["decay_s"] if rm else "", rm["peak_v"] if rm else "",
+                         "yes" if t.get("simulate") else "no"])
     return rows
 
 
@@ -539,23 +553,34 @@ def summary_html(taps, armed=None, ref=None):
                      "two seconds; rename each tap after its tube (e.g. V2a).")
         return "<br>".join(parts)
     worst, loud = worst_tap(taps)
-    parts.append(f"<b>{len(taps)} tap{'s' if len(taps) != 1 else ''}</b>")
+    # simulated taps are tagged by the taps, not by the last arming (review HB12-3)
+    kind = sim_kind(taps)
+    n_sim = sum(1 for t in taps if t.get("simulate"))
+
+    def name(t):
+        return tap_name(t) + sim_tag(t, kind)
+
+    parts.append(f"<b>{len(taps)} tap{'s' if len(taps) != 1 else ''}</b>"
+                 + (" · <i>simulated</i>" if kind == "all"
+                    and not (armed and armed.get("simulate")) else "")
+                 + (f" · <span style='color:#c07000'>⚠ {n_sim} simulated, marked (sim.): "
+                    "not measurements of the amplifier</span>" if kind == "some" else ""))
     if worst is not None:
         m = worst["metrics"][main_channel(worst)]
         ch = worst["chs"][main_channel(worst)]
         col = theme_color(CH_COLORS[ch])
-        parts.append(f"<b style='color:{col}'>★ {tap_name(worst)}</b> (tap {worst['num']}, "
+        parts.append(f"<b style='color:{col}'>★ {name(worst)}</b> (tap {worst['num']}, "
                      f"CH{ch + 1}) <b>{ta.verdict(m)}</b>: {ADVICE[m['kind']]}")
         others = [t for t in taps if t is not worst
                   and t["metrics"][main_channel(t)]["kind"] != "quiet"]
         if others:
-            parts.append("Also: " + "; ".join(f"{tap_name(t)} {short_verdict(t)}"
+            parts.append("Also: " + "; ".join(f"{name(t)} {short_verdict(t)}"
                                               for t in others[:6])
                          + (" …" if len(others) > 6 else ""))
     else:
         parts.append("All taps quiet: no microphonic tube, no crackle.")
     m = loud["metrics"][main_channel(loud)]
-    parts.append(f"Loudest: {tap_name(loud)}, {fmt_volt(m['peak_v'])} pk "
+    parts.append(f"Loudest: {name(loud)}, {fmt_volt(m['peak_v'])} pk "
                  f"({m['peak_db']:+.0f} dB re the idle noise)")
     if any(any(t["clipped"]) for t in taps):
         parts.append("<span style='color:#d62728'>⚠ Some taps clipped the input range "
@@ -567,7 +592,7 @@ def summary_html(taps, armed=None, ref=None):
         # taps with no reference tap of their kind (simulated or real): review HN11-2
         other = [t for t in taps if not any(same_kind(r, t) for r in ref)]
         if pairs:
-            lines = [f"{tap_name(t)}: {short_verdict(r)} → <b>{short_verdict(t)}</b>"
+            lines = [f"{name(t)}: {short_verdict(r)} → <b>{short_verdict(t)}</b>"
                      for t, r in pairs]
             parts.append("<b>Against the reference</b> (" + str(len(ref))
                          + " taps):<br>" + "<br>".join(lines))
@@ -719,6 +744,7 @@ class TapPage(QWidget):
         self._filling = True
         try:
             worst, loud = worst_tap(self.taps)
+            kind = sim_kind(self.taps)
             self.table.setRowCount(len(self.taps))
             bold = QFont()
             bold.setBold(True)
@@ -732,7 +758,8 @@ class TapPage(QWidget):
                          f"{clip}{fmt_volt(m['peak_v'])} ({m['peak_db']:+.0f} dB)",
                          ta.fmt_hz(m["ring_hz"]) if tonal else "–",
                          ta.fmt_ms(m["decay_s"], m["decay_open"]),
-                         ta.verdict(m), short_verdict(r) if r is not None else ""]
+                         ta.verdict(m) + sim_tag(t, kind),
+                         short_verdict(r) if r is not None else ""]
                 for j, text in enumerate(cells):
                     it = QTableWidgetItem(text)
                     flags = Qt.ItemIsSelectable | Qt.ItemIsEnabled
@@ -749,6 +776,9 @@ class TapPage(QWidget):
                         it.setFont(bold)
                     if j == 3 and t["clipped"][i]:
                         it.setToolTip("The input range clipped: the peak is higher.")
+                    if j == 6 and sim_tag(t, kind):
+                        it.setToolTip("A simulated tap (armed in Simulate), not a "
+                                      "measurement: Clear taps before tapping on the HS3.")
                     if j == 7 and r is not None:
                         it.setForeground(QColor("#888"))
                     self.table.setItem(row, j, it)
@@ -830,7 +860,8 @@ class TapPage(QWidget):
         ch = t["chs"][i]
         m = t["metrics"][i]
         self.key.setText(
-            f"<b>{tap_name(t)}</b> (tap {t['num']}): {ta.verdict(m)} · spectrogram of "
+            f"<b>{tap_name(t)}</b>{sim_tag(t, sim_kind(self.taps))} (tap {t['num']}): "
+            f"{ta.verdict(m)} · spectrogram of "
             f"<span style='color:{theme_color(CH_COLORS[ch])}'>CH{ch + 1}</span>, colour = "
             "dBV per 24 Hz bin · dotted: trigger level"
             + (" · <span style='color:#999'>- - reference " + tap_name(r) + "</span>"
@@ -1065,14 +1096,17 @@ class TapMode(QObject):
         if not path:
             return
         a = self.page.armed or {}
+        # the tag from the taps, not from the last arming (review HB12-3)
+        kind = sim_kind(taps)
+        tag = (["simulated"] if kind == "all" else
+               ["partly simulated (see the simulated column)"] if kind == "some" else [])
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
                 w.writerows(dut_rows(getattr(tab, "setup", None)))
                 w.writerow(["# Microphonics tap test", time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"{len(taps)} taps", f"{FS:g} Sa/s", f"{N_REC} samples",
-                            f"{PRE_S * 1e3:g} ms pre-trigger"]
-                           + (["simulated"] if a.get("simulate") else []))
+                            f"{PRE_S * 1e3:g} ms pre-trigger"] + tag)
                 if a:
                     w.writerow(["trigger level (V)", a["level"], "kind", a["kind"]])
                     for ch, v in a["noise"].items():

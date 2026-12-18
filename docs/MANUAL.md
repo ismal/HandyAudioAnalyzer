@@ -871,11 +871,12 @@ Simulate), so the foot is driven at a few millivolts. Live trim is not offered w
    Oscillation check). An amplifier that oscillates on its own with the loop open has an
    unstable local loop: the run stops and says so.
 2. **1 kHz at 5 mV pk** at X. A sweep wholly below or above 1 kHz starts at its end nearest 1
-   kHz, and with a low Vy target the first point aims at no more than half the target. No signal
-   at CH1 (generator or CH1 not on X), almost none at CH2 (|T| below −26 dB: CH2 on the wrong
-   node, amplifier off, X not feeding the cathode), or a clipped or distorted output stop the
-   run with the reason. An output only above twice the target is measured again lower, as at the
-   other points.
+   kHz, and with a low Vy target the first point aims at no more than half the target. No signal at CH1 (generator or CH1 not on X), almost none at CH2 (|T| below −26 dB at 1 kHz: CH2
+on the wrong node, amplifier off, X not feeding the cathode), or a clipped or distorted output
+stop the run with the reason. A sweep that starts away from 1 kHz may start where |T| is already
+small, so there only a signal at CH2 is needed, and an output below the target is measured once
+more, higher, as at the other points. An output only above twice the target is measured again
+lower, as at the other points.
 3. **Up to the stop frequency, then down to the start frequency.** At each point the injected
    level is Vx = Vy target / |T| of the neighbouring point (2 mV … Vx max), so the output stays
    near the target where T is large and the signal stays well above the noise where it is
@@ -891,8 +892,12 @@ A lowered generator limit or Max. output power on the Amplifier tab takes effect
 mid-point. If Max. output power drops below twice the Vy target, the run stops and says so.
 Points without a valid T (no signal at CH1 or CH2) are left out and counted in the status line.
 A point without signal at CH2 is never measured again higher, because its output is not watched.
-Three such points in a row stop the run, as three without CH1 do: a CH2 lead that comes off
-mid-run stops it after three points at the level of the last valid point. Leaving the tab does not stop a full sweep; it stops a live trim.
+Three such points in a row stop the run, as three without CH1 do, where CH2 should clearly have
+seen a signal (the output expected from the last valid T at least 10 times CH2's floor): a CH2
+lead that comes off mid-run stops it after three points at the level of the last valid point. At
+a band end driven at Vx max, where |T| is so small that only an output near CH2's floor is
+expected (an output transformer rolling off steeply towards 2 MHz), such points are left out and
+the run goes on. Leaving the tab does not stop a full sweep; it stops a live trim.
 
 ### Reading the results
 
@@ -920,8 +925,11 @@ mid-run stops it after three points at the level of the last valid point. Leavin
   the load); **Save results…**: the margins, verdict, reasons and warnings, the what-if and the
   Suggest Cfb table (with the divider foot also the feedback range). The header rows (load,
   wiring, *Simulated*) are those of the sweep shown. T from the Bode tab is marked with its
-  source and has no load or wiring rows. A new sweep, or T from refs, clears the Suggest Cfb
-  table, and a Predict that cannot be made removes the earlier prediction.
+  source and has no load or wiring rows. A new sweep, or T from refs, clears the Suggest Cfb table, and a Predict that cannot be made
+removes the earlier prediction. Both are also cleared when what they were computed from changes:
+Rk, Rfb or Cfb entered anew (with the divider foot this recomputes T), the loading correction
+switched on or off, or its Zs (Zs from, the typed Zs, a reference or the model used for it).
+Click Predict or Suggest Cfb again.
 
 ### Live trim
 
@@ -947,7 +955,9 @@ after soldering.
   open-loop source impedance, from **two runs at different loads** (Zs from: this sweep and a
   stored reference, or the two references): for example a sweep at 8 Ω stored in Ref 1 and a
   sweep with the load open (small signal). Then T(ZL) = T_open·ZL/(ZL + Zs) for any load.
-  Both runs must use the same tap and level, with the feedback taken from the loaded node.
+  Both runs must use the same tap and level, with the feedback taken from the loaded node. Both
+runs, and with Ref 1 + Ref 2 the sweep shown, must be of the same kind (all in Simulate or all
+on the HS3): a mix is refused, and the note says which was measured where.
   Or, with one run, **Zs from: Output transformer model**: Zs computed from the
   [transformer model](#output-transformer-model) of the Bias & balance tab and its Source
   (ra-a), the tubes' plate resistance: Zs = Rw + jωLl + (jωLm ∥ Rc ∥ 1/jωC ∥ ra-a/n²). The
@@ -1500,15 +1510,22 @@ voltage (12.5 V pk at 25 : 1 and 0.5 V pk), from a source of about 100 kΩ.
 The sweep checks the probe settings against this wiring: CH1 (through its probe setting)
 above 1.5 × the generator level, or CH2 above 1.5 × CH1 (a passive secondary reads less than
 the generator), stops it with an error. Set both probes to 1× for direct leads: a ×10 kept from
-*Output transformer (unpowered)* reads the secondary 10 × too high. A CH2 that reads below 1 %
-of CH1 at all but two frequencies is no signal (probe tip or ground clip off the secondary):
-the sweep ends with *No signal on CH2*. In all three cases no model is fitted.
+*Output transformer (unpowered)* reads the secondary 10 × too high. Through a series resistor
+above 1 kΩ the secondary reads too little for that check to see a ×10 setting, so Start
+refuses CH2 above 1× there. CH2 must carry the generator's signal at three frequencies at
+least: there it reads 1 % of CH1 or more through a series resistor up to 100 Ω; through more,
+the bar is a secondary of 1 Ω (0.1 % through 1 kΩ), but never below 0.1 % of CH1 or 20 µV at
+the HS3 input (CH2's noise and crosstalk), and at the end of the sweep the largest such
+readings are read again at half the level and must give the same CH2 / CH1 within 30 % (size
+and phase): mains hum on a floating probe tip does not follow the generator. Otherwise the
+sweep ends with *No signal on CH2* (probe tip or ground clip off the secondary). In all these
+cases no model is fitted.
 
 | Setting | Meaning |
 |---|---|
 | Start / Stop frequency | Default 10 Hz … 200 kHz, 12 points per decade: the low end gives the primary inductance, the peak the capacitance, the dip above it the leakage |
 | Generator | Default 0.5 V pk, at most 1 V pk |
-| Series resistor | Between the generator and the secondary, 1 Ω … 100 kΩ, default 100 Ω (a 4–16 Ω secondary reads a few ohms at the low end and hundreds on its peak) |
+| Series resistor | Between the generator and the secondary, 1 Ω … 100 kΩ, default 100 Ω (a 4–16 Ω secondary reads a few ohms at the low end and hundreds on its peak). Above 1 kΩ, CH2 must be set to 1× |
 | Turns ratio | Np : Ns, whole primary to the tap measured. *Output transformer* (the default) takes the 1 kHz value of the last *Output transformer (unpowered)* sweep, if it was measured with the same Simulate setting as the model's sweep (a simulated 25 : 1 is not used for a transformer on the HS3; the Result box says so). Without either, the values stay at the secondary |
 | Source (ra-a) | The output tubes' plate resistance, plate to plate, for the predicted response (default 4 kΩ; *off* = no prediction). Push-pull triodes or triode-connected about 1.5–4 kΩ, ultralinear 5–15 kΩ, pentodes and beam tetrodes 30–100 kΩ. With feedback, n² × the output impedance from the Output impedance tab |
 
@@ -1620,8 +1637,8 @@ The steps end on:
 Two currents in phase instead of in antiphase stop the run: one shared cathode resistor read
 twice, or a probe on the wrong tube. A clipped input on its largest range stops it too. Limits
 lowered on the Amplifier tab reach the running steps and Live trim at once. The drive is lowered
-within the settle or record in progress, to the level for Max. output power from the gain or from
-the last step's power. A stage that compresses can read up to about 10 % above the new limit once;
+within the settle in progress, or right after the record in progress (a record is not cut short:
+up to 0.67 s), to the level for Max. output power from the gain or from the last step's power. A stage that compresses can read up to about 10 % above the new limit once;
 the next step corrects it. Leaving the tab stops the run.
 
 **Plots.**
@@ -2233,7 +2250,9 @@ THD+N exceeds Max. THD (Amplifier tab), at Max. output power, or at the generato
 CH1 reads less than 1 % of what the drive and the gain give (a lead come off), it stops with
 *No signal on CH1 (check the wiring)*; that level is not stored, the ones before are kept.
 Likewise a B+ below 30 % of its value with no signal (the CH2 probe come off, or a supply that
-collapsed under load) stops it with *No B+ at CH2*. A
+collapsed under load) stops it with *No B+ at CH2*. When both go at once (an HT fuse that
+blows or a rectifier that fails under load takes the output with it), it stops with *No output
+and no B+*, naming the supply rather than the CH1 wiring. A
 generator limit or Max. output power lowered on the Amplifier tab during the run lowers the
 drive at once, also during the hold; the level is then held and read again. A changed Load
 stops the run. B+
@@ -2805,13 +2824,16 @@ and the coupling capacitors' slow recovery after a thump is not counted):
 - **Reference**: *Store as reference*, swap the suspect tube, *Clear taps*, arm and tap again.
   A named tap is compared with the reference tap of the same name, an unnamed one with the
   reference tap of the same number (tap in the same order). The *Reference* column and the
-    Result box show the reference's verdict next to the new one. Simulated taps are never
-  compared with a reference of real taps, nor real taps with a simulated reference: the
-  Result box says so (⚠); clear the reference and store a new one.
+    Result box show the reference's verdict next to the new one. Simulated taps are never compared with a reference of real taps, nor real taps with a simulated
+reference: the Result box says so (⚠); clear the reference and store a new one. A list that
+holds simulated and real taps (armed in Simulate, then on the HS3 without *Clear taps*) marks
+the simulated ones *(sim.)* in the table and the Result box, with a ⚠ count of them: they are
+not measurements of the amplifier.
 - **Export CSV…**: one row per tap and channel (peak, dB re the noise, ring frequency, tonal
   share, decay and whether it was still above the target at the record's end, bursts and
-  their span, verdict, range clipped, the ★ and loudest marks, and the reference tap's
-  name, verdict, ring frequency, decay and peak), after the trigger level and the idle noise.
+  their span, verdict, range clipped, the ★ and loudest marks, and the reference tap's name, verdict, ring frequency, decay and peak, and whether the tap was
+simulated), after the trigger level and the idle noise. The file is tagged *simulated* (or
+*partly simulated*) from how the taps were made, not from the last arming.
 
 Tap every tube the same way, not too hard, and the chassis between the tubes for comparison:
 every tap gives some thump through the sockets and the wiring. A tube that rings only when
@@ -2918,9 +2940,16 @@ about 97 %). Per record and channel: the DC (the mean), hum and noise (as on the
 page), and the events: the record high-passed at 1 kHz (above the hum and the rectifier buzz),
 its noise measured robustly in blocks of 5 ms (median absolute deviation; a block with a peak
 beyond 6 × its noise holds an event and does not count), and every stretch beyond the threshold
-times the noise of the clean blocks within about 20 ms, joined when less than 5 ms apart. So the
-threshold follows a real change of the noise at once (the amplifier switched on, standby to
-operate, the volume turned up), and crackle, however dense, does not raise its own threshold. A
+times the noise of the clean blocks within about 20 ms, joined when less than 5 ms apart. So the threshold follows a real change of the noise at once (the amplifier switched on, standby
+to operate, the volume turned up), and crackle, however dense, does not raise its own threshold.
+A noise-like or ringing burst (a frying resistor, a parasitic oscillation) peaks at only a few
+times its own noise, so its blocks would look clean. A run of blocks whose noise is more than
+2.5 × the noise around it (within about 250 ms) is therefore a *burst* when it comes back down
+within the record: its blocks do not count, and their threshold is the noise on either side of
+it (at the start of a record, the median noise of the last 30 records). A rise that lasts to the
+end of the record is a new noise level. So a burst of a few ms up to about 0.3 s is found
+however loud; one still going when a record ends is found where it continues into the next
+record. A
 record with no clean block, or with many small pops, uses the lower of its own noise and the
 median of the last 30 records'. Under 2 ms is a *click*, longer a
 *burst*. An event with one in the other channel within 3 ms is marked **both**. The first 400
@@ -2933,7 +2962,9 @@ it, and it ends by itself at the chosen duration.
 
 - **Event timeline** (top): each event's peak against time, ● in one channel, ★ in both.
 - **Hum and noise** (middle, — hum, - - noise) and **DC offset** (bottom) against time: the
-  warm-up, a drift, a jump.
+  warm-up, a drift, a jump. The three plots share the time axis and show the whole log as it
+  grows. Drag or zoom with the mouse to look closer; the **A** button in a plot's lower left
+  corner shows the whole log again.
 - **Summary** (right): the time logged and recorded, per channel the events (clicks, bursts,
   in this channel only), their rate, the biggest, hum and DC from start to end, and the time
   after which the hum stayed within 1 dB of its final value.
@@ -3113,7 +3144,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2210 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2248 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3202,7 +3233,14 @@ the scope readouts in a narrow window and with ×10 probes (the time pair on the
 table's header row, columns that keep their width); and garbage collection only in the GUI
 thread (the program's timed collector; during the tests, `tests/conftest.py` switches automatic
 collection off and collects after each test, as a worker thread that collected destroyed
-leftover plots outside the GUI thread and hung).
+leftover plots outside the GUI thread and hung); and the twelfth review's fixes (a Feedback
+loop sweep whose loop gain falls below CH2's noise at the band end runs on, a stale what-if
+and Suggest Cfb cleared when T changes, a sweep starting above the crossover, Zs from runs of
+one kind; noise-like and ringing crackle bursts found while a lasting noise rise is not an
+event, the crackle trend plots over the whole log, simulated taps marked in a mixed list; the
+transformer model's CH2 check through a large series resistor, with a ×10 setting and with
+mains hum on a floating tip; the scope readout as start-up tab; a supply that fails under
+load in B+ sag).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

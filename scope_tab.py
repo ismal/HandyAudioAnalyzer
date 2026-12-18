@@ -1086,6 +1086,7 @@ class ScopeTab(QWidget):
         # switched on never moves the plot) and no higher than the table
         self.cursor_info = info_label()
         self.cursor_info.setText(self._cursor_table(["x"] * 3))
+        self.cursor_info.ensurePolished()      # its style sheet's font (Consolas 13 px) now
         self.cursor_info.setFixedHeight(self.cursor_info.sizeHint().height())
         self._cursor_min_h = self.cursor_info.height()        # the table's header and rows
         # its height follows its width: the widest readout (both Y pairs and the X pair, not
@@ -1093,6 +1094,10 @@ class ScopeTab(QWidget):
         # placing a pair still never moves the plot (review SH11-2)
         self._cursor_probe = info_label()
         self._cursor_probe.setText(self._cursor_table(self._widest_cursor_lines()))
+        # a label that is never shown takes its style sheet's font only when polished: the
+        # first Resize comes inside MainWindow.show() before any event is processed, so with
+        # the Oscilloscope as start-up tab it measured in the default font (review UI12-1)
+        self._cursor_probe.ensurePolished()
         self.cursor_info.installEventFilter(self)
         self.cset.refresh()
 
@@ -1515,6 +1520,7 @@ class ScopeTab(QWidget):
                 # not the template's sizeHint: for a wrapped label Qt takes that at a
                 # narrow width of its own, 140 px, a gap under the channel table at any
                 # window width
+                self._cursor_probe.ensurePolished()
                 need = max(self._cursor_probe.heightForWidth(w), self._cursor_min_h)
                 if need != obj.height():
                     obj.setFixedHeight(need)
