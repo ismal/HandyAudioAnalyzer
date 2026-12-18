@@ -100,6 +100,9 @@ MID_BAND = 10.0             # a first point within this factor of 1 kHz is mid-b
                             # test applies there too; farther out |T| may be small (FL13-3/4)
 KDIV_STEP = 2.0             # the generator scale moves at most this factor per point once a
                             # reading set it (a lead coming off mid-point; review FL13-1)
+LOST_STEP = 0.5             # each point in a row without CH2 signal (lead off?) scales the next
+                            # point's drive by this, as |T| may rise unwatched (lead off near a
+                            # resonance gave 2.2 × target at 3–5 points per decade)
 CH2_MIN = 2e-5              # Vy below this × Vx (or CH2_FLOOR_V): no signal at CH2
 CH2_FLOOR_V = 1e-5
 CH2_SEEN = 10.0             # a point without CH2 signal counts towards the DEAD_IN_ROW stop only
@@ -1079,6 +1082,9 @@ class LoopWorker(QThread):
                 tp = 10 ** (prev["gain_db"] / 20) * cmath.exp(1j * math.radians(
                     prev["phase_deg"])) if valid else T_GUESS
                 d = self._drive_for(tp, f)
+                # after a point where CH2 was lost, the output is not watched while |T| may
+                # rise towards a resonance: each lost point in a row halves the next drive
+                d = max(d * LOST_STEP ** self._dead2_row, min(d, VX_MIN))
                 # driven at Vx max (a band end): the output expected where |T| goes on
                 # falling as it did, for the CH2-lost count (review FL13-2)
                 te = (self._band_end_t(prev2, prev, f)

@@ -276,3 +276,30 @@ def test_hb13_3_a_new_log_shows_all_of_itself(app):
     finally:
         page.deleteLater()
         app.processEvents()
+
+
+def test_hb13_3_a_new_log_grows_record_by_record(app):
+    """As in a real log, the records come one by one with the GUI running between them: the
+    trend plots follow the log to its end, the x range set by the events plot alone (the hum
+    and DC plots are x-linked to it and auto-range only y)."""
+    page = crackle.CracklePage()
+    page.resize(1100, 800)
+    try:
+        page.clear([0, 1], 600.0)
+        page.hn_plot.getViewBox().scaleBy((0.3, 1.0))          # a zoom left from a log
+        page.clear([0, 1], 600.0)                                # Start: a new log
+        for k in range(60):
+            page.add_record(_rec(k * 0.69, [_ev(k * 0.69 + 0.1)] if k % 20 == 0 else []))
+            page.flush()
+            app.processEvents()
+        end = page.elapsed / 60
+        assert end > 0.6
+        for lo, hi in _x_ranges(app, page):
+            assert lo <= 0.01 and end <= hi < end * 1.2, (lo, hi, end)
+        assert page.ev_plot.getViewBox().autoRangeEnabled()[0]
+        for p in (page.hn_plot, page.dc_plot):
+            assert not p.getViewBox().autoRangeEnabled()[0]
+            assert p.getViewBox().autoRangeEnabled()[1]
+    finally:
+        page.deleteLater()
+        app.processEvents()

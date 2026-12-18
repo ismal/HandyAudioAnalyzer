@@ -303,7 +303,8 @@ kHz: the sample timing alone would cost up to −3 dB at 90 kHz); Simulate uses 
 
 ![Test sequence tab](screenshots/sequence.png)
 
-*Screenshot: Simulate, all twelve steps done and a power-up thump recorded (the plot).*
+*Screenshot: Simulate, the twelve steps run (THD vs power stopped at its 10 % THD limit, so it
+is marked to check) and a power-up thump recorded (the plot).*
 
 Runs the measurements of the other tabs one after another and writes **one report** of the
 amplifier: an HTML page and a PDF with every step's result and a picture of its tab, plus a CSV
@@ -907,7 +908,9 @@ at the slope of the last two valid points, so a few points per decade are enough
 are left out and the run goes on. A point that averages several captures (near a mains
 harmonic) and whose last capture has no signal at CH2 counts as a point without signal: a lead
 that comes off during it does not change the generator level of the next points, which never
-moves more than a factor of 2 from one point to the next. Leaving the tab does not stop a full
+moves more than a factor of 2 from one point to the next. After a point where CH2 should have
+seen a signal and did not, each such point in a row halves the next point's level, as |T| may
+rise towards a resonance while the output is not watched. Leaving the tab does not stop a full
 sweep; it stops a live trim.
 
 ### Reading the results
@@ -1032,7 +1035,7 @@ a row then warns that the gain margin drops.
 
 *Screenshot: 1 kHz square wave in Simulate. CH2 is a simulated amplifier with a lightly damped
 HF resonance, as with a capacitive load. Ref 1 (dashed) holds the same at half the level; the
-CH2 Y-cursor measures the overshoot (+49.6 %) and the X-cursor one ringing period (1/Δt
+CH2 Y-cursor measures the overshoot (+49.7 %) and the X-cursor one ringing period (1/Δt
 44.1 kHz, as in the Result box).*
 
 Three checks of how stable an amplifier is. Wiring as for the gain test: generator to both inputs
@@ -3175,7 +3178,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2281 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2284 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3274,7 +3277,7 @@ mains hum on a floating tip; the scope readout as start-up tab; a supply that fa
 load in B+ sag); and the thirteenth review's fixes (`test_fix13_*.py`: a CH2 lead coming off
 during an averaged Feedback loop point with series injection, the band end at few points per
 decade, the wiring check for a mid-band first point, a sweep starting far above the
-crossover, the what-if kept or cleared by what it used; crackle bursts at a record's start or
+crossover, a lead coming off below a resonance, the what-if kept or cleared by what it used; crackle bursts at a record's start or
 end and up to 0.5 s long, a rectifier buzz that is not a burst, a new log's plots showing all
 of it; capacitive pickup on a loose CH2 tip in the transformer model, its ×10 warning and its
 20 µV message; the scope's channel table width when the probe factor goes back down).

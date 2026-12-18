@@ -372,9 +372,13 @@ class CracklePage(QWidget):
             self.table.setRowCount(0)
             self.snip_plot.clear()
             self.snip_label.setText(SNIP_HINT)
-            for p in (self.ev_plot, self.hn_plot, self.dc_plot):
-                p.getViewBox().enableAutoRange()    # a new log: all of it, not the last
-            self.redraw()                           # log's zoom or pan (review HB13-3)
+            # a new log: all of it, not the last log's zoom or pan (review HB13-3). The x
+            # range is the events plot's: an x auto-range on a linked plot would switch the
+            # events plot's off, and the trends stayed on the first record
+            self.ev_plot.getViewBox().enableAutoRange()
+            for p in (self.hn_plot, self.dc_plot):
+                p.getViewBox().enableAutoRange(x=False, y=True)
+            self.redraw()
 
     def _reset_series(self):
         """Per channel the trend values and the events' points, grown record by record, so

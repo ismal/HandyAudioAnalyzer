@@ -164,6 +164,22 @@ def test_fl13_1_generator_scale_steps_are_limited(app):
     assert w.kdiv == pytest.approx(0.4)
 
 
+@pytest.mark.parametrize("wiring", [loop_tab.SERIES_W, loop_tab.FOOT_W])
+def test_fl13_lead_off_below_a_resonance_stays_near_the_target(app, monkeypatch, wiring):
+    """4 points/decade, an OPT resonance at 150 kHz: CH2's lead comes off at 17.8 kHz, while
+    |T| rises towards the resonance between the unwatched points. Each lost point in a row
+    halves the next drive, so the true output stays within twice the target until the
+    three-in-a-row stop (was 0.928 V pk at 56 kHz, 2.2 × the 0.424 V pk target)."""
+    state = lead_off_from(monkeypatch, 9)
+    t = make_tab(ppd=4, wiring=wiring, **LOW_RES)
+    run(app, t)
+    st = t.status.text()
+    assert "No signal at CH2 at 3 points in a row" in st, st
+    off = [(f, v) for f, v, d in state["log"] if d]
+    assert off and 1.7e4 < off[0][0] < 1.9e4            # it came off at 17.8 kHz
+    assert max(v for _, v in off) <= loop_tab.VY_HIGH * t.cfg.vy_target_pk
+
+
 # --------------------------------------------------------------------------- FL13-2
 def test_fl13_2_steep_band_end_at_few_points_per_decade(app, monkeypatch):
     """4 points/decade, an OPT resonance at 150 kHz: |T| drops 27 dB from 562 kHz to 1 MHz,
