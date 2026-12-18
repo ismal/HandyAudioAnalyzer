@@ -141,6 +141,17 @@ DRIVE_LABELS = ("Vx max", "Injection max", "Vf max")
 FIRST_VY = 10 * FIRST_VX    # V pk: the first point aims at this output (|T| taken as 10), at
                             # most half the Vy target (first_vy; review FL11-6)
 T_GUESS = 10.0
+GAIN_MAX = 40.0             # the largest plausible |Vy / injected level| at a first point far
+                            # above mid-band: |T| with the loop opened (32 dB), the closed loop's
+                            # peaking |T/(1 + T)| near the HF crossover with a C across the load
+                            # (up to ~17 seen). The blind retry of such a point is sized for it
+                            # (reviews FL14-1, XC14-1)
+MIX_RATIO = 2.0             # an averaged point whose captures' CH2 amplitudes differ by more than
+                            # this (or one of them without signal) is a lead that came off or back
+                            # during it: a mix (reviews FL13-1, FL14-2)
+DIST_HUM_HARMONICS = 6      # the distortion residual fits mains hum up to this harmonic (300 Hz,
+                            # 360 Hz), however far from f: hum is not distortion (review XC14-2) …
+DIST_HUM_SEP = 0.1          # … and however near, down to this many bins (1 / record time) from f
 FOOT_TOL = 0.02             # divider foot: Rk/Rfb taken as known to ±2 % for the polarity and
                             # the feedback amount at the reference (review FL11-2)
 SIM_KTR = 1.0
@@ -489,6 +500,7 @@ class LoopHS3(bode_hs3.HS3):
     """bode_hs3.HS3 with the resolution set per point and the last capture kept (the
     distortion check of the output)."""
     last = None
+    caps = None         # a list while the worker measures a point: (fs, CH2) of every capture
 
     def set_resolution(self, bits):
         self.scp.resolution = bits
@@ -497,6 +509,8 @@ class LoopHS3(bode_hs3.HS3):
     def acquire(self, fs, n):
         out = super().acquire(fs, n)
         self.last = out
+        if self.caps is not None:
+            self.caps.append((out[0], out[2]))
         return out
 
 
@@ -518,6 +532,7 @@ class SimLoop(bode_hs3.Simulated):
         self.amp = 0.0
         self.running = False
         self.last = None
+        self.caps = None        # as LoopHS3.caps
         self._h = {}
 
     def set_model(self, model):
@@ -589,6 +604,8 @@ class SimLoop(bode_hs3.Simulated):
             q = 2 * r / 2 ** self.resolution
             out.append(np.clip(np.round(x / q) * q, -r, r))
         self.last = (fs, out[0], out[1])
+        if self.caps is not None:
+            self.caps.append((fs, out[1]))
         return self.last
 
     def close(self):
@@ -606,6 +623,22 @@ class LoopStop(RuntimeError):
 def ch2_dead(vx, vy):
     """No signal at CH2: Vy below CH2_MIN × Vx (CH1) or CH2_FLOOR_V."""
     return not (vy >= max(CH2_FLOOR_V, CH2_MIN * vx))
+
+
+def dist_hum(f, fs, n, mains):
+    """The mains harmonics the distortion residual fits next to f: every one up to
+    DIST_HUM_HARMONICS, however far away, and as near as DIST_HUM_SEP bins. bode_hs3.hum_terms
+    leaves out those 40 bins or more away (they barely leak into the amplitude), and those
+    within 1.5 bins (not separable for the amplitude: averaged instead), but in the residual
+    5 mV pk of 50 Hz hum read as 11 % distortion at the first point's 50 mV pk, and 20 mV pk
+    stopped a sweep at 53.6 Hz as 'still distorted' (review XC14-2). For the residual a near
+    one is fitted as well: the fit's noise grows there, not its bias. Nearer than DIST_HUM_SEP
+    the hum is in f's own term, not in the residual."""
+    if not mains:
+        return []
+    T = n / fs
+    return [k * mains for k in range(1, DIST_HUM_HARMONICS + 1)
+            if k * mains < fs / 2 and abs(k * mains - f) * T >= DIST_HUM_SEP]
 
 
 class LoopWorker(QThread):
@@ -729,8 +762,8 @@ class LoopWorker(QThread):
         if last is None:
             return 0.0
         fs, _, x2 = last
-        hum = bode_hs3.hum_terms(f, fs, len(x2), self.cfg.mains)[0]
-        p, sigma = bode_hs3._fit_sine(np.asarray(x2, float), fs, f, hum)
+        p, sigma = bode_hs3._fit_sine(np.asarray(x2, float), fs, f,
+                                      dist_hum(f, fs, len(x2), self.cfg.mains))
         a = abs(p) / math.sqrt(2)
         return sigma / a if a > 0 else 0.0
 
@@ -748,12 +781,31 @@ class LoopWorker(QThread):
         last = getattr(dev, "last", None)
         if last is None:
             return math.inf, 0.0
-        fs, _, x2 = last
+        return self._ch2_fit(last[0], last[2], f)
+
+    def _ch2_fit(self, fs, x2, f):
+        """(CH2's amplitude in one capture, V pk; its noise level: DEAD_INPUT_SIGMAS standard
+        errors of the sine fit)."""
         x2 = np.asarray(x2, float)
         hum = bode_hs3.hum_terms(f, fs, len(x2), self.cfg.mains)[0]
         p, sigma = bode_hs3._fit_sine(x2, fs, f, hum)
         return (float(abs(p)),
                 bode_hs3.DEAD_INPUT_SIGMAS * sigma * math.sqrt(2.0 / max(len(x2), 1)))
+
+    def _ch2_caps(self, caps, n, f):
+        """[(amplitude, noise level)] of CH2 in each of the n captures a point averaged (the
+        last n of caps, the device's capture log); [] when not known. The amplitude with the
+        mains hum fitted as for the distortion (dist_hum): a point is averaged because hum is
+        near f, and in one capture that hum would make the amplitudes differ (review FL14-2);
+        the noise level as _ch2_last."""
+        if not caps or n < 2 or len(caps) < n:
+            return []
+        out = []
+        for fs, x2 in caps[-n:]:
+            x2 = np.asarray(x2, float)
+            p = bode_hs3._fit_sine(x2, fs, f, dist_hum(f, fs, len(x2), self.cfg.mains))[0]
+            out.append((float(abs(p)), self._ch2_fit(fs, x2, f)[1]))
+        return out
 
     def _expected_vy(self, t_exp, f, amp):
         """The output (V pk) a point should give with the generator at amp when the loop gain
@@ -776,12 +828,17 @@ class LoopWorker(QThread):
 
     def _first_retry_drive(self, f):
         """A first point far above mid-band with no signal at CH2 is measured once more at the
-        level that would give VY_HIGH × the target with |T| = T_GUESS (the output is not seen,
-        so no more than a point may reach before it is re-levelled); with a signal it is then
-        re-levelled up as usual (review FL13-4)."""
+        level that would give VY_HIGH × the target with the largest plausible gain from the
+        injection to the output, GAIN_MAX (the output is not seen: CH2's lead may be off);
+        with a signal it is then re-levelled up as usual (review FL13-4). Sized for |T| =
+        T_GUESS it drove the closed loop's peaking near the HF crossover (a C across the load)
+        to 35 × the target, and an opened loop with 30 dB of feedback past Vy max (reviews
+        FL14-1, XC14-1). With the loop closed this is below the first point's own level, so
+        only the opened loop is measured once more; the first point there already shows
+        |T/(1 + T)| down to about −50 dB."""
         zr = self._zr(f) if self.wiring == FOOT_W else 1.0
-        return min(VY_HIGH * self.cfg.vy_target_pk / drive_gain(self.wiring, T_GUESS, zr),
-                   self.cfg.vx_max)
+        g_max = GAIN_MAX * (zr if self.wiring == FOOT_W else 1.0)
+        return min(VY_HIGH * self.cfg.vy_target_pk / g_max, self.cfg.vx_max)
 
     def _set_kdiv(self, k, ref):
         """The generator scale from an accepted reading, at most KDIV_STEP from ref (the scale
@@ -823,6 +880,7 @@ class LoopWorker(QThread):
         # FL13-4). Not below: |T| falls slowly towards 1 Hz, so a dead CH2 there is a lead off
         may_retry = first and not self._first_mid_band() and f > F_REF
         kref = self.kdiv if self._kdiv_set else None     # (review FL13-1)
+        again = True        # a lead that came back during an averaged point: measured again
         while True:
             if self._stop:
                 raise Aborted
@@ -841,7 +899,12 @@ class LoopWorker(QThread):
                      lambda: self._abort_check(dev))
                 args = SimpleNamespace(mode="transfer", mains=c.mains, record_length=RECORD_N,
                                        periods=10 if slow else 20, amplitude=amp)
-                r = bode_hs3.measure_point(dev, f_act, args, rng)
+                dev.caps = []                    # CH2 of each capture (review FL14-2)
+                try:
+                    r = bode_hs3.measure_point(dev, f_act, args, rng)
+                    caps = dev.caps
+                finally:
+                    dev.caps = None
             except Aborted:
                 if self._stop or not self._restart:
                     raise
@@ -860,19 +923,32 @@ class LoopWorker(QThread):
             dead2 = ch2_dead(vin, vy) or vy <= noise2
             # a lead that came off during the captures of an averaged point: the average is
             # still above the floor, but the last capture has nothing. Its H is a mix, so it
-            # gives neither T nor the generator scale (review FL13-1)
-            mixed = (not dead2 and r.get("captures", 1) > 1
-                     and (ch2_dead(vin, a_last) or a_last <= noise2))
+            # gives neither T nor the generator scale (review FL13-1). The same for one that
+            # came back during them: any capture without signal, or amplitudes more than
+            # MIX_RATIO apart. Its average (1/8 of the output with the lead back for the last
+            # capture only) drove the up re-level to 8 × the target (review FL14-2)
+            n_cap = int(r.get("captures", 1) or 1)
+            each = self._ch2_caps(caps, n_cap, f_act)
+            a_max = max((a for a, _ in each), default=0.0)
+            mixed = (not dead2 and n_cap > 1
+                     and ((ch2_dead(vin, a_last) or a_last <= noise2)
+                          or any(ch2_dead(vin, a) or a <= nz for a, nz in each)
+                          or (bool(each) and a_max > MIX_RATIO * min(a for a, _ in each))))
             dead2 = dead2 or mixed
+            # with CH2 seen in the last capture (the lead back) the point is measured once
+            # more at the same level, not counted lost
+            back = mixed and not (ch2_dead(vin, a_last) or a_last <= noise2)
             # … but only where CH2 should clearly have seen a signal does it count towards the
             # stop: at a band end driven at Vx max an output below the floor is the expected
             # small signal, left out as before (review FL12-1)
             lost2 = dead2 and (self._expected_vy(t_exp, f_act, amp)
                                >= CH2_SEEN * max(CH2_FLOOR_V, CH2_MIN * vin, noise2))
-            if vy > c.vy_cap_pk:
+            # the largest capture of a mix shows the output better than its average
+            vy_seen = max(vy, a_max) if mixed else vy
+            if vy_seen > c.vy_cap_pk:
                 raise LoopStop(
-                    f"Stopped: the amplifier output reached {vy / math.sqrt(2):.3g} V rms at "
-                    f"{fmt_freq(f_act)} ({vx * 1e3:.3g} mV pk {self.at}), above the limit of "
+                    f"Stopped: the amplifier output reached {vy_seen / math.sqrt(2):.3g} V rms "
+                    f"at {fmt_freq(f_act)} ({vx * 1e3:.3g} mV pk {self.at}), above the limit of "
                     f"{c.vy_cap_pk / math.sqrt(2):.3g} V rms (Vy max, and Max. output power "
                     f"into the load on the Amplifier tab). Check the wiring: {self._hint()}.")
             dist = self._distortion(dev, f_act) if vy >= DIST_MIN_V and not mixed else 0.0
@@ -908,6 +984,11 @@ class LoopWorker(QThread):
                 factor = 0.3 if clip else 0.5 if dist > DIST_MAX else 0.9 * target / vy
                 vx_want = max(VX_MIN_RELEVEL, vx * factor)
                 self.status.emit(f"{fmt_freq(f_act)}: output {why}, measured again lower…")
+                continue
+            if back and again:
+                again = False
+                self.status.emit(f"{fmt_freq(f_act)}: CH2 came back during the point, "
+                                 "measured again…")
                 continue
             if may_retry and dead2:
                 may_retry = False
@@ -1035,13 +1116,17 @@ class LoopWorker(QThread):
         if (p["dead_ch2"] or not _finite(p["gain_db"])
                 or (mid and p["gain_db"] < MIN_T_FIRST_DB)):
             g = _fmt(p["gain_db"], ".1f", " dB", "no signal")
+            # far above mid-band |T| may be below what CH2 sees; below it |T| falls slowly
+            # towards 1 Hz, so there no signal is a lead off or the wiring (review XC14-3).
+            # Whether |T| is small is not known: the lead may as well be off (review XC14-1)
+            above = not mid and p["freq_hz"] > F_REF
             raise LoopStop(
                 (f"Hardly any loop gain at CH2: |T| at {fmt_freq(p['freq_hz'])} is {g} "
                  if mid else f"No signal at CH2 at {fmt_freq(p['freq_hz'])}, the first "
                  "point" + (", even measured once more higher " if p["relevels"] else " "))
                 + f"(Vy {p['vy_pk'] * 1e3:.3g} mV pk for CH1 {p['vx_pk'] * 1e3:.3g} mV pk). "
-                + ("" if mid else "|T| may be too small there to be seen: start the sweep "
-                   "nearer 1 kHz. ")
+                + ("Either CH2's lead is off, or |T| may be too small there to be seen: then "
+                   "start the sweep nearer 1 kHz. " if above else "")
                 + ("Check that CH2 is on the secondary tap Rfb came from, that the amplifier "
                    "is on and warmed up, and that X feeds the cathode through Rfb."
                    if self.wiring == OPEN_W else

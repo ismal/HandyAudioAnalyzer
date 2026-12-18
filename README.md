@@ -131,7 +131,7 @@ light and dark themes.
 | ![THD vs frequency](docs/screenshots/thd_vs_frequency.png) | ![Square & stability](docs/screenshots/square_stability.png) |
 | **XY transfer** (simulated push-pull amplifier, 6 W) | **Bias & balance** (cathode currents, simulated) |
 | ![XY transfer](docs/screenshots/xy_transfer.png) | ![Bias & balance](docs/screenshots/bias_balance.png) |
-| **Test sequence** (simulated, all steps done) | **Feedback loop** (loop gain, simulated, what-if Cfb 100 pF) |
+| **Test sequence** (simulated; THD vs power stopped at its 10 % THD limit) | **Feedback loop** (loop gain, simulated, what-if Cfb 100 pF) |
 | ![Test sequence](docs/screenshots/sequence.png) | ![Feedback loop](docs/screenshots/feedback_loop.png) |
 
 Oscilloscope, FFT and Distortion: real HS3-10 measurements (generator connected straight to the

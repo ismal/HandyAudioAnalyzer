@@ -879,11 +879,15 @@ Simulate), so the foot is driven at a few millivolts. Live trim is not offered w
    (100 Hz … 10 kHz, e.g. the top of a sweep that ends at 500 Hz) is mid-band: it is checked
    as at 1 kHz. A sweep that starts farther away may start where |T| is already small, so
    there only a signal at CH2 is needed, and an output below the target is measured once more,
-   higher, as at the other points. Above 10 kHz a first point with no signal at CH2 is first
-   measured once more at the level that would give twice the target if |T| were 10; only if
-   CH2 still sees nothing does the run stop, saying that |T| may be too small there and to
-   start the sweep nearer 1 kHz. An output only above twice the target is measured again
-   lower, as at the other points.
+   higher, as at the other points. Above 10 kHz, with the loop opened, a first point with no
+   signal at CH2 is first measured once more at the level that would give twice the target if
+   |T| were 40, the most an amplifier plausibly has there (the output is not watched: CH2's
+   lead may be off). Series injection and the divider foot are not measured again blind: their
+   first point already shows a small |T|, and the closed loop may peak there (a C across the
+   load). If CH2 still sees nothing, the run stops, saying that either CH2's lead is off or |T|
+   may be too small there, and then to start the sweep nearer 1 kHz. Below 100 Hz no signal at
+   CH2 is a lead off or the wiring: the run stops with the wiring checks only. An output only
+   above twice the target is measured again lower, as at the other points.
 3. **Up to the stop frequency, then down to the start frequency.** At each point the injected
    level is Vx = Vy target / |T| of the neighbouring point (2 mV … Vx max), so the output stays
    near the target where T is large and the signal stays well above the noise where it is
@@ -906,9 +910,12 @@ a band end driven at Vx max, where |T| is so small that only an output near CH2'
 expected (an output transformer rolling off steeply towards 2 MHz; |T| is taken to go on falling
 at the slope of the last two valid points, so a few points per decade are enough), such points
 are left out and the run goes on. A point that averages several captures (near a mains
-harmonic) and whose last capture has no signal at CH2 counts as a point without signal: a lead
-that comes off during it does not change the generator level of the next points, which never
-moves more than a factor of 2 from one point to the next. After a point where CH2 should have
+harmonic) is checked capture by capture. If its last capture has no signal at CH2 it counts as
+a point without signal: a lead that comes off during it does not change the generator level of
+the next points, which never moves more than a factor of 2 from one point to the next. If an
+earlier capture has none, or the captures' CH2 amplitudes differ by more than 2:1 while the
+last one has a signal (a lead that came back during it), the point is measured once more at
+the same level before it is used, and its largest capture counts for the Vy max limit. After a point where CH2 should have
 seen a signal and did not, each such point in a row halves the next point's level, as |T| may
 rise towards a resonance while the output is not watched. Leaving the tab does not stop a full
 sweep; it stops a live trim.
@@ -1019,7 +1026,9 @@ a row then warns that the gain margin drops.
   the accuracy is not characterised, and below 1 Hz nothing is measured: a low-frequency
   crossover below 1 Hz shows as a coverage warning.
 - With the loop open the output hum is 20–30 dB higher than usual; the hum terms of the fit
-  handle it.
+  handle it. For the distortion check (a sine-fit residual over 10 %) the fit takes every mains
+  harmonic up to the 6th (300 Hz, or 360 Hz at 60 Hz), however far from or near to the
+  measured frequency, so hum is not read as distortion.
 - A Zobel on the primary, or any change inside the forward path, must be measured, not
   predicted. A 16 Ω feedback tap with the load on the 8 Ω tap is a two-port: the load
   prediction does not hold.
@@ -1524,29 +1533,32 @@ secondary tap of the nominal load and CH2, both 1:1; the secondary's common to g
 primary stays open: the output tubes cold or out. The primary carries up to n × the generator
 voltage (12.5 V pk at 25 : 1 and 0.5 V pk), from a source of about 100 kΩ.
 
-The sweep checks the probe settings against this wiring: CH1 (through its probe setting)
-above 1.5 × the generator level, or CH2 above 1.5 × CH1 (a passive secondary reads less than
-the generator), stops it with an error. Set both probes to 1× for direct leads: a ×10 kept from
+The sweep checks the probe settings against this wiring: CH1 (through its probe setting) above
+1.5 × the generator level, or CH2 above 1.5 × CH1 (a passive secondary reads less than the
+generator), stops it with an error. Set both probes to 1× for direct leads: a ×10 kept from
 *Output transformer (unpowered)* reads the secondary 10 × too high. That check sees a ×10
 setting on a 1:1 lead only where the secondary reads above 15 % of CH1 (|Z| above 0.18 × the
 series resistor). Through a series resistor above 1 kΩ, Start refuses CH2 above 1×; through
 less, a model measured with CH2 above 1× carries a red warning in the Result box (and in the
-Feedback loop's Zs note), because a secondary with a shorted turn reads that low and would
-give a model 10 × off without its shorted-turn warning. CH2 must carry the generator's signal at three frequencies at
-least: there it reads 1 % of CH1 or more through a series resistor up to 100 Ω; through more,
-the bar is a secondary of 1 Ω (0.1 % through 1 kΩ), but never below 0.1 % of CH1 or 20 µV at
-the HS3 input (CH2's noise and crosstalk), and at the end of the sweep the largest such
-readings are read again at half the level and must give the same CH2 / CH1 within 30 % (size
-and phase): mains hum on a floating probe tip does not follow the generator. Otherwise the
-sweep ends with *No signal on CH2* (probe tip or ground clip off the secondary). When the
-readings pass the percentage but CH2 stays below 20 µV at the HS3 input, the sweep ends with
-*Too little signal on CH2* instead: raise the generator level or use a smaller series
-resistor. A probe tip off the secondary but next to the generator lead picks the generator up
-through a picofarad or so: CH2 / CH1 then rises up to the HS3 input's own corner (about
-1–3 kHz) and stays flat and in phase above it, a shape no secondary has (its winding
-capacitance pulls the impedance down above the peak, its leakage inductance up at the top).
-When the readings follow that shape within 2 %, the sweep ends with *No signal on CH2 from
-the secondary*. In all these cases no model is fitted.
+Feedback loop's Zs note), because a secondary with a shorted turn reads that low and would give
+a model 10 × off without its shorted-turn warning. CH2 must carry the generator's signal at
+three frequencies at least: there it reads 1 % of CH1 or more through a series resistor up to
+100 Ω; through more, the bar is a secondary of 1 Ω (0.1 % through 1 kΩ), but never below 0.1 %
+of CH1 or 20 µV at the HS3 input (CH2's noise and crosstalk), and at the end of the sweep the
+largest such readings are read again at half the level (at twice the level where CH2 would read
+below 40 µV at half of it) and must give the same CH2 / CH1 within 30 % (size and phase): mains
+hum on a floating probe tip does not follow the generator. Otherwise the sweep ends with *No
+signal on CH2* (probe tip or ground clip off the secondary). When the readings pass the
+percentage but CH2 stays below 20 µV at the HS3 input, or reads too little for that second
+reading (below 40 µV in it), the sweep ends with *Too little signal on CH2* instead: raise the
+generator level or use a smaller series resistor. A probe tip off the secondary but next to the
+generator lead picks the generator up through a picofarad or so: CH2 / CH1 then rises up to the
+HS3 input's own corner (about 1–3 kHz) and stays flat and in phase above it, a shape no
+secondary has (its winding capacitance pulls the impedance down above the peak, its leakage
+inductance up at the top). When the readings follow that shape within 2 %, through at most
+10 pF and with the corner inside 100 Hz … 20 kHz, the sweep ends with *No signal on CH2 from the
+secondary*. Readings close to a mains harmonic count only where they fit the shape, so a few mV
+of hum on the floating tip do not hide the pickup. In all these cases no model is fitted.
 
 | Setting | Meaning |
 |---|---|
@@ -1588,8 +1600,9 @@ permeability is at its initial value; at a working level Lp is usually 2–5 × 
 again close to saturation), so the predicted low end is pessimistic. The leakage inductance and
 the capacitance do not depend on the level.
 
-*Export CSV…* writes the sweep (H, the levels, the impedance) and the model's values at the
-secondary and the primary.
+*Export CSV…* writes the CH1 / CH2 probe settings of the sweep, the Result box's warnings (CH2
+above 1×, a poor fit, a low Rc) or why there is no model, the sweep (H, the levels, the
+impedance) and the model's values at the secondary and the primary.
 
 **For the Feedback loop tab**: with the turns ratio and Source (ra-a) set, the model gives the
 amplifier's open-loop source impedance at the secondary, Zs. On the Feedback loop tab, *What-if
@@ -2964,30 +2977,35 @@ with the amplifier switched off, then switch it on.
 | Duration | 5 min … 8 h, or *Until Stop* (default 30 min) |
 | Event at | Default 8 × the noise: an event is the output above 1 kHz exceeding this many times its noise. Lower finds smaller clicks, and more false ones |
 
-**How it measures**: records of 0.67 s (16 bit, 97.7 kSa/s), one after the other; the HS3
-cannot record during its dead time between records (the summary gives the share recorded,
-about 97 %). Per record and channel: the DC (the mean), hum and noise (as on the Hum & noise
-page), and the events: the record high-passed at 1 kHz (above the hum and the rectifier buzz),
-its noise measured robustly in blocks of 5 ms (median absolute deviation; a block with a peak
-beyond 6 × its noise holds an event and does not count), and every stretch beyond the threshold
-times the noise of the clean blocks within about 20 ms, joined when less than 5 ms apart. So the threshold follows a real change of the noise at once (the amplifier switched on, standby
-to operate, the volume turned up), and crackle, however dense, does not raise its own threshold.
-A noise-like or ringing burst (a frying resistor, a parasitic oscillation) peaks at only a few
-times its own noise, so its blocks would look clean. A run of blocks whose noise is more than
-2.5 × the noise around it (within about 250 ms, or the median noise of the last 30 records if
-that is lower) is therefore a *burst* when it comes back down: its blocks do not count, and
-their threshold is the noise on either side of it (at the start of a record, the median noise
-of the last 30 records). Whether a rise at the end of a record comes back down is seen at the
-start of the next one, so each record is analysed, and shown, once the next one is in (the
-last one when the log ends). A rise still there in the next record, or lasting more than
-0.5 s, is a new noise level, and so are loud blocks that alternate with quiet ones (a
-rectifier buzz ringing after each charging pulse). So a burst of a few ms up to 0.5 s is found
-however loud, also at the start or the end of a record; one that runs on into the next record
-is found there, from that record's start. A
-record with no clean block, or with many small pops, uses the lower of its own noise and the
-median of the last 30 records'. Under 2 ms is a *click*, longer a
-*burst*. An event with one in the other channel within 3 ms is marked **both**. The first 400
-events keep their waveform (10 ms before, 40 ms after).
+**How it measures**: records of 0.67 s (16 bit, 97.7 kSa/s), one after the other; each record
+is analysed while the next one is recorded, so only the HS3's dead time between records is not
+recorded (the summary gives the share recorded, about 97 %; less on a PC that needs more than
+0.67 s to analyse a record). Per record and channel: the DC (the mean), hum and noise (as on
+the Hum & noise page), and the events: the record high-passed at 1 kHz (above the hum and the
+rectifier buzz), its noise measured robustly in blocks of 5 ms (median absolute deviation; a
+block with a peak beyond 6 × its noise holds an event and does not count), and every stretch
+beyond the threshold times the noise of the clean blocks within about 20 ms, joined when less
+than 5 ms apart. So the threshold follows a real change of the noise at once (the amplifier
+switched on, standby to operate, the volume turned up), and crackle, however dense, does not
+raise its own threshold. A noise-like or ringing burst (a frying resistor, a parasitic
+oscillation) peaks at only a few times its own noise, so its blocks would look clean. A run of
+blocks whose noise is more than 2.5 × the noise around it (within about 250 ms, or the median
+noise of the last 30 records if that is lower) is therefore a *burst* when it comes back down:
+its blocks do not count, and their threshold is the noise on either side of it (at the start of
+a record, the median noise of the last 30 records). Whether a rise at the end of a record comes
+back down is seen at the start of the next one, so each record is analysed, and shown, once the
+next one is in (the last one when the log ends). A rise still there in the next record, or
+lasting more than 0.5 s, is a new noise level, and so are loud blocks that alternate with quiet
+ones (a rectifier buzz ringing after each charging pulse); a burst on such a buzz is still
+found by its own unbroken run of loud blocks. So a burst of a few ms up to 0.5 s is found
+however loud, also on a rectifier buzz and at the start or the end of a record. One that ends
+in the next record's first 10 ms or so is found in its own record; one that runs on further is
+found in the next record, from that record's start. Only a burst still going on in the last
+5 ms of the log is not counted: nothing after it shows that it ends. A record with no clean
+block, or with many small pops, uses the lower of its own noise and the median of the last 30
+records'. Under 2 ms is a *click*, longer a *burst*. An event with one in the other channel
+within 3 ms is marked **both**. The first 400 events keep their waveform (10 ms before, 40 ms
+after).
 
 The log goes on when another tab is shown (the HS3 stays busy); Stop or Stop all (F12) ends
 it, and it ends by itself at the chosen duration.
@@ -3178,7 +3196,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2284 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2330 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3276,11 +3294,18 @@ transformer model's CH2 check through a large series resistor, with a ×10 setti
 mains hum on a floating tip; the scope readout as start-up tab; a supply that fails under
 load in B+ sag); and the thirteenth review's fixes (`test_fix13_*.py`: a CH2 lead coming off
 during an averaged Feedback loop point with series injection, the band end at few points per
-decade, the wiring check for a mid-band first point, a sweep starting far above the
-crossover, a lead coming off below a resonance, the what-if kept or cleared by what it used; crackle bursts at a record's start or
-end and up to 0.5 s long, a rectifier buzz that is not a burst, a new log's plots showing all
-of it; capacitive pickup on a loose CH2 tip in the transformer model, its ×10 warning and its
-20 µV message; the scope's channel table width when the probe factor goes back down).
+decade, the wiring check for a mid-band first point, a sweep starting far above the crossover,
+a lead coming off below a resonance, the what-if kept or cleared by what it used; crackle
+bursts at a record's start or end and up to 0.5 s long, a rectifier buzz that is not a burst, a
+new log's plots showing all of it; capacitive pickup on a loose CH2 tip in the transformer
+model, its ×10 warning and its 20 µV message; the scope's channel table width when the probe
+factor goes back down). And the fourteenth review's fixes (`test_fix14_*.py`: the blind
+re-measure of a first Feedback loop point above 10 kHz kept within twice the target, a CH2 lead
+coming back during an averaged point, mains hum not read as distortion, the refusal text below
+100 Hz; a crackle burst on a rectifier buzz, at a record's edge and in the log's last record,
+records analysed while the next one is recorded; the transformer model's pickup check with hum
+and on a shorted-turn transformer, its re-read of quiet points and the probe settings and
+warnings in its CSV).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

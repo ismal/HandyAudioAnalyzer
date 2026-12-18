@@ -298,6 +298,23 @@ def rc_low(p, rl):
     return k if k < RC_MIN_LOAD else None
 
 
+def model_warnings(res, rl):
+    """The Result box's warnings on the model as plain text (for the Result box and the
+    CSV, review OD14-4): a fit shown in red, and an Rc low against the load rl."""
+    out = []
+    if fit_colour(res) == BAD:
+        # the phase counts as well (review OT11-3); a shorted turn fits, see Rc below
+        out.append("The model does not fit well: a load or a Zobel left on the secondary, "
+                   "or a second resonance. The values are rough.")
+    k = rc_low(res["p"], rl)
+    if k is not None:
+        # a shorted turn or a load fits perfectly as a low Rc (review OT11-2)
+        out.append(f"Core loss Rc is only {k:.2g} × the {rl:g} Ω load (a healthy "
+                   f"transformer: well above {RC_MIN_LOAD:g} ×): a shorted turn, or a load "
+                   "left on the secondary.")
+    return out
+
+
 def summary_html(res, n, n_note, ra, rl):
     """The Result box: the model (at the primary when n is known), its fit, and the
     predicted bandwidth for ra and rl."""
@@ -323,18 +340,7 @@ def summary_html(res, n, n_note, ra, rl):
     col = fit_colour(res)
     lines.append(f"<span style='color:{col}'>fit: {res['rms_db']:.2f} dB, {res['rms_deg']:.1f}° "
                  f"rms over {res['n_points']} points</span>")
-    if col == BAD:
-        # the phase counts as well (review OT11-3); a shorted turn fits, see Rc below
-        lines.append(f"<span style='color:{BAD}'>The model does not fit well: a load or a "
-                     "Zobel left on the secondary, or a second resonance. The values are "
-                     "rough.</span>")
-    k = rc_low(p, rl)
-    if k is not None:
-        # a shorted turn or a load fits perfectly as a low Rc (review OT11-2)
-        lines.append(f"<span style='color:{BAD}'>Core loss Rc is only {k:.2g} × the "
-                     f"{rl:g} Ω load (a healthy transformer: well above "
-                     f"{RC_MIN_LOAD:g} ×): a shorted turn, or a load left on the secondary."
-                     "</span>")
+    lines += [f"<span style='color:{BAD}'>{w}</span>" for w in model_warnings(res, rl)]
     if n and ra:
         lo, hi, pk, fpk = bandwidth(p, n, ra, rl)
         # lo None: the response stays within 3 dB down to RESP_F[0] (review OT11-6)

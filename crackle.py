@@ -14,6 +14,8 @@ Stop all) ends it.
 import csv
 import math
 import os
+import queue
+import threading
 import time
 from types import SimpleNamespace
 
@@ -198,7 +200,7 @@ class CrackleWorker(QThread):
                 """Analyse the held record (caps, high-passed ys). A loud run at its end is
                 a burst only when the next record (nxt: high-passed) starts back at the
                 noise (review HB13-1): so each record is analysed, and shown, when the next
-                one is in, the last when the log ends."""
+                one is in, the last when the log ends. Returns the record and the status."""
                 nonlocal n_ev
                 rec = dict(run=c.run, t=t_rec, dur=n / fs, ch={}, events=[])
                 for i, ch in enumerate(c.channels):
@@ -214,28 +216,74 @@ class CrackleWorker(QThread):
                     rec["events"] += ev
                 ca.mark_both(rec["events"])
                 n_ev += len(rec["events"])
-                self.record.emit(rec)
                 total = "" if c.duration is None else f" / {fmt_clock(c.duration)}"
-                self.status.emit(f"Logging {fmt_clock(t_rec + n / fs)}{total} · {n_ev} "
-                                 f"event{'s' if n_ev != 1 else ''}")
+                return rec, (f"Logging {fmt_clock(t_rec + n / fs)}{total} · {n_ev} "
+                             f"event{'s' if n_ev != 1 else ''}")
 
-            held = None             # the last record, analysed once the next one is in
+            # The records are analysed in a second thread while the next one is captured, so
+            # the analysis (about 0.2 s a record) does not add to the HS3's dead time between
+            # records (review HB14-4). This thread alone uses the instrument and emits the
+            # signals; the analysis thread alone touches tracker, tails and n_ev.
+            todo = queue.Queue(maxsize=2)   # captured (t_rec, caps); None: the log ends
+            done = queue.Queue()            # (record, status), or the analysis's error
+
+            def analyse():
+                held = None         # the last record, analysed once the next one is in
+                try:
+                    while (item := todo.get()) is not None:
+                        t_rec, caps = item
+                        ys = [ca.highpass(x, fs) for x in caps]
+                        if held is not None:
+                            h, held = held, None
+                            done.put(finish(*h, ys))
+                        held = (t_rec, caps, ys)
+                    if held is not None:        # the log's last record: nothing after it
+                        done.put(finish(*held, None))
+                except BaseException as e:
+                    done.put(e)
+
+            def emit_done():
+                """Emit the records analysed so far; raise the analysis's error."""
+                while True:
+                    try:
+                        item = done.get_nowait()
+                    except queue.Empty:
+                        return
+                    if isinstance(item, BaseException):
+                        raise item
+                    self.record.emit(item[0])
+                    self.status.emit(item[1])
+
+            def put(item):
+                while ana.is_alive():           # (once it is not, its error is in done)
+                    try:
+                        todo.put(item, timeout=0.05)
+                        return
+                    except queue.Full:
+                        emit_done()
+
+            def polling():
+                emit_done()
+                return self._stop
+
+            ana = threading.Thread(target=analyse, name="crackle-analysis", daemon=True)
+            ana.start()
             t_start = dev.elapsed()
             try:
                 while not self._stop:
                     t_rec = dev.elapsed() - t_start
                     if c.duration is not None and t_rec >= c.duration:
                         break
-                    caps = dev.capture(self._stopping)
-                    ys = [ca.highpass(x, fs) for x in caps]
-                    if held is not None:
-                        h, held = held, None
-                        finish(*h, ys)
-                    held = (t_rec, caps, ys)
+                    caps = dev.capture(polling)
+                    put((t_rec, caps))
+                    emit_done()
             finally:
-                if held is not None:            # the log's last record: nothing after it
-                    h, held = held, None
-                    finish(*h, None)
+                # the records still in the queue, and the last one with nothing after it
+                try:
+                    put(None)
+                finally:
+                    ana.join()
+                emit_done()
             self.status.emit("Stopped" if self._stop else "Done")
         except InterruptedError:
             self.status.emit("Stopped")
