@@ -141,12 +141,18 @@ def test_xc11_3_opened_loop_ch2_lost_after_four_points(app, monkeypatch):
     """XC11-3's case: CH2 lost after 4 points of a default run; no later point is driven at
     Vx max and the true output stays below Vy max (was 46 points at 1 V pk, 9.06 V pk out)."""
     log = true_output_log(monkeypatch)
+    orig = loop_tab.LoopWorker._emit
+    sent = []
+
+    def emit(self, p, done, total):                 # the lead comes off in the worker thread
+        orig(self, p, done, total)                   # right after its 4th point, not whenever
+        sent.append(p)                               # the GUI thread gets to it (that raced:
+        if len(sent) == 4:                           # a late lead-off fell at the band end)
+            self.dev.dead_ch2 = True
+    monkeypatch.setattr(loop_tab.LoopWorker, "_emit", emit)
     t = make_tab(ppd=8)
-    t.start()
-    wait_done(app, t, until=lambda: len(t.points) >= 4)
-    n0 = len(t.points)
-    t.worker.dev.dead_ch2 = True
-    wait_done(app, t)
+    run(app, t)
+    n0 = 4
     later = t.points[n0:]
     assert len(later) < loop_tab.DEAD_IN_ROW + 1
     assert all(p["vx_pk"] < 0.7 * t.vx_max.value() for p in later)

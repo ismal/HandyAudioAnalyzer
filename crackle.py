@@ -191,19 +191,25 @@ class CrackleWorker(QThread):
             k = [1.0, 1.0] if c.simulate else list(dev.k)
             rng = {ch: dev.set_range(c.range * k[ch], ch) for ch in c.channels}
             tracker = ca.SigmaTracker()
+            tails = {}
             n_ev = 0
-            t_start = dev.elapsed()
-            while not self._stop:
-                t_rec = dev.elapsed() - t_start
-                if c.duration is not None and t_rec >= c.duration:
-                    break
-                caps = dev.capture(self._stopping)
+
+            def finish(t_rec, caps, ys, nxt):
+                """Analyse the held record (caps, high-passed ys). A loud run at its end is
+                a burst only when the next record (nxt: high-passed) starts back at the
+                noise (review HB13-1): so each record is analysed, and shown, when the next
+                one is in, the last when the log ends."""
+                nonlocal n_ev
                 rec = dict(run=c.run, t=t_rec, dur=n / fs, ch={}, events=[])
                 for i, ch in enumerate(c.channels):
-                    st, ev = ca.analyze_record(caps[i], fs, c.mains, tracker.ref(ch),
-                                               c.factor, t_rec, ch, rng[ch],
-                                               snippets=n_ev < MAX_SNIPPETS)
+                    ref = tracker.ref(ch)
+                    st, ev = ca.analyze_record(
+                        caps[i], fs, c.mains, ref, c.factor, t_rec, ch, rng[ch],
+                        snippets=n_ev < MAX_SNIPPETS, prev_tail=tails.get(ch, 0),
+                        next_noise=None if nxt is None else ca.head_noise(nxt[i], fs, ref),
+                        y=ys[i])
                     tracker.add(ch, st["sigma"])
+                    tails[ch] = st["tail"]
                     rec["ch"][ch] = st
                     rec["events"] += ev
                 ca.mark_both(rec["events"])
@@ -212,6 +218,24 @@ class CrackleWorker(QThread):
                 total = "" if c.duration is None else f" / {fmt_clock(c.duration)}"
                 self.status.emit(f"Logging {fmt_clock(t_rec + n / fs)}{total} · {n_ev} "
                                  f"event{'s' if n_ev != 1 else ''}")
+
+            held = None             # the last record, analysed once the next one is in
+            t_start = dev.elapsed()
+            try:
+                while not self._stop:
+                    t_rec = dev.elapsed() - t_start
+                    if c.duration is not None and t_rec >= c.duration:
+                        break
+                    caps = dev.capture(self._stopping)
+                    ys = [ca.highpass(x, fs) for x in caps]
+                    if held is not None:
+                        h, held = held, None
+                        finish(*h, ys)
+                    held = (t_rec, caps, ys)
+            finally:
+                if held is not None:            # the log's last record: nothing after it
+                    h, held = held, None
+                    finish(*h, None)
             self.status.emit("Stopped" if self._stop else "Done")
         except InterruptedError:
             self.status.emit("Stopped")
@@ -348,7 +372,9 @@ class CracklePage(QWidget):
             self.table.setRowCount(0)
             self.snip_plot.clear()
             self.snip_label.setText(SNIP_HINT)
-            self.redraw()
+            for p in (self.ev_plot, self.hn_plot, self.dc_plot):
+                p.getViewBox().enableAutoRange()    # a new log: all of it, not the last
+            self.redraw()                           # log's zoom or pan (review HB13-3)
 
     def _reset_series(self):
         """Per channel the trend values and the events' points, grown record by record, so

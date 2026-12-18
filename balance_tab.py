@@ -102,7 +102,26 @@ OPT_PROBE_RS_MAX = 1e3    # the OT11-4 check sees a CH2 setting 10 × the wiring
                           # Lp-C peak above 0.18 × Rs: 176 Ω through 1 kΩ (the simulator's 480 Ω
                           # peak was caught up to 2.7 kΩ). Above it a CH2 probe setting above 1×
                           # cannot be checked: 4.7 kΩ with ×10 on a 1:1 lead gave a green fit
-                          # with every value 10 × off, so Start refuses it (review OD12-2)
+                          # with every value 10 × off, so Start refuses it (review OD12-2).
+                          # Through less, a secondary below 0.18 × Rs (a shorted turn) is not
+                          # checked either: a sweep with CH2 above 1× says so in the Result
+                          # box (review OD13-2)
+OPT_PICKUP_TOL = 0.02     # a CH2 tip off the secondary, coupled to the generator lead through
+OPT_PICKUP_FC = (100.0, 20e3)  # Cc (about a pF), reads H = sCc / (G + s(Cin + Cc)):
+OPT_PICKUP_SPAN = 3.0     # H / (1 - H) = a × s τ / (1 + s τ), a first-order high pass with its
+                          # corner at the HS3 input's own 1 / 2π R Cin (100 Hz … 20 kHz), real
+                          # and flat above it. Through more than 100 Ω the bars of OD12-1 let it
+                          # pass: Cc 0.5 pF through 470 Ω gave a green model (review OD13-1);
+                          # from 1.2 pF it passed the 1 % bar through 100 Ω as well. A
+                          # secondary never has that shape: its winding capacitance pulls |Z|
+                          # down above the Lp-C peak, its leakage inductance up at the top, its
+                          # winding resistance holds the low end. Pickup when the live points
+                          # fit it within OPT_PICKUP_TOL (rms of the relative complex misfit:
+                          # pickup 0.2-0.8 %; secondaries with or without a shorted turn, a load
+                          # or Zobel left on, a resistor ≥ 3.6 %, that one with a tenth of the
+                          # usual C and leakage, swept to 20 kHz only), one of them at or below
+                          # 2 × the corner (the rise is seen) and OPT_LIVE_MIN at 3 × it or
+                          # above, spanning OPT_PICKUP_SPAN (the flat part is seen)
 # a value measured in (or out of) Simulate is not used for runs of the other kind (review
 # OS11-2 / XC11-2 / OT11-5 / XC11-6, the pattern of the open calibration BIC10-6)
 TURNS_SIM_WHY = {
@@ -355,13 +374,20 @@ def opt_live(h, k, v2, rs):
     k = CH2 / CH1 probe) at least opt_h_min(rs), and CH2 at the HS3 input (v2, V pk) above
     its own floor, CH2_DEAD_FRACTION of CH1 and OPT_CH2_MIN_VPK (review OD12-1). Whether it
     is the generator's signal and not hum, the sweep's re-reads tell (_optm_vouch, OD12-3)."""
+    return opt_bar(h, k, rs) and v2 >= OPT_CH2_MIN_VPK
+
+
+def opt_bar(h, k, rs):
+    """opt_live without CH2's level floor: |H| at least opt_h_min(rs), and the raw CH2 / CH1
+    at the HS3 inputs at least CH2_DEAD_FRACTION. A point that passes this but not opt_live
+    is quiet only because CH2 reads below OPT_CH2_MIN_VPK at the HS3 input (review OD13-3)."""
     try:
         h = abs(h)
     except TypeError:
         return False
     if not math.isfinite(h) or not k:
         return False
-    return h >= opt_h_min(rs) and h / k >= CH2_DEAD_FRACTION and v2 >= OPT_CH2_MIN_VPK
+    return h >= opt_h_min(rs) and h / k >= CH2_DEAD_FRACTION
 
 
 def opt_dead(live):
@@ -369,6 +395,41 @@ def opt_dead(live):
     on CH2 at fewer than OPT_LIVE_MIN of them is no signal on CH2 (review XC11-6)."""
     live = [bool(x) for x in live if x is not None]
     return bool(live) and sum(live) < min(OPT_LIVE_MIN, len(live))
+
+
+_PICKUP_FC = np.geomspace(OPT_PICKUP_FC[0], OPT_PICKUP_FC[1], 121)
+
+
+def opt_pickup(f, h):
+    """Output transformer model: whether the live points (frequencies f, H = CH2 / CH1 with
+    the probe factors) are capacitive pickup of the generator on a CH2 tip off the
+    secondary rather than a secondary (review OD13-1): H / (1 - H) fits a first-order high
+    pass a × jf/fc / (1 + jf/fc), a real, fc in OPT_PICKUP_FC, within OPT_PICKUP_TOL, with
+    a point at or below 2 fc (where it reads 90 % of the flat part: the rise is seen, a
+    resistor's flat |Z| is not taken) and OPT_LIVE_MIN points from 3 fc up spanning
+    OPT_PICKUP_SPAN.
+    Returns dict(fc, h (the flat |H|), f_lo, f_hi (the flat part), rms) or None."""
+    f = np.asarray(f, float)
+    h = np.asarray(h, complex)
+    ok = np.isfinite(f) & np.isfinite(h) & (np.abs(h) > 0) & (np.abs(1 - h) > 1e-9)
+    f, h = f[ok], h[ok]
+    if len(f) < OPT_LIVE_MIN + 1:
+        return None
+    q = h / (1 - h)
+    qt = q / np.abs(q)                                  # relative misfit: each point counts
+    s = 1j * f[None, :] / _PICKUP_FC[:, None]
+    gt = s / (1 + s) / np.abs(q)
+    a = np.sum((np.conj(gt) * qt).real, axis=1) / np.sum(np.abs(gt) ** 2, axis=1)
+    rms = np.sqrt(np.mean(np.abs(qt - a[:, None] * gt) ** 2, axis=1))
+    rms[a <= 0] = np.inf
+    i = int(np.argmin(rms))
+    fc = float(_PICKUP_FC[i])
+    flat = f[f >= 3 * fc]
+    if not (rms[i] <= OPT_PICKUP_TOL and np.any(f <= 2 * fc) and len(flat) >= OPT_LIVE_MIN
+            and flat.max() >= OPT_PICKUP_SPAN * flat.min()):
+        return None
+    return dict(fc=fc, h=float(a[i] / (1 + a[i])), f_lo=float(flat.min()),
+                f_hi=float(flat.max()), rms=float(rms[i]))
 
 
 def near_mains(f, record_s, mains):
@@ -941,9 +1002,25 @@ class SweepWorker(QThread):
         resistor) and a re-read at OPT_FOLLOW_LEVEL × the level agrees with it within
         OPT_FOLLOW_TOL × |H|, size and phase: hum or pickup on a floating tip keeps its volts
         and has a random phase against the generator (review XC11-6, OD12-1, OD12-3). The
-        points away from mains hum are tried first. Otherwise RuntimeError, with c.invalid."""
+        points away from mains hum are tried first. Capacitive pickup of the generator follows
+        it as well: its shape tells it (opt_pickup, OD13-1). Otherwise RuntimeError, with
+        c.invalid."""
         need = min(OPT_LIVE_MIN, len(pts))
         cand = sorted((q for q in pts if q["live"]), key=lambda q: (q["near"], -abs(q["H"])))
+        pick = opt_pickup([q["f_act"] for q in cand], [q["H"] for q in cand])
+        if pick:
+            c.invalid = ("no signal from the secondary on CH2: it reads capacitive pickup of "
+                         "the generator (probe tip off the secondary); check its probe tip and "
+                         "ground clip on the secondary and run the sweep again")
+            raise RuntimeError(
+                f"No signal on CH2 from the secondary: CH2 / CH1 rises up to about "
+                f"{opt_model.fmt_f(pick['fc'])} and stays at {pick['h'] * 100:.2g} %, in "
+                f"phase with the generator, from {opt_model.fmt_f(pick['f_lo'])} to "
+                f"{opt_model.fmt_f(pick['f_hi'])} (within {OPT_PICKUP_TOL * 100:g} %): a probe "
+                "tip off the secondary picking up the generator through a picofarad or so. A "
+                "secondary's impedance falls above its primary-inductance peak and rises with "
+                "its leakage inductance. Check the CH2 probe tip and its ground clip on the "
+                "secondary.")
         moved = []
         if len(cand) >= need:
             self.status.emit("Checking that CH2 follows the generator…")
@@ -957,19 +1034,38 @@ class SweepWorker(QThread):
                         return
                 else:
                     moved.append(q["f_act"])
+        h_min = max(opt_h_min(c.rs), CH2_DEAD_FRACTION * k)
+        # quiet only for CH2's level floor at the HS3 input: the generator level or the
+        # series resistor, not the probe tip (review OD13-3)
+        low = [q for q in pts if q["bar"] and not q["live"]]
+        if not moved and len(cand) < need <= len(cand) + len(low):
+            c.invalid = (f"CH2 reads below {OPT_CH2_MIN_VPK * 1e6:g} µV at the HS3 input: "
+                         "raise the generator level or use a smaller series resistor and "
+                         "run the sweep again")
+            raise RuntimeError(
+                f"Too little signal on CH2: it reads {h_min * 100:.2g} % of CH1 or more at "
+                f"{len(cand) + len(low)} of {len(pts)} frequencies, but at {len(low)} of them "
+                f"only {max(q['v2'] for q in low) * 1e6:.3g} µV pk or less at the HS3 input, "
+                f"below the {OPT_CH2_MIN_VPK * 1e6:g} µV that tells a signal from CH2's "
+                f"noise. Raise the generator level (now {c.amplitude:g} V pk) or use a "
+                f"smaller series resistor (now {opt_model.fmt_r(c.rs)}).")
         c.invalid = ("no signal on CH2: check its probe tip and ground clip on the "
                      "secondary and run the sweep again")
-        h_min = max(opt_h_min(c.rs), CH2_DEAD_FRACTION * k)
-        quiet = sum(not q["live"] for q in pts)
+        quiet = sum(not q["bar"] for q in pts)
+        if low:
+            quiet = (f"{quiet} of {len(pts)} frequencies (and below "
+                     f"{OPT_CH2_MIN_VPK * 1e6:g} µV at the HS3 input at {len(low)} more)")
+        else:
+            quiet = f"{quiet} of {len(pts)} frequencies"
         tail = (" A secondary reads far more at its primary-inductance peak. Check the CH2 "
                 "probe tip and its ground clip on the secondary.")
         if not moved:
             raise RuntimeError(
-                f"No signal on CH2: it reads below {h_min * 100:.2g} % of CH1 at {quiet} of "
-                f"{len(pts)} frequencies." + tail)
+                f"No signal on CH2: it reads below {h_min * 100:.2g} % of CH1 at {quiet}."
+                + tail)
         raise RuntimeError(
-            f"No signal on CH2: it reads below {h_min * 100:.2g} % of CH1 at {quiet} of "
-            f"{len(pts)} frequencies, and the readings above that at "
+            f"No signal on CH2: it reads below {h_min * 100:.2g} % of CH1 at {quiet}, "
+            f"and the readings above that at "
             f"{', '.join(f'{f:.4g}' for f in sorted(moved))} Hz do not follow the generator "
             f"(re-read at {OPT_FOLLOW_LEVEL:.0%} of the level, CH2 / CH1 changed by more than "
             f"{OPT_FOLLOW_TOL:.0%} in size or phase): pickup such as mains hum on a floating "
@@ -1168,7 +1264,10 @@ class SweepWorker(QThread):
                     near = near_mains(f_act, c.record_length / fs_r if fs_r
                                       else c.periods / f_act, c.mains)
                     p["live"] = not clip and opt_live(H, k, v2 / c.averages, c.rs)
-                    opt_pts.append(dict(f=f, f_act=f_act, H=H, live=p["live"], near=near))
+                    # bar: live but for CH2's 20 µV floor at the HS3 input (OD13-3)
+                    opt_pts.append(dict(f=f, f_act=f_act, H=H, live=p["live"], near=near,
+                                        bar=not clip and opt_bar(H, k, c.rs),
+                                        v2=v2 / c.averages))
                 self.point.emit(p)
                 self.progress.emit(i + 1, len(c.freqs))
             if dead_freqs and not (self._stop or stopped) and \
@@ -1779,9 +1878,11 @@ class BalanceTab(QWidget):
                 f"resistor of {opt_model.fmt_r(self.opt_rs.value())} the sweep cannot check "
                 f"that setting: above {opt_model.fmt_r(OPT_PROBE_RS_MAX)} the secondary reads "
                 f"too little for a {probes[1]:g}× setting on a 1:1 lead to show, and every "
-                "value of the model would then be 10 × off. Set CH2 to 1× for the direct lead "
-                f"(the wiring of this mode), or use a series resistor of at most "
-                f"{opt_model.fmt_r(OPT_PROBE_RS_MAX)}.")
+                f"value of the model would then be {probes[1]:g} × off. Set CH2 to 1× for the "
+                "direct lead (the wiring of this mode). Only with a real "
+                f"{probes[1]:g}× probe on the secondary: a series resistor of at most "
+                f"{opt_model.fmt_r(OPT_PROBE_RS_MAX)}; even there the sweep cannot check the "
+                "setting on a secondary that reads little, such as one with a shorted turn.")
             return
         if mode == 2 and self.amplitude.value() > INPUT_IMP_MAX_VPK:
             QMessageBox.warning(
@@ -2381,7 +2482,42 @@ class BalanceTab(QWidget):
             # shown in red on Bias & balance; said here too (review XC11-6)
             note += (f" ⚠ the model does not fit well ({res['rms_db']:.1f} dB, "
                      f"{res['rms_deg']:.0f}° rms): rough")
+        p2 = self._opt_probe_unchecked()
+        if p2:
+            note += (f" ⚠ CH2 was set to {p2:g}× for the model's sweep: on a 1:1 lead the "
+                     f"model and Zs are {p2:g} × off")
         return opt_model.source_z(f, res["p"], n, ra), note
+
+    def _opt_probe_unchecked(self):
+        """The CH2 probe setting of the shown model's sweep when above 1×, else None. A
+        passive secondary through the series resistor reads |H| ≤ 1, so the probe check
+        (OPT_H_MAX) sees a setting p × the wiring only where the secondary reads above
+        OPT_H_MAX / p on that lead; a sweep that ends Done cannot tell a real p× probe from a
+        p× setting on a 1:1 lead on a secondary that reads less, such as one with a shorted
+        turn: a green model 10 × off without its shorted-turn warning (review OD13-2)."""
+        pts = self.points[OPTM]
+        c = self.run_cfg.get(OPTM)
+        if not pts or c is None or getattr(c, "probe2", 1) <= 1 or c.mode != OPTM:
+            return None
+        if not all(p.get("run") == c.run for p in pts):
+            return None
+        return c.probe2
+
+    def _opt_probe_note(self):
+        """The Result box's warning for _opt_probe_unchecked (review OD13-2), or ''."""
+        p2 = self._opt_probe_unchecked()
+        if not p2:
+            return ""
+        c = self.run_cfg[OPTM]
+        lim = OPT_H_MAX / p2
+        z = c.rs * lim / (1 - lim)
+        return (f"<br><span style='color:{opt_model.BAD}'>CH2 was set to {p2:g}×. The sweep "
+                f"cannot tell a {p2:g}× probe from a {p2:g}× setting on a 1:1 lead where the "
+                f"secondary reads below {lim * 100:.2g} % of CH1 on that lead (|Z| below "
+                f"{opt_model.fmt_r(z)} through {opt_model.fmt_r(c.rs)}; a shorted turn reads "
+                f"that low). On a 1:1 lead every value here is {p2:g} × off (C ÷ {p2:g}) and "
+                "a shorted turn does not show: set CH2 to 1× for the direct lead (the wiring "
+                "of this mode) and run the sweep again.</span>")
 
     def _opt_fit(self):
         """The model fitted to the shown sweep (cached), an error text, or None while it
@@ -2459,7 +2595,8 @@ class BalanceTab(QWidget):
                 key.append(f"<span style='color:#2ca02c'>— predicted, {opt_model.fmt_r(ra)} "
                            f"→ {load:g} Ω</span>")
                 key.append("<span style='color:#ff7f0e'>– – no load</span>")
-            self.summary.setText(opt_model.summary_html(res, n, n_note, ra, load))
+            self.summary.setText(opt_model.summary_html(res, n, n_note, ra, load)
+                                 + self._opt_probe_note())
         elif isinstance(res, str):
             self.summary.setText(f"<b style='color:#cc0000'>No model: {res}</b>")
         else:

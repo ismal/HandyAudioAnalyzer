@@ -870,13 +870,19 @@ Simulate), so the foot is driven at a few millivolts. Live trim is not offered w
 1. **Idle check**, generator off: CH2 is searched for an oscillation (20 kHz – 5 MHz, as the
    Oscillation check). An amplifier that oscillates on its own with the loop open has an
    unstable local loop: the run stops and says so.
-2. **1 kHz at 5 mV pk** at X. A sweep wholly below or above 1 kHz starts at its end nearest 1
-   kHz, and with a low Vy target the first point aims at no more than half the target. No signal at CH1 (generator or CH1 not on X), almost none at CH2 (|T| below −26 dB at 1 kHz: CH2
-on the wrong node, amplifier off, X not feeding the cathode), or a clipped or distorted output
-stop the run with the reason. A sweep that starts away from 1 kHz may start where |T| is already
-small, so there only a signal at CH2 is needed, and an output below the target is measured once
-more, higher, as at the other points. An output only above twice the target is measured again
-lower, as at the other points.
+2. **1 kHz at 5 mV pk** at X. A sweep wholly below or above 1 kHz starts at its end nearest
+   1 kHz, and with a low Vy target the first point aims at no more than half the target. No
+   signal at CH1 (generator or CH1 not on X), almost none at CH2 (|T| below −26 dB at 1 kHz:
+   CH2 on the wrong node, amplifier off, X not feeding the cathode), or a clipped or distorted
+   output stop the run with the reason. A first point within a factor of 10 of 1 kHz
+   (100 Hz … 10 kHz, e.g. the top of a sweep that ends at 500 Hz) is mid-band: it is checked
+   as at 1 kHz. A sweep that starts farther away may start where |T| is already small, so
+   there only a signal at CH2 is needed, and an output below the target is measured once more,
+   higher, as at the other points. Above 10 kHz a first point with no signal at CH2 is first
+   measured once more at the level that would give twice the target if |T| were 10; only if
+   CH2 still sees nothing does the run stop, saying that |T| may be too small there and to
+   start the sweep nearer 1 kHz. An output only above twice the target is measured again
+   lower, as at the other points.
 3. **Up to the stop frequency, then down to the start frequency.** At each point the injected
    level is Vx = Vy target / |T| of the neighbouring point (2 mV … Vx max), so the output stays
    near the target where T is large and the signal stays well above the noise where it is
@@ -896,8 +902,13 @@ Three such points in a row stop the run, as three without CH1 do, where CH2 shou
 seen a signal (the output expected from the last valid T at least 10 times CH2's floor): a CH2
 lead that comes off mid-run stops it after three points at the level of the last valid point. At
 a band end driven at Vx max, where |T| is so small that only an output near CH2's floor is
-expected (an output transformer rolling off steeply towards 2 MHz), such points are left out and
-the run goes on. Leaving the tab does not stop a full sweep; it stops a live trim.
+expected (an output transformer rolling off steeply towards 2 MHz; |T| is taken to go on falling
+at the slope of the last two valid points, so a few points per decade are enough), such points
+are left out and the run goes on. A point that averages several captures (near a mains
+harmonic) and whose last capture has no signal at CH2 counts as a point without signal: a lead
+that comes off during it does not change the generator level of the next points, which never
+moves more than a factor of 2 from one point to the next. Leaving the tab does not stop a full
+sweep; it stops a live trim.
 
 ### Reading the results
 
@@ -925,11 +936,14 @@ the run goes on. Leaving the tab does not stop a full sweep; it stops a live tri
   the load); **Save results…**: the margins, verdict, reasons and warnings, the what-if and the
   Suggest Cfb table (with the divider foot also the feedback range). The header rows (load,
   wiring, *Simulated*) are those of the sweep shown. T from the Bode tab is marked with its
-  source and has no load or wiring rows. A new sweep, or T from refs, clears the Suggest Cfb table, and a Predict that cannot be made
-removes the earlier prediction. Both are also cleared when what they were computed from changes:
-Rk, Rfb or Cfb entered anew (with the divider foot this recomputes T), the loading correction
-switched on or off, or its Zs (Zs from, the typed Zs, a reference or the model used for it).
-Click Predict or Suggest Cfb again.
+  source and has no load or wiring rows. A new sweep, or T from refs, clears the Suggest Cfb
+  table, and a Predict that cannot be made removes the earlier prediction. Both are also
+  cleared when what they were computed from changes: Rk, Rfb or Cfb entered anew (with the
+  divider foot this recomputes T; also a Cfb turned during a Simulate live trim, when the trim
+  ends), the loading correction switched on or off, or its Zs (Zs from, the typed Zs, a
+  reference or the model used for it). A what-if without a load change takes no Zs, so with
+  the correction off a change of Zs keeps it. The note says which of these changed. Click
+  Predict or Suggest Cfb again.
 
 ### Live trim
 
@@ -1510,22 +1524,32 @@ voltage (12.5 V pk at 25 : 1 and 0.5 V pk), from a source of about 100 kΩ.
 The sweep checks the probe settings against this wiring: CH1 (through its probe setting)
 above 1.5 × the generator level, or CH2 above 1.5 × CH1 (a passive secondary reads less than
 the generator), stops it with an error. Set both probes to 1× for direct leads: a ×10 kept from
-*Output transformer (unpowered)* reads the secondary 10 × too high. Through a series resistor
-above 1 kΩ the secondary reads too little for that check to see a ×10 setting, so Start
-refuses CH2 above 1× there. CH2 must carry the generator's signal at three frequencies at
+*Output transformer (unpowered)* reads the secondary 10 × too high. That check sees a ×10
+setting on a 1:1 lead only where the secondary reads above 15 % of CH1 (|Z| above 0.18 × the
+series resistor). Through a series resistor above 1 kΩ, Start refuses CH2 above 1×; through
+less, a model measured with CH2 above 1× carries a red warning in the Result box (and in the
+Feedback loop's Zs note), because a secondary with a shorted turn reads that low and would
+give a model 10 × off without its shorted-turn warning. CH2 must carry the generator's signal at three frequencies at
 least: there it reads 1 % of CH1 or more through a series resistor up to 100 Ω; through more,
 the bar is a secondary of 1 Ω (0.1 % through 1 kΩ), but never below 0.1 % of CH1 or 20 µV at
 the HS3 input (CH2's noise and crosstalk), and at the end of the sweep the largest such
 readings are read again at half the level and must give the same CH2 / CH1 within 30 % (size
 and phase): mains hum on a floating probe tip does not follow the generator. Otherwise the
-sweep ends with *No signal on CH2* (probe tip or ground clip off the secondary). In all these
-cases no model is fitted.
+sweep ends with *No signal on CH2* (probe tip or ground clip off the secondary). When the
+readings pass the percentage but CH2 stays below 20 µV at the HS3 input, the sweep ends with
+*Too little signal on CH2* instead: raise the generator level or use a smaller series
+resistor. A probe tip off the secondary but next to the generator lead picks the generator up
+through a picofarad or so: CH2 / CH1 then rises up to the HS3 input's own corner (about
+1–3 kHz) and stays flat and in phase above it, a shape no secondary has (its winding
+capacitance pulls the impedance down above the peak, its leakage inductance up at the top).
+When the readings follow that shape within 2 %, the sweep ends with *No signal on CH2 from
+the secondary*. In all these cases no model is fitted.
 
 | Setting | Meaning |
 |---|---|
 | Start / Stop frequency | Default 10 Hz … 200 kHz, 12 points per decade: the low end gives the primary inductance, the peak the capacitance, the dip above it the leakage |
 | Generator | Default 0.5 V pk, at most 1 V pk |
-| Series resistor | Between the generator and the secondary, 1 Ω … 100 kΩ, default 100 Ω (a 4–16 Ω secondary reads a few ohms at the low end and hundreds on its peak). Above 1 kΩ, CH2 must be set to 1× |
+| Series resistor | Between the generator and the secondary, 1 Ω … 100 kΩ, default 100 Ω (a 4–16 Ω secondary reads a few ohms at the low end and hundreds on its peak). Above 1 kΩ, CH2 must be set to 1×; below, CH2 above 1× gives a warning with the model |
 | Turns ratio | Np : Ns, whole primary to the tap measured. *Output transformer* (the default) takes the 1 kHz value of the last *Output transformer (unpowered)* sweep, if it was measured with the same Simulate setting as the model's sweep (a simulated 25 : 1 is not used for a transformer on the HS3; the Result box says so). Without either, the values stay at the secondary |
 | Source (ra-a) | The output tubes' plate resistance, plate to plate, for the predicted response (default 4 kΩ; *off* = no prediction). Push-pull triodes or triode-connected about 1.5–4 kΩ, ultralinear 5–15 kΩ, pentodes and beam tetrodes 30–100 kΩ. With feedback, n² × the output impedance from the Output impedance tab |
 
@@ -1544,6 +1568,9 @@ The model is fitted when the sweep is done. The **Result** box gives:
   a shorted turn, or a load left on the secondary. Both sit across the primary inductance,
   where Rc is, so they fit perfectly and show only as a low Rc (a healthy transformer reads
   well above 10 ×, typically 50–100 ×);
+- a red warning when the sweep ran with CH2 set above 1×: on a secondary that reads below
+  15 % of CH1 (a shorted turn) the sweep cannot tell a real ×10 probe from a ×10 setting on a
+  1:1 lead, and on a 1:1 lead every value is 10 × off;
 - the **predicted** −3 dB points of the output stage without feedback: the tubes (ra-a) on the
   primary, the Amplifier tab's load on the secondary. The low one is set by Lp against ra-a ∥
     the reflected load, the high one by the leakage and the capacitance. Green: below 20 Hz and
@@ -2944,12 +2971,16 @@ times the noise of the clean blocks within about 20 ms, joined when less than 5 
 to operate, the volume turned up), and crackle, however dense, does not raise its own threshold.
 A noise-like or ringing burst (a frying resistor, a parasitic oscillation) peaks at only a few
 times its own noise, so its blocks would look clean. A run of blocks whose noise is more than
-2.5 × the noise around it (within about 250 ms) is therefore a *burst* when it comes back down
-within the record: its blocks do not count, and their threshold is the noise on either side of
-it (at the start of a record, the median noise of the last 30 records). A rise that lasts to the
-end of the record is a new noise level. So a burst of a few ms up to about 0.3 s is found
-however loud; one still going when a record ends is found where it continues into the next
-record. A
+2.5 × the noise around it (within about 250 ms, or the median noise of the last 30 records if
+that is lower) is therefore a *burst* when it comes back down: its blocks do not count, and
+their threshold is the noise on either side of it (at the start of a record, the median noise
+of the last 30 records). Whether a rise at the end of a record comes back down is seen at the
+start of the next one, so each record is analysed, and shown, once the next one is in (the
+last one when the log ends). A rise still there in the next record, or lasting more than
+0.5 s, is a new noise level, and so are loud blocks that alternate with quiet ones (a
+rectifier buzz ringing after each charging pulse). So a burst of a few ms up to 0.5 s is found
+however loud, also at the start or the end of a record; one that runs on into the next record
+is found there, from that record's start. A
 record with no clean block, or with many small pops, uses the lower of its own noise and the
 median of the last 30 records'. Under 2 ms is a *click*, longer a
 *burst*. An event with one in the other channel within 3 ms is marked **both**. The first 400
@@ -3144,7 +3175,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2248 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2281 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3240,7 +3271,13 @@ one kind; noise-like and ringing crackle bursts found while a lasting noise rise
 event, the crackle trend plots over the whole log, simulated taps marked in a mixed list; the
 transformer model's CH2 check through a large series resistor, with a ×10 setting and with
 mains hum on a floating tip; the scope readout as start-up tab; a supply that fails under
-load in B+ sag).
+load in B+ sag); and the thirteenth review's fixes (`test_fix13_*.py`: a CH2 lead coming off
+during an averaged Feedback loop point with series injection, the band end at few points per
+decade, the wiring check for a mid-band first point, a sweep starting far above the
+crossover, the what-if kept or cleared by what it used; crackle bursts at a record's start or
+end and up to 0.5 s long, a rectifier buzz that is not a burst, a new log's plots showing all
+of it; capacitive pickup on a loose CH2 tip in the transformer model, its ×10 warning and its
+20 µV message; the scope's channel table width when the probe factor goes back down).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

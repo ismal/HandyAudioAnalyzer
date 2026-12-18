@@ -1534,6 +1534,8 @@ class ScopeTab(QWidget):
         m = dict(MEAS_WIDEST, vpp=MEAS_WIDEST["vpp"] * f, vrms=MEAS_WIDEST["vrms"] * f,
                  mean=MEAS_WIDEST["mean"] * f)
         shown = self.meas.text()
+        self.meas.setMinimumWidth(0)           # measure free of the old fixed width, else
+        self.meas.setMaximumWidth(16777215)    # each call adds 4 px and never narrows (XC13-2)
         self.meas.setText(self._meas_table(m, m, f))
         self.meas.setFixedWidth(self.meas.sizeHint().width() + 4)
         if shown:

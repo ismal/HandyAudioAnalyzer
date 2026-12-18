@@ -96,6 +96,10 @@ VY_LOW = math.sqrt(2.0)     # output below target / this (−3 dB): measured onc
 RELEVEL_TRIES = 3           # lowerings at one point before the run stops
 DEAD_IN_ROW = 3             # points in a row without a signal at CH1 (or CH2) stop the run
 MIN_T_FIRST_DB = -26.0      # |T(1 kHz)| below this: no loop gain at CH2 (dead / not connected)
+MID_BAND = 10.0             # a first point within this factor of 1 kHz is mid-band: the −26 dB
+                            # test applies there too; farther out |T| may be small (FL13-3/4)
+KDIV_STEP = 2.0             # the generator scale moves at most this factor per point once a
+                            # reading set it (a lead coming off mid-point; review FL13-1)
 CH2_MIN = 2e-5              # Vy below this × Vx (or CH2_FLOOR_V): no signal at CH2
 CH2_FLOOR_V = 1e-5
 CH2_SEEN = 10.0             # a point without CH2 signal counts towards the DEAD_IN_ROW stop only
@@ -621,6 +625,7 @@ class LoopWorker(QThread):
         self._dead2_row = 0
         self.wiring = getattr(cfg, "wiring", OPEN_W)
         self.kdiv = KDIV_GUESSES[self.wiring]
+        self._kdiv_set = False          # kdiv measured (not the guess): its steps are limited
         self.at = DRIVE_NAMES[self.wiring]
         self.dev = None
         self.notes = []
@@ -730,14 +735,22 @@ class LoopWorker(QThread):
         """CH2's noise level for the last capture: DEAD_INPUT_SIGMAS standard errors of its
         sine fit (V pk). A reading below it is no signal, however low the floor (review
         FL11-1: noise just above CH2_FLOOR_V let a lead off re-level up)."""
+        return self._ch2_last(dev, f)[1]
+
+    def _ch2_last(self, dev, f):
+        """(CH2's amplitude in the last capture (V pk, inf when not known), its noise level as
+        _ch2_noise). A point near a mains harmonic averages several captures: a lead that
+        came off during them leaves the average above the floor but the last capture dead
+        (review FL13-1)."""
         last = getattr(dev, "last", None)
         if last is None:
-            return 0.0
+            return math.inf, 0.0
         fs, _, x2 = last
         x2 = np.asarray(x2, float)
         hum = bode_hs3.hum_terms(f, fs, len(x2), self.cfg.mains)[0]
-        _, sigma = bode_hs3._fit_sine(x2, fs, f, hum)
-        return bode_hs3.DEAD_INPUT_SIGMAS * sigma * math.sqrt(2.0 / max(len(x2), 1))
+        p, sigma = bode_hs3._fit_sine(x2, fs, f, hum)
+        return (float(abs(p)),
+                bode_hs3.DEAD_INPUT_SIGMAS * sigma * math.sqrt(2.0 / max(len(x2), 1)))
 
     def _expected_vy(self, t_exp, f, amp):
         """The output (V pk) a point should give with the generator at amp when the loop gain
@@ -751,10 +764,45 @@ class LoopWorker(QThread):
         zr = self._zr(f) if self.wiring == FOOT_W else 1.0
         return drive_gain(self.wiring, t_exp, zr) * amp * self.kdiv
 
-    def _first_at_ref(self):
-        """The sweep's first point is f_ref (1 kHz), where the loop gain must be large."""
+    def _first_mid_band(self):
+        """The sweep's first point is within MID_BAND of f_ref (an LF-only sweep's top end
+        just under 1 kHz, an HF sweep starting at 2 kHz): |T| there should be about as large
+        as at 1 kHz, so the 'no loop gain' test applies (review FL13-3)."""
         first = getattr(self.cfg, "first", F_REF)
-        return abs(first / F_REF - 1) < 1e-9
+        return abs(math.log10(first / F_REF)) <= math.log10(MID_BAND) + 1e-9
+
+    def _first_retry_drive(self, f):
+        """A first point far above mid-band with no signal at CH2 is measured once more at the
+        level that would give VY_HIGH × the target with |T| = T_GUESS (the output is not seen,
+        so no more than a point may reach before it is re-levelled); with a signal it is then
+        re-levelled up as usual (review FL13-4)."""
+        zr = self._zr(f) if self.wiring == FOOT_W else 1.0
+        return min(VY_HIGH * self.cfg.vy_target_pk / drive_gain(self.wiring, T_GUESS, zr),
+                   self.cfg.vx_max)
+
+    def _set_kdiv(self, k, ref):
+        """The generator scale from an accepted reading, at most KDIV_STEP from ref (the scale
+        the point started with, None before any reading set it; review FL13-1)."""
+        if ref is not None:
+            k = min(max(k, ref / KDIV_STEP), ref * KDIV_STEP)
+        self.kdiv = k
+        self._kdiv_set = True
+
+    def _band_end_t(self, p1, p2, f):
+        """The loop gain expected at f past the last valid point p2 (p1 the valid one before
+        it, None if none): where |T| falls from p1 to p2 it is taken to go on falling at that
+        slope (log-log), else T of p2. Only for a point driven at Vx max, where a steep band
+        end may drop more than 20 dB in one grid step at a few points per decade (review
+        FL13-2)."""
+        t2 = 10 ** (p2["gain_db"] / 20) * cmath.exp(1j * math.radians(p2["phase_deg"]))
+        if p1 is None or not _finite(p1["gain_db"]):
+            return t2
+        f1, f2 = float(p1["freq_hz"]), float(p2["freq_hz"])
+        if f1 <= 0 or f2 <= 0 or f <= 0 or f1 == f2:
+            return t2
+        slope = (p2["gain_db"] - p1["gain_db"]) / math.log10(f2 / f1)     # dB per decade
+        drop = slope * math.log10(f / f2)                                 # dB from p2 to f
+        return t2 * 10 ** (drop / 20) if drop < 0 else t2
 
     def _measure(self, dev, f, vx_want, kind, rng, first=False, t_exp=None):
         """One point with the injected level vx_want (X, the injection or the foot); t_exp the
@@ -762,9 +810,16 @@ class LoopWorker(QThread):
         c = self.cfg
         target = c.vy_target_pk
         down, up, relevels = 0, False, 0
-        # the first point of a sweep that does not start at 1 kHz is re-levelled up once like
-        # the others: its loop gain may be far below the |T| = 10 it was driven for (FL12-3)
-        may_up = not first or not self._first_at_ref()
+        # the first point of a sweep that starts far from 1 kHz is re-levelled up once like
+        # the others: its loop gain may be far below the |T| = 10 it was driven for (FL12-3).
+        # Near mid-band it is not, as at 1 kHz: there a small output means CH2 on the wrong
+        # node, and the −26 dB test stops the run (review FL13-3)
+        may_up = not first or not self._first_mid_band()
+        # … and one far above mid-band (past the HF crossover: an OPT's roll-off can put |T|
+        # below −45 dB there) with no signal at CH2 is measured once more, higher (review
+        # FL13-4). Not below: |T| falls slowly towards 1 Hz, so a dead CH2 there is a lead off
+        may_retry = first and not self._first_mid_band() and f > F_REF
+        kref = self.kdiv if self._kdiv_set else None     # (review FL13-1)
         while True:
             if self._stop:
                 raise Aborted
@@ -798,23 +853,34 @@ class LoopWorker(QThread):
             # so it is never measured again higher, and the generator scale is kept (series
             # injection would read Vx − Vy as Vx alone) (review FL11-1)
             vin = float(r["vin_pk"])
-            noise2 = self._ch2_noise(dev, f_act)
+            a_last, noise2 = self._ch2_last(dev, f_act)
             dead2 = ch2_dead(vin, vy) or vy <= noise2
+            # a lead that came off during the captures of an averaged point: the average is
+            # still above the floor, but the last capture has nothing. Its H is a mix, so it
+            # gives neither T nor the generator scale (review FL13-1)
+            mixed = (not dead2 and r.get("captures", 1) > 1
+                     and (ch2_dead(vin, a_last) or a_last <= noise2))
+            dead2 = dead2 or mixed
             # … but only where CH2 should clearly have seen a signal does it count towards the
             # stop: at a band end driven at Vx max an output below the floor is the expected
             # small signal, left out as before (review FL12-1)
             lost2 = dead2 and (self._expected_vy(t_exp, f_act, amp)
                                >= CH2_SEEN * max(CH2_FLOOR_V, CH2_MIN * vin, noise2))
-            if amp > 0 and vx > 0 and math.isfinite(vx) and not dead2:
-                self.kdiv = vx / amp
             if vy > c.vy_cap_pk:
                 raise LoopStop(
                     f"Stopped: the amplifier output reached {vy / math.sqrt(2):.3g} V rms at "
                     f"{fmt_freq(f_act)} ({vx * 1e3:.3g} mV pk {self.at}), above the limit of "
                     f"{c.vy_cap_pk / math.sqrt(2):.3g} V rms (Vy max, and Max. output power "
                     f"into the load on the Amplifier tab). Check the wiring: {self._hint()}.")
-            dist = self._distortion(dev, f_act) if vy >= DIST_MIN_V else 0.0
+            dist = self._distortion(dev, f_act) if vy >= DIST_MIN_V and not mixed else 0.0
             clip = bool(r["clip_ch1"] or r["clip_ch2"])
+            # the generator scale only from an accepted reading (CH2 seen, not clipped, not
+            # distorted), and at most KDIV_STEP from the point's start: a reading spoilt by a
+            # lead coming off no longer drives the next points up to |1 + T| × the target
+            # (series injection; review FL13-1)
+            if (amp > 0 and vx > 0 and math.isfinite(vx) and not dead2 and not clip
+                    and dist <= DIST_MAX):
+                self._set_kdiv(vx / amp, kref)
             if clip or dist > DIST_MAX or vy > VY_HIGH * target:
                 why = ("clipped" if clip else
                        f"distorted ({dist * 100:.0f} % residual)" if dist > DIST_MAX else
@@ -840,6 +906,15 @@ class LoopWorker(QThread):
                 vx_want = max(VX_MIN_RELEVEL, vx * factor)
                 self.status.emit(f"{fmt_freq(f_act)}: output {why}, measured again lower…")
                 continue
+            if may_retry and dead2:
+                may_retry = False
+                vx_try = self._first_retry_drive(f_act)
+                if vx_try > 1.5 * vx_want:
+                    relevels += 1
+                    vx_want = vx_try
+                    self.status.emit(f"{fmt_freq(f_act)}: no signal at CH2, measured once more "
+                                     f"at {vx_try * 1e3:.3g} mV pk {self.at}…")
+                    continue
             if (may_up and not up and not dead2 and 0 < vy < target / VY_LOW
                     and vx < 0.7 * c.vx_max):
                 up = True
@@ -950,18 +1025,20 @@ class LoopWorker(QThread):
             raise LoopStop(
                 f"No signal at CH1 at {fmt_freq(p['freq_hz'])}: check that the generator "
                 f"drives {where}, with its ground on the amplifier ground.")
-        # the −26 dB 'no loop gain' test only at 1 kHz: a sweep that starts elsewhere (wholly
-        # above or below 1 kHz) may start where |T| is already small, so there only CH2's
-        # signal is checked (review FL12-3)
-        at_ref = self._first_at_ref()
+        # the −26 dB 'no loop gain' test at mid-band (1 kHz, or a first point within MID_BAND
+        # of it): a sweep that starts far from it (wholly above or below 1 kHz) may start where
+        # |T| is already small, so there only CH2's signal is checked (reviews FL12-3, FL13-3)
+        mid = self._first_mid_band()
         if (p["dead_ch2"] or not _finite(p["gain_db"])
-                or (at_ref and p["gain_db"] < MIN_T_FIRST_DB)):
+                or (mid and p["gain_db"] < MIN_T_FIRST_DB)):
             g = _fmt(p["gain_db"], ".1f", " dB", "no signal")
             raise LoopStop(
                 (f"Hardly any loop gain at CH2: |T| at {fmt_freq(p['freq_hz'])} is {g} "
-                 if at_ref else f"No signal at CH2 at {fmt_freq(p['freq_hz'])}, the first "
-                 "point ")
+                 if mid else f"No signal at CH2 at {fmt_freq(p['freq_hz'])}, the first "
+                 "point" + (", even measured once more higher " if p["relevels"] else " "))
                 + f"(Vy {p['vy_pk'] * 1e3:.3g} mV pk for CH1 {p['vx_pk'] * 1e3:.3g} mV pk). "
+                + ("" if mid else "|T| may be too small there to be seen: start the sweep "
+                   "nearer 1 kHz. ")
                 + ("Check that CH2 is on the secondary tap Rfb came from, that the amplifier "
                    "is on and warmed up, and that X feeds the cathode through Rfb."
                    if self.wiring == OPEN_W else
@@ -994,18 +1071,24 @@ class LoopWorker(QThread):
         done = 1
         self._emit(p, done, total)
         for seq, what in ((c.up, "up to"), (c.down, "down to")):
-            prev = p
+            prev, prev2 = p, None
             if seq:
                 self.status.emit(f"Sweeping {what} {fmt_freq(seq[-1])}…")
             for f in seq:
+                valid = _finite(prev["gain_db"], prev["phase_deg"])
                 tp = 10 ** (prev["gain_db"] / 20) * cmath.exp(1j * math.radians(
-                    prev["phase_deg"])) if _finite(prev["gain_db"], prev["phase_deg"]) else T_GUESS
-                q = self._measure(dev, f, self._drive_for(tp, f), "sweep", rng, t_exp=tp)
+                    prev["phase_deg"])) if valid else T_GUESS
+                d = self._drive_for(tp, f)
+                # driven at Vx max (a band end): the output expected where |T| goes on
+                # falling as it did, for the CH2-lost count (review FL13-2)
+                te = (self._band_end_t(prev2, prev, f)
+                      if valid and d >= c.vx_max * (1 - 1e-9) else tp)
+                q = self._measure(dev, f, d, "sweep", rng, t_exp=te)
                 pts.append(q)
                 done += 1
                 self._emit(q, done, total)
                 if _finite(q["gain_db"]):
-                    prev = q
+                    prev, prev2 = q, prev
         for k in range(REFINE_PASSES):
             f, T = points_t(pts)
             new = lg.refine_points(f, T, 3)
@@ -2084,6 +2167,10 @@ class LoopTab(QWidget):
         if self.cfg is not None and self.cfg.trim and self.trim is None:
             self.big.setText("")                # no pass came: not 'waiting' any more (FL11-1)
             self.big.hide()
+        if self.cfg is not None and self.cfg.trim and self.cfg.simulate:
+            # Simulate: the Cfb box played the trimmer during the run, unchecked there; a
+            # what-if or Suggest Cfb made with the old Cfb is dropped now (review FL13-6)
+            self._network_refresh()
         pts = self.points
         if pts and not (self.cfg is not None and self.cfg.trim):
             bad = [p for p in pts if not _finite(p["gain_db"])]
@@ -2122,7 +2209,12 @@ class LoopTab(QWidget):
     def _network_changed(self, *_):
         if self.live() and self.cfg.simulate and self.sender() is self.cfb:
             self.worker.set_sim_model(self.cfg.model.with_(cfb=self.cfb.value() * 1e-12))
-            return
+            return                              # (checked when the trim ends: FL13-6)
+        self._network_refresh()
+
+    def _network_refresh(self):
+        """Rk, Rfb or Cfb (or a typed Zs) changed: T re-analysed where it depends on them, the
+        what-if and Suggest Cfb checked against what they were computed from."""
         if self.correct.isChecked() or (self.points and self._points_wiring() == FOOT_W):
             self._analyse()
         else:
@@ -2651,16 +2743,17 @@ class LoopTab(QWidget):
         if show:
             self.out_tabs.setCurrentIndex(1)
 
-    def _basis(self, search=False):
+    def _basis(self, search=False, use_zs=True):
         """What a prediction (search: Suggest Cfb) was computed from: the shown T (after the
         foot refresh and the loading correction) and the Zs it takes, on T's frequencies
-        (review FL12-2)."""
+        (review FL12-2); use_zs False: a what-if that takes no Zs (no load change), whose Zs
+        is then not part of it (review FL13-5)."""
         if self._base is None:
             return None
         f, T = self._base
         zs = None
-        if not (search and self.zs_src.currentIndex() == 0):   # Suggest Cfb: no typed Zs
-            zs, _ = self._zs(f)
+        if use_zs and not (search and self.zs_src.currentIndex() == 0):   # Suggest Cfb: no
+            zs, _ = self._zs(f)                                           # typed Zs
         net = np.array([self.rk.value(), self.rfb.value(), self.cfb.value()], float)
         return (np.array(f, float), np.array(T, complex),
                 None if zs is None else np.array(zs, complex), net)
@@ -2679,23 +2772,40 @@ class LoopTab(QWidget):
                 return False
         return True
 
+    @classmethod
+    def _basis_change(cls, a, b):
+        """What differs between two bases, for the note: None when they are the same
+        (review FL13-5)."""
+        if cls._same_basis(a, b):
+            return None
+        if a is None or b is None or not cls._same_basis(a[:2], b[:2]):
+            return "the T shown changed (Rk, Rfb or Cfb, the loading correction or its Zs)"
+        if not cls._same_basis(a[2:3], b[2:3]):
+            return "the Zs it used changed (Zs from, the typed Zs, a reference or the model)"
+        return "Rk, Rfb or Cfb changed"
+
+    def _pred_uses_zs(self):
+        return self.pred is not None and "zs" in self.pred.get("kw", {})
+
     def _check_basis(self, redraw=True):
         """The what-if and Suggest Cfb belong to the T, Zs and Rk/Rfb/Cfb they were computed
         from: when one changes (Rk, Rfb or Cfb entered anew, which also rewrites a divider-foot
         sweep's T; the loading correction or its Zs) they are dropped, never saved with
-        margins of another T (review FL12-2)."""
-        if self.pred is not None and not self._same_basis(
-                getattr(self, "_pred_basis", None), self._basis()):
-            self._drop_prediction(
-                "The what-if was cleared: the T shown changed since it was made (Rk, Rfb or "
-                "Cfb, the loading correction or Zs). Click Predict again.", show=False,
-                redraw=redraw)
-        if self.search is not None and not self._same_basis(
-                getattr(self, "_search_basis", None), self._basis(search=True)):
-            self._clear_search()
-            self.cfb_reason.setText("Suggest Cfb was cleared: the T shown changed since it ran "
-                                    "(Rk, Rfb or Cfb, the loading correction or Zs). Click "
-                                    "Suggest Cfb again.")
+        margins of another T (review FL12-2). A what-if without a load change takes no Zs, so
+        a change of Zs alone keeps it (review FL13-5)."""
+        if self.pred is not None:
+            why = self._basis_change(getattr(self, "_pred_basis", None),
+                                     self._basis(use_zs=self._pred_uses_zs()))
+            if why:
+                self._drop_prediction(f"The what-if was cleared: {why} since it was made. "
+                                      "Click Predict again.", show=False, redraw=redraw)
+        if self.search is not None:
+            why = self._basis_change(getattr(self, "_search_basis", None),
+                                     self._basis(search=True))
+            if why:
+                self._clear_search()
+                self.cfb_reason.setText(f"Suggest Cfb was cleared: {why} since it ran. Click "
+                                        "Suggest Cfb again.")
 
     def predict(self):
         if self._base is None or self.margins is None or not len(self.margins["f"]):
@@ -2717,7 +2827,7 @@ class LoopTab(QWidget):
         ratio = lg.closed_loop_ratio(T, res["T"], res["fwd"])
         self.pred = dict(f=f, T0=T, T=res["T"], fwd=res["fwd"], ratio=ratio, compare=cmp_,
                          label=label, kw=kw)
-        self._pred_basis = self._basis()
+        self._pred_basis = self._basis(use_zs="zs" in kw)
         self._redraw()                      # also the square-wave note for the text
         self._whatif_html()
         self.out_tabs.setCurrentIndex(1)
