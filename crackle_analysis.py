@@ -22,12 +22,15 @@ Per record (both channels, DC coupled)
   loud blocks alternate with quiet ones (a periodic buzz: review HB13-1, HB13-2), though a
   stretch of MIN_BURST_BLOCKS consecutive loud blocks in it is judged (a burst on the buzz:
   HB14-1). A buzz or a short loud run (the end of a burst) at the next record's start does
-  not make it loud (HB14-1, HB14-2); in the log's last record a run that stops before the
-  last block is judged by the blocks after it (HB14-3). A record with no clean block, or whose
-  clean blocks have far more peaks beyond TAIL_K sigmas than noise has (many small pops), is
-  held: the noise is the smaller of its own and the running median of the last records'.
-  Samples less than GAP_S apart are one event: its time, peak (high-passed), duration; a
-  click is shorter than CLICK_MAX_S, a longer one a burst.
+  not make it loud (HB14-1, HB14-2), nor does a burst there that comes back to the noise and
+  starts after the record's first quiet samples (CONT_S: a separate event, HB15-2); an event
+  loud from those first samples, after a loud run to the previous record's end, is that
+  run's last ms, a later one a new event (HB14-2, HB15-1); in the log's last record a run
+  that stops before the last block is judged by the blocks after it (HB14-3). A record with
+  no clean block, or whose clean blocks have far more peaks beyond TAIL_K sigmas than noise
+  has (many small pops), is held: the noise is the smaller of its own and the running median
+  of the last records'. Samples less than GAP_S apart are one event: its time, peak
+  (high-passed), duration; a click is shorter than CLICK_MAX_S, a longer one a burst.
 * Events in both channels within BOTH_S of each other are "both": a disturbance that reaches
   both channels at once comes from what they share (the mains, the power switch or fuse
   contacts, the rectifier, the B+ capacitors, a heater supply). An event in one channel only
@@ -78,6 +81,8 @@ SNIP_PRE_S, SNIP_POST_S = 0.010, 0.040
 SETTLE_DB = 1.0
 PAD_S = 0.020               # the high-pass: the record extended this much at each end
 EDGE_S = 0.002              # ... and events this close to an end are not counted
+CONT_S = 0.0005             # a record whose first CONT_S is loud goes on from the record
+                            # before (a burst across the dead time): review HB15-1, HB15-2
 N_HUM = 10
 
 
@@ -192,48 +197,72 @@ def _runs(loud):
     return out
 
 
-def _lead_run(loud, runs):
-    """The blocks of a short loud run at a record's start that is no burst of its own (see
-    _runs): its first stretch of consecutive loud blocks, when it starts within GAP_BLOCKS and
-    is shorter than MIN_BURST_BLOCKS (the end of a burst from the record before: HB14-2),
-    else 0."""
-    if runs and runs[0][0] <= GAP_BLOCKS:
-        return 0
-    idx = np.flatnonzero(loud[:GAP_BLOCKS + MIN_BURST_BLOCKS])
-    if not idx.size or idx[0] > GAP_BLOCKS:
-        return 0
-    k = int(idx[0])
-    while k < len(loud) and loud[k]:
-        k += 1
-    return k if k - int(idx[0]) < MIN_BURST_BLOCKS else 0
+def _free_start(runs):
+    """Whether a record starts with no run that may be a burst (see _runs): none starts
+    within GAP_BLOCKS. Then a loud run to the end of the record before was judged against
+    this record's quiet start (head_noise), and a loud stretch at its start (at most
+    MIN_BURST_BLOCKS - 1 loud blocks) that goes on from it is that run's last ms (HB14-2)."""
+    return not (runs and runs[0][0] <= GAP_BLOCKS)
 
 
-def _lead_noise(bs, loud):
+def _start_rms(y, fs):
+    """The rms of the high-passed record y's first CONT_S."""
+    n0 = max(1, min(len(y), int(round(CONT_S * fs))))
+    return float(np.sqrt(np.mean(np.square(np.asarray(y[:n0], float)))))
+
+
+def _goes_on(start, noise, level):
+    """Whether a record whose first CONT_S has the rms start is in a burst going on from the
+    record before (across the dead time): that rms is loud, more than LOUD_K × the noise, and
+    at the level (sigma) of the loud stretch or event there, more than level / LOUD_K. A
+    separate event that starts after quiet samples, or after a buzz's ring far below it, is
+    not (review HB15-1, HB15-2)."""
+    return start > LOUD_K * noise and start > level / LOUD_K
+
+
+def _lead_noise(bs, loud, start=None):
     """The noise at a record's start: the median of its quiet blocks before its first run
     that may be a burst (see _runs; at most BASE_BLOCKS), or inf when such a run starts with
     the record (within GAP_BLOCKS). Loud blocks between quiet ones (a buzz: HB14-1) and a
     short loud run first (the last ms of a burst from the record before: HB14-2) do not
-    make the start loud."""
+    make the start loud. start: the rms of the record's first CONT_S (see _start_rms); a run
+    at the start that comes back to the noise in this record (a burst, at most
+    MAX_BURST_BLOCKS long) and does not go on from the record's first samples (see _goes_on)
+    is a separate burst after a quiet start: the noise is that of the quiet blocks after it,
+    so a burst at the end of the record before, ended in the dead time, is not taken for a
+    new noise level (review HB15-2)."""
     runs = _runs(loud)
     j = runs[0][0] if runs else len(bs)
-    m = min(j, BASE_BLOCKS)
-    q = bs[:m][(bs[:m] > 0) & ~loud[:m]]
-    return math.inf if j <= GAP_BLOCKS or not len(q) else float(np.median(q))
+    quiet = (bs > 0) & ~loud
+    if j > GAP_BLOCKS:
+        m = min(j, BASE_BLOCKS)
+        q = bs[:m][quiet[:m]]
+        return float(np.median(q)) if len(q) else math.inf
+    a, b = runs[0]
+    after = _median_or_none(bs[b:][quiet[b:]][:BASE_BLOCKS])
+    if start is None or after is None or b - a > MAX_BURST_BLOCKS:
+        return math.inf
+    level = float(np.median(bs[a:b]))
+    if not level > LOUD_K * after or _goes_on(start, after, level):
+        return math.inf
+    return after
 
 
 def head_noise(y, fs, sigma_ref=None):
     """The noise at the start of a record (y: high-passed, see highpass), for the record
     before it (analyze_record's next_noise): inf when the record starts loud (a burst going
-    on, or a new noise level). Review HB13-1."""
+    on, or a new noise level). Review HB13-1; a separate burst after the record's first
+    quiet ms does not make it loud: HB15-2."""
     bs = block_sigmas(y, fs)[0]
-    return _lead_noise(bs, loud_blocks(bs, sigma_ref))
+    return _lead_noise(bs, loud_blocks(bs, sigma_ref), _start_rms(y, fs))
 
 
 def _judge(bs, loud, sigma_ref, prev_tail, next_noise):
     """The runs of loud blocks that are bursts (see burst_blocks): (mask, level, tail, lead,
     end), tail the length in blocks of the run that may be a burst (see _runs) reaching the
-    record's end (0 if none), lead the blocks of a short loud run at its start (see
-    _lead_run), end the length of the loud blocks (gaps up to GAP_BLOCKS) reaching its end."""
+    record's end (0 if none), lead whether the record starts with no run that may be a burst
+    (see _free_start), end the length of the loud blocks (gaps up to GAP_BLOCKS) reaching its
+    end."""
     nb = len(bs)
     burst = np.zeros(nb, bool)
     blev = np.full(nb, np.nan)
@@ -243,7 +272,7 @@ def _judge(bs, loud, sigma_ref, prev_tail, next_noise):
         g = np.flatnonzero(np.diff(idx) > GAP_BLOCKS + 1)
         end = nb - int(idx[g[-1] + 1] if g.size else idx[0])
     runs = _runs(loud)
-    lead = _lead_run(loud, runs)
+    lead = _free_start(runs)
     quiet = (bs > 0) & ~loud
     tail = 0
     for a, b in runs:
@@ -273,15 +302,15 @@ def _judge(bs, loud, sigma_ref, prev_tail, next_noise):
 
 def _bursts(bs, sigma_ref=None, prev_tail=0, next_noise=None):
     """burst_blocks, the length in blocks of the run that may be a burst reaching the
-    record's end (0 if none): the next record's prev_tail, the blocks of a short loud run at
-    the record's start (see _lead_run) and of the loud blocks reaching its end. The runs are
-    judged twice: loud against the noise around them (a burst on a noise that has just
-    risen), and against the lower of that and sigma_ref (a long burst, one at a record's
-    end: review HB13-1)."""
+    record's end (0 if none): the next record's prev_tail, whether the record starts with no
+    run that may be a burst (see _free_start), and the blocks of the loud blocks reaching its
+    end. The runs are judged twice: loud against the noise around them (a burst on a noise
+    that has just risen), and against the lower of that and sigma_ref (a long burst, one at a
+    record's end: review HB13-1)."""
     bs = np.asarray(bs, float)
     nb = len(bs)
     if nb < 3 or not (bs > 0).any():
-        return np.zeros(nb, bool), np.full(nb, np.nan), 0, 0, 0
+        return np.zeros(nb, bool), np.full(nb, np.nan), 0, True, 0
     around = _around(bs)
     burst, blev, *ends = _judge(bs, loud_blocks(bs, None, around), sigma_ref, prev_tail,
                                 next_noise)
@@ -311,7 +340,8 @@ def burst_blocks(bs, sigma_ref=None, prev_tail=0, next_noise=None):
     - it comes back to the noise: within the record, or, for a run to the record's end, at
       the start of the next record (next_noise, see head_noise; inf: the next record starts
       loud, a new noise level: an amplifier switched on, warm-up, HN11-1; a short loud run
-      or a buzz there does not count: HB14-1, HB14-2; None: no next record, the log's last:
+      or a buzz there does not count: HB14-1, HB14-2, nor a burst after its first quiet
+      samples: HB15-2; None: no next record, the log's last:
       a run to its last block lasts on, one that stops before it is judged by the blocks
       after it, HB14-3);
     - its median block rises more than LOUD_K above the noise after it and before it (before
@@ -358,7 +388,7 @@ def _noise_level(y, fs, sigma_ref=None, prev_tail=0, next_noise=None):
     level = np.repeat(lev, bl)
     if len(level) < n:
         level = np.concatenate([level, np.full(n - len(level), lev[-1])])
-    return level, sigma, held, tail, lead * bl
+    return level, sigma, held, tail, lead
 
 
 def noise_level(y, fs, sigma_ref=None, prev_tail=0, next_noise=None):
@@ -397,26 +427,31 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
     y: x high-passed, if already done (the worker does it for head_noise). Returns (stats,
     events): stats dc, hum, noise, sigma (high-passed noise, for the running median), held
     (see noise_level), clipped, tail (the blocks of a loud run to the record's end, for the
-    next record; after one, a short loud run at this record's start is its end, not a new
-    event: HB14-2); events dicts t (s since the log's start), ch, peak, dur, kind, and snippet
-    (the record around it, DC removed) when asked."""
+    next record; after one, an event loud from this record's first samples, when the record
+    starts with no run that may be a burst, is its end, not a new event: HB14-2, HB15-1);
+    events dicts t (s since the log's start), ch, peak, dur, kind, and snippet (the record
+    around it, DC removed) when asked."""
     x = np.asarray(x, float)
     dc = float(np.mean(x))
     res = ha.analyze([x], fs, mains=mains, n_harmonics=N_HUM, f_low=20.0,
                      f_high=min(20e3, 0.45 * fs))
     y = highpass(x, fs) if y is None else np.asarray(y, float)
     level, sigma, held, tail, lead = _noise_level(y, fs, sigma_ref, prev_tail, next_noise)
-    if not prev_tail:
-        lead = 0
+    # after a loud run to the previous record's end, an event that goes on from this
+    # record's first samples is that run's last ms (see _free_start, _goes_on)
+    start = _start_rms(y, fs) if prev_tail and lead else None
     thr = factor * np.maximum(level, 1e-9)
     clipped = bool(rng is not None and np.max(np.abs(x)) >= 0.98 * rng)
     events = []
     pre, post = int(SNIP_PRE_S * fs), int(SNIP_POST_S * fs)
     edge = int(EDGE_S * fs)
     for i0, i1, ip in find_events(y, fs, thr):
-        if i0 < lead:
+        if (start is not None and i0 < edge
+                and _goes_on(start, level[0], robust_sigma(y[i0:i1 + 1]))):
             # the last ms of the previous record's loud run to its end (judged there, as a
-            # burst when this record starts back at the noise): not a new event (HB14-2)
+            # burst when this record starts back at the noise): not a new event (HB14-2). A
+            # click or pop after the record's first quiet samples (the run ended in the dead
+            # time) is one (review HB15-1)
             continue
         if ip < edge or ip >= len(y) - edge:
             # the high-pass rings at the record's ends: a burst running to one end counts by

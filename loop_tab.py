@@ -146,12 +146,23 @@ GAIN_MAX = 40.0             # the largest plausible |Vy / injected level| at a f
                             # peaking |T/(1 + T)| near the HF crossover with a C across the load
                             # (up to ~17 seen). The blind retry of such a point is sized for it
                             # (reviews FL14-1, XC14-1)
+RETRY_VY_MIN = 0.3 * math.sqrt(2)   # V pk (0.3 V rms, the default target): that retry
+                            # aims at VY_HIGH × the larger of the target and this at GAIN_MAX,
+                            # never above Vy max; twice 0.3 V rms is small signal for any
+                            # amplifier. For the target alone it was no higher than the first
+                            # point's own level up to 0.106 V rms: never made (review FL15-3)
 MIX_RATIO = 2.0             # an averaged point whose captures' CH2 amplitudes differ by more than
                             # this (or one of them without signal) is a lead that came off or back
-                            # during it: a mix (reviews FL13-1, FL14-2)
+                            # during it: a mix (reviews FL13-1, FL14-2) …
+MIX_HUM_SEP = 0.5           # … tested only where no mains harmonic is within this many bins of f:
+                            # nearer, the hum is in f's own term of each capture (review FL15-1)
 DIST_HUM_HARMONICS = 6      # the distortion residual fits mains hum up to this harmonic (300 Hz,
                             # 360 Hz), however far from f: hum is not distortion (review XC14-2) …
 DIST_HUM_SEP = 0.1          # … and however near, down to this many bins (1 / record time) from f
+DIST_HARM_K = 3             # … but not one within DIST_HARM_SEP bins of f's 2nd … this harmonic:
+DIST_HARM_SEP = 0.5         # that is the distortion itself (clipping at 100 Hz: its 3rd is 300 Hz;
+DIST_HUM_KEEP = 2           # review FL15-2). The mains fundamental and 2nd harmonic (heaters, the
+                            # rectifier's ripple: the strongest hum) are always fitted
 FOOT_TOL = 0.02             # divider foot: Rk/Rfb taken as known to ±2 % for the polarity and
                             # the feedback amount at the reference (review FL11-2)
 SIM_KTR = 1.0
@@ -633,12 +644,34 @@ def dist_hum(f, fs, n, mains):
     5 mV pk of 50 Hz hum read as 11 % distortion at the first point's 50 mV pk, and 20 mV pk
     stopped a sweep at 53.6 Hz as 'still distorted' (review XC14-2). For the residual a near
     one is fitted as well: the fit's noise grows there, not its bias. Nearer than DIST_HUM_SEP
-    the hum is in f's own term, not in the residual."""
+    the hum is in f's own term, not in the residual. A mains harmonic above DIST_HUM_KEEP within
+    DIST_HARM_SEP bins of f's 2nd … DIST_HARM_K-th harmonic is left out: fitted, it took the
+    distortion away (a sine clipped to 1/2 of its peak at 100 Hz read 5.5 %, not 23 %; review
+    FL15-2). Hum there reads as distortion, as it cannot be told from it; the mains
+    fundamental and 2nd harmonic, the strongest hum, are always fitted (at 50 Hz the 3rd
+    harmonic, 150 Hz, still shows clipping: 10 % for a sine clipped to 1/1.3 of its peak)."""
     if not mains:
         return []
     T = n / fs
-    return [k * mains for k in range(1, DIST_HUM_HARMONICS + 1)
-            if k * mains < fs / 2 and abs(k * mains - f) * T >= DIST_HUM_SEP]
+    out = []
+    for k in range(1, DIST_HUM_HARMONICS + 1):
+        fh = k * mains
+        if fh >= fs / 2 or abs(fh - f) * T < DIST_HUM_SEP:
+            continue
+        if k > DIST_HUM_KEEP and any(abs(fh - j * f) * T < DIST_HARM_SEP
+                                     for j in range(2, DIST_HARM_K + 1)):
+            continue
+        out.append(fh)
+    return out
+
+
+def hum_on_f(f, fs, n, mains, sep=MIX_HUM_SEP):
+    """A mains harmonic (up to DIST_HUM_HARMONICS) within sep bins of f: there each capture's
+    amplitude at f carries that hum, at a phase that changes from capture to capture."""
+    if not mains:
+        return False
+    T = n / fs
+    return any(abs(k * mains - f) * T < sep for k in range(1, DIST_HUM_HARMONICS + 1))
 
 
 class LoopWorker(QThread):
@@ -827,18 +860,26 @@ class LoopWorker(QThread):
         return abs(math.log10(first / F_REF)) <= math.log10(MID_BAND) + 1e-9
 
     def _first_retry_drive(self, f):
-        """A first point far above mid-band with no signal at CH2 is measured once more at the
-        level that would give VY_HIGH × the target with the largest plausible gain from the
-        injection to the output, GAIN_MAX (the output is not seen: CH2's lead may be off);
+        """A first point far above mid-band with no signal at CH2, with the loop opened, is
+        measured once more at the level that would give VY_HIGH × the larger of the target and
+        RETRY_VY_MIN (0.3 V rms), never more than Vy max, with the largest plausible gain from
+        the injection to the output, GAIN_MAX (the output is not seen: CH2's lead may be off);
         with a signal it is then re-levelled up as usual (review FL13-4). Sized for |T| =
         T_GUESS it drove the closed loop's peaking near the HF crossover (a C across the load)
         to 35 × the target, and an opened loop with 30 dB of feedback past Vy max (reviews
-        FL14-1, XC14-1). With the loop closed this is below the first point's own level, so
-        only the opened loop is measured once more; the first point there already shows
-        |T/(1 + T)| down to about −50 dB."""
+        FL14-1, XC14-1). Sized for the target alone it was no higher than the first point's
+        own level for targets up to 0.106 V rms, so it was never made (review FL15-3).
+        Series injection and the divider foot are never measured again blind (_measure): their
+        first point already shows |T/(1 + T)| down to about −50 dB, and an amplifier with
+        almost no phase margin peaks far above GAIN_MAX there (review FL15-4)."""
+        c = self.cfg
         zr = self._zr(f) if self.wiring == FOOT_W else 1.0
         g_max = GAIN_MAX * (zr if self.wiring == FOOT_W else 1.0)
-        return min(VY_HIGH * self.cfg.vy_target_pk / g_max, self.cfg.vx_max)
+        vy = VY_HIGH * max(c.vy_target_pk, RETRY_VY_MIN)
+        cap = getattr(c, "vy_cap_pk", None)
+        if cap is not None and cap > 0:
+            vy = min(vy, cap)
+        return min(vy / g_max, c.vx_max)
 
     def _set_kdiv(self, k, ref):
         """The generator scale from an accepted reading, at most KDIV_STEP from ref (the scale
@@ -877,8 +918,11 @@ class LoopWorker(QThread):
         may_up = not first or not self._first_mid_band()
         # … and one far above mid-band (past the HF crossover: an OPT's roll-off can put |T|
         # below −45 dB there) with no signal at CH2 is measured once more, higher (review
-        # FL13-4). Not below: |T| falls slowly towards 1 Hz, so a dead CH2 there is a lead off
-        may_retry = first and not self._first_mid_band() and f > F_REF
+        # FL13-4). Not below: |T| falls slowly towards 1 Hz, so a dead CH2 there is a lead off.
+        # Only with the loop opened: closed, the loop's peaking near the HF crossover is not
+        # bounded by GAIN_MAX (review FL15-4)
+        may_retry = (first and not self._first_mid_band() and f > F_REF
+                     and self.wiring == OPEN_W)
         kref = self.kdiv if self._kdiv_set else None     # (review FL13-1)
         again = True        # a lead that came back during an averaged point: measured again
         while True:
@@ -930,10 +974,17 @@ class LoopWorker(QThread):
             n_cap = int(r.get("captures", 1) or 1)
             each = self._ch2_caps(caps, n_cap, f_act)
             a_max = max((a for a, _ in each), default=0.0)
+            # with a mains harmonic within MIX_HUM_SEP bins of f (50 Hz, 100 Hz) that hum is in
+            # f's own term of each capture, at a phase that changes between captures: their
+            # amplitudes differ by it, 2:1 and more with hum at a third of the output. There
+            # only a capture without signal makes a mix, and the largest capture bounds the
+            # up re-level and counts for Vy max (review FL15-1)
+            hum_f = bool(each) and hum_on_f(f_act, caps[-1][0], len(caps[-1][1]), c.mains)
             mixed = (not dead2 and n_cap > 1
                      and ((ch2_dead(vin, a_last) or a_last <= noise2)
                           or any(ch2_dead(vin, a) or a <= nz for a, nz in each)
-                          or (bool(each) and a_max > MIX_RATIO * min(a for a, _ in each))))
+                          or (bool(each) and not hum_f
+                              and a_max > MIX_RATIO * min(a for a, _ in each))))
             dead2 = dead2 or mixed
             # with CH2 seen in the last capture (the lead back) the point is measured once
             # more at the same level, not counted lost
@@ -943,8 +994,9 @@ class LoopWorker(QThread):
             # small signal, left out as before (review FL12-1)
             lost2 = dead2 and (self._expected_vy(t_exp, f_act, amp)
                                >= CH2_SEEN * max(CH2_FLOOR_V, CH2_MIN * vin, noise2))
-            # the largest capture of a mix shows the output better than its average
-            vy_seen = max(vy, a_max) if mixed else vy
+            # the largest capture of a mix (or of captures that differ by hum on f) shows the
+            # output better than its average
+            vy_seen = max(vy, a_max) if mixed or hum_f else vy
             if vy_seen > c.vy_cap_pk:
                 raise LoopStop(
                     f"Stopped: the amplifier output reached {vy_seen / math.sqrt(2):.3g} V rms "
@@ -1003,7 +1055,7 @@ class LoopWorker(QThread):
                     and vx < 0.7 * c.vx_max):
                 up = True
                 relevels += 1
-                vx_want = min(c.vx_max, vx * target / vy)
+                vx_want = min(c.vx_max, vx * target / vy_seen)
                 continue
             return self._point(r, f_act, amp, kind, relevels, dist=dist, dead2=dead2,
                                lost2=lost2)

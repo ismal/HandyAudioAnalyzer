@@ -254,12 +254,13 @@ def test_od14_3_shorted_turn_is_not_pickup():
             h = _h_through(om.z_secondary(f, SHORTED), 100.0, f)
             live = np.abs(h) >= 0.01
             assert bt.opt_pickup(f[live], h[live]) is None, (f0, f1, ppd)
-    # pickup through up to 5 pF, on a 1:1 lead and on a ×10 probe (10 MΩ ∥ 15-60 pF),
+    # pickup through up to 5 pF, on a 1:1 lead (1 MΩ ∥ 15-60 pF) and on a ×10 probe (10 MΩ ∥
+    # 15-40 pF: a ×10 tip is 10-20 pF; 60 pF there is a shorted turn's corner, OD15-2),
     # with plateaus up to 25 %: still pickup
     f = np.geomspace(10, 200e3, 53)
     s = 2j * np.pi * f
     for r, probe in ((1e6, 1.0), (10e6, 10.0)):
-        for cin in (15e-12, 60e-12):
+        for cin in ((15e-12, 60e-12) if probe == 1.0 else (15e-12, 40e-12)):
             for cc in (0.5e-12, 1e-12, 5e-12):
                 h = s * cc / (1 / r + s * (cin + cc))
                 live = np.abs(h) >= 1e-3
