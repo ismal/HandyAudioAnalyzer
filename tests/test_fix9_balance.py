@@ -266,3 +266,20 @@ def test_bic9_6_bias_readings_carry_simulate_and_probes():
     w.run()
     assert out
     assert out[0]["simulate"] is True and out[0]["probes"] == [1, 10]
+
+
+def test_bias_readout_sits_at_the_top_and_the_trend_gets_the_rest(app):
+    """The big currents are at the top at a fixed height (room for the dissipation and
+    'input clipped' lines), so the trend plot below takes the rest and does not jump."""
+    from PySide6.QtCore import Qt
+    tab = bt.BalanceTab()
+    try:
+        tab.resize(1500, 800)
+        tab.show()
+        app.processEvents()
+        big = tab.big
+        assert big.minimumHeight() == big.maximumHeight()
+        assert big.alignment() & Qt.AlignTop
+        assert tab.trend.height() > 3 * big.height()
+    finally:
+        tab.close()

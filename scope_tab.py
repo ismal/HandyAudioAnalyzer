@@ -1099,6 +1099,8 @@ class ScopeTab(QWidget):
         # the Oscilloscope as start-up tab it measured in the default font (review UI12-1)
         self._cursor_probe.ensurePolished()
         self.cursor_info.installEventFilter(self)
+        for b in self.cur_btns:                 # the room for a wrapped readout: only while
+            b.toggled.connect(lambda *_: self._fit_cursor_height())   # a cursor is on
         self.cset.refresh()
 
         self.reset_y_btn = QPushButton("Reset Y axes")
@@ -1515,16 +1517,25 @@ class ScopeTab(QWidget):
 
     def eventFilter(self, obj, ev):
         if obj is getattr(self, "cursor_info", None) and ev.type() == QEvent.Resize:
-            w = ev.size().width()
-            if w > 0:
-                # not the template's sizeHint: for a wrapped label Qt takes that at a
-                # narrow width of its own, 140 px, a gap under the channel table at any
-                # window width
-                self._cursor_probe.ensurePolished()
-                need = max(self._cursor_probe.heightForWidth(w), self._cursor_min_h)
-                if need != obj.height():
-                    obj.setFixedHeight(need)
+            self._fit_cursor_height(ev.size().width())
         return super().eventFilter(obj, ev)
+
+    def _fit_cursor_height(self, w=None):
+        """The readout's height: the channel table's, and while a cursor is switched on
+        that of the widest readout wrapped at this width, so placing a pair never moves the
+        plot (review SH11-2) and with no cursor on no empty band is left under the table."""
+        obj = self.cursor_info
+        w = obj.width() if w is None else w
+        if w <= 0:
+            return
+        need = self._cursor_min_h
+        if any(b.isChecked() for b in self.cur_btns):
+            # not the template's sizeHint: for a wrapped label Qt takes that at a narrow
+            # width of its own, 140 px, a gap under the channel table at any window width
+            self._cursor_probe.ensurePolished()
+            need = max(self._cursor_probe.heightForWidth(w), need)
+        if need != obj.height():
+            obj.setFixedHeight(need)
 
     def _fit_meas_width(self, k):
         """The channel table's fixed width: that of the widest values at the probe factors

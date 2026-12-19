@@ -59,6 +59,8 @@ def test_ui12_1_readout_fits_when_the_scope_is_the_start_up_tab(app, k):
     try:
         ci, probe = t.cursor_info, t._cursor_probe
         assert probe.font().family() == ci.font().family()
+        t.ycur_btns[0].setChecked(True)     # the room for the readout is kept while a
+        pump(app, 0.3)                      # cursor is on
         assert ci.height() >= probe.heightForWidth(ci.width())
     finally:
         w.close()

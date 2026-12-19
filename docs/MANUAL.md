@@ -457,13 +457,15 @@ has its own scale, so each has its own pair of lines):
    release.
 
 The levels are written on the lines, ΔV beside the arrow, and all of them again to the right
-of the channel table, each channel's pair on that channel's row (the X-cursor's on the
-table's header row). Afterwards drag either line to move it; a
+of the channel table, each channel's pair on that channel's row (the X-cursor's on the table's
+header row). In a narrow window, switching a cursor on makes room for its readout wrapped (the
+plot gets a little lower then); placing and dragging the lines never moves the plot, and with
+no cursor on no room is kept free under the table. Afterwards drag either line to move it; a
 click elsewhere in the plot starts a new pair. With both buttons on, both pairs stay visible
 and clicks place the pair of the button pressed last. Click the button again to remove its
 lines. While a cursor is on, dragging in the plot draws cursors instead of moving the time
-axis; dragging on an axis still moves that axis. The values are on the channel's axis, so
-they include its probe factor (volts at the probe tip).
+axis; dragging on an axis still moves that axis. The values are on the channel's axis, so they
+include its probe factor (volts at the probe tip).
 
 **X-cursor** — the **X-cursor** button does the same on the time axis: two white vertical
 lines (dark grey in the light theme), *T1* and *T2*, with an arrow between them near the top
@@ -584,9 +586,11 @@ plots.
   axis numbered in its channel's colour, so the two channels can be scaled independently.
 - Scroll or drag on an axis to zoom or move that trace only; inside a plot the mouse zooms and
   pans the frequency. **Fit axes** (below the plots) fits all axes to the data.
-- Hover over a plot to read the nearest point. The panel on the left shows the latest point,
-  including the input/output voltages and the ranges used; a point without a valid value (no
-  signal at CH1, trigger timed out) reads "not valid" there.
+- Hover over a plot to read the nearest point. The *Last point* row under the plots, below that
+  line, shows the latest point, including the input/output voltages, the ranges used and
+  whether the calibration was applied; a point without a valid value (no signal at CH1, trigger
+  timed out) reads "not valid" there, and its warnings end the row (the row's tooltip has it
+  whole when a narrow window cuts it off).
 - **Cursors** (buttons at the right of the reference slots), used as on the
   [Oscilloscope](#7-oscilloscope-tab): **CH1 Y-cursor** and **CH2 Y-cursor** place two
   horizontal lines in the plot you click, the gain plot (levels and difference in dB, e.g. to
@@ -3274,7 +3278,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2473 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2475 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths

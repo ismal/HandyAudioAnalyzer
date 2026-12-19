@@ -37,7 +37,7 @@ from PySide6.QtCore import QEvent, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-    QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+    QSpinBox, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
 import bode_hs3
@@ -1541,6 +1541,9 @@ class StepTab(QWidget):
         right.setSpacing(2)
         right.addLayout(top_row)
         right.addWidget(self.pages, 1)
+        # the key (and the cursor row) a normal layout gap below the plots, as on the XY
+        # transfer tab, not 2 px under the time axis's label
+        right.addSpacing(max(0, self.style().pixelMetric(QStyle.PM_LayoutVerticalSpacing) - 2))
         right.addWidget(self.cursor_info)
         right.addWidget(self.key)
 

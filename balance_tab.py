@@ -36,7 +36,7 @@ from types import SimpleNamespace
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, Qt, QThread, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea,
@@ -2033,17 +2033,22 @@ class BalanceTab(QWidget):
         bv.setContentsMargins(0, 0, 0, 0)
         self.big = QLabel("")
         self.big.setTextFormat(Qt.RichText)
-        self.big.setAlignment(Qt.AlignCenter)
+        self.big.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
         f = QFont()
         f.setPointSize(13)
         self.big.setFont(f)
+        # as tall as its fullest text (the 22 pt current, the voltage, the dissipation and
+        # 'input clipped') and no taller: the trend plot below gets the rest, and stays
+        # still when a line comes and goes
+        ls = QFontMetrics(f).lineSpacing()
+        self.big.setFixedHeight(int(ls * (22 / 13 + 3)) + 2 * 12 + 8)
         self.trend = pg.PlotWidget()
         self.trend.showGrid(x=True, y=True, alpha=0.3)
         self.trend.setLabel("bottom", "Time", units="s")
         self.trend.setLabel("left", "Cathode current", units="A")
         self.trend.getAxis("left").setWidth(70)
-        bv.addWidget(self.big, 2)
-        bv.addWidget(self.trend, 3)
+        bv.addWidget(self.big)
+        bv.addWidget(self.trend, 1)
         self.pages.addWidget(bias_page)
         sweep_page = QWidget()
         sv = QVBoxLayout(sweep_page)

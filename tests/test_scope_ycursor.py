@@ -48,6 +48,7 @@ def _click(t, p):
 
 def test_click_move_click_on_ch1(app, tab):
     tab.ycur_btns[0].setChecked(True)
+    app.processEvents()                # the readout's room is reserved when a cursor is on
     _click(tab, _view_pt(tab, tab.vb1, 4.0))
     QTest.mouseMove(tab.plot.viewport(), _view_pt(tab, tab.vb1, -2.0))
     app.processEvents()
@@ -66,6 +67,7 @@ def test_click_move_click_on_ch1(app, tab):
 
 def test_ch2_uses_its_own_axis_and_both_pairs_stay(app, tab):
     tab.ycur_btns[0].setChecked(True)
+    app.processEvents()
     _click(tab, _view_pt(tab, tab.vb1, 4.0))
     _click(tab, _view_pt(tab, tab.vb1, 2.0))
     tab.ycur_btns[1].setChecked(True)                   # now clicks place CH2's pair

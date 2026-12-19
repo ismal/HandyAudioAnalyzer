@@ -555,14 +555,14 @@ def test_bod10_5_readout_of_a_dead_ch1_point_has_no_nan(app):
         tab._cfg = SimpleNamespace(simulate=True, mode="transfer")
         tab._on_point(_point(gain_db=nan, phase_deg=nan, vin_pk=1e-5, vout_pk=0.5,
                              range_ch1=0.2, dead_ch1=True))
-        text = tab.readout.text()
+        text = tab.readout.text().replace("\u00a0", " ")
         assert "nan" not in text.lower(), text
-        assert "gain  not valid" in text and "phase not valid" in text
+        assert "gain not valid" in text and "phase not valid" in text
         assert "no signal at CH1" in text
         tab._on_point(_point())                         # a valid point: values as before
-        text = tab.readout.text()
-        assert "gain  +0.500 dB" in text and "phase -3.00°" in text
-        assert "Vout  1.0600 V pk" in text
+        text = tab.readout.text().replace("\u00a0", " ")
+        assert "gain +0.500 dB" in text and "phase -3.00°" in text
+        assert "Vout 1.0600 V pk" in text
     finally:
         tab.close()
 
@@ -575,15 +575,15 @@ def test_bod10_5_readout_of_a_trigger_failed_stereo_point_has_no_nan(app):
         tab._on_point(_point(gain_db=nan, phase_deg=nan, gain2_db=nan, phase2_deg=nan,
                              vout_pk=nan, vout2_pk=nan, trigger_timeouts=4,
                              trigger_failed=True, captures=0))
-        text = tab.readout.text()
+        text = tab.readout.text().replace("\u00a0", " ")
         assert "nan" not in text.lower(), text
-        assert "CH1     not valid" in text and "CH2     not valid" in text
-        assert "Vout    – / – V pk" in text
+        assert "CH1 not valid" in text and "CH2 not valid" in text
+        assert "Vout – / – V pk" in text
         # one channel valid: its values stay
         tab._on_point(_point(gain2_db=-0.25, phase2_deg=1.5, vout2_pk=0.97))
-        text = tab.readout.text()
-        assert "CH1     +0.500 dB  -3.00°" in text and "CH2     -0.250 dB  +1.50°" in text
-        assert "Vout    1.0600 / 0.9700 V pk" in text
+        text = tab.readout.text().replace("\u00a0", " ")
+        assert "CH1 +0.500 dB  -3.00°" in text and "CH2 -0.250 dB  +1.50°" in text
+        assert "Vout 1.0600 / 0.9700 V pk" in text
     finally:
         tab.close()
 
@@ -724,3 +724,25 @@ def test_sh10_1_open_settings_still_shows_the_dialog(app, win, tmp_path):
         fh.write(b"not xml")
     assert win.load_settings_file(path) is False
     assert len(DIALOGS) == 1 and "bad.xml" in DIALOGS[0][2]
+
+
+def test_readout_sits_under_the_plots_in_one_row(app):
+    """The last point's values are one row under the plots (below the nearest-point line),
+    not a column in the left panel; the point's warnings at its end, the whole row in the
+    tooltip."""
+    tab = tiepie_gui.BodeTab()
+    try:
+        assert tab.readout.parentWidget() is tab.cursor_info.parentWidget()   # right side
+        h = tab.readout.height()
+        tab._cfg = SimpleNamespace(simulate=True, mode="transfer")
+        tab._on_point(_point())
+        first, *rest = tab.readout.text().split("\n")
+        assert first.startswith("Last point:") and not rest
+        assert "gain\u00a0+0.500\u00a0dB" in first and "range\u00a02\u00a0/\u00a02\u00a0V" in first
+        tab._on_point(_point(clip_ch1=True))
+        text = tab.readout.text()
+        assert "\n" not in text and text.endswith("⚠ clipped: CH1")
+        assert "⚠ clipped: CH1" in tab.readout.toolTip()
+        assert tab.readout.height() == h                  # fixed: the plots keep their height
+    finally:
+        tab.close()

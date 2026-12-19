@@ -111,15 +111,20 @@ def _place_all_cursors(app, t):
 
     def click(p):
         QTest.mouseClick(t.plot.viewport(), Qt.LeftButton, Qt.NoModifier, p)
+    # switching a cursor on may reserve the readout's room (the plot may shrink then, not
+    # while a pair is placed): let the layout settle, so the clicks land where aimed
     t.ycur_btns[0].setChecked(True)
+    pump(app, 0.1)
     click(vpt(t.vb1, 4.0))
     click(vpt(t.vb1, -2.3))
     t.ycur_btns[1].setChecked(True)
+    pump(app, 0.1)
     click(vpt(t.vb2, 1.5))
     click(vpt(t.vb2, -3.1))
     for b in t.cset.buttons:
         if not b.isChecked():
             b.setChecked(True)
+            pump(app, 0.1)
             click(vpt(t.vb1, 0.3, 0.3))
             click(vpt(t.vb1, 0.3, 0.71))
             pump(app, 0.05)
@@ -145,6 +150,8 @@ def test_sh11_2_placing_a_pair_does_not_move_the_plot(app, win):
     t = win.scope
     win.tabs.setCurrentWidget(t)
     win.resize(1300, 860)
+    pump(app, 0.3)
+    t.ycur_btns[0].setChecked(True)   # a cursor on: the room is reserved before any click
     pump(app, 0.3)
     before = t.plot.height()
     _place_all_cursors(app, t)
@@ -194,7 +201,14 @@ def test_sh11_2_wide_window_keeps_the_readout_at_its_base_height(app, win):
     win.resize(1300, 900)
     pump(app, 0.3)
     ci = t.cursor_info
+    # narrow, no cursor on: still the base height, no empty band under the table
+    assert ci.height() == t._cursor_min_h
+    t.ycur_btns[0].setChecked(True)   # a cursor on: room for the widest readout, wrapped
+    pump(app, 0.3)
     assert t._cursor_min_h < ci.height() == t._cursor_probe.heightForWidth(ci.width())
+    t.ycur_btns[0].setChecked(False)
+    pump(app, 0.3)
+    assert ci.height() == t._cursor_min_h
 
 
 def _cell_chars(t, m, k=1.0):
