@@ -274,17 +274,22 @@ def test_fl16_2_clipping_at_100_hz_with_ripple_is_still_refused(app, monkeypatch
 
 
 def test_fl16_2_a_residual_that_does_not_fall_is_not_called_clipping(app, monkeypatch):
-    """A residual that grows as the level is lowered (here 0.1 V pk at 13.3 kHz on CH2 at the
-    2.15 kHz point only) is hum or noise: the stop says so and does not advise lowering the
-    Vy target (was 'Is the amplifier clipping or oscillating? Lower the Vy target.')."""
+    """A residual of mains hum that grows as the level is lowered (here 0.1 + 0.06 V pk of 350
+    and 450 Hz buzz, mains harmonics the distortion fit leaves in, on CH2 at the 68.13 Hz
+    point only) is hum: the stop says so and does not advise lowering the Vy target (was 'Is
+    the amplifier clipping or oscillating? Lower the Vy target.'). Review XC17-1: this test
+    used a 13.3 kHz tone, not hum but in effect an oscillation, which now keeps the clipping
+    or oscillating stop (test_fix17_loop)."""
+    rng = np.random.default_rng(1)
     orig = loop_tab.SimLoop.acquire
 
     def acq(self, fs, n):
         fs_, x1, x2 = orig(self, fs, n)
-        if abs(self.f - 2154.43) < 1.0:
+        if abs(self.f - 68.13) < 0.1:
             tm = np.arange(len(x2)) / fs_
-            x2 = np.clip(x2 + 0.1 * np.cos(2 * np.pi * 13.3e3 * tm), -self.rng_v[1],
-                         self.rng_v[1])
+            for hz, v in ((350.0, 0.1), (450.0, 0.06)):
+                x2 = x2 + v * np.cos(2 * np.pi * hz * tm + rng.uniform(0, 2 * np.pi))
+            x2 = np.clip(x2, -self.rng_v[1], self.rng_v[1])
             self.last = (fs_, x1, x2)
             if self.caps is not None:
                 self.caps[-1] = (fs_, x2)
@@ -295,7 +300,7 @@ def test_fl16_2_a_residual_that_does_not_fall_is_not_called_clipping(app, monkey
     t.fstop.setText("20k")
     run(app, t)
     st = t.status.text()
-    assert "2.154 kHz" in st and "did not fall with the level" in st, st
+    assert "68.13 Hz" in st and "did not fall with the level" in st, st
     assert "not distortion" in st and "Lower the Vy target" not in st
 
 

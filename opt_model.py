@@ -129,21 +129,17 @@ def initial(f, z):
     return dict(rw=rw, ll=ll, lm=lm, c=c, rc=rc)
 
 
-def _resid(x, f, z):
-    p = dict(zip(KEYS, np.exp(x)))
+def _resid(x, f, z, keys=KEYS, fixed=None):
+    p = dict(fixed) if fixed else {}
+    p.update(zip(keys, np.exp(x)))
     r = np.log(z_secondary(f, p) / z)
     return np.concatenate([r.real, r.imag])
 
 
-def fit(f, z):
-    """Fit the model to measured impedances. Returns dict(p, rms_db, rms_deg, fp, fs,
-    n_points, f_lo, f_hi, fs_inside) or raises ValueError (too few points, no winding)."""
-    f, z = _clean(f, z)
-    if len(f) < MIN_POINTS:
-        raise ValueError(f"too few points ({len(f)}; at least {MIN_POINTS})")
-    p0 = initial(f, z)
-    x = np.log([p0[k] for k in KEYS])
-    r = _resid(x, f, z)
+def _lm(f, z, x, keys=KEYS, fixed=None):
+    """Levenberg-Marquardt on the logarithms x of the values keys (the others fixed):
+    (x, the residual, its sum of squares)."""
+    r = _resid(x, f, z, keys, fixed)
     cost = float(r @ r)
     lam = 1e-2
     for _ in range(FIT_ITERS):
@@ -151,14 +147,14 @@ def fit(f, z):
         for j in range(len(x)):
             dx = np.zeros_like(x)
             dx[j] = 1e-6
-            jac[:, j] = (_resid(x + dx, f, z) - r) / 1e-6
+            jac[:, j] = (_resid(x + dx, f, z, keys, fixed) - r) / 1e-6
         a = jac.T @ jac
         g = jac.T @ r
         improved = False
         for _ in range(12):
             step = np.linalg.solve(a + lam * np.diag(np.diag(a)) + 1e-12 * np.eye(len(x)), -g)
             xn = x + np.clip(step, -3, 3)
-            rn = _resid(xn, f, z)
+            rn = _resid(xn, f, z, keys, fixed)
             cn = float(rn @ rn)
             if np.isfinite(cn) and cn < cost:
                 done = cost - cn < 1e-10 * max(cost, 1e-30)
@@ -169,6 +165,17 @@ def fit(f, z):
             lam *= 4
         if not improved or done:
             break
+    return x, r, cost
+
+
+def fit(f, z):
+    """Fit the model to measured impedances. Returns dict(p, rms_db, rms_deg, fp, fs,
+    n_points, f_lo, f_hi, fs_inside) or raises ValueError (too few points, no winding)."""
+    f, z = _clean(f, z)
+    if len(f) < MIN_POINTS:
+        raise ValueError(f"too few points ({len(f)}; at least {MIN_POINTS})")
+    p0 = initial(f, z)
+    x, r, _ = _lm(f, z, np.log([p0[k] for k in KEYS]))
     p = dict(zip(KEYS, (float(v) for v in np.exp(x))))
     n = len(f)
     fp, fs = resonances(p)
@@ -176,6 +183,30 @@ def fit(f, z):
                 rms_deg=math.degrees(math.sqrt(float(r[n:] @ r[n:]) / n)),
                 fp=fp, fs=fs, n_points=n, f_lo=float(f[0]), f_hi=float(f[-1]),
                 fs_inside=bool(f[0] <= fs <= f[-1]))
+
+
+SHUNT_ONLY = dict(rw=1e-12, ll=1e-15)   # series_f: a model without the series branch
+
+
+def series_f(f, z, res=None):
+    """How much the series branch (Rw, Ll) improves the fit over the shunt alone (Lm ∥ Rc ∥
+    C, as pickup through a picofarad reads), against the misfit left: the F statistic of
+    the two fits (2 more values, 2 n residuals). About 1 where the data has no series branch
+    and only noise to absorb, far more for a transformer winding. res: fit(f, z), if done.
+    inf on a perfect fit (review OD17-2)."""
+    f, z = _clean(f, z)
+    if res is None:
+        res = fit(f, z)
+    n = len(f)
+    c1 = n * ((res["rms_db"] * math.log(10) / 20) ** 2 + math.radians(res["rms_deg"]) ** 2)
+    keys = ("lm", "c", "rc")
+    c0 = math.inf
+    for p0 in (res["p"], initial(f, z)):
+        c0 = min(c0, _lm(f, z, np.log([p0[k] for k in keys]), keys, SHUNT_ONLY)[2])
+    dof = 2 * n - len(KEYS)
+    if not c1 > 0:
+        return math.inf if c0 > 0 else 0.0
+    return max(0.0, (c0 - c1) / 2) / (c1 / dof)
 
 
 def primary(p, n):

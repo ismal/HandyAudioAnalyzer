@@ -26,12 +26,16 @@ Per record (both channels, DC coupled)
   HB14-2, HB16-1), nor does a burst there that comes back to the noise and starts after the
   record's first quiet samples (a separate event, HB15-2); after a loud run to the previous
   record's end, the part loud from the record's first samples is that run's last ms, a
-  later one, or a far louder one after a dip, a new event (HB14-2, HB15-1, HB16-1). A burst
-  going on for longer is found in the next record from its start. In the log's last record
+  later one (also after a buzz's ring below the threshold: HB17-3), or a far louder one
+  after a dip, a new event (HB14-2, HB15-1, HB16-1, HB17-4). A burst going on for longer is
+  found in the next record from its start, its part in this record not an event however
+  its level varies (HB17-2). In the log's last record
   a run that stops before the last block is judged by the blocks after it (HB14-3). A
   record with no clean block, or whose clean blocks have far more peaks beyond TAIL_K sigmas
   than noise has (many small pops), is held: the noise is the smaller of its own and the
-  running median of the last records'. Samples less than GAP_S apart are one event: its
+  running median of the last records', except where the noise has risen (FOOT_K above that,
+  in clean blocks with no peak beyond TAIL_K, or a new noise level: a buzz's ring makes a
+  record held, HB17-1). Samples less than GAP_S apart are one event: its
   time, peak (high-passed), duration; a click is shorter than CLICK_MAX_S, a longer one a
   burst.
 * Events in both channels within BOTH_S of each other are "both": a disturbance that reaches
@@ -79,6 +83,9 @@ MAX_BURST_BLOCKS = 100      # ... and when it is at most this long (0.5 s), coun
 MIN_BURST_BLOCKS = 3        # ... and has at least this many loud blocks: a shorter one is
                             # left to the local median (LOCAL_BLOCKS), as a buzz's single
                             # loud blocks are (review HB13-2)
+FOOT_K = 1.25               # a held record's level is at most the last records' noise, but
+                            # not where it has risen this much above it, in clean blocks with
+                            # no peak beyond TAIL_K (review HB17-1)
 DEFAULT_FACTOR = 8.0
 SNIP_PRE_S, SNIP_POST_S = 0.010, 0.040
 SETTLE_DB = 1.0
@@ -211,21 +218,33 @@ def _carry(y, fs, noise, thr):
     the record before, across the dead time (0: none). It goes on when the record's first
     CONT_S is loud, its rms more than LOUD_K × the noise, and lasts while y comes beyond thr
     (a number or an array like y: the threshold) at least every GAP_S, as find_events joins
-    an event; a burst that swells as it goes on is one. A part more than LOUD_K × louder
-    (rms over CONT_S) than the record's first CONT_S is a separate click or pop, not the
-    burst, when it is in the first 2 × CONT_S from the first sample beyond thr (after quiet
-    samples, a buzz's ring or the high-pass's ringing before it), or when it comes after
-    2 × CONT_S below 1 / LOUD_K of that (the burst's last ms, then a pop): the burst ends
-    before it (review HB15-1, HB15-2, HB16-1). So it is judged by its own level,
-    not by a louder event that follows."""
+    an event; a burst that swells as it goes on is one, also when it swells within its
+    first ms (it is beyond thr, and loud, from the record's first samples: HB17-4). When it
+    is not, a part more than LOUD_K × louder (rms over 2 × CONT_S, or peak) than the
+    record's first CONT_S, from the first sample beyond thr on, is a separate click or pop
+    (after quiet samples, a buzz's ring below thr or the high-pass's ringing before it:
+    HB17-3); so is one that comes after 2 × CONT_S below 1 / LOUD_K of that (the burst's
+    last ms, then a pop): the burst ends before it (review HB15-1, HB15-2, HB16-1). So it is
+    judged by its own level, not by a louder event that follows."""
     y = np.asarray(y, float)
     n0 = max(1, min(len(y), int(round(CONT_S * fs))))
     start = _rms(y[:n0])
     if not start > LOUD_K * noise:
         return 0
     idx = np.flatnonzero(np.abs(y) > thr)
-    if idx.size == 0 or _rms(y[idx[0]:idx[0] + 2 * n0]) > LOUD_K * start:
-        return 0                                # louder from its first ms beyond thr on
+    if idx.size == 0:
+        return 0
+    i = int(idx[0])
+    if not (i < max(1, n0 // 4) and _rms(y[:max(1, n0 // 2)]) > max(start / LOUD_K,
+                                                                    LOUD_K * noise)):
+        # not beyond thr, and loud, from the record's first samples on (the burst going on,
+        # however it swells: HB17-4): what crosses thr first may be a click after quiet
+        # samples or a sub-threshold ring (HB17-3), a separate event when louder than the
+        # start, in rms or peak
+        seg = y[i:i + 2 * n0]
+        if (_rms(seg) > LOUD_K * start
+                or np.max(np.abs(seg)) > LOUD_K * np.max(np.abs(y[:n0]))):
+            return 0
     far = np.flatnonzero(np.diff(np.concatenate(([0], idx))) > max(1, round(GAP_S * fs)))
     if far.size and far[0] == 0:
         return 0                                # nothing beyond thr in its first GAP_S
@@ -301,12 +320,14 @@ def head_noise(y, fs, sigma_ref=None):
 
 
 def _judge(bs, loud, sigma_ref, prev_tail, next_noise):
-    """The runs of loud blocks that are bursts (see burst_blocks): (mask, level, tail, end),
-    tail the length in blocks of the run that may be a burst (see _runs) reaching the
-    record's end (0 if none), end the length of the loud blocks (gaps up to GAP_BLOCKS)
-    reaching its end."""
+    """The runs of loud blocks that are bursts (see burst_blocks): (mask, level, tail, end,
+    lasting), tail the length in blocks of the run that may be a burst (see _runs) reaching
+    the record's end (0 if none), end the length of the loud blocks (gaps up to GAP_BLOCKS)
+    reaching its end, lasting the blocks of the runs that are not bursts (a new noise
+    level)."""
     nb = len(bs)
     burst = np.zeros(nb, bool)
+    lasting = np.zeros(nb, bool)
     blev = np.full(nb, np.nan)
     idx = np.flatnonzero(loud)
     end = 0
@@ -320,6 +341,7 @@ def _judge(bs, loud, sigma_ref, prev_tail, next_noise):
         at_start, at_end = a <= GAP_BLOCKS, b >= nb - GAP_BLOCKS
         if at_end:
             tail = nb - a
+        lasting[a:b] = True                     # unless it is a burst, below
         if b - a + (prev_tail if at_start else 0) > MAX_BURST_BLOCKS:
             continue                            # too long for a burst: a noise level
         # the noise after and before the run: the nearest BASE_BLOCKS quiet blocks; after a
@@ -337,29 +359,34 @@ def _judge(bs, loud, sigma_ref, prev_tail, next_noise):
         side = max(before, after)
         if np.median(bs[a:b]) > LOUD_K * side:
             burst[a:b] = True
+            lasting[a:b] = False
             blev[a:b] = side
-    return burst, blev, tail, end
+    return burst, blev, tail, end, lasting
 
 
 def _bursts(bs, sigma_ref=None, prev_tail=0, next_noise=None):
     """burst_blocks, the length in blocks of the run that may be a burst reaching the
-    record's end (0 if none): the next record's prev_tail, and the blocks of the loud blocks
-    reaching its end. The runs are judged twice: loud against the noise around them (a burst
-    on a noise that has just risen), and against the lower of that and sigma_ref (a long
-    burst, one at a record's end: review HB13-1)."""
+    record's end (0 if none): the next record's prev_tail, the blocks of the loud blocks
+    reaching its end, the blocks of the runs loud against sigma_ref that are not bursts
+    (a new noise level: HB17-1), and the blocks loud against sigma_ref (see loud_blocks;
+    none without it). The runs are judged twice: loud against the noise around
+    them (a burst on a noise that has just risen), and against the lower of that and
+    sigma_ref (a long burst, one at a record's end: review HB13-1)."""
     bs = np.asarray(bs, float)
     nb = len(bs)
     if nb < 3 or not (bs > 0).any():
-        return np.zeros(nb, bool), np.full(nb, np.nan), 0, 0
+        return (np.zeros(nb, bool), np.full(nb, np.nan), 0, 0, np.zeros(nb, bool),
+                np.zeros(nb, bool))
     around = _around(bs)
-    burst, blev, *ends = _judge(bs, loud_blocks(bs, None, around), sigma_ref, prev_tail,
-                                next_noise)
+    burst, blev, tail, end, _ = _judge(bs, loud_blocks(bs, None, around), sigma_ref,
+                                       prev_tail, next_noise)
+    lasting = loud = np.zeros(nb, bool)
     if sigma_ref is not None and sigma_ref > 0:
-        m, lev, *ends = _judge(bs, loud_blocks(bs, sigma_ref, around), sigma_ref, prev_tail,
-                               next_noise)
+        loud = loud_blocks(bs, sigma_ref, around)
+        m, lev, tail, end, lasting = _judge(bs, loud, sigma_ref, prev_tail, next_noise)
         blev = np.where(m, np.fmin(blev, lev), blev)
         burst |= m
-    return (burst, blev, *ends)
+    return burst, blev, tail, end, lasting & ~burst, loud
 
 
 def burst_blocks(bs, sigma_ref=None, prev_tail=0, next_noise=None):
@@ -392,38 +419,84 @@ def burst_blocks(bs, sigma_ref=None, prev_tail=0, next_noise=None):
     return _bursts(bs, sigma_ref, prev_tail, next_noise)[:2]
 
 
+def _foot(core, ext):
+    """The blocks of core and those of ext joined to it (stretches of core or ext blocks
+    that hold a core block)."""
+    m = core | ext
+    if not core.any():
+        return core
+    seg = np.cumsum(m & ~np.concatenate(([False], m[:-1])))
+    return m & np.isin(seg, np.unique(seg[core]))
+
+
+def _local_median(bs, mask, fill):
+    """Each block's median of the blocks of bs in mask within LOCAL_BLOCKS of it (fill
+    where there is none)."""
+    w = LOCAL_BLOCKS
+    v = np.pad(np.where(mask, bs, np.nan), w, constant_values=np.nan)
+    win = np.lib.stride_tricks.sliding_window_view(v, 2 * w + 1)
+    have = np.isfinite(win).any(axis=1)
+    out = np.array(fill, float) * np.ones(len(bs))
+    if have.any():
+        out[have] = np.nanmedian(win[have], axis=1)
+    return out
+
+
 def _noise_level(y, fs, sigma_ref=None, prev_tail=0, next_noise=None):
     bs, dev, bl = block_sigmas(y, fs)
     y = np.asarray(y, float)
     n = len(y)
     nb = len(bs)
     clean = (bs > 0) & (dev.max(axis=1) < CLEAN_K * bs)
-    burst, blev, tail, end = _bursts(bs, sigma_ref, prev_tail, next_noise)
+    burst, blev, tail, end, lasting, loud = _bursts(bs, sigma_ref, prev_tail, next_noise)
     clean &= ~burst
+    tb = np.zeros(nb, int)                      # the clean blocks' peaks beyond TAIL_K
     if clean.any():
         sigma = float(np.median(bs[clean]))
-        w = LOCAL_BLOCKS
-        v = np.pad(np.where(clean, bs, np.nan), w, constant_values=np.nan)
-        win = np.lib.stride_tricks.sliding_window_view(v, 2 * w + 1)
-        have = np.isfinite(win).any(axis=1)
-        lev = np.full(nb, sigma)
-        if have.any():
-            lev[have] = np.nanmedian(win[have], axis=1)
+        lev = _local_median(bs, clean, sigma)
         z = dev[clean] / lev[clean, None]
-        tail_n = int(np.count_nonzero(z > TAIL_K))
-        held = tail_n > max(TAIL_MIN, TAIL_EXCESS * TAIL_P * z.size)
+        tb[clean] = np.count_nonzero(z > TAIL_K, axis=1)
+        held = int(tb[clean].sum()) > max(TAIL_MIN, TAIL_EXCESS * TAIL_P * z.size)
     else:
         sigma = robust_sigma(y)
         lev = np.full(nb, sigma)
         held = True
     lev[burst] = blev[burst]
     if held and sigma_ref is not None:
-        lev = np.minimum(lev, sigma_ref)
+        # held: at most the last records' noise, but not where the noise has risen (review
+        # HB17-1): a buzz's ring makes a record held, and a rise of the noise in it is a
+        # level, not events. Risen: the noise of the clean blocks around a block, without
+        # the loud ones that are not a new noise level (a buzz's ring, a short burst), more
+        # than FOOT_K × sigma_ref, where most of the blocks within LOCAL_BLOCKS (and most of
+        # the clean ones) are clean, risen and have no peak beyond TAIL_K (noise, not many
+        # small pops), or in a run loud against sigma_ref that is not a burst (a new noise
+        # level: HB17-2) and the risen blocks next to it. There the level is that noise
+        lev2 = np.fmin(lev, _local_median(bs, clean & ~(loud & ~lasting), np.nan))
+        up = (lev2 > FOOT_K * sigma_ref) & ~burst
+        risen = clean & up & (tb == 0)
+        win = np.ones(2 * LOCAL_BLOCKS + 1, int)
+        n_up = np.convolve(risen.astype(int), win, "same")
+        n_not = np.convolve((clean & ~risen).astype(int), win, "same")
+        n_all = np.convolve(np.ones(nb, int), win, "same")
+        keep = up & (((2 * n_up > n_all) & (n_up > n_not)) | _foot(lasting, up))
+        lev = np.where(keep, lev2, np.minimum(lev, sigma_ref))
     if end and next_noise == math.inf:
         # a new noise level from near the record's end on (the next record starts at it):
         # the clean blocks around its first blocks, and the block it starts in, are mostly
         # the old noise (review HB13-1)
         k = np.arange(max(0, nb - min(end, 2 * LOCAL_BLOCKS) - 1), nb)
+        run = np.flatnonzero(lasting)
+        if run.size and run[-1] >= nb - 1 - GAP_BLOCKS:
+            # a burst going on into the next record, found there from its start: over the
+            # whole run, each block's own noise up to LOUD_K × the level (at least the
+            # run's median block), so the louder stretches of a burst whose level varies
+            # are not events in this record, while a pop in it is (review HB17-2)
+            g = np.flatnonzero(np.diff(run) > 1)
+            a = int(run[g[-1] + 1] if g.size else run[0])
+            r = np.arange(max(0, a - 1), nb)
+            cap = LOUD_K * np.maximum(lev[r], np.median(bs[a:]))
+            lev[r] = np.maximum(lev[r], np.minimum(bs[r], cap))
+            k = np.union1d(k, r[:1])
         lev[k] = np.maximum(lev[k], bs[k])
     level = np.repeat(lev, bl)
     if len(level) < n:
@@ -437,7 +510,8 @@ def noise_level(y, fs, sigma_ref=None, prev_tail=0, next_noise=None):
     blocks, or the whole record's MAD sigma when no block is clean); held when the record
     looks like crackle rather than noise (no clean block, or too many peaks beyond TAIL_K
     in the clean ones): then the level is at most sigma_ref, the running median of the last
-    records', so crackle does not raise its own threshold. The blocks of a burst (see
+    records', so crackle does not raise its own threshold, except where the noise has risen
+    (a buzz's ring makes a record held: review HB17-1). The blocks of a burst (see
     burst_blocks, review HB12-1; prev_tail and next_noise: HB13-1) are not clean: their level
     is the noise around the burst."""
     return _noise_level(y, fs, sigma_ref, prev_tail, next_noise)[:3]
