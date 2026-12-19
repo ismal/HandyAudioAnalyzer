@@ -365,6 +365,9 @@ HUM_AVERAGES = 8           # captures averaged when f can't be separated from ma
 DEAD_INPUT_SIGMAS = 8.0    # |CH1 phasor| below this many fit standard errors: dead input
 TIMEOUT_RETRIES = 4        # stereo: timed-out captures skipped, with this many retries
 MIN_VALID_FRACTION = 0.5   # stereo: fewer valid captures than this of n_avg -> invalid
+RERANGE_MAX = 2            # an averaged point whose later capture clips (the range was set from
+                           # the first one; hum near f adds at a new phase each time) is measured
+                           # again on the next larger range, at most this many times
 
 
 def autorange(dev, ch, peak, current):
@@ -486,6 +489,35 @@ def measure_point(dev, f, args, rng_state):
             if np.max(np.abs(x)) >= CLIP_FRACTION * rng_state[ch]:
                 clip[ch] = True
 
+    reranges = [0]
+
+    def rerange(x1, x2):
+        """A capture after the first of an averaged point clipped: the next larger range for
+        that channel (when there is one, at most RERANGE_MAX times a point), and True: the
+        point is measured again from a new first capture. The ranges were set from the
+        autorange captures only, and hum near f adds at a new phase in each capture: 20-30 mV
+        pk of 50 Hz hum at a 50 Hz point clipped 2-4 of 12 sweeps (review FL16-3)."""
+        if reranges[0] >= RERANGE_MAX:
+            return False
+        up = False
+        for ch, x in enumerate((x1, x2)):
+            if np.max(np.abs(x)) >= CLIP_FRACTION * rng_state[ch]:
+                bigger = [r for r in dev.ranges(ch) if r > rng_state[ch]]
+                if bigger:
+                    rng_state[ch] = dev.set_range(ch, bigger[0])
+                    up = True
+        if up:
+            reranges[0] += 1
+            clip[0] = clip[1] = False
+        return up
+
+    def first_capture():
+        """A new first capture after a re-range (itself re-ranged when it clips)."""
+        while True:
+            out = _acquire(dev, fs, n)
+            if not rerange(out[1], out[2]):
+                return out
+
     hum, near = hum_terms(f, fs_act, n, mains)
     check_clip(x1, x2)
     p1, sigma1 = _fit_sine(x1, fs_act, f, hum)
@@ -499,23 +531,34 @@ def measure_point(dev, f, args, rng_state):
                     1 if f < 20e3 else 4 if f < 100e3 else 16 if f < 500e3
                     else 32 if f < 1.5e6 else 64)
         n_avg = min(n_avg, 64)
-        # skip timed-out captures (they start at a random point of the period, so their
-        # phase and their contribution to the phasor mean are meaningless; DSP7-3)
-        valid = []
-        timeouts = 1 if getattr(dev, "last_timeout", False) else 0
-        if not timeouts:
-            valid.append((p1, p2))
-        attempts = 1
-        max_attempts = n_avg + TIMEOUT_RETRIES
-        while len(valid) < n_avg and attempts < max_attempts:
-            fs_act, x1, x2 = _acquire(dev, fs, n)
-            attempts += 1
+        while True:
+            # skip timed-out captures (they start at a random point of the period, so their
+            # phase and their contribution to the phasor mean are meaningless; DSP7-3)
+            valid = []
+            timeouts = 1 if getattr(dev, "last_timeout", False) else 0
+            if not timeouts:
+                valid.append((p1, p2))
+            attempts = 1
+            max_attempts = n_avg + TIMEOUT_RETRIES
+            again = False
+            while len(valid) < n_avg and attempts < max_attempts:
+                fs_act, x1, x2 = _acquire(dev, fs, n)
+                attempts += 1
+                if rerange(x1, x2):
+                    again = True
+                    break
+                check_clip(x1, x2)
+                if getattr(dev, "last_timeout", False):
+                    timeouts += 1
+                    continue
+                valid.append((_fit_sine(x1, fs_act, f, hum)[0],
+                              sine_fit(x2, fs_act, f, hum)))
+            if not again:
+                break
+            fs_act, x1, x2 = first_capture()
             check_clip(x1, x2)
-            if getattr(dev, "last_timeout", False):
-                timeouts += 1
-                continue
-            valid.append((_fit_sine(x1, fs_act, f, hum)[0],
-                          sine_fit(x2, fs_act, f, hum)))
+            p1 = _fit_sine(x1, fs_act, f, hum)[0]
+            p2 = sine_fit(x2, fs_act, f, hum)
         need = max(1, int(math.ceil(n_avg * MIN_VALID_FRACTION)))
         failed = len(valid) < need
         # average magnitudes and circular phases separately: averaging phasors of
@@ -565,15 +608,27 @@ def measure_point(dev, f, args, rng_state):
         return p2 / p1 if abs(p1) > 0 else complex(0.0)
 
     # transfer mode: captures start at a random generator phase, so average the ratio
-    H, n_avg = ratio(p1, p2), (HUM_AVERAGES if near else 1)
-    vin, vout = abs(p1), abs(p2)
-    for _ in range(n_avg - 1):
-        fs_act, x1, x2 = _acquire(dev, fs, n)
+    n_avg = HUM_AVERAGES if near else 1
+    while True:
+        H = ratio(p1, p2)
+        vin, vout = abs(p1), abs(p2)
+        again = False
+        for _ in range(n_avg - 1):
+            fs_act, x1, x2 = _acquire(dev, fs, n)
+            if rerange(x1, x2):
+                again = True
+                break
+            check_clip(x1, x2)
+            q1 = _fit_sine(x1, fs_act, f, hum)[0]
+            q2 = sine_fit(x2, fs_act, f, hum)
+            H += ratio(q1, q2)
+            vin, vout = vin + abs(q1), vout + abs(q2)
+        if not again:
+            break
+        fs_act, x1, x2 = first_capture()
         check_clip(x1, x2)
-        q1 = _fit_sine(x1, fs_act, f, hum)[0]
-        q2 = sine_fit(x2, fs_act, f, hum)
-        H += ratio(q1, q2)
-        vin, vout = vin + abs(q1), vout + abs(q2)
+        p1, sigma1 = _fit_sine(x1, fs_act, f, hum)
+        p2 = sine_fit(x2, fs_act, f, hum)
     H, vin, vout = H / n_avg, vin / n_avg, vout / n_avg
     # a dead / disconnected CH1 gives only the fit's noise: do not turn it into a huge
     # random ratio (or the old fixed -240 dB phasor) (DSP7-10)
