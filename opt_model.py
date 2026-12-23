@@ -95,12 +95,13 @@ def resonances(p):
     return fp, fs
 
 
-def _clean(f, z):
+def _clean(f, z, *more):
+    """The usable points of f and z in order of frequency (and the same ones of more)."""
     f = np.asarray(f, float)
     z = np.asarray([complex(v) if v is not None else complex("nan") for v in z])
     ok = np.isfinite(f) & np.isfinite(z.real) & np.isfinite(z.imag) & (np.abs(z) > 0)
     order = np.argsort(f[ok])
-    return f[ok][order], z[ok][order]
+    return tuple(np.asarray(a)[ok][order] for a in (f, z, *more))
 
 
 def initial(f, z):
@@ -129,17 +130,18 @@ def initial(f, z):
     return dict(rw=rw, ll=ll, lm=lm, c=c, rc=rc)
 
 
-def _resid(x, f, z, keys=KEYS, fixed=None):
+def _resid(x, f, z, keys=KEYS, fixed=None, weight=None):
     p = dict(fixed) if fixed else {}
     p.update(zip(keys, np.exp(x)))
     r = np.log(z_secondary(f, p) / z)
-    return np.concatenate([r.real, r.imag])
+    r = np.concatenate([r.real, r.imag])
+    return r if weight is None else r * weight
 
 
-def _lm(f, z, x, keys=KEYS, fixed=None):
-    """Levenberg-Marquardt on the logarithms x of the values keys (the others fixed):
-    (x, the residual, its sum of squares)."""
-    r = _resid(x, f, z, keys, fixed)
+def _lm(f, z, x, keys=KEYS, fixed=None, weight=None):
+    """Levenberg-Marquardt on the logarithms x of the values keys (the others fixed), the
+    residual multiplied by weight: (x, the residual, its sum of squares)."""
+    r = _resid(x, f, z, keys, fixed, weight)
     cost = float(r @ r)
     lam = 1e-2
     for _ in range(FIT_ITERS):
@@ -147,14 +149,14 @@ def _lm(f, z, x, keys=KEYS, fixed=None):
         for j in range(len(x)):
             dx = np.zeros_like(x)
             dx[j] = 1e-6
-            jac[:, j] = (_resid(x + dx, f, z, keys, fixed) - r) / 1e-6
+            jac[:, j] = (_resid(x + dx, f, z, keys, fixed, weight) - r) / 1e-6
         a = jac.T @ jac
         g = jac.T @ r
         improved = False
         for _ in range(12):
             step = np.linalg.solve(a + lam * np.diag(np.diag(a)) + 1e-12 * np.eye(len(x)), -g)
             xn = x + np.clip(step, -3, 3)
-            rn = _resid(xn, f, z, keys, fixed)
+            rn = _resid(xn, f, z, keys, fixed, weight)
             cn = float(rn @ rn)
             if np.isfinite(cn) and cn < cost:
                 done = cost - cn < 1e-10 * max(cost, 1e-30)
@@ -185,28 +187,39 @@ def fit(f, z):
                 fs_inside=bool(f[0] <= fs <= f[-1]))
 
 
-SHUNT_ONLY = dict(rw=1e-12, ll=1e-15)   # series_f: a model without the series branch
+PARALLEL_ONLY = dict(rw=1e-12, ll=1e-15, c=1e-18)   # series_f: only Lm and Rc left
 
 
-def series_f(f, z, res=None):
-    """How much the series branch (Rw, Ll) improves the fit over the shunt alone (Lm ∥ Rc ∥
-    C, as pickup through a picofarad reads), against the misfit left: the F statistic of
-    the two fits (2 more values, 2 n residuals). About 1 where the data has no series branch
-    and only noise to absorb, far more for a transformer winding. res: fit(f, z), if done.
-    inf on a perfect fit (review OD17-2)."""
-    f, z = _clean(f, z)
-    if res is None:
-        res = fit(f, z)
-    n = len(f)
-    c1 = n * ((res["rms_db"] * math.log(10) / 20) ** 2 + math.radians(res["rms_deg"]) ** 2)
-    keys = ("lm", "c", "rc")
-    c0 = math.inf
-    for p0 in (res["p"], initial(f, z)):
-        c0 = min(c0, _lm(f, z, np.log([p0[k] for k in keys]), keys, SHUNT_ONLY)[2])
-    dof = 2 * n - len(KEYS)
-    if not c1 > 0:
-        return math.inf if c0 > 0 else 0.0
-    return max(0.0, (c0 - c1) / 2) / (c1 / dof)
+def series_f(f, z, sigma=None):
+    """How much better the secondary's model fits z than Lm ∥ Rc alone, which is what pickup
+    through a picofarad reads (H / (1 - H), a first-order high pass): the improvement its
+    winding resistance, leakage and winding capacitance bring, per value, over the misfit
+    left. An F statistic: about 1 where they only absorb noise, far more for a winding. 0
+    where they explain less than half of the misfit: a winding explains nearly all of it, hum
+    on a few points is no winding. sigma: each point's relative uncertainty (real and
+    imaginary part), so that a point counts as well as it was read; only what exceeds it is
+    misfit then, and what is left counts as sigma at least. None: every point alike (review
+    OD17-2, OD18-1). ValueError without an inductance at the low end or with too few points."""
+    f, z, s = _clean(f, z, np.ones(len(f)) if sigma is None else sigma)
+    if len(f) < MIN_POINTS:
+        raise ValueError(f"too few points ({len(f)}; at least {MIN_POINTS})")
+    w = np.concatenate([1 / s, 1 / s])
+    p0 = initial(f, z)
+    x0, _, c0 = _lm(f, z, np.log([p0["lm"], p0["rc"]]), ("lm", "rc"), PARALLEL_ONLY, w)
+    lm, rc = np.exp(x0)
+    # from the curve's own features, and from Lm ∥ Rc with a little of the other three: a
+    # start with none of them stays there (the fit is on logarithms)
+    p1 = dict(rw=0.03 * abs(z[0]), ll=0.03 * rc / (2 * math.pi * f[-1]), lm=lm, rc=rc,
+              c=0.03 / (2 * math.pi * f[-1] * rc))
+    c1 = min(_lm(f, z, np.log([p[k] for k in KEYS]), weight=w)[2] for p in (p0, p1))
+    dof = 2 * len(f) - len(KEYS)
+    left, gain, misfit = c1 / dof, max(0.0, c0 - c1), c0
+    if sigma is not None:
+        left, misfit = max(left, 1.0), c0 - dof
+    if gain < 0.5 * misfit:
+        return 0.0
+    gain /= len(KEYS) - 2
+    return gain / left if left > 0 else math.inf if gain > 0 else 0.0
 
 
 def primary(p, n):

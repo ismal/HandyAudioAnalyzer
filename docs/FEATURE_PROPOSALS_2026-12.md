@@ -8,7 +8,7 @@ I also ran an independent nodal model of a toy valve amp to check the key formul
 - three low-frequency poles;
 - about 20 dB of feedback.
 
-The scripts are in `C:\Users\istea\AppData\Local\Temp\h2a_features\lead\`: `model2.py`, `run2.py`, `whatif.py`, `loadwhatif.py`, `check_methods.py`. Numbers marked "toy" below come from that model. They show that the methods work; they do not predict any real amplifier.
+The scripts are not part of the repository: `model2.py`, `run2.py`, `whatif.py`, `loadwhatif.py`, `check_methods.py`. Numbers marked "toy" below come from that model. They show that the methods work; they do not predict any real amplifier.
 
 ---
 
@@ -324,7 +324,7 @@ It is valid for any OPT-coupled amplifier: the secondary sits at 0 V DC, so the 
 
 ## 5. Sources
 
-- **Repo:** `C:\Users\istea\ClaudeCode\HandyAudioAnalyzer\docs\MANUAL.md` §5 (relay step), §8 Accuracy and §11 (Bias / Push-pull); `diana\HARDWARE.md`; `bode_hs3.py`, `step_analysis.py`, `crosstalk_tab.py`, `balance_tab.py`.
+- **Repo:** `docs/MANUAL.md` §5 (relay step), §8 Accuracy and §11 (Bias / Push-pull); `diana\HARDWARE.md`; `bode_hs3.py`, `step_analysis.py`, `crosstalk_tab.py`, `balance_tab.py`.
 - **TI SLUP386**, Considerations for Measuring Loop Gain: https://e2e.ti.com/cfs-file/__key/communityserver-discussions-components-files/196/slup386.pdf
 - **Venable TP-02**, margin targets and conditional stability: https://www.mikrocontroller.net/attachment/297587/tp-02_Specify_gain_and_phase_margins_on_all_your_loops.pdf ; TP-01: https://www.mikrocontroller.net/attachment/297557/basics_smps_venable_testing_power_sources_for_stability_tp-01.pdf
 - **OMICRON:**

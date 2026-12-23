@@ -7,7 +7,7 @@ OD16-1  the OD15-4 tip hint ('mains hum, which a CH2 probe tip off the secondary
         something the generator drives: too little signal, no tip hint
 OD16-2  OD15-2's 45 pF bound on a ×10 tip let pickup through a tip on floating wiring (50-100
         pF to ground) end 'Done' with a nonsense model and a shorted-turn diagnosis. Above
-        the bound it is pickup where the fit is as close as pickup's own (OPT_PICKUP_TIP_TOL),
+        the bound it is pickup where the fit is as close as pickup's own (within 2 %),
         and the error says that a 1:1 lead tells it from a shorted turn
 OD16-3  weak noise re-reads away from mains used up OPT_FOLLOW_TRIES before the hum points
         near mains were re-read, and a dead CH2 got 'Too little signal … Raise the generator
@@ -192,7 +192,7 @@ def _h_node(z, rs, f, r=10e6, cin=14e-12):
 def test_od16_2_pickup_through_a_large_x10_tip_capacitance():
     """A ×10 tip on floating wiring, 50-100 pF to ground, picking up the generator through
     0.5-3 pF: pickup (it was a transformer from 45 pF up), flat and in phase to the top
-    within OPT_PICKUP_TIP_TOL, also with 0.3 % of noise on every point. The OD15-2 shorted
+    within 2 %, also with 0.3 % of noise on every point. The OD15-2 shorted
     turn on the same probe misfits by 1.8 % or more: not pickup."""
     rng = np.random.default_rng(16)
     for f0, f1 in ((20, 20e3), (10, 200e3)):

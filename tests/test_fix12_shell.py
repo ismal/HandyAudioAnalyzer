@@ -45,22 +45,22 @@ def pump(app, seconds):
 @pytest.mark.parametrize("k", [1.0, 10.0])
 def test_ui12_1_readout_fits_when_the_scope_is_the_start_up_tab(app, k):
     """As main() does: build the window, set the probes, make the Oscilloscope current and
-    show it with no event processed before. The readout was sized in the default font and
-    cut off its last row with ×10 probes (61 px where 76 were needed)."""
+    show it with no event processed before, a cursor on (the room for the readout is kept
+    only then). The readout was sized in the default font and cut off its last row with ×10
+    probes (61 px where 76 were needed)."""
     w = tiepie_gui.MainWindow()
     w._offer_save = lambda *a: True
     t = w.scope
     t.simulate.setChecked(True)
     t.set_probe_factors((k, k))
     w.tabs.setCurrentWidget(t)
+    t.ycur_btns[0].setChecked(True)
     w.resize(1520, 860)
     w.show()
     pump(app, 0.5)
     try:
         ci, probe = t.cursor_info, t._cursor_probe
         assert probe.font().family() == ci.font().family()
-        t.ycur_btns[0].setChecked(True)     # the room for the readout is kept while a
-        pump(app, 0.3)                      # cursor is on
         assert ci.height() >= probe.heightForWidth(ci.width())
     finally:
         w.close()

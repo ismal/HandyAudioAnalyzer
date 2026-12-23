@@ -44,7 +44,9 @@ import bode_hs3
 from hs3_common import HS3_FS_MAX, Aborted, driver_error, probe_factors, wait
 from bode_refs import RefPanel
 from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
-from plot_cursors import CursorSet, FreqXCursor, YCursor, fmt_db, fmt_deg, info_label
+from plot_cursors import (
+    CursorSet, ElidedLabel, FreqXCursor, YCursor, fmt_db, fmt_deg, info_label,
+)
 from thd_tab import ThdTab
 from diana.distortion_tab import DistortionTab
 from hum_tab import HumTab
@@ -411,10 +413,11 @@ class BodeTab(QWidget):
         self.status = QLabel("Ready")
         self.status.setWordWrap(True)
         # the last point's values, in one row under the plots (below the nearest-point
-        # line), its warnings at the end: one fixed line, so the plots keep their height
-        # while a sweep runs and no empty line is left under them; a row too long for a
-        # narrow window is cut at the right, and its tooltip has it whole
-        self.readout = info_label(1, size=11)
+        # line): one fixed line, so the plots keep their height while a sweep runs and no
+        # empty line is left under them. Its warnings follow the frequency, so a window too
+        # narrow for the row cuts off values, with an "…", never a warning (review UI18-1);
+        # the tooltip has it whole
+        self.readout = info_label(1, size=11, cls=ElidedLabel)
         self.readout.setTextFormat(Qt.PlainText)
         self.readout.setWordWrap(False)
         self.readout.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
@@ -781,7 +784,7 @@ class BodeTab(QWidget):
         self.gain_plot.setXRange(np.log10(cfg.fstart), np.log10(cfg.fstop), padding=0.02)
         self.progress.setRange(0, len(cfg.freqs))
         self.progress.setValue(0)
-        self.readout.setText("")
+        self._show_last_point()        # empty, its tooltip too (review UI18-2)
         self._show_hover("")           # not the previous sweep's nearest point (BOD10-8)
         self.save_btn.setEnabled(False)
         for m in (*self.clip_marks.values(), *self.clip_marks_norm.values()):
@@ -829,62 +832,74 @@ class BodeTab(QWidget):
         self._draw_results()
         self.save_btn.setEnabled(True)
         r = self.results[-1]
-
-        def pair(name, value):
-            # label and value joined by no-break spaces: the row's gaps are between pairs
-            return f"{name} {value}".replace(" ", "\u00a0")
-
-        cal = pair("cal", "applied" if r.get("calibrated") else "not applied")
-        warn = []
         if r.get("dead_ch1"):
             self.status.setText(
                 f"⚠ no signal at CH1 at {fmt_freq(r['freq_hz'])}: point not valid "
                 "(dead or disconnected input). Check the wiring to CH1.")
-            warn.append("⚠ no signal at CH1")
         if r.get("trigger_failed"):
             self.status.setText(
                 f"⚠ the generator-period trigger timed out at {fmt_freq(r['freq_hz'])}: "
                 "too few valid captures, point not valid. Check that the generator is on "
                 "and the sweep's amplitude is not 0.")
-            warn.append("⚠ trigger timed out: point not valid")
         elif r.get("trigger_timeouts"):
             self.status.setText(
                 f"⚠ the generator-period trigger timed out at {fmt_freq(r['freq_hz'])} "
                 f"({r['trigger_timeouts']} capture(s) skipped): the valid captures were "
                 "averaged. Check that the generator is on and the amplitude is not 0.")
-            warn.append("⚠ trigger timeouts skipped")
         clipped = [f"CH{i + 1}" for i in (0, 1) if r.get(f"clip_ch{i + 1}")]
         if clipped:
             self.status.setText(
                 f"⚠ {' and '.join(clipped)} clipped at {fmt_freq(r['freq_hz'])} even on "
                 f"its largest range: point not valid (orange ×). Lower the amplitude, "
                 f"or use a 1:10 probe (max ±80 V without one).")
-            warn.append("⚠ clipped: " + " ".join(clipped))
+        self._show_last_point()
+
+    def _show_last_point(self):
+        """The Last point row and its tooltip: the last of self.results as the plots and the
+        CSV have it (also after the calibration was stored, cleared or switched off: review
+        UI18-3), empty without results."""
+        if not self.results:
+            self.readout.setText("")
+            self.readout.setToolTip("")
+            return
+        r = self.results[-1]
+
+        def pair(name, value):
+            # label and value joined by no-break spaces: the row's gaps are between pairs
+            return f"{name} {value}".replace(" ", "\u00a0")
 
         def num(key, spec, unit="", invalid="–"):
             # a dead-CH1 or trigger-failed point has NaN values: say so, no "nan" (BOD10-5)
             return f"{r[key]:{spec}}{unit}" if _finite(r, key) else invalid
 
+        row = [pair("f", fmt_freq(r['freq_hz']))]
+        if r.get("dead_ch1"):
+            row.append("⚠ no signal at CH1")
+        if r.get("trigger_failed"):
+            row.append("⚠ trigger timed out: point not valid")
+        elif r.get("trigger_timeouts"):
+            row.append("⚠ trigger timeouts skipped")
+        clipped = [f"CH{i + 1}" for i in (0, 1) if r.get(f"clip_ch{i + 1}")]
+        if clipped:
+            row.append("⚠ clipped: " + " ".join(clipped))
         if "gain2_db" in r:
             def side(g, p):
                 return (f"{r[g]:+.3f} dB  {r[p]:+.2f}°" if _finite(r, g, p)
                         else "not valid")
-            vals = [pair("f", fmt_freq(r['freq_hz'])),
-                    pair("CH1", side('gain_db', 'phase_deg')),
+            row += [pair("CH1", side('gain_db', 'phase_deg')),
                     pair("CH2", side('gain2_db', 'phase2_deg')),
                     pair("Vgen", f"{r['vin_pk']:.3f} V pk (ideal)"),
                     pair("Vout", f"{num('vout_pk', '.4f')} / {num('vout2_pk', '.4f')} V pk"),
                     pair("range", f"{r['range_ch1']:g} / {r['range_ch2']:g} V"),
-                    pair("captures", f"{r['captures']}"), cal]
+                    pair("captures", f"{r['captures']}")]
         else:
-            vals = [pair("f", fmt_freq(r['freq_hz'])),
-                    pair("gain", num('gain_db', '+.3f', ' dB', 'not valid')),
+            row += [pair("gain", num('gain_db', '+.3f', ' dB', 'not valid')),
                     pair("phase", num('phase_deg', '+.2f', '°', 'not valid')),
                     pair("Vin", f"{num('vin_pk', '.3f')} V pk"),
                     pair("Vout", f"{num('vout_pk', '.4f')} V pk"),
-                    pair("range", f"{r['range_ch1']:g} / {r['range_ch2']:g} V"), cal]
-        # one row: the values, then the point's warnings
-        text = "Last point:   " + "    ".join(vals + warn)
+                    pair("range", f"{r['range_ch1']:g} / {r['range_ch2']:g} V")]
+        row.append(pair("cal", "applied" if r.get("calibrated") else "not applied"))
+        text = "Last point:   " + "    ".join(row)
         self.readout.setText(text)
         self.readout.setToolTip(text.replace("\u00a0", " "))
 
@@ -1363,6 +1378,7 @@ class BodeTab(QWidget):
         if self.raw_results and not self._running:
             self._derive()
             self._draw_results()
+            self._show_last_point()
         self._update_cal_label()
 
     def _update_cal_label(self):

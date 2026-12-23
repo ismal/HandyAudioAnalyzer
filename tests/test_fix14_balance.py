@@ -231,9 +231,10 @@ def test_od14_2_low_level_is_not_blamed_on_hum(app, monkeypatch):
 
 
 def test_od14_2_reread_in_noise_says_too_little_signal(app, monkeypatch):
-    """No room for a re-read at twice the level (the mode's cap at the sweep's level): the
-    points too weak for a re-read count as too little signal, not as hum."""
-    monkeypatch.setattr(bt, "mode_max_vpk", lambda mode: 0.01)
+    """No room for a re-read at twice the level (the mode's cap just above the sweep's: at the
+    cap no higher level is advised, OD18-3): the points too weak for a re-read count as too
+    little signal, not as hum."""
+    monkeypatch.setattr(bt, "mode_max_vpk", lambda mode: 0.012)
     t = _run(app, _optm(100e3, ppd=6, amp=0.01))
     try:
         st = t.status.text()

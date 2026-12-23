@@ -272,6 +272,7 @@ def test_bias_readout_sits_at_the_top_and_the_trend_gets_the_rest(app):
     """The big currents are at the top at a fixed height (room for the dissipation and
     'input clipped' lines), so the trend plot below takes the rest and does not jump."""
     from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
     tab = bt.BalanceTab()
     try:
         tab.resize(1500, 800)
@@ -281,5 +282,22 @@ def test_bias_readout_sits_at_the_top_and_the_trend_gets_the_rest(app):
         assert big.minimumHeight() == big.maximumHeight()
         assert big.alignment() & Qt.AlignTop
         assert tab.trend.height() > 3 * big.height()
+        # the fullest reading fits: voltage, dissipation, clipped and mismatched (UI18-5)
+        tab.ua.setValue(455.5)
+        tab.cfg = SimpleNamespace(mode=0, r_ohm=[10.0, 10.0], simulate=True, probes=[1, 1])
+        tab._run = 1
+        d = dict(ripple1=0.0, ripple2=0.0, ripple=0.0, clip=True, range=0.8)
+        tab._on_reading(dict(run=1, t=0.0, zero=False, simulate=True, probes=[1, 1],
+                             chans={0: dict(d, dc=-1.234, i=-0.1234),
+                                    1: dict(d, dc=-1.567, i=-0.1567)}))
+        text = big.text()
+        assert text.count("input clipped") == 2 and "W = " in text and "mismatched" in text
+        free = QLabel()                             # the same text at its own height
+        free.setTextFormat(big.textFormat())
+        free.setFont(big.font())
+        free.setWordWrap(big.wordWrap())
+        free.setText(text)
+        assert free.sizeHint().height() <= big.height()
+        assert free.sizeHint().width() <= big.width()
     finally:
         tab.close()

@@ -589,8 +589,9 @@ plots.
 - Hover over a plot to read the nearest point. The *Last point* row under the plots, below that
   line, shows the latest point, including the input/output voltages, the ranges used and
   whether the calibration was applied; a point without a valid value (no signal at CH1, trigger
-  timed out) reads "not valid" there, and its warnings end the row (the row's tooltip has it
-  whole when a narrow window cuts it off).
+  timed out) reads "not valid" there. Its warnings come right after the frequency; in a window
+  too narrow for the row its last values are cut off, marked …, and the tooltip has the whole
+  row. The row follows *Apply to the results* as the plots do.
 - **Cursors** (buttons at the right of the reference slots), used as on the
   [Oscilloscope](#7-oscilloscope-tab): **CH1 Y-cursor** and **CH2 Y-cursor** place two
   horizontal lines in the plot you click, the gain plot (levels and difference in dB, e.g. to
@@ -902,11 +903,15 @@ Simulate), so the foot is driven at a few millivolts. Live trim is not offered w
 3. **Up to the stop frequency, then down to the start frequency.** At each point the injected
    level is Vx = Vy target / |T| of the neighbouring point (2 mV … Vx max), so the output stays
    near the target where T is large and the signal stays well above the noise where it is
-   small. An output more than twice the target, clipped, or distorted (a sine-fit residual over
-   10 %) is measured again at a lower level; three times at one point stop the run. A point
-   lowered because it clipped or distorted is not raised again: its first clean reading is
-   kept, below the target, and the status line counts such points (the amplifier may clip
-   there: a lower Vy target avoids it). An output above Vy max stops it at once. Resolution:
+   small. An output more than twice the target, clipped, or with a sine-fit residual over 10 %
+   is measured again at a lower level; three times at one point stop the run. A residual that
+   falls with the level is distortion: the first clean reading is kept, below the target, and
+   the status line (also of a live trim) counts such points (a lower Vy target avoids it). One
+   that keeps its volts is not: ordinary noise is accepted and the point measured at its own
+   level, an oscillation or hum stops the run (see Limits). A slow wander of the output
+   below 20 Hz (the mains voltage moves) mostly does not count as a residual (see Limits).
+   An output above Vy max, with whatever else is on it but hum and a slow wander, stops the
+   run at once. Resolution:
    16 bit up to 60 kHz, 14 bit up to 1 MHz, 12 bit above; below 20 Hz the amplifier settles for
    10 periods.
 4. **Refinement**: three extra points in every interval that holds a crossover (|T| = 1) or a
@@ -933,21 +938,18 @@ earlier capture has none, or the captures' CH2 amplitudes differ by more than 2:
 last one has a signal (a lead that came back during it), the point is measured once more at the
 same level before it is used, and its largest capture counts for the Vy max limit. On a mains
 harmonic itself (within half a bin, e.g. exactly 50 Hz or 100 Hz) the hum is part of each
-capture's reading at the measured frequency and makes the captures differ, so there only a
-capture without signal counts as a lead coming and going; a level raised after such a point is
-sized from its largest capture, which also counts for the Vy max limit. Such a point cannot
-show that CH2's lead is on either, as a floating lead picks up the same hum, which then reads
-as a signal: there an output below a tenth of what the last valid T expects counts as no signal
-at CH2. One below half of it, or one right after a point without CH2, is measured once more at
-half the level: a real output falls with the level, the hum on a floating lead does not, and
-then the point counts as no signal at CH2 too. Otherwise the level is raised at most twofold
-(or to where the last valid T expects the target), a valid reading does not end a row of points
-without CH2 unless its output fell with the level, and the next point's level, also in the
-refinement, is no higher than the last valid point off the mains harmonics would give. After a
-point where CH2 should have seen a signal and did not, each such point in a row halves the next
-point's level (in the refinement and a live trim too), as |T| may rise towards a resonance
-while the output is not watched. Leaving the tab does not stop a full sweep; it stops a live
-trim.
+capture's reading and makes the captures differ, so there only a capture without signal counts
+as a lead coming and going. A floating lead picks up hum, which can read as a signal, also
+beside a mains harmonic, as the mains is never exactly 50 or 60 Hz. So a reading at any
+frequency below half of what the last valid T expects, or right after a point without CH2, is
+measured again at half the level and then once more at the point's own level (raised at most
+1.5 ×, or to where the last valid T expects the target). All the readings must follow the
+level, as an output does and hum does not; otherwise the point counts as no signal at CH2. On
+a mains harmonic an output about as large as the hum there mostly passes; a smaller one may be
+left out. A point on a mains harmonic never raises another point's level. After a point where
+CH2 should have seen a signal and did not, each such point in a row halves the next point's
+level (in the refinement and a live trim too), as |T| may rise towards a resonance while the
+output is not watched. Leaving the tab does not stop a full sweep; it stops a live trim.
 
 ### Reading the results
 
@@ -1064,13 +1066,39 @@ a row then warns that the gain margin drops.
   level: a distortion's harmonics fall with the level, hum does not. Hum is then fitted there
   as well and the point is measured again at its first level; a residual that fell is
   distortion (at the first point the run stops, as before). The mains fundamental and 2nd
-  harmonic (50 and 100 Hz) are always taken as hum. A residual that does not fall when the
-  level is lowered three times (to an eighth) is reported as hum at CH2 (reduce it, or raise
-  the Vy target), not as distortion, only when it is made of mains harmonics (up to the 20th)
-  and was no larger than the output; a residual at other frequencies (an oscillation, also one
-  that starts during a sweep or a live trim) or one larger than that, and the fixed volts of a
-  hard clip, stop the run asking whether the amplifier clips or oscillates (lower the Vy
-  target).
+  harmonic (50 and 100 Hz) are always taken as hum, so within about 0.5 % of 25 and 50 Hz an
+  output clipped on one side only can read too little distortion. A residual that does not fall
+  when the level is lowered three times (to an eighth) is reported as hum at CH2 (reduce it, or
+  raise the Vy target) when it is made of mains harmonics (up to 3 kHz, at the mains frequency
+  found in the capture itself, up to 0.5 % off nominal) and was no larger than the output.
+- An oscillation that starts during a sweep or a live trim stops the run at any Vy target, with
+  the question whether the amplifier clips or oscillates: a line of 5 mV rms at CH2's input
+  that does not fall with the level, or 10 mV rms where it is less than 10 % of the output. A
+  line that the idle check found with the generator off and let pass (RF pickup) counts only
+  from 1.4 × that level up. An oscillation that lands on a mains harmonic in the capture is
+  called hum, mostly at points below about 40 Hz: if the amplifier hums little, run the
+  Oscillation check (Square & stability tab).
+- A wander of the output below 20 Hz is named in the status line (mains voltage, or
+  motorboating: see the Motorboating check, Square & stability tab) where it is more than 10 %
+  of the output at a point and that point's record shows 10 mV rms of it; a live trim says so
+  after each pass in which it is. Below about 1 Hz it can go unnamed. In a run with no point
+  below about 160 Hz the records are too short to show it as such: the line then reads *… at
+  CH2 besides the test signal, slower than these short records show*. That can also be an
+  oscillation that looks slow there, so run the Oscillation check as well. A live trim wholly
+  above 60 kHz does not see a slow wander at all. A wander of more than about a fifth of the Vy
+  target can stop the run at points up to 10 Hz, where part of it falls on the measured
+  frequency: reduce it, raise the target or start the sweep higher. From about 30 mV rms at
+  5-15 Hz it can also stop the run at its first point (1 kHz, where the output is small),
+  whatever the target: the message then reads *distorted* and names the Motorboating check too.
+- A CH2 lead that is off the secondary but lies along the wire of the generator or the output
+  picks up their signal through a few tenths of a pF. This follows the generator as an output
+  does, so the run may go on with a wrong T and an output above the target, also above Vy
+  max. Keep the CH2 lead away from those wires and clip it on firmly.
+- On a mains harmonic itself, hum about as large as the output puts T off by several dB, as it
+  depends on their phase: a crossover right there can be wrong (raise the Vy target).
+- With CH2's lead off in a closed loop with almost no phase margin, |T/(1 + T)| can rise more
+  than tenfold from one point to the next; the output then goes above the target at the first
+  point not watched (in Simulate up to 10 ×, rarely).
 - With the divider foot and CH2's lead off, a first point placed at the peaking of a closed
   loop with almost no phase margin is driven before anything can see its output: in Simulate
   (30 dB of feedback, a sweep starting at 231 kHz, the default 0.3 V rms target) it reaches
@@ -1609,30 +1637,41 @@ that should read 40 µV or more but reads less does not follow the generator; th
 what it read and what the level gives): raise the generator level (the message says when the
 generator limit holds it: raise the limit on the Amplifier tab; with the limit lowered during
 the sweep, the CH2 readings it quotes are scaled to the level in force) or use a smaller series
-resistor. Where too few readings pass to vouch for CH2, they are read again all the same; those
-that do not follow the generator are named in the message, with the advice to check the probe
-tip first (mains hum on a tip off the secondary) where none of them followed it. Where one
-reading follows the generator and others do not, CH2 is on something the generator drives: the
-message names both, the ones that do not follow carrying hum or noise larger than the signal,
-and the sweep ends with *Too little signal on CH2*, not *No signal on CH2*, however many
-readings pass, also where fewer than three readings pass and none is too faint. The *No signal
-on CH2* message gives the level each such reading was read again at. A probe tip off the
-secondary but next to the generator lead picks the generator up through a picofarad or so: CH2
-/ CH1 then rises up to the HS3 input's own corner (about 1–3 kHz) and stays flat and in phase
-above it, a shape no secondary has (its winding capacitance pulls the impedance down above the
-peak, its leakage inductance up at the top). When the readings follow that shape within 2 %,
-through at most 10 pF, with the corner inside 100 Hz … 20 kHz and, with CH2 set above 1×, a
-corner a probe tip can have (at most 45 pF at the tip: a ×10 tip is 10 MΩ ∥ 10–20 pF) or, with
-more at the tip (a ×10 tip on floating wiring such as an unhooked load lead), within 2 % where
-the model fitted to the sweep has no winding resistance and leakage inductance beyond CH2's
-noise (a shorted turn has both, pickup neither), the sweep ends with *No signal on CH2 from the
-secondary*. With more than 45 pF the message gives that capacitance and the winding resistance
-and leakage the model found. Through a probe above 1× a secondary with a shorted turn can read
-the same (at a low level its leakage and winding resistance drown in CH2's noise): the message
-says so, and if the tip is on the secondary, sweep again with a 1:1 lead or at a higher level.
-Readings close to a mains harmonic count only where they fit the shape, so a few mV of hum on
-the floating tip do not hide the pickup. In all these cases no model is fitted, nor when the
-sweep is stopped before the readings are read again (the Result box says why).
+resistor. Where too few readings reach the percentage, only a smaller series resistor helps: a
+higher level leaves CH2 / CH1 as it is. Where that message says CH2 / CH1 is the same from some
+frequency up, check the probe tip first: weak pickup (below) reads like that. Where too few
+readings pass to vouch for CH2, they are read again all the same; those that do not follow the
+generator are named in the message, with the advice to check the probe tip first (mains hum on
+a tip off the secondary) where none of them followed it. Where one reading follows the
+generator and others do not, CH2 is on something the generator drives: the message names both,
+the ones that do not follow carrying hum or noise larger than the signal, and the sweep ends
+with *Too little signal on CH2*, not *No signal on CH2*, however many readings pass, also where
+fewer than three readings pass and none is too faint. The *No signal on CH2* message gives the
+level each such reading was read again at. A probe tip off the secondary but next to the
+generator lead picks the generator up through a picofarad or so: CH2 / CH1 then rises up to the
+HS3 input's own corner (about 1–3 kHz) and stays flat and in phase above it, a shape no
+secondary has (its winding capacitance pulls the impedance down above the peak, its leakage
+inductance up at the top). When the readings follow that shape within 2 % and CH2's noise,
+through at most 10 pF, with the corner inside 100 Hz … 20 kHz and at most 500 pF at the tip,
+and show no winding (winding resistance, leakage inductance or winding capacitance) beyond
+CH2's noise and the instrument's own error, the sweep ends with *No signal on CH2 from the
+secondary*. All readings that CH2 reads at 60 µV or more count, also those below the
+percentage, each weighted by how well it is read. A shorted turn has the same shape, but shows
+its winding, except at a low level, where it drowns in CH2's noise. The message then says what
+tells them apart, if the tip is on the secondary: a 1:1 lead or a higher level (through a probe
+above 1×), or a smaller series resistor (through more than 1 kΩ). Over fewer than about two
+decades a heavy shorted turn (core loss of 12-30 Ω at the secondary) can read the same on any
+lead, also with more points or a higher level, and the message says so: sweep 10 Hz-200 kHz.
+Compensate a ×10 probe first: 3 % too little, with CH2 reading 1 % low against CH1, can let
+pickup pass for a secondary. At a low level pickup can still pass for a secondary, and a
+shorted turn for pickup: sweep at the default 0.5 V pk or more. A tip lying next to the
+secondary's terminal picks up the secondary as well and can pass for a connected one, so check
+the clip whenever Rc reads as a shorted turn. Readings close to a mains harmonic count only
+where they fit the shape, so a few mV of hum on the floating tip do not hide the pickup. If CH1
+loses its signal or a channel clips while the readings are read again, the message says that
+instead of blaming CH2. In all these cases no model is fitted, nor when the sweep does not
+reach the end of these second readings (Stop, a USB error): the curve stays, the Result box
+says why, and the Feedback loop tab gets no Zs from it.
 
 | Setting | Meaning |
 |---|---|
@@ -3060,34 +3099,47 @@ rectifier buzz), its noise measured robustly in blocks of 5 ms (median absolute 
 block with a peak beyond 6 × its noise holds an event and does not count), and every stretch
 beyond the threshold times the noise of the clean blocks within about 20 ms, joined when less
 than 5 ms apart. So the threshold follows a real change of the noise at once (the amplifier
-switched on, standby to operate, the volume turned up), and crackle, however dense, does not
-raise its own threshold. A noise-like or ringing burst (a frying resistor, a parasitic
-oscillation) peaks at only a few times its own noise, so its blocks would look clean. A run of
-blocks whose noise is more than 2.5 × the noise around it (within about 250 ms, or the median
-noise of the last 30 records if that is lower) is therefore a *burst* when it comes back down:
-its blocks do not count, and their threshold is the noise on either side of it (at the start of
-a record, the median noise of the last 30 records). Whether a rise at the end of a record comes
-back down is seen at the start of the next one, so each record is analysed, and shown, once the
-next one is in (the last one when the log ends). A rise still there in the next record, or
-lasting more than 0.5 s, is a new noise level, and so are loud blocks that alternate with quiet
-ones (a rectifier buzz ringing after each charging pulse); a burst on such a buzz is still
-found by its own unbroken run of loud blocks. So a burst of a few ms up to 0.5 s is found
-however loud, also on a rectifier buzz and at the start or the end of a record. One that ends
-in the next record's first 15 ms or so is found in its own record; one that runs on further is
-found in the next record, from that record's start, also when it swells there (even within its
-first ms), when its level varies and on a rectifier buzz. Only what is loud from a record's
-first half ms goes on from the record before, judged by that half ms's own level: a click or
-burst that starts after it (also after a rectifier's ring that stays below the threshold), or a
-much louder one after the burst has dipped for a ms, is an event of its own, and a burst that
-ended in the dead time before it is still found. Only a burst still going on in the last 5 ms
-of the log is not counted: nothing after it shows that it ends. A record with no clean block,
-or with many small pops, uses the lower of its own noise and the median of the last 30
-records', except where its noise has risen (more than 1.25 × that median in clean blocks
-without small pops, or a new noise level): a rectifier buzz's ring can look like many small
-pops, and a rise of the noise on a buzzing amplifier (the volume turned up) is still a level,
-not crackle. Under 2 ms is a *click*, longer a *burst*. An event with one in the other channel
-within 3 ms is marked **both**. The first 400 events keep their waveform (10 ms before, 40 ms
-after).
+switched on, standby to operate, the volume turned up), while crackle does not raise its own
+threshold. A noise-like or ringing burst (a frying resistor, a parasitic oscillation) peaks at
+only a few times its own noise, so its blocks would look clean. A run of blocks whose noise is
+more than 2.5 × the noise around it (within about 250 ms, or the noise of the last records if
+that is lower) is therefore a *burst* when it comes back down: its blocks do not count, and
+their threshold is the noise on either side of it. The noise of the last records is the median
+of the last 30 or, after a lasting rise, the new noise level at once. Whether a rise at the
+end of a record comes back down is seen at the start of the next one, so each record is
+analysed, and shown, once the next one is in (the last one when the log ends). A rise that
+lasts more than 0.5 s is a new noise level when it is steady: its level scatters from one 5 ms
+block to another no more than that of steady noise can (12 %; more for noise in a narrower
+band, 16 % with a phono stage's treble roll-off, about 35 % in a band of 1 kHz), or of an
+oscillation by no more than 17 %, leaving out what repeats with the mains (a rectifier buzz)
+and a slow rise or fall. Otherwise it is a long burst (frying, dense crackle, an unsteady
+oscillation). So hiss or an oscillation that comes on and stays steady is no event: the noise
+plot shows it. Frying whose level varies by less than about 20 % (30 % in hiss with little
+left above 1-2 kHz) can pass as steady too, so look at the noise plot as well. Hiss in a band
+of less than about 700 Hz (a sharp resonance), on the other hand, can be logged as long
+bursts for its first 10 s. Frying that goes on for more than about 10 s (less near the start of
+a log) becomes the noise of the last records itself, and then only its peaks are events. Loud
+blocks that alternate with quiet ones (a rectifier buzz ringing after each charging pulse) are
+no burst; a burst on such a buzz is still found by its own unbroken run of loud blocks. So a
+burst of a few ms up to 0.5 s is found however loud, also on a rectifier buzz, at the moment
+the noise rises for good and after it, and at the start or the end of a record. An event that
+goes on into the next record is one event, with its own start, its highest peak and its whole
+duration, and is shown with the record it ends in. Only what is loud from a record's first half
+ms goes on from the record before, judged by that half ms's own level: a click or burst that
+starts after it (also after a rectifier's ring that stays below the threshold), or a much
+louder one after the burst has dipped for a ms, is an event of its own, and a burst that ended
+in the dead time before it is still found. Only a burst still going on in the last 5 ms of the
+log is not counted: nothing after it shows that it ends. A record with no clean block, or with
+many small pops, uses the lower of its own noise and the noise of the last records, except
+where its noise has risen (more than 1.25 × that in clean blocks without small pops, or a new
+noise level): a rectifier buzz's ring can look like many small pops, and a rise of the noise on
+a buzzing amplifier (the volume turned up) is still a level, not crackle. Nothing below three
+steps of the converter is an event (73 µV at ±0.8 V). Under 2 ms is a *click*, longer a
+*burst*. An event with one in the other channel within 3 ms is marked **both**; where the other
+channel's noise has just risen at the record's end, the event is shown with the next record,
+which tells whether that rise is an event at all. The log's first record has no earlier noise
+to compare with: a burst that fills more than about half of it is taken for its noise. The
+first 400 events keep their waveform (10 ms before, 40 ms after).
 
 The log goes on when another tab is shown (the HS3 stays busy); Stop or Stop all (F12) ends
 it, and it ends by itself at the chosen duration.
@@ -3113,6 +3165,7 @@ What it tells you:
 |---|---|
 | Events in **one channel only**, 1 per minute or more | A part in that channel: a carbon-composition plate resistor (the classic), a leaky coupling capacitor, a noisy tube, a cracked solder joint, a dirty switch or pot. Tap gently, warm one part with a hair dryer or cool it with freezer spray while the log runs, and see the rate change |
 | Occasional single clicks in one channel | Watch: a rate that rises over hours or days points at a part going |
+| **Seconds of frying or dense crackle** in one channel only (a burst longer than 0.5 s) | The same parts as above, or an oscillation that comes and goes. It is one event, however long, so the rate per minute stays low: the result names its length |
 | Events in **both channels at once** | From what the channels share: the mains (a fridge, a heater thermostat or a light switch nearby), the power switch or fuse contacts, the rectifier, the B+ capacitors, the heater supply |
 | Hum settling late, or rising again after it settled | A heater–cathode problem in a tube (compare the channels, swap tubes), a hum source that heats up |
 | DC offset that drifts or jumps | In an amplifier with an output transformer, the DC at the speaker should stay near 0: a jump means the secondary's return is broken. In an OTL or a solid-state amplifier, drift is the output stage's bias settling |
@@ -3278,7 +3331,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-2475 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+2649 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3401,7 +3454,15 @@ review's fixes (`test_fix17_*.py`: the Feedback loop's refinement after a CH2 le
 hum named only where the residual is mains hum, no raise after a distortion lowering; a noise
 rise on a buzzing amplifier, a burst whose level varies or swells early and a click after a
 rectifier ring in the crackle hunter; the transformer model's follow test, its series-element
-test for pickup on a ×10 tip, its 'too faint' rule and Stop during the re-reads).
+test for pickup on a ×10 tip, its 'too faint' rule and Stop during the re-reads). And the
+eighteenth review's fixes (`test_fix18_*.py`: an oscillation that starts during a Feedback loop
+sweep or live trim at any target, noise and hum with the mains off nominal not read as
+distortion, a slow wander of the output, a CH2 lead off or with a loose contact checked at
+every frequency; long frying logged as one burst while steady hiss is a noise level, pops at
+and after a noise rise, one event across two records; the transformer model's pickup check just
+above the percentage bar and with the instrument's own errors, no model without its closing
+re-reads; the Bode last-point row's warnings, tooltip and calibration, and the layout's gaps
+and heights).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

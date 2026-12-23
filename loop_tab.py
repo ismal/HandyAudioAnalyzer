@@ -35,8 +35,13 @@ crossing
 amplifier output stays near the Vy target, Vx = Vy target / |T| of the neighbouring point
 (2 mV … Vx max at X), and measured again lower when the output is over twice the target,
 clipped or distorted (three times at one point stop the run); an output above Vy max (or
-above Max. output power into the load, Amplifier tab) stops the run at once. The generator
-stays on between points and ramps down at the end, also on Stop. Resolution per band:
+above Max. output power into the load, Amplifier tab) stops the run at once. Half the level
+answers two questions: a residual at CH2 that keeps its volts is hum, noise or an oscillation
+(which stops the run), not distortion; a reading far below the output expected, or after a
+point without CH2, that does not fall is hum on a lead that is off, not the output. A slow
+wander of the output (below 20 Hz) is not counted as a residual while it is smaller than the
+target. The generator stays on between points and ramps down at the end, also on Stop.
+Resolution per band:
 16 bit up to 60 kHz, 14 bit up to 1 MHz, 12 bit above. Points without a valid T (no signal
 at CH1 or CH2) are NaN: left out of the margins; three in a row without CH1, or without CH2
 (whose output is then not watched, and never measured again higher), stop the run. A point on
@@ -112,7 +117,8 @@ CH2_SEEN = 10.0             # a point without CH2 signal counts towards the DEAD
                             # CH2's floor; below it is a band end under the noise, left out
                             # (review FL12-1)
 DIST_MAX = 0.10             # CH2 fit residual above this share of the fundamental: distorted
-DIST_MIN_V = 0.02           # … checked from this output level up (V pk; below it is noise)
+DIST_MIN_V = 0.02           # … checked from this output level up (V pk; below it only for an
+                            # oscillation, OSC_LINE_V; review FL18-1)
 OPEN_VY_MAX = 0.5           # V rms: highest Vy target with the load open (small signal only)
 KDIV_GUESS = 0.48           # X / generator before the first point: 50 Ω into R_keep 47 Ω
 GEN_R = 50.0                # Ω, the HS3 generator's output resistance (simulator)
@@ -165,29 +171,62 @@ DIST_HARM_K = 3             # … but not one within DIST_HARM_SEP bins of f's 2
 DIST_HARM_SEP = 0.5         # that is the distortion itself (clipping at 100 Hz: its 3rd is 300 Hz;
 DIST_HUM_KEEP = 2           # review FL15-2). The mains fundamental and 2nd harmonic (heaters, the
                             # rectifier's ripple: the strongest hum) are always fitted
-HARM_HUM_KEEP = 0.75        # … so a residual there is told apart by lowering the level once: the
-                            # distortion's harmonics fall at least as fast as the level, hum stays.
-                            # Keeping more than this share of its volts at half the level: hum
-                            # (ripple at 200/300 Hz on the 100 Hz point; review FL16-2)
-HUM_T_DROP = 0.1            # a point with hum on f (hum_on_f) cannot vouch for CH2 (a lead off picks
-                            # up that hum and reads as a small |T|): an output below this × the one
-                            # expected from the last valid T is that hum alone, no signal at CH2 …
-HUM_UP_MAX = VY_HIGH        # … and it is re-levelled up by at most this factor (or to the level at
-                            # which the last valid T expects the target), does not end a row of
-                            # points without CH2 and does not set the next point's level higher
-                            # than the last point off the mains harmonics would (review FL16-1)
-HUM_T_DOUBT = 0.5           # … one that follows a point without CH2, or reads below this × the
-                            # expected output, is measured once more at half the level: a real
-                            # output falls with it, the hum on a floating tip keeps HARM_HUM_KEEP of
-                            # its volts and more (no signal at CH2). Its false T drove a refinement
-                            # point to 1.3-3.1 × Vy max (review FL17-1)
-HUM_LEVEL_SPAN = 4.0        # 'did not fall with the level' (hum, not distortion) only over readings
-                            # at levels this far apart, all lowered (review FL17-2) …
-HUM_DIST_MAX = 1.0          # … a residual no larger than the output at the first of them …
-HUM_VERDICT_HARMONICS = 20  # … and made of the mains harmonics up to this one (1 kHz at 50 Hz):
-                            # what is left after fitting them all is at most DIST_MAX. Else it is
-                            # clipping or an oscillation (an oscillation's 970 %, a hard clip's
-                            # fixed volts were called hum; review XC17-1)
+KEEP_EXP = 0.5              # A reading in doubt is measured again at half the level: the
+                            # generator's signal and the distortion it makes fall with it, what
+                            # else is in CH2 (hum, noise, an oscillation) keeps its volts.
+                            # Kept: it fell by less than the level ratio to this power, halfway
+                            # in dB between the two (0.71 at half the level; review FL18-1)
+HUM_LEVEL_SPAN = 4.0        # the hum verdict of a stop: only over readings at levels this far
+HUM_DIST_MAX = 1.0          # apart, from a residual no larger than the output (review FL17-2)
+OSC_LINE_V = 5e-3           # V rms at CH2's input: a line in the residual from here up that
+                            # keeps its volts is an oscillation (half the idle check's
+                            # OSC_WARN; the HS3's own lines are about 1 mV). Any other residual
+                            # that stays stops the run only from DIST_MAX of the Vy target up;
+                            # below it is CH2's ordinary noise, as at a band end (reviews
+                            # FL18-1/3/4)
+LINE_SPAN = 0.02            # a line: the strongest cluster this wide (share of the band). It
+                            # holds nearly all of an oscillation, 2-3 % of white noise
+SLOW_F = sa.MB_BAND[1]      # Hz: below this an output wanders with the mains voltage (or it
+                            # motorboats). That is no harmonic of f and no RF oscillation: no
+                            # part of the residual while it is smaller than the Vy target
+                            # (what falls on f's own harmonics still is; review FL18-1)
+SLOW_TAPER = 7.0            # … as far as it explains what the spectrum (tapered: Hann) shows less
+                            # of than the fit: a ramp has 4 × its share in the spectrum, a pop at
+                            # an end of the record, which the taper hides, 8 × and more
+MASK_BINS = 2.5             # the residual's spectrum (Hann): a line at a known frequency is
+                            # within this many bins of it …
+MAINS_TOL = 5e-3            # the real mains is at most this share off nominal (0.25 Hz; mostly
+                            # some hundredths of a hertz: real_mains; review XC18-3) …
+MAINS_PARTS = (1.0, 2.0, 5.0)   # s: looked for in this much of a longer record first …
+MAINS_WOB = 3e-4            # … and moves by less than this within a record: a mains harmonic
+                            # is also within this share of its frequency. Wider, up to half of
+                            # the band at 1 Hz is 'hum', and an oscillation that aliases there
+DRIFT_SEP = 1.5             # bins a mains harmonic is clear of f's to show the real mains
+MAINS_K, MAINS_LOW = 60, 20     # mains harmonics looked for (3 kHz: rectifier buzz); those
+                            # above MAINS_LOW, weak, do not claim a harmonic of f …
+OWN_K = 50                  # … of which this many are looked for
+CH2_DOUBT = 0.5             # A reading below this × the output the last valid T expects, or
+                            # after a point without CH2, may be hum on a floating tip, whatever
+                            # its frequency (the mains is not exactly 50 Hz: what the fit
+                            # leaves of it leaks into other points). It is checked at half the
+                            # level, and so is the reading kept (_follows; reviews FL17-1,
+                            # FL18-2, XC18-1)
+CH2_UP = 1.5                # … which is raised by at most this (or to the level at which the
+                            # last valid T expects the target)
+CH2_XTALK = 3e-3            # a reading below this × the expected output is what couples from
+                            # the generator into a floating tip (it follows the level): no
+                            # signal at CH2. No loop falls 50 dB in one step (four poles: 27 dB
+                            # at 3 points per decade, an OPT's notch 34 dB). From a few tenths
+                            # of a pF up it is above this and passes as an output
+CH2_OVER = 5.0              # a reading that did not follow the level, off the mains harmonics,
+                            # counts as lost only with this × as much expected: below that it
+                            # is a band end where the hum's leakage hides the output
+FOLLOW_SHARE = 0.93         # CH2 follows the generator: this share of the readings' power is
+                            # one and the same CH2/CH1 at every level …
+FOLLOW_HUM_S2 = 0.15        # … or, where hum may be in f's own term (an averaged point), this
+FOLLOW_HUM_COH = 0.3        # share goes with the level squared (S² of S² + H²) and this one is
+                            # in phase with CH1: an output as large as the hum passes (review
+                            # FL18-6), hum alone that drifts does not
 FIRST_PROBE = 16.0          # series injection / divider foot: a first point away from mid-band is
                             # measured at 1/this of its level first, its level then sized from the
                             # gain seen (near a closed loop's peaking it went to 2 × Vy max;
@@ -717,6 +756,112 @@ def dist_hum(f, fs, n, mains, harm=False):
     return out
 
 
+def hum_fit(fs, x2, f, mains, harm=False):
+    """(CH2's residual with the hum of dist_hum fitted, its fundamental), V rms."""
+    p, v = bode_hs3._fit_sine(x2, fs, f, dist_hum(f, fs, len(x2), mains, harm))
+    return v, abs(p) / math.sqrt(2)
+
+
+def real_mains(fs, x2, f, mains):
+    """The mains frequency in a CH2 capture: hum fitted some hundredths of a hertz off leaves a
+    residual that grows with the record (0.05 Hz off in 1.8 s: 13 %; review XC18-3). First from
+    a short part of a long record: over 10 s the hum's phase drifts by turns against the
+    nominal frequency, which the fit cannot follow (from 0.06 Hz off; review FL18-1)."""
+    n, m = len(x2), mains
+    for s in MAINS_PARTS:
+        if n > s * fs:
+            m = _mains_drift(fs, x2[:int(s * fs)], f, mains, m)
+    return _mains_drift(fs, x2, f, mains, m)
+
+
+def _mains_drift(fs, x2, f, mains, start):
+    """The mains frequency from the drift of the phase, against start, of the harmonics
+    dist_hum fits, those clear of f and its 2nd and 3rd harmonic; start when that gives more
+    than MAINS_TOL off the nominal mains (more on the way: the first step can overshoot)."""
+    n, m = len(x2), start
+    t = (np.arange(n) - (n - 1) / 2) / fs
+    for _ in range(3):
+        fit = dist_hum(f, fs, n, m)
+        drift = [fh for fh in fit
+                 if all(abs(fh - j * f) * n / fs >= DRIFT_SEP
+                        for j in range(1, DIST_HARM_K + 1))]
+        if not drift:
+            return start
+        cols = [np.ones(n)]
+        for fh in drift + [f] + [fh for fh in fit if fh not in drift]:
+            cols += [np.cos(2 * np.pi * fh * t), np.sin(2 * np.pi * fh * t)]
+        for fh in drift:
+            cols += [t * np.cos(2 * np.pi * fh * t), t * np.sin(2 * np.pi * fh * t)]
+        c = np.column_stack(cols)
+        c = np.linalg.lstsq(c.T @ c, c.T @ x2, rcond=None)[0]
+        k = np.array(drift) / m
+        a = c[1:1 + 2 * len(k)].reshape(-1, 2)           # cos and sin, and × t
+        d = c[-2 * len(k):].reshape(-1, 2)
+        w = float(np.sum(k * k * np.sum(a * a, axis=1)))
+        if w <= 0:
+            return start
+        m += float(np.sum(k * (d[:, 0] * a[:, 1] - d[:, 1] * a[:, 0]))) / w / (2 * np.pi)
+        if not abs(m - mains) <= 2 * MAINS_TOL * mains:
+            return start
+    return m if abs(m - mains) <= MAINS_TOL * mains else start
+
+
+def _volts(*v):
+    return " → ".join(f"{x:.3g} V" if x >= 0.9995 else f"{x * 1e3:.3g} mV" for x in v)
+
+
+def kept(l0, v0, l1, v1):
+    """Whether something of v0 volts at level l0 that reads v1 at the lower level l1 kept its
+    volts (hum, noise, an oscillation) rather than fell with the level (KEEP_EXP)."""
+    return v0 > 0 and 0 < l1 < l0 and v1 >= v0 * (l1 / l0) ** KEEP_EXP
+
+
+def residual_parts(fs, x2, f, mains):
+    """What is in a CH2 capture besides f and the hum dist_hum fits, from the spectrum of the
+    residual (V rms, a namespace): mains, at the mains harmonics up to MAINS_K (f's own
+    harmonics that coincide with one of the first MAINS_LOW as well: only the level tells
+    there); own, at f's other harmonics: distortion; off, at neither: an oscillation or noise;
+    slow, at neither and below SLOW_F or next to 0 Hz, not in off (slow_seen: the record is
+    long enough to tell it from what aliases there); rest, all but slow; line, the strongest
+    cluster of off (LINE_SPAN). mains: the real frequency. Harmonics above half the sample rate
+    are looked for where they alias to."""
+    n = len(x2)
+    T, t = n / fs, np.arange(n) / fs
+    cols = [np.ones(n)]
+    for fh in [f] + dist_hum(f, fs, n, mains):
+        cols += [np.cos(2 * np.pi * fh * t), np.sin(2 * np.pi * fh * t)]
+    a, w = np.column_stack(cols), np.hanning(n)
+    r = (x2 - a @ np.linalg.lstsq(a.T @ a, a.T @ x2, rcond=None)[0]) * w
+    p = np.abs(np.fft.rfft(r)) ** 2 * 2 / (n * np.sum(w * w))         # V² per bin
+    b = np.arange(len(p))
+
+    def near(fh, tol=0.0):
+        pos = abs((fh + fs / 2) % fs - fs / 2) * T
+        return np.abs(b - pos) <= MASK_BINS + tol * fh * T
+    own, hum = np.zeros(len(p), bool), np.zeros(len(p), bool)
+    for k in range(2, OWN_K + 1):
+        own |= near(k * f)
+    for k in range(1, MAINS_K + 1) if mains else ():
+        # a high one (weak, and aliased at a low f) does not claim a harmonic of f
+        m = near(k * mains, MAINS_WOB)
+        hum |= m if k <= MAINS_LOW else m & ~own
+    at_f = near(0.0) | near(f)
+    hum &= ~at_f
+    own &= ~(at_f | hum)
+    off = np.where(own | hum | at_f, 0.0, p)
+    slow = (near(0.0) | (b < SLOW_F * T)) & ~(own | hum | near(f))
+    off[slow] = 0.0
+    m = max(5, int(LINE_SPAN * len(p)))
+    cs = np.concatenate([[0.0], np.cumsum(off)])
+    line = float(np.max(cs[m:] - cs[:-m])) if len(off) > m else float(cs[-1])
+    return SimpleNamespace(mains=math.sqrt(float(np.sum(p[hum]))),
+                           own=math.sqrt(float(np.sum(p[own]))),
+                           off=math.sqrt(float(np.sum(off))), line=math.sqrt(max(line, 0.0)),
+                           slow=math.sqrt(float(np.sum(p[slow]))),
+                           slow_seen=SLOW_F * T > MASK_BINS,
+                           rest=math.sqrt(float(np.sum(p[~slow]))))
+
+
 def hum_on_f(f, fs, n, mains, sep=MIX_HUM_SEP):
     """A mains harmonic (up to DIST_HUM_HARMONICS) within sep bins of f: there each capture's
     amplitude at f carries that hum, at a phase that changes from capture to capture."""
@@ -744,6 +889,10 @@ class LoopWorker(QThread):
         self._bits = None
         self._dead_row = 0
         self._dead2_row = 0
+        self._idle_v = 0.0              # V rms: CH2's strongest line, generator off
+        # V rms: the largest slow wander not counted (SLOW_F), in records long enough to tell
+        # it (True: residual_parts' slow_seen) and in shorter ones
+        self._slow_v = {True: 0.0, False: 0.0}
         self.wiring = getattr(cfg, "wiring", OPEN_W)
         self.kdiv = KDIV_GUESSES[self.wiring]
         self._kdiv_set = False          # kdiv measured (not the guess): its steps are limited
@@ -841,77 +990,83 @@ class LoopWorker(QThread):
                 "CH1 on the foot of Rk, CH2 on the secondary tap")[self.wiring]
 
     # ---- one point ----
-    def _distortion(self, dev, f):
-        """CH2's sine-fit residual (hum terms removed) over its fundamental, both rms."""
-        return self._distortion_parts(dev, f)[0]
-
-    def _distortion_parts(self, dev, f):
-        """(residual / fundamental as _distortion; the same with every mains harmonic fitted,
-        also those on f's 2nd and 3rd harmonics; the rms volts at those: hum or the
-        distortion's own harmonics, told apart by lowering the level; review FL16-2)."""
+    def _residual(self, dev, f):
+        """(CH2's sine-fit residual in the last capture with the hum of dist_hum fitted; the
+        same with the mains harmonics on f's 2nd and 3rd fitted as well, which are hum or the
+        distortion's own (review FL16-2); its fundamental), all V rms."""
         last = getattr(dev, "last", None)
         if last is None:
             return 0.0, 0.0, 0.0
-        fs, _, x2 = last
-        x2 = np.asarray(x2, float)
-        n, mains = len(x2), self.cfg.mains
-        terms = dist_hum(f, fs, n, mains)
-        p, sigma = bode_hs3._fit_sine(x2, fs, f, terms)
-        terms_all = dist_hum(f, fs, n, mains, harm=True)
-        if len(terms_all) > len(terms):
-            sigma_all = bode_hs3._fit_sine(x2, fs, f, terms_all)[1]
-        else:
-            sigma_all = sigma
-        a = abs(p) / math.sqrt(2)
-        if not a > 0:
-            return 0.0, 0.0, 0.0
-        return (sigma / a, sigma_all / a,
-                math.sqrt(max(sigma * sigma - sigma_all * sigma_all, 0.0)))
+        fs, x2 = last[0], np.asarray(last[2], float)
+        v, a, mains = self._hum_fit(fs, x2, f)
+        return v, hum_fit(fs, x2, f, mains, harm=True)[0], a
 
-    def _off_mains(self, dev, f):
-        """CH2's residual in the last capture with every mains harmonic up to
-        HUM_VERDICT_HARMONICS fitted (but those within DIST_HUM_SEP bins of f, which are in f's
-        own term), over its fundamental, both rms: what is not hum (inf when not known). An
-        oscillation or a clipped output leaves most of its residual here (review XC17-1)."""
-        last = getattr(dev, "last", None)
+    def _hum_fit(self, fs, x2, f, lim=DIST_MAX):
+        """(CH2's residual with the hum of dist_hum fitted, its fundamental, V rms; the mains
+        frequency used: the real one if the residual is above lim of the fundamental and falls
+        with it)."""
         mains = self.cfg.mains
-        if last is None or not mains:
-            return math.inf
-        fs, _, x2 = last
-        x2 = np.asarray(x2, float)
-        T = len(x2) / fs
-        terms = [k * mains for k in range(1, HUM_VERDICT_HARMONICS + 1)
-                 if k * mains < fs / 2 and abs(k * mains - f) * T >= DIST_HUM_SEP]
-        p, sigma = bode_hs3._fit_sine(x2, fs, f, terms)
-        a = abs(p) / math.sqrt(2)
-        return sigma / a if a > 0 else math.inf
+        v, a = hum_fit(fs, x2, f, mains)
+        if mains and v > lim * a:
+            real = real_mains(fs, x2, f, mains)
+            vr, ar = hum_fit(fs, x2, f, real)
+            if vr < v:
+                return vr, ar, real
+        return v, a, mains
+
+    def _residual_kind(self, q, vy=None):
+        """What a reading's residual is, taken that it keeps its volts when the level falls:
+        'osc' a line of OSC_LINE_V or more; from DIST_MAX of the Vy target up also 'hum'
+        (most of it at the mains harmonics) and 'noise'; '' for CH2's ordinary noise, no
+        reason to stop. Without a signal at f (its lead off?) only an oscillation, or noise as
+        large as the target (reviews FL18-1, FL18-3, XC18-3). vy: the output at the point's own
+        level, where q was lowered from it."""
+        p, t = q.parts(), self.cfg.vy_target_pk / math.sqrt(2)
+        if p.line >= self._osc_from(OSC_LINE_V):
+            return "osc"
+        if q.dead2:
+            lim, v = t, math.hypot(p.off, p.slow)
+        else:
+            lim = DIST_MAX * t
+            if (q.vy if vy is None else vy) < DIST_MIN_V:
+                lim = max(lim, DIST_MIN_V / math.sqrt(2))
+            v = q.v_all
+        if v < lim:
+            return ""
+        half = 0.5 * q.v ** 2
+        if p.mains ** 2 > half and not q.dead2:
+            return "hum"
+        v2 = p.off ** 2 - p.line ** 2 + (p.slow ** 2 if p.slow_seen else 0.0)
+        return "noise" if v2 > half else "osc"
+
+    def _osc_from(self, v):
+        """V rms at CH2 from which a line is an oscillation: v at the input, and above what the
+        idle check found with the generator off and let pass (RF pickup; review FL18-1)."""
+        probes = getattr(self.cfg, "probes", None)
+        return max(v * max(1.0, float(probes[1]) if probes else 1.0),
+                   self._idle_v * 0.5 ** -KEEP_EXP)
 
     def _hum_residual(self, dev, f, res):
-        """A residual that stayed when the level was lowered is hum (not distortion) only when
-        res, its (level, rms volts, share of the fundamental) at each lowering for distortion,
-        all at falling levels, spans HUM_LEVEL_SPAN or more, its volts kept HARM_HUM_KEEP of
-        the first, the first was no larger than HUM_DIST_MAX of the output, and the residual is
-        made of mains harmonics (_off_mains at most DIST_MAX; reviews FL17-2, XC17-1)."""
-        if len(res) < 2:
+        """Whether a residual that stayed when the level was lowered is hum. res: (level, V
+        rms, share of the fundamental) at each lowering: at levels HUM_LEVEL_SPAN or more
+        apart, no larger than HUM_DIST_MAX of the output at first, it kept its volts, and most
+        of it sits at the mains harmonics (reviews FL17-2, XC17-1, XC18-3)."""
+        last = getattr(dev, "last", None)
+        if len(res) < 2 or last is None or not self.cfg.mains:
             return False
         (l0, v0, d0), (l1, v1, _) = res[0], res[-1]
-        if not (l1 > 0 and l0 >= HUM_LEVEL_SPAN * l1 * (1 - 1e-9)):
+        if (d0 > HUM_DIST_MAX or not kept(l0, v0, l1, v1)
+                or not (l1 > 0 and l0 >= HUM_LEVEL_SPAN * l1 * (1 - 1e-9))):
             return False
-        if v1 < HARM_HUM_KEEP * v0 or d0 > HUM_DIST_MAX:
-            return False
-        return self._off_mains(dev, f) <= DIST_MAX
-
-    def _ch2_noise(self, dev, f):
-        """CH2's noise level for the last capture: DEAD_INPUT_SIGMAS standard errors of its
-        sine fit (V pk). A reading below it is no signal, however low the floor (review
-        FL11-1: noise just above CH2_FLOOR_V let a lead off re-level up)."""
-        return self._ch2_last(dev, f)[1]
+        x2 = np.asarray(last[2], float)
+        v, _, mains = self._hum_fit(last[0], x2, f)
+        return residual_parts(last[0], x2, f, mains).mains ** 2 > 0.5 * v ** 2
 
     def _ch2_last(self, dev, f):
-        """(CH2's amplitude in the last capture (V pk, inf when not known), its noise level as
-        _ch2_noise). A point near a mains harmonic averages several captures: a lead that
-        came off during them leaves the average above the floor but the last capture dead
-        (review FL13-1)."""
+        """(CH2's amplitude in the last capture (V pk, inf when not known), its noise level: a
+        reading below that is no signal, however low the floor (review FL11-1)). A point near a
+        mains harmonic averages several captures: a lead that came off during them leaves the
+        average above the floor but the last capture dead (review FL13-1)."""
         last = getattr(dev, "last", None)
         if last is None:
             return math.inf, 0.0
@@ -919,10 +1074,12 @@ class LoopWorker(QThread):
 
     def _ch2_fit(self, fs, x2, f):
         """(CH2's amplitude in one capture, V pk; its noise level: DEAD_INPUT_SIGMAS standard
-        errors of the sine fit)."""
+        errors of the sine fit, the mains hum fitted however far from f: as noise it hid
+        outputs, and a lead that is off (review FL18-5))."""
         x2 = np.asarray(x2, float)
         hum = bode_hs3.hum_terms(f, fs, len(x2), self.cfg.mains)[0]
-        p, sigma = bode_hs3._fit_sine(x2, fs, f, hum)
+        p = bode_hs3._fit_sine(x2, fs, f, hum)[0]
+        sigma = self._hum_fit(fs, x2, f)[0]
         return (float(abs(p)),
                 bode_hs3.DEAD_INPUT_SIGMAS * sigma * math.sqrt(2.0 / max(len(x2), 1)))
 
@@ -993,9 +1150,8 @@ class LoopWorker(QThread):
     def _band_end_t(self, p1, p2, f):
         """The loop gain expected at f past the last valid point p2 (p1 the valid one before
         it, None if none): where |T| falls from p1 to p2 it is taken to go on falling at that
-        slope (log-log), else T of p2. Only for a point driven at Vx max, where a steep band
-        end may drop more than 20 dB in one grid step at a few points per decade (review
-        FL13-2)."""
+        slope (log-log), else T of p2. A steep band end may drop more than 20 dB in one grid
+        step at a few points per decade (review FL13-2)."""
         t2 = 10 ** (p2["gain_db"] / 20) * cmath.exp(1j * math.radians(p2["phase_deg"]))
         if p1 is None or not _finite(p1["gain_db"]):
             return t2
@@ -1006,39 +1162,11 @@ class LoopWorker(QThread):
         drop = slope * math.log10(f / f2)                                 # dB from p2 to f
         return t2 * 10 ** (drop / 20) if drop < 0 else t2
 
-    def _measure(self, dev, f, vx_want, kind, rng, first=False, t_exp=None):
-        """One point with the injected level vx_want (X, the injection or the foot); t_exp the
-        loop gain the level was chosen for (None: not known)."""
+    def _read(self, dev, f, vx_want, rng):
+        """One reading of a point with the injected level vx_want (X, the injection or the
+        foot), measured again when a limit changed meanwhile: a namespace with what _measure
+        decides on (dead1 set and nothing else without a signal at CH1)."""
         c = self.cfg
-        target = c.vy_target_pk
-        down, up, relevels = 0, False, 0
-        # the first point of a sweep that starts far from 1 kHz is re-levelled up once like
-        # the others: its loop gain may be far below the |T| = 10 it was driven for (FL12-3).
-        # Near mid-band it is not, as at 1 kHz: there a small output means CH2 on the wrong
-        # node, and the −26 dB test stops the run (review FL13-3)
-        may_up = not first or not self._first_mid_band()
-        # … and one far above mid-band (past the HF crossover: an OPT's roll-off can put |T|
-        # below −45 dB there) with no signal at CH2 is measured once more, higher (review
-        # FL13-4). Not below: |T| falls slowly towards 1 Hz, so a dead CH2 there is a lead off.
-        # Only with the loop opened: closed, the loop's peaking near the HF crossover is not
-        # bounded by GAIN_MAX (review FL15-4)
-        may_retry = (first and not self._first_mid_band() and f > F_REF
-                     and self.wiring == OPEN_W)
-        kref = self.kdiv if self._kdiv_set else None     # (review FL13-1)
-        again = True        # a lead that came back during an averaged point: measured again
-        raised = False      # the level was raised by the program (up re-level, blind retry)
-        # a residual at a mains harmonic on f's 2nd/3rd harmonic (100 Hz: the ripple's 200 and
-        # 300 Hz) is hum or the distortion's own harmonics: the level is lowered once to tell
-        # them apart (pending: (its volts, the level, why)); harm_hum: it was hum (FL16-2)
-        pending, harm_hum = None, False
-        # (level, residual's rms volts, its share) at each lowering for distortion, the levels
-        # falling (FL16-2; a reading after a raise used to be compared too: FL17-2)
-        res = []
-        # a reading on a mains harmonic in doubt (after a point without CH2, or far below the
-        # expected output) is measured once more at half the level: (its per-capture CH2
-        # amplitude, its level); hum_ok: its output fell with the level (review FL17-1)
-        hum_chk, hum_ok, hum_tries = None, False, 0
-        low = False         # lowered for clipping or distortion: kept below the target (FL17-2)
         while True:
             if self._stop:
                 raise Aborted
@@ -1067,247 +1195,459 @@ class LoopWorker(QThread):
                 if self._stop or not self._restart:
                     raise
                 continue                         # the limit changed: measure again
-            if self._adopt(dev):
-                continue
-            if r.get("dead_ch1"):
-                return self._point(r, f_act, amp, kind, relevels, dead1=True)
-            vy = float(r["vout_pk"])
-            vx = drive_of(self.wiring, float(r["vin_pk"]), _h_of(r))
-            # no signal at CH2 (a lead off the secondary): the output is not watched there,
-            # so it is never measured again higher, and the generator scale is kept (series
-            # injection would read Vx − Vy as Vx alone) (review FL11-1)
-            vin = float(r["vin_pk"])
-            a_last, noise2 = self._ch2_last(dev, f_act)
-            dead2 = ch2_dead(vin, vy) or vy <= noise2
-            # a lead that came off during the captures of an averaged point: the average is
-            # still above the floor, but the last capture has nothing. Its H is a mix, so it
-            # gives neither T nor the generator scale (review FL13-1). The same for one that
-            # came back during them: any capture without signal, or amplitudes more than
-            # MIX_RATIO apart. Its average (1/8 of the output with the lead back for the last
-            # capture only) drove the up re-level to 8 × the target (review FL14-2)
-            n_cap = int(r.get("captures", 1) or 1)
-            each = self._ch2_caps(caps, n_cap, f_act)
-            a_max = max((a for a, _ in each), default=0.0)
-            # with a mains harmonic within MIX_HUM_SEP bins of f (50 Hz, 100 Hz) that hum is in
-            # f's own term of each capture, at a phase that changes between captures: their
-            # amplitudes differ by it, 2:1 and more with hum at a third of the output. There
-            # only a capture without signal makes a mix, and the largest capture bounds the
-            # up re-level and counts for Vy max (review FL15-1)
-            hum_f = bool(each) and hum_on_f(f_act, caps[-1][0], len(caps[-1][1]), c.mains)
-            mixed = (not dead2 and n_cap > 1
-                     and ((ch2_dead(vin, a_last) or a_last <= noise2)
-                          or any(ch2_dead(vin, a) or a <= nz for a, nz in each)
-                          or (bool(each) and not hum_f
-                              and a_max > MIX_RATIO * min(a for a, _ in each))))
-            dead2 = dead2 or mixed
-            # with CH2 seen in the last capture (the lead back) the point is measured once
-            # more at the same level, not counted lost
-            back = mixed and not (ch2_dead(vin, a_last) or a_last <= noise2)
-            # a mains harmonic within MIX_HUM_SEP bins of f: a lead off the secondary picks up
-            # that hum, and nothing takes it out of f's own term, so no capture is without
-            # signal. 1 mV pk of 100 Hz on the floating tip read as |T| −72 dB at 100 Hz, the
-            # point was re-levelled to Vx max and the next ones driven there unwatched (review
-            # FL16-1). Such a point cannot vouch for CH2: an output far below the one the last
-            # valid T expects is that hum alone (no signal at CH2); the up re-level is bounded,
-            # and the point neither ends a row without CH2 nor sets the next level (_point,
-            # _run_sweep)
-            on_hum = hum_on_f(f_act, float(r.get("fs") or 0.0) or 1.0, RECORD_N, c.mains)
-            exp_vy = self._expected_vy(t_exp, f_act, amp)
-            if on_hum and not dead2 and math.isfinite(exp_vy) and vy < HUM_T_DROP * exp_vy:
-                dead2 = True
-            # … but only where CH2 should clearly have seen a signal does it count towards the
-            # stop: at a band end driven at Vx max an output below the floor is the expected
-            # small signal, left out as before (review FL12-1)
-            lost2 = dead2 and (exp_vy >= CH2_SEEN * max(CH2_FLOOR_V, CH2_MIN * vin, noise2))
-            # the largest capture of a mix (or of captures that differ by hum on f) shows the
-            # output better than its average
-            vy_seen = max(vy, a_max) if mixed or hum_f else vy
-            if vy_seen > c.vy_cap_pk:
+            if not self._adopt(dev):
+                break
+        q = SimpleNamespace(r=r, f=f_act, amp=amp, dead1=bool(r.get("dead_ch1")))
+        if q.dead1:
+            return q
+        H = _h_of(r)
+        q.vin, q.vy = float(r["vin_pk"]), float(r["vout_pk"])
+        q.vx = drive_of(self.wiring, q.vin, H)
+        q.level = amp * self.kdiv                # the injected level as set (V pk)
+        q.z = (H or 0j) * q.vin                  # CH2 at f in phase with CH1 (V pk)
+        q.clip = bool(r["clip_ch1"] or r["clip_ch2"])
+        # no signal at CH2 (a lead off the secondary): the output is not watched there,
+        # so it is never measured again higher, and the generator scale is kept (series
+        # injection would read Vx − Vy as Vx alone) (review FL11-1)
+        a_last, q.noise2 = self._ch2_last(dev, f_act)
+        floor = max(CH2_FLOOR_V, CH2_MIN * q.vin)
+
+        def none(a, nz):
+            return a < floor or a <= nz
+        q.dead2 = ch2_dead(q.vin, q.vy) or q.vy <= q.noise2
+        # a lead that came off during the captures of an averaged point: the average is
+        # still above the floor, but the last capture has nothing. Its H is a mix, so it
+        # gives neither T nor the generator scale (review FL13-1). The same for one that
+        # came back during them: any capture without signal, or amplitudes more than
+        # MIX_RATIO apart. Its average (1/8 of the output with the lead back for the last
+        # capture only) drove the up re-level to 8 × the target (review FL14-2)
+        q.n = int(r.get("captures", 1) or 1)
+        each = self._ch2_caps(caps, q.n, f_act)
+        amps = [a for a, _ in each] or [q.vy]
+        # with a mains harmonic within MIX_HUM_SEP bins of f (50 Hz, 100 Hz) that hum is in
+        # f's own term of each capture, at a phase that changes between captures: their
+        # amplitudes differ by it, 2:1 and more with hum at a third of the output. There
+        # only a capture without signal makes a mix, and the largest capture bounds the
+        # up re-level and counts for Vy max (review FL15-1)
+        hum_f = bool(each) and hum_on_f(f_act, caps[-1][0], len(caps[-1][1]), c.mains)
+        q.mixed = (not q.dead2 and q.n > 1
+                   and (none(a_last, q.noise2) or any(none(a, nz) for a, nz in each)
+                        or (bool(each) and not hum_f and max(amps) > MIX_RATIO * min(amps))))
+        q.dead2 = q.dead2 or q.mixed
+        # with CH2 seen in the last capture (the lead back) the point is measured once
+        # more at the same level, not counted lost
+        q.back = q.mixed and not none(a_last, q.noise2)
+        # a mains harmonic within MIX_HUM_SEP bins of f: a lead off the secondary picks up
+        # that hum, and nothing takes it out of f's own term (review FL16-1)
+        q.on_hum = hum_on_f(f_act, float(r.get("fs") or 0.0) or 1.0, RECORD_N, c.mains)
+        # the largest capture of a mix (or of captures that differ by hum on f) shows the
+        # output better than its average
+        q.vy_seen = max([q.vy] + amps) if q.mixed or hum_f else q.vy
+        q.p2, q.a_min = float(np.mean(np.square(amps))), min(amps)
+        q.v, q.v_all, a = self._residual(dev, f_act)
+        last, memo = getattr(dev, "last", None), []
+
+        def parts():
+            if not memo:
+                x2 = np.asarray(last[2], float)
+                memo.append(residual_parts(last[0], x2, f_act,
+                                           self._hum_fit(last[0], x2, f_act, 0.0)[2]))
+            return memo[0]
+        q.parts = parts
+        if q.v > DIST_MAX * a and last is not None:
+            p = parts()
+            if (p.slow < c.vy_target_pk / math.sqrt(2)       # a slow wander: SLOW_F
+                    and q.v ** 2 - p.rest ** 2 <= SLOW_TAPER * p.slow ** 2):
+                q.v, q.v_all = min(q.v, p.rest), min(q.v_all, p.rest)
+                self._slow_v[p.slow_seen] = max(self._slow_v[p.slow_seen], p.slow)
+        q.dist, q.dist_all = (q.v / a, q.v_all / a) if a > 0 else (0.0, 0.0)
+        return q
+
+    def _slow_note(self):
+        """What the status line says about a wander left out of the residual ('' for none);
+        the slow part of CH2 is not the test signal, whatever it is (review FL18-1)."""
+        seen, short = self._slow_v[True], self._slow_v[False]
+        if seen >= sa.OSC_WARN:
+            return (f"the output wandered by up to {_volts(max(seen, short))} rms below "
+                    f"{SLOW_F:g} Hz "
+                    "(mains voltage, or motorboating: see the Motorboating check, Square & "
+                    "stability tab)")
+        if short >= sa.OSC_WARN:
+            return (f"up to {_volts(short)} rms at CH2 besides the test signal, slower than "
+                    "these short records show (motorboating, or an oscillation that looks "
+                    "slow: see the Motorboating and Oscillation checks, Square & stability "
+                    "tab)")
+        return ""
+
+    def _check_cap(self, q):
+        """Vy max (and Max. output power): the output at f, or all of CH2 but the mains hum:
+        an oscillation counts too (review FL18-3)."""
+        cap = self.cfg.vy_cap_pk
+        lim = (f"the limit of {cap / math.sqrt(2):.3g} V rms (Vy max, and Max. output power "
+               "into the load on the Amplifier tab)")
+        if q.vy_seen > cap:
+            raise LoopStop(
+                f"Stopped: the amplifier output reached {q.vy_seen / math.sqrt(2):.3g} V rms "
+                f"at {fmt_freq(q.f)} ({q.vx * 1e3:.3g} mV pk {self.at}), above {lim}. Check "
+                f"the wiring: {self._hint()}.")
+        if math.hypot(q.vy, math.sqrt(2) * q.v) > cap:
+            p = q.parts()
+            rest = math.sqrt(max(q.v ** 2 - p.mains ** 2, 0.0))
+            v = math.hypot(q.vy / math.sqrt(2), rest)
+            if v * math.sqrt(2) > cap:
                 raise LoopStop(
-                    f"Stopped: the amplifier output reached {vy_seen / math.sqrt(2):.3g} V rms "
-                    f"at {fmt_freq(f_act)} ({vx * 1e3:.3g} mV pk {self.at}), above the limit of "
-                    f"{c.vy_cap_pk / math.sqrt(2):.3g} V rms (Vy max, and Max. output power "
-                    f"into the load on the Amplifier tab). Check the wiring: {self._hint()}.")
-            # CH2's amplitude at f in each capture (their mean): steady for hum on a floating
-            # tip, whose phase changes from capture to capture and makes the average small
-            a_each = float(np.mean([a for a, _ in each])) if each else vy
-            if hum_chk is not None:
-                a0, vx0 = hum_chk
-                hum_chk = None
-                if not dead2 and a_each * HARM_HUM_KEEP > a0 and hum_tries < 2:
-                    # it rose: the lead came on during the first reading (part of its captures
-                    # hum alone); measured again at that level, and checked again
-                    vx_want = vx0
-                    self.status.emit(f"{fmt_freq(f_act)}: CH2 changed during the point, "
-                                     "measured again…")
+                    f"Stopped: CH2 reached {v:.3g} V rms at {fmt_freq(q.f)}, above {lim}; "
+                    f"{rest:.3g} V rms of it is not the test signal. Is the "
+                    "amplifier clipping or oscillating? Lower the Vy target, and look at CH2 "
+                    "with the Oscillation check (Square & stability tab).")
+
+    def _lost(self, q, exp_vy, read=0.0):
+        """A dead CH2 counts towards the DEAD_IN_ROW stop only where CH2 should clearly have
+        seen a signal: at a band end driven at Vx max an output below the floor is the
+        expected small signal, left out (review FL12-1). exp_vy: the output expected; judged
+        with what it was before the points without CH2 in a row halved the level (FL18-5).
+        read: what CH2 gave there without following the level (hum that leaks into f)."""
+        full = min(exp_vy / LOST_STEP ** self._dead2_row, max(exp_vy, self.cfg.vy_target_pk))
+        return (full >= CH2_SEEN * max(CH2_FLOOR_V, CH2_MIN * q.vin, q.noise2)
+                and full >= CH2_OVER * read)
+
+    @staticmethod
+    def _follows(qs):
+        """(whether CH2's amplitude at f follows the generator over the readings qs, two levels
+        or more; the output found at the first one's level). Off the mains harmonics nothing
+        else is in f's term: CH2/CH1 is the same at every level. At an averaged point hum may
+        be in it: the levels tell the output's share, mean square S²·level² + H² (a fixed
+        'falls by a quarter' lost outputs as small as the hum; review FL18-6)."""
+        lv = np.array([q.amp for q in qs]) / qs[0].amp
+        z = np.array([q.z for q in qs])
+        sc = abs(complex(np.sum(lv * z) / np.sum(lv * lv)))
+        if len(qs) > 2:
+            # the last one must hold at least half of what the ones before it showed
+            c = complex(np.sum(lv[:-1] * z[:-1]) / np.sum(lv[:-1] ** 2))
+            if (z[-1] * c.conjugate()).real < 0.5 * lv[-1] * abs(c) ** 2:
+                return False, sc
+        if all(q.n == 1 for q in qs):
+            ok = sc ** 2 * np.sum(lv * lv) >= FOLLOW_SHARE * np.sum(np.abs(z) ** 2)
+            return bool(ok), sc
+        x, p = lv * lv, np.array([q.p2 for q in qs])
+        dx = x - x.mean()
+        s2 = float(np.sum(dx * p) / max(np.sum(dx * dx), 1e-12))
+        h2 = max(float(p.mean() - s2 * x.mean()), 0.0)
+        # two readings only tell whether the third is worth making
+        k = (s2 + h2) * (1.0 if len(qs) > 2 else 1 / 3)
+        ok = s2 > max(0.0, FOLLOW_HUM_S2 * k) and sc ** 2 >= FOLLOW_HUM_COH * k
+        s, h = math.sqrt(max(s2, 0.0)), math.sqrt(h2)
+        # the lead must have been on in each capture of the reading kept
+        ok = ok and (len(qs) < 3 or qs[-1].a_min >= 0.5 * (lv[-1] * s - h))
+        return ok, s
+
+    def _measure(self, dev, f, vx_want, kind, rng, first=False, t_exp=None):
+        """One point with the injected level vx_want (X, the injection or the foot); t_exp the
+        loop gain the level was chosen for (None: not known). Two questions decide whether a
+        reading is kept, each answered by measuring again at half the level (review FL18):
+        (1) is there more in CH2 than the generator's signal? A residual that falls with the
+        level is distortion: the first clean reading below it is kept. One that keeps its volts
+        is hum, noise or an oscillation: a reason to stop from the sizes in _residual_kind up,
+        else the point is measured at its own level;
+        (2) is CH2 connected to something the generator drives? A reading in doubt must follow
+        the level, and so must the reading that is returned (_follows)."""
+        c = self.cfg
+        target = c.vy_target_pk
+        down, relevels = 0, 0
+        # the first point of a sweep that starts far from 1 kHz is re-levelled up once like
+        # the others: its loop gain may be far below the |T| = 10 it was driven for (FL12-3).
+        # Near mid-band it is not, as at 1 kHz: there a small output means CH2 on the wrong
+        # node, and the −26 dB test stops the run (review FL13-3)
+        may_up = not first or not self._first_mid_band()
+        # … and one far above mid-band (past the HF crossover: an OPT's roll-off can put |T|
+        # below −45 dB there) with no signal at CH2 is measured once more, higher (review
+        # FL13-4). Not below: |T| falls slowly towards 1 Hz, so a dead CH2 there is a lead off.
+        # Only with the loop opened: closed, the loop's peaking near the HF crossover is not
+        # bounded by GAIN_MAX (review FL15-4)
+        may_retry = (first and not self._first_mid_band() and f > F_REF
+                     and self.wiring == OPEN_W)
+        kref = self.kdiv if self._kdiv_set else None     # (review FL13-1)
+        again = True        # a lead that came back during an averaged point: measured again
+        up = False          # raised once, or lowered for distortion: not raised again (FL17-2)
+        raised = False      # the level was raised by the program (up re-level, blind retry)
+        lad = []            # (1) the readings lowered for clipping or their residual
+        steady = 0.0        # … a residual (V rms) that kept its volts and is no reason to stop
+        low = False         # … the output distorts at the target
+        chk = []            # (2) the readings of the check of CH2, the one in doubt first
+        on, retry = False, True          # … passed; it may start again once
+        osc, seen = None, False          # a reading with a line in CH2 (_line); looked at
+        while True:
+            q = self._read(dev, f, vx_want, rng)
+            if q.dead1:
+                return self._point(q.r, q.f, q.amp, kind, relevels, dead1=True)
+            exp_vy = self._expected_vy(t_exp, q.f, q.amp)
+            self._check_cap(q)
+            if not q.dead2 and math.isfinite(exp_vy) and abs(q.z) < CH2_XTALK * exp_vy:
+                q.dead2 = True      # follows the generator, but is not the output
+            if chk:
+                follows, s = self._follows(chk + [q])
+                follows = follows and (len(chk) == 1 or not q.dead2)
+                q0 = chk[0]
+                if not follows and not (self._too_much(q, steady)
+                                        and not kept(q.amp, q.v, q0.amp, q0.v)):
+                    if retry and len(chk) == 1 and q.p2 > q0.p2 * 1.5 and not q.dead2:
+                        # it rose: the lead came on during the first reading. Once more from
+                        # that level
+                        retry, chk, vx_want = False, [], q0.level
+                        self.status.emit(f"{fmt_freq(q.f)}: CH2 changed during the point, "
+                                         "measured again…")
+                        continue
+                    if not q.dead2 and self._saturated(q0) and self._saturated(q):
+                        raise LoopStop(self._first_bad_text(
+                            q.f, f"distorted ({q0.dist * 100:.0f} % residual)", q0.vx))
+                    # hum on a floating tip, CH2's lead is off (review FL17-1): counted as a
+                    # point without CH2 where a signal was expected
+                    self.status.emit(f"{fmt_freq(q.f)}: the output did not follow the level: "
+                                     "hum only, no signal at CH2.")
+                    return self._point(q.r, q.f, q.amp, kind, relevels, dead2=True,
+                                       lost2=self._lost(q0, q0.exp, 0.0 if q0.on_hum
+                                                        else max(q0.vy, q.vy)),
+                                       hum_f=q.on_hum)
+                chk.append(q)
+                if len(chk) == 2:
+                    # it followed at half the level: measured at the point's own level, raised
+                    # at most CH2_UP × (or to where the last valid T expects the target), and
+                    # that reading must follow as well (review FL18-2)
+                    k = 1.0
+                    if may_up and not up and 0 < s < target / VY_LOW:
+                        k = min(target / s,
+                                max(CH2_UP, target / q0.exp if q0.exp > 0 else 0.0),
+                                c.vx_max / q0.level)
+                    if k > 1.0:
+                        relevels += 1
+                        raised = True
+                    up = up or q0.on_hum
+                    vx_want = q0.level * max(k, 1.0)
+                    self.status.emit(f"{fmt_freq(q.f)}: the output followed the level (CH2 is "
+                                     "on); measured again at its own level…")
                     continue
-                if dead2 or not a_each < HARM_HUM_KEEP * a0:
-                    # it did not fall with the level: the hum alone, CH2's lead is off (review
-                    # FL17-1). Counted as a point without CH2 where a signal was expected
-                    self.status.emit(f"{fmt_freq(f_act)}: the output did not fall with the "
-                                     "level: hum only, no signal at CH2.")
-                    seen = CH2_SEEN * max(CH2_FLOOR_V, CH2_MIN * vin, noise2)
-                    return self._point(r, f_act, amp, kind, relevels, dead2=True,
-                                       lost2=self._dead2_row > 0 or exp_vy >= seen,
-                                       hum_f=on_hum)
-                hum_ok = True
-                vx_want = vx0
-                self.status.emit(f"{fmt_freq(f_act)}: the output followed the level (CH2 is "
-                                 "on); measured again at the level before…")
-                continue
-            if (vy >= DIST_MIN_V or pending is not None) and not mixed:
-                dist, dist_all, v_harm = self._distortion_parts(dev, f_act)
-            else:
-                dist = dist_all = v_harm = 0.0
-            clip = bool(r["clip_ch1"] or r["clip_ch2"])
-            if harm_hum:
-                dist = dist_all
-            elif pending is not None:
-                v0, vx0, why0 = pending
-                pending = None
-                if not dead2 and v_harm >= HARM_HUM_KEEP * v0:
-                    # it did not fall with the level: hum (ripple harmonics), not distortion.
-                    # Measured again at the level before, with that hum fitted
-                    harm_hum = True
-                    down -= 1
-                    vx_want = vx0
-                    self.status.emit(f"{fmt_freq(f_act)}: the residual is hum at a mains "
-                                     "harmonic, not distortion; measured again at the level "
-                                     "before…")
-                    continue
-                if first and not dead2 and not raised:
-                    raise LoopStop(self._first_bad_text(f_act, why0, vx0))
-                if not dead2:
-                    up = low = True     # it fell: distortion, never raised back (FL17-2)
-            # the residual is at a mains harmonic on f's 2nd or 3rd harmonic only: hum, or the
-            # distortion's own harmonics. Measured once at half the level: the distortion's
-            # fall at least as fast as the level, hum does not (the 100 Hz ripple's 200 and
-            # 300 Hz stopped LF sweeps as 'distorted'; review FL16-2)
-            if (not harm_hum and not clip and not dead2 and dist > DIST_MAX
-                    and dist_all <= DIST_MAX and v_harm > 0 and down < RELEVEL_TRIES):
-                pending = (v_harm, vx, f"distorted ({dist * 100:.0f} % residual)")
-                res = self._res_add(res, vx, dist, vy)
-                down += 1
-                relevels += 1
-                factor = 0.5 if vy <= VY_HIGH * target else min(0.5, 0.9 * target / vy)
-                vx_want = max(VX_MIN_RELEVEL, vx * factor)
-                self.status.emit(f"{fmt_freq(f_act)}: residual at a mains harmonic (hum or "
-                                 "distortion?), measured again lower…")
+                on = True
+                if q.n > 1:
+                    # hum on f has another phase in each reading: T from all of them
+                    vin = np.array([p.vin for p in chk])
+                    H = complex(np.sum(vin * [p.z for p in chk]) / np.sum(vin * vin))
+                    q.r = dict(q.r, gain_db=bode_hs3.gain_db(H),
+                               phase_deg=math.degrees(cmath.phase(H)))
+            bad = self._too_much(q, steady, lad)
+            # a large residual first: clipping also gives less than expected
+            doubt = not (q.dead2 or on or bad or q.clip) and self._ch2_doubt(q, exp_vy,
+                                                                             first and may_up)
+            if osc is not None:
+                q0, osc, seen = osc, None, True
+                v0, v = self._line(q0), q.parts().line
+                if kept(q0.amp, v0, q.amp, v):
+                    raise LoopStop(self._osc_text(q0, v0, v))
+                q, bad, doubt = q0, False, False         # it fell: the amplifier's own
+            elif not (seen or lad or bad or doubt or q.clip) and self._line(q):
+                osc, vx_want = q, max(VX_MIN_RELEVEL, 0.5 * q.level)
+                self.status.emit(f"{fmt_freq(q.f)}: a signal besides the generator's at CH2, "
+                                 "measured again at half the level…")
                 continue
             # the generator scale only from an accepted reading (CH2 seen, not clipped, not
             # distorted), and at most KDIV_STEP from the point's start: a reading spoilt by a
             # lead coming off no longer drives the next points up to |1 + T| × the target
             # (series injection; review FL13-1). Not from series injection's Vx − Vy at a point
             # with hum on f: there Vy may be that hum alone (review FL16-1)
-            if (amp > 0 and vx > 0 and math.isfinite(vx) and not dead2 and not clip
-                    and dist <= DIST_MAX and not (on_hum and self.wiring == SERIES_W)):
-                self._set_kdiv(vx / amp, kref)
-            if clip or dist > DIST_MAX or vy > VY_HIGH * target:
-                why = ("clipped" if clip else
-                       f"distorted ({dist * 100:.0f} % residual)" if dist > DIST_MAX else
-                       f"{vy / target:.1f} × the target")
-                if first and not raised and (clip or dist > DIST_MAX):
+            if (q.amp > 0 and q.vx > 0 and math.isfinite(q.vx) and not q.dead2 and not q.clip
+                    and not bad and not doubt
+                    and not (q.on_hum and self.wiring == SERIES_W)):
+                self._set_kdiv(q.vx / q.amp, kref)
+            if (lad and not (q.clip or lad[-1].clip)
+                    and kept(lad[-1].amp, lad[-1].v, q.amp, q.v)
+                    # … a clipped output keeps its fundamental as well
+                    and (q.dead2 or not 0.8 < q.p2 / lad[-1].p2 < 1.25)
+                    and not self._residual_kind(q, lad[0].vy)):
+                # it kept its volts and is no larger than CH2's ordinary noise and hum: not
+                # distortion. Measured at the level before, and kept (review FL18-4)
+                if len(lad) > 1 and not kept(lad[0].amp, lad[0].v, lad[-1].amp, lad[-1].v):
+                    # … but some of it fell before that
+                    if first and not raised:
+                        raise LoopStop(self._first_bad_text(
+                            q.f, f"distorted ({lad[0].dist * 100:.0f} % residual)", lad[0].vx))
+                    up, low = True, lad[0].vy <= VY_HIGH * target
+                steady = max(q.v, lad[-1].v)
+                vx_want = lad[-1].level
+                down -= 1
+                lad = []
+                self.status.emit(f"{fmt_freq(q.f)}: the residual is noise or hum, not "
+                                 "distortion; measured again at the level before…")
+                continue
+            if q.clip or bad or q.vy > VY_HIGH * target:
+                why = ("clipped" if q.clip else
+                       f"distorted ({q.dist * 100:.0f} % residual)" if bad and not q.dead2 else
+                       f"buried in a residual of {q.v:.3g} V rms" if bad else
+                       f"{q.vy / target:.1f} × the target")
+                # the residual sits at mains harmonics on f's 2nd or 3rd harmonic only (the
+                # 100 Hz point's 200 and 300 Hz): ripple or distortion, the level tells
+                # (review FL16-2)
+                ripple = bad and not q.clip and q.dist_all <= DIST_MAX
+                if (first and not raised and not lad and not ripple
+                        and (q.clip or (bad and not q.dead2 and q.vy >= DIST_MIN_V))):
                     # only clipping or distortion blames the amplifier: an output merely
                     # above twice the target (a low target, a large loop gain) is small
                     # signal and measured again lower (review FL11-6). After the program's own
                     # up re-level or retry it is measured again lower too, as a grid point
                     # (review FL16-3)
-                    raise LoopStop(self._first_bad_text(f_act, why, vx))
+                    raise LoopStop(self._first_bad_text(q.f, why, q.vx))
+                if q.clip or bad:
+                    lad.append(q)
                 down += 1
                 relevels += 1
-                if clip or dist > DIST_MAX:
-                    # not raised again past a level that clipped or distorted: an undistorted
-                    # reading lower down was thrown away by the up re-level, which then
-                    # distorted again (review FL17-2)
-                    up = low = True
-                if dist > DIST_MAX and not clip:
-                    res = self._res_add(res, vx, dist, vy)
                 if down > RELEVEL_TRIES:
-                    if not clip and self._hum_residual(dev, f_act, res):
-                        # a residual of mains harmonics that does not fall with the level is
-                        # hum, not distortion (review FL16-2): lowering the target would make
-                        # it worse. Not one at other frequencies or larger than the output: an
-                        # oscillation or a clipped output (review XC17-1)
-                        raise LoopStop(
-                            f"Stopped: the output at {fmt_freq(f_act)} still showed a "
-                            f"{dist * 100:.0f} % residual after lowering the injected level "
-                            f"{RELEVEL_TRIES} times ({vx * 1e3:.3g} mV pk {self.at}), but the "
-                            f"residual did not fall with the level ({res[0][1] * 1e3:.3g} → "
-                            f"{res[-1][1] * 1e3:.3g} mV rms) and sits at the mains harmonics: "
-                            "it is hum at CH2, not distortion. Reduce it (CH2's ground lead, "
-                            "the amplifier's hum) or raise the Vy target so the output stands "
-                            "above it.")
-                    raise LoopStop(
-                        f"Stopped: the output at {fmt_freq(f_act)} was still {why} after "
-                        f"lowering the injected level {RELEVEL_TRIES} times "
-                        f"({vx * 1e3:.3g} mV pk {self.at}). Is the amplifier clipping or "
-                        "oscillating? Lower the Vy target.")
-                factor = 0.3 if clip else 0.5 if dist > DIST_MAX else 0.9 * target / vy
-                vx_want = max(VX_MIN_RELEVEL, vx * factor)
-                self.status.emit(f"{fmt_freq(f_act)}: output {why}, measured again lower…")
+                    if bad and not q.clip and q.n > 1 and not q.dead2 and self._stuck(lad):
+                        # nor did the amplitude at f fall: a floating tip
+                        return self._point(q.r, q.f, q.amp, kind, relevels, dead2=True,
+                                           hum_f=q.on_hum)
+                    raise LoopStop(self._lowered_text(dev, q, lad, why))
+                factor = min(0.3 if q.clip else 0.5 if bad else 1.0,
+                             0.9 * target / q.vy if q.vy > VY_HIGH * target else 1.0)
+                vx_want = max(VX_MIN_RELEVEL, (q.level if q.dead2 else q.vx) * factor)
+                self.status.emit(f"{fmt_freq(q.f)}: output {why}, measured again lower…")
                 continue
-            if back and again:
+            if lad:
+                # a clean reading lower down: what was too much fell with the level, the
+                # output distorts above. Not raised past that level (review FL17-2)
+                if first and not raised:
+                    raise LoopStop(self._first_bad_text(
+                        q.f, f"distorted ({lad[0].dist * 100:.0f} % residual)", lad[0].vx))
+                # … but one above the target is not the target's (review FL18-4)
+                up, low = True, low or any(p.vy <= VY_HIGH * target for p in lad)
+                lad = []
+            if q.back and again:
                 again = False
-                self.status.emit(f"{fmt_freq(f_act)}: CH2 came back during the point, "
+                self.status.emit(f"{fmt_freq(q.f)}: CH2 came back during the point, "
                                  "measured again…")
                 continue
-            if may_retry and dead2:
+            if may_retry and q.dead2:
                 may_retry = False
-                vx_try = self._first_retry_drive(f_act)
+                vx_try = self._first_retry_drive(q.f)
                 if vx_try > 1.5 * vx_want:
                     relevels += 1
                     raised = True
                     vx_want = vx_try
-                    self.status.emit(f"{fmt_freq(f_act)}: no signal at CH2, measured once more "
+                    self.status.emit(f"{fmt_freq(q.f)}: no signal at CH2, measured once more "
                                      f"at {vx_try * 1e3:.3g} mV pk {self.at}…")
                     continue
-            # a valid reading on a mains harmonic after a point without CH2, or far below the
-            # output the last valid T expects: CH2's lead may be off with its tip picking up
-            # that hum. Measured once more at half the level before it is believed or raised
-            # (its false T drove the refinement to 3 × Vy max; review FL17-1)
-            if (on_hum and not dead2 and not hum_ok
-                    and (self._dead2_row > 0
-                         or (math.isfinite(exp_vy) and vy < HUM_T_DOUBT * exp_vy))):
-                amps = [a for a, _ in each]
-                if (hum_tries == 0 and len(amps) > 1
-                        and max(amps) > MIX_RATIO * max(min(amps), 1e-12)):
-                    # its captures differ (the lead came on or off during them): measured
-                    # again at this level before the check
-                    hum_tries += 1
-                    self.status.emit(f"{fmt_freq(f_act)}: CH2 changed during the point, "
-                                     "measured again…")
-                    continue
-                hum_chk = (a_each, vx)
-                hum_tries += 1
+            half = max(VX_MIN_RELEVEL, 0.5 * q.level)
+            if doubt and half < 0.8 * q.level:
+                q.exp = exp_vy
+                chk = [q]
                 relevels += 1
-                vx_want = max(VX_MIN_RELEVEL, 0.5 * vx)
-                self.status.emit(f"{fmt_freq(f_act)}: on a mains harmonic, measured again at "
-                                 "half the level to check CH2…")
+                vx_want = half
+                self.status.emit(f"{fmt_freq(q.f)}: less than expected or after a point "
+                                 "without CH2, measured again at half the level to check CH2…")
                 continue
-            if (may_up and not up and not dead2 and 0 < vy < target / VY_LOW
-                    and vx < 0.7 * c.vx_max):
+            if (may_up and not up and not q.dead2 and 0 < q.vy < target / VY_LOW
+                    and q.vx < 0.7 * c.vx_max):
                 up = raised = True
                 relevels += 1
-                k = target / vy_seen
-                if on_hum:              # the reading may be hum alone (review FL16-1)
-                    k = min(k, max(HUM_UP_MAX, target / exp_vy if exp_vy > 0 else 0.0))
-                vx_want = min(c.vx_max, vx * k)
+                k = target / q.vy_seen
+                if first and q.on_hum:       # the reading may be hum alone (review FL16-1)
+                    k = min(k, VY_HIGH)
+                vx_want = min(c.vx_max, q.vx * k)
                 continue
-            return self._point(r, f_act, amp, kind, relevels, dist=dist, dead2=dead2,
-                               lost2=lost2, hum_f=on_hum, hum_ok=hum_ok, low=low)
+            dist = q.dist_all if steady and q.dist_all <= DIST_MAX else q.dist
+            if q.dead2 or q.vy < DIST_MIN_V:
+                dist = 0.0                       # CH2's noise, not checked
+            return self._point(q.r, q.f, q.amp, kind, relevels, dist=dist, dead2=q.dead2,
+                               lost2=q.dead2 and self._lost(q, exp_vy), hum_f=q.on_hum,
+                               hum_ok=on, low=low and q.vy < target / VY_LOW)
 
     @staticmethod
-    def _res_add(res, vx, dist, vy):
-        """res (see _measure) with this reading added; those at this level or lower dropped,
-        so the levels only fall (a raise in between restarts it; review FL17-2)."""
-        return [q for q in res if q[0] > vx * (1 + 1e-6)] + [(vx, dist * vy / math.sqrt(2),
-                                                               dist)]
+    def _saturated(q):
+        """A distorted output, however small: its residual is mostly at f's own harmonics."""
+        return q.dist > DIST_MAX and q.parts().own ** 2 > 0.5 * q.v ** 2
+
+    def _line(self, q):
+        """The oscillation (V rms) in a reading whose residual is a small share of its output:
+        a line as large as the idle check stops for; 0.0 for none (review FL18-1)."""
+        lim = self._osc_from(sa.OSC_WARN)
+        if q.dead2 or q.v < lim:
+            return 0.0
+        v = q.parts().line
+        return v if v >= lim else 0.0
+
+    @staticmethod
+    def _stuck(lad):
+        """Neither the residual nor the amplitude at f fell from the first to the last of the
+        readings lad: an output far above its clip level, or not the output."""
+        a, b = lad[0], lad[-1]
+        return (kept(a.amp, a.v, b.amp, b.v)
+                and kept(a.amp, math.sqrt(a.p2), b.amp, math.sqrt(b.p2)))
+
+    def _too_much(self, q, steady, lad=()):
+        """The residual is above DIST_MAX of the output (checked from DIST_MIN_V up), or one to
+        name at any output, also with the amplitude at f buried in it (reviews FL18-1, FL18-3);
+        not one no larger than what was found to stay (steady). lad: the readings q was
+        lowered from, whose output counts for DIST_MIN_V."""
+        if q.mixed or q.v <= steady * 0.5 ** -KEEP_EXP:
+            return False
+        vy = lad[0].vy if lad else q.vy
+        if q.dead2:
+            return bool(self._residual_kind(q))
+        return q.dist > DIST_MAX and (q.vy >= DIST_MIN_V or bool(self._residual_kind(q, vy)))
+
+    def _ch2_doubt(self, q, exp_vy, first_up):
+        """A reading that may be hum on a floating tip: after a point without CH2, or below
+        CH2_DOUBT of the expected output (reviews FL17-1, XC18-1), or a first point off the
+        mains harmonics that would be raised by more than 1 / CH2_DOUBT."""
+        if first_up:
+            return not q.on_hum and q.vy < CH2_DOUBT * self.cfg.vy_target_pk
+        # in phase with CH1 (abs(q.z)): hum in some of the captures averages out there
+        return self._dead2_row > 0 or (math.isfinite(exp_vy) and abs(q.z) < CH2_DOUBT * exp_vy)
+
+    def _osc_text(self, q, v0, v1):
+        return (f"Stopped: {_volts(v0)} rms of CH2 at {fmt_freq(q.f)} is not the test signal "
+                f"and did not fall with the level ({_volts(v0, v1)} rms at half the level). "
+                "Is the amplifier clipping or oscillating? See the Oscillation check "
+                "(Square & stability tab).")
+
+    def _lowered_text(self, dev, q, lad, why):
+        """Why a point still not clean after RELEVEL_TRIES lowerings stops the run: a residual
+        that kept its volts is hum, noise or an oscillation, one that fell is clipping."""
+        head = (f"Stopped: the output at {fmt_freq(q.f)} was still {why} after lowering the "
+                f"injected level {RELEVEL_TRIES} times ({q.vx * 1e3:.3g} mV pk {self.at}). ")
+        res = [(p.amp, p.v, p.dist) for p in lad if not p.clip]
+        stays = len(res) > 1 and kept(*res[0][:2], *res[-1][:2])
+        volts = _volts(res[0][1] if res else q.v, q.v) + " rms"
+        kind = self._residual_kind(q, lad[0].vy) if stays else ""
+        if kind in ("hum", "noise") and self._stuck(lad):
+            kind = ""
+        if kind == "hum" and self._hum_residual(dev, q.f, res):
+            # lowering the target would make it worse (review FL16-2)
+            return (head[:-2] + f", but the residual did not fall with the level ({volts}) "
+                    "and sits at the mains harmonics: it is hum at CH2, not distortion. "
+                    "Reduce it (CH2's ground lead, the amplifier's hum) or raise the Vy "
+                    "target so the output stands above it. If the amplifier hums little, an "
+                    "oscillation may look the same: see the Oscillation check (Square & "
+                    "stability tab).")
+        if kind == "noise":
+            slow = q.parts().slow ** 2 > 0.5 * q.v ** 2
+            what = ("is a slow wander of the output, not distortion (mains voltage, or "
+                    "motorboating: see the Motorboating check" if slow else
+                    "is spread over the band: it is noise at CH2, not distortion (or an "
+                    "unsteady oscillation: see the Oscillation check")
+            return (head[:-2] + f", but the residual did not fall with the level ({volts}) "
+                    f"and {what}, Square & stability tab). Reduce it or raise the Vy target "
+                    "so the output stands above it.")
+        if kind:
+            return (head + "Is the amplifier clipping or oscillating? Lower the Vy target; a "
+                    f"residual that stays at any level ({volts}) is an oscillation"
+                    + (", or hum larger than the output" if kind == "hum" else "")
+                    + ": see the Oscillation check (Square & stability tab)"
+                    + (", or CH2's lead is off." if q.dead2 else "."))
+        return head + "Is the amplifier clipping or oscillating? Lower the Vy target."
 
     def _first_bad_text(self, f, why, vx):
         return (f"The output at {fmt_freq(f)} is {why} already at {vx * 1e3:.3g} mV pk "
                 f"{self.at}. The amplifier may be overloaded or oscillating, or a channel is on "
-                f"the wrong node ({self._hint()}). Check the wiring and the Oscillation check "
-                "(Square & stability tab).")
+                f"the wrong node ({self._hint()}). Check the wiring, and run the Oscillation "
+                "check with the Motorboating check on (Square & stability tab).")
 
     def _point(self, r, f, amp, kind, relevels, dead1=False, dist=0.0, dead2=None,
                lost2=None, hum_f=False, hum_ok=False, low=False):
@@ -1397,6 +1737,7 @@ class LoopWorker(QThread):
                 "closed the loop gain cannot be measured while it oscillates. Measure it "
                 "with the loop opened at the Rfb end (it shows why), or fix it first "
                 "(Square & stability → Oscillation check).")
+        self._idle_v = float(osc["level"])
         if osc["verdict"] == "note":
             self.notes.append(f"idle: {osc['level'] * 1e3:.2g} mV rms near "
                               f"{fmt_freq(osc['line_f'])} at CH2 (RF pickup?)")
@@ -1527,10 +1868,10 @@ class LoopWorker(QThread):
         done = 1
         self._emit(p, done, total)
         for seq, what in ((c.up, "up to"), (c.down, "down to")):
-            prev, prev2 = p, None
-            # the last valid point off the mains harmonics: one with hum on f does not set the
-            # next level higher than this one would (T_GUESS before any; review FL16-1)
-            ref = None if p.get("hum_on_f") else p
+            prev = p
+            # the last valid points off the mains harmonics: one with hum on f does not set the
+            # next level higher than ref would (T_GUESS before any; review FL16-1)
+            ref, ref2 = None if p.get("hum_on_f") else p, None
             if seq:
                 self.status.emit(f"Sweeping {what} {fmt_freq(seq[-1])}…")
             for f in seq:
@@ -1545,24 +1886,23 @@ class LoopWorker(QThread):
                 # after a point where CH2 was lost, the output is not watched while |T| may
                 # rise towards a resonance: each lost point in a row halves the next drive
                 d = max(d * LOST_STEP ** self._dead2_row, min(d, VX_MIN))
-                # driven at Vx max (a band end): the output expected where |T| goes on
-                # falling as it did, for the CH2-lost count (review FL13-2)
-                te = (self._band_end_t(prev2, prev, f)
-                      if valid and d >= c.vx_max * (1 - 1e-9) else tp)
+                # the output expected where |T| goes on falling as it did, to tell a steep
+                # roll-off from a lead that is off (reviews FL13-2, FL18-2)
+                te = self._band_end_t(ref2, ref, f) if ref is not None else tp
                 q = self._measure(dev, f, d, "sweep", rng, t_exp=te)
                 pts.append(q)
                 done += 1
                 self._emit(q, done, total)
                 if _finite(q["gain_db"]):
-                    prev, prev2 = q, prev
-                    if not q.get("hum_on_f") or q.get("hum_ok"):
-                        ref = q
+                    prev = q
+                    if not q.get("hum_on_f"):    # nor when its output followed (FL18-2)
+                        ref, ref2 = q, ref
         for k in range(REFINE_PASSES):
             f, T = points_t(pts)
             # the grid's rules hold here too (review FL17-1): a point's level is no higher than
-            # the valid points off the mains harmonics (or on one, with an output that fell
-            # with the level) would give, and each point without CH2 in a row halves it
-            fo, To = points_t([p for p in pts if not p.get("hum_on_f") or p.get("hum_ok")])
+            # the valid points off the mains harmonics would give (review FL18-2), and each
+            # point without CH2 in a row halves it
+            fo, To = points_t([p for p in pts if not p.get("hum_on_f")])
             new = lg.refine_points(f, T, 3)
             if not len(new):
                 break
@@ -1600,6 +1940,7 @@ class LoopWorker(QThread):
         while not self._stop:
             k += 1
             pts = []
+            self._slow_v = {True: 0.0, False: 0.0}
             for i, f in enumerate(freqs):
                 tn = lg.interp_t(lf_, lT, [f])[0]
                 d = self._drive_for(tn, f)
@@ -1617,7 +1958,12 @@ class LoopWorker(QThread):
                 raise LoopStop(
                     f"Live trim stopped: no point of pass {k} gave a valid T (no signal at CH1 "
                     f"or CH2, or clipped). Check the probes ({self._hint()}).")
-            self.status.emit(f"Live trim: pass {k} done (Stop ends it)…")
+            low = sum(bool(p.get("low_dist")) and _finite(p["gain_db"]) for p in pts)
+            warn = [f"{low} point(s) measured below the target, as the output clipped or "
+                    "distorted at it"] if low else []                             # (XC18-2)
+            warn += [w for w in [self._slow_note()] if w]
+            self.status.emit(f"Live trim: pass {k} done (Stop ends it)…"
+                             + (f"  ⚠ {'; '.join(warn)}." if warn else ""))
             if ok.sum() >= 2:
                 keep = (lf_ < pf[ok].min()) | (lf_ > pf[ok].max())
                 lf_ = np.concatenate([lf_[keep], pf[ok]])
@@ -1646,6 +1992,8 @@ class LoopWorker(QThread):
                 self._run_trim(dev, rng)
             else:
                 self._run_sweep(dev, rng)
+            if self._slow_note():
+                self.notes.append(self._slow_note())
             note = ("  ⚠ " + "; ".join(self.notes)) if self.notes else ""
             self.status.emit(("Stopped" if self._stop else "Done") + note)
         except Aborted:

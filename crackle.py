@@ -193,29 +193,38 @@ class CrackleWorker(QThread):
             k = [1.0, 1.0] if c.simulate else list(dev.k)
             rng = {ch: dev.set_range(c.range * k[ch], ch) for ch in c.channels}
             tracker = ca.SigmaTracker()
-            tails = {}
+            tails, carries, kept = {}, {}, []
             n_ev = 0
+            t_end = 0.0                 # the end of the last record analysed
 
             def finish(t_rec, caps, ys, nxt):
                 """Analyse the held record (caps, high-passed ys). A loud run at its end is
                 a burst only when the next record (nxt: high-passed) starts back at the
                 noise (review HB13-1): so each record is analysed, and shown, when the next
-                one is in, the last when the log ends. Returns the record and the status."""
-                nonlocal n_ev
+                one is in, the last when the log ends. An event going on into the next
+                record comes with that one, as one event (review HB18-7). Returns the record
+                and the status."""
+                nonlocal n_ev, t_end
                 rec = dict(run=c.run, t=t_rec, dur=n / fs, ch={}, events=[])
                 for i, ch in enumerate(c.channels):
                     ref = tracker.ref(ch)
                     st, ev = ca.analyze_record(
                         caps[i], fs, c.mains, ref, c.factor, t_rec, ch, rng[ch],
                         snippets=n_ev < MAX_SNIPPETS, prev_tail=tails.get(ch, 0),
-                        next_noise=None if nxt is None else ca.head_noise(nxt[i], fs, ref),
-                        y=ys[i])
-                    tracker.add(ch, st["sigma"])
-                    tails[ch] = st["tail"]
+                        next_noise=None if nxt is None else nxt[i], y=ys[i],
+                        carry=carries.get(ch, {}))
+                    tracker.add(ch, st["sigma"], st["level"])
+                    tails[ch], carries[ch] = st["tail"], st.pop("carry")
                     rec["ch"][ch] = st
                     rec["events"] += ev
-                ca.mark_both(rec["events"])
+                # one at a stretch in the other channel that the next record judges comes
+                # with that record
+                evs = ca.mark_both(kept + rec["events"])
+                rec["events"], kept[:] = ca.hold_back(
+                    evs, [] if nxt is None else
+                    [e for v in carries.values() for e in ca.waiting(v)])
                 n_ev += len(rec["events"])
+                t_end = t_rec + n / fs
                 total = "" if c.duration is None else f" / {fmt_clock(c.duration)}"
                 return rec, (f"Logging {fmt_clock(t_rec + n / fs)}{total} · {n_ev} "
                              f"event{'s' if n_ev != 1 else ''}")
@@ -223,7 +232,7 @@ class CrackleWorker(QThread):
             # The records are analysed in a second thread while the next one is captured, so
             # the analysis (about 0.2 s a record) does not add to the HS3's dead time between
             # records (review HB14-4). This thread alone uses the instrument and emits the
-            # signals; the analysis thread alone touches tracker, tails and n_ev.
+            # signals; the analysis thread alone touches tracker, tails, carries, kept and n_ev.
             todo = queue.Queue(maxsize=2)   # captured (t_rec, caps); None: the log ends
             done = queue.Queue()            # (record, status), or the analysis's error
 
@@ -240,6 +249,9 @@ class CrackleWorker(QThread):
                     if held is not None:        # the log's last record: nothing after it
                         done.put(finish(*held, None))
                 except BaseException as e:
+                    if kept:            # events found before it: shown all the same
+                        done.put((dict(run=c.run, t=t_end, dur=0.0, ch={}, events=kept[:]),
+                                  "The analysis failed"))
                     done.put(e)
 
             def emit_done():
@@ -831,6 +843,6 @@ def write_csv(path, page, cfg=None, setup=None):
             w.writerow(row)
         w.writerow([])
         w.writerow(EVENT_HEADER)
-        for e in page.events:
+        for e in sorted(page.events, key=lambda e: (e["t"], e["ch"])):
             w.writerow([e["t"], f"CH{e['ch'] + 1}", "yes" if e["both"] else "no", e["kind"],
                         e["peak"], e["dur"] * 1e3, "yes" if e["clipped"] else "no"])

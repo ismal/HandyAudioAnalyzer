@@ -728,8 +728,8 @@ def test_sh10_1_open_settings_still_shows_the_dialog(app, win, tmp_path):
 
 def test_readout_sits_under_the_plots_in_one_row(app):
     """The last point's values are one row under the plots (below the nearest-point line),
-    not a column in the left panel; the point's warnings at its end, the whole row in the
-    tooltip."""
+    not a column in the left panel; the point's warnings right after the frequency (review
+    UI18-1), the whole row in the tooltip."""
     tab = tiepie_gui.BodeTab()
     try:
         assert tab.readout.parentWidget() is tab.cursor_info.parentWidget()   # right side
@@ -741,7 +741,8 @@ def test_readout_sits_under_the_plots_in_one_row(app):
         assert "gain\u00a0+0.500\u00a0dB" in first and "range\u00a02\u00a0/\u00a02\u00a0V" in first
         tab._on_point(_point(clip_ch1=True))
         text = tab.readout.text()
-        assert "\n" not in text and text.endswith("⚠ clipped: CH1")
+        assert "\n" not in text
+        assert text.index("⚠ clipped: CH1") < text.index("gain")
         assert "⚠ clipped: CH1" in tab.readout.toolTip()
         assert tab.readout.height() == h                  # fixed: the plots keep their height
     finally:

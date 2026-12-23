@@ -8,7 +8,7 @@ Bode tab's gain and phase plots)."""
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtWidgets import QLabel, QPushButton
+from PySide6.QtWidgets import QLabel, QPushButton, QStylePainter
 
 from si_units import fmt_freq, fmt_time
 
@@ -340,10 +340,25 @@ def fmt_df(d):
     return ("−" if d < 0 else "+") + fmt_freq(abs(d)) if d else "0 Hz"
 
 
-def info_label(lines=2, size=13):
+class ElidedLabel(QLabel):
+    """A one-line plain-text label that ends in "…" where it is too narrow for its text;
+    text() keeps the whole of it."""
+
+    def paintEvent(self, ev):
+        r = self.contentsRect()
+        full = self.text()
+        shown = self.fontMetrics().elidedText(full, Qt.ElideRight, r.width())
+        if shown == full:
+            return super().paintEvent(ev)
+        painter = QStylePainter(self)
+        painter.drawItemText(r, int(self.alignment()), self.palette(), self.isEnabled(), shown,
+                             self.foregroundRole())
+
+
+def info_label(lines=2, size=13, cls=QLabel):
     """The readout below a plot: rich text, wrapped, and of a fixed height, so that the plot
     above does not shrink while a pair is placed (the text grows with the first click)."""
-    lb = QLabel("&nbsp;")
+    lb = cls("&nbsp;")
     lb.setTextFormat(Qt.RichText)
     lb.setStyleSheet(f"font-family: Consolas, monospace; font-size: {size}px;")
     lb.setWordWrap(True)

@@ -282,9 +282,10 @@ def test_od17_3_a_heavier_shorted_turn_on_x10_gets_its_model(app, monkeypatch, p
 def test_od17_3_x10_refusal_at_the_probes_own_tip_gives_the_1to1_advice(app, monkeypatch):
     """A lighter shorted turn (Lm 8 mH, Rc 29 Ω, Ll 20 µH) through a ×10 probe reads as
     pickup at the probe's own tip capacitance (≤ 45 pF): refused with no word that a 1:1
-    lead tells them apart (it ends Done on one)."""
+    lead tells them apart (it ends Done on one). At 0.1 V pk: at the default 0.5 V its
+    winding is seen since OD18-1 and it gets its model."""
     _secondary(monkeypatch, dict(rw=0.1, ll=20e-6, lm=8e-3, c=26e-9, rc=29.0))
-    t = _run(app, _optm(500.0, ppd=6, f0="20", f1="20k", probes=(1, 10)))
+    t = _run(app, _optm(500.0, ppd=6, amp=0.1, f0="20", f1="20k", probes=(1, 10)))
     try:
         st = t.status.text()
         assert "No signal on CH2 from the secondary" in st, st
@@ -315,7 +316,8 @@ def test_od17_4_a_reread_that_followed_is_too_little_signal(app, monkeypatch, rc
         assert st.startswith("Error: RuntimeError: Too little signal on CH2"), st
         assert text in st, st
         assert "not the secondary" not in st and "probe tip" not in st, st
-        assert "Raise the generator level" in st
+        # only the resistor helps: a higher level leaves CH2 / CH1 as it is (OD18-3)
+        assert "smaller series resistor" in st and "Raise the generator level" not in st, st
         res = t._opt_fit()
         assert isinstance(res, str) and "probe tip" not in res, res
     finally:
