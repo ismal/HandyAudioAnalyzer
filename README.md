@@ -188,6 +188,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `hs3_common.py` | Shared HS3 helpers (stop on request, safe release, probe factors) |
 | `levels.py` | Output-level fields in W, V rms, dBV or dBu |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
+| `spectrum_csv.py` | CSV files of the FFT tab's reference spectra |
 | `power_tab.py` | THD vs power tab |
 | `headroom.py`, `headroom_analysis.py` | Dynamic headroom (THD vs power) and its analysis |
 | `freq_tab.py` | THD vs frequency tab |

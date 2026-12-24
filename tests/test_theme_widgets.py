@@ -57,3 +57,13 @@ def test_selected_tab_orange_bold_only_in_dark():
     sel = lambda css: css[css.index("QTabBar::tab:selected"):].split("}")[0]
     assert "#F5A623" in sel(dark) and "font-weight:bold" in sel(dark)
     assert "#F5A623" not in sel(light) and "bold" not in sel(light)
+
+
+def test_dark_tab_titles_brighter_than_muted_not_white():
+    QApplication.instance() or QApplication([])
+    tab = lambda t: theme._app_css(t).split("QTabBar::tab {")[1].split("}")[0]
+    grey = lambda c: theme.QColor(c).lightness()
+    dark = theme.DARK
+    assert f"color:{dark['tab']};" in tab(dark)
+    assert grey(dark["muted"]) + 20 < grey(dark["tab"]) < grey(dark["text"]) - 20
+    assert f"color:{theme.LIGHT['muted']};" in tab(theme.LIGHT)          # unchanged

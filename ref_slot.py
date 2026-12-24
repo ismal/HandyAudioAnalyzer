@@ -1,10 +1,11 @@
 """Per-channel reference slot (colour, show/hide, Store, Clear), shared by the
-Oscilloscope and THD tabs."""
+Oscilloscope, FFT and Square & stability tabs; on the FFT tab with a menu to load and
+export it."""
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QCheckBox, QColorDialog, QFrame, QHBoxLayout, QPushButton,
-                               QSizePolicy, QStyle, QStyleOption)
+from PySide6.QtGui import QAction, QColor
+from PySide6.QtWidgets import (QCheckBox, QColorDialog, QFrame, QHBoxLayout, QMenu, QPushButton,
+                               QSizePolicy, QStyle, QStyleOption, QToolButton)
 
 import theme
 
@@ -55,7 +56,7 @@ class ElidedCheckBox(QCheckBox):
     def _elide(self):
         room = max(0, self.width() - self._extra())
         shown = self.fontMetrics().elidedText(self._full, Qt.ElideRight, room)
-        super().setText(shown)
+        super().setText(shown.replace("&", "&&"))   # in a file name it is no shortcut mark
         cut = shown != self._full
         tip = (self._full + ("\n" + self._tip if self._tip else "")) if cut else self._tip
         super().setToolTip(tip)
@@ -79,10 +80,12 @@ class ElidedCheckBox(QCheckBox):
 
 class ChannelRefSlot(QFrame):
     """One stored reference for one channel: colour swatch, show box, Store, Clear.
-    data: any dict with a 'name' (the tab decides what it holds and how to draw it)."""
+    data: any dict with a 'name' (the tab decides what it holds and how to draw it).
+    on_load, on_export (called with ch): a menu with Load CSV, Export CSV and Clear, as on
+    the Bode tab, in place of the Clear button."""
 
     def __init__(self, ch, on_store, on_change, color=None, what="measurement", label=None,
-                 tip=None):
+                 tip=None, on_load=None, on_export=None):
         super().__init__()
         self.ch = ch
         self.label = label or f"Ref CH{ch + 1}"      # e.g. "Ref 1" for a whole result
@@ -100,16 +103,30 @@ class ChannelRefSlot(QFrame):
         self.store_btn = QPushButton("Store")
         self.store_btn.setToolTip(tip or f"Keep the current CH{ch + 1} {what} as its reference")
         self.store_btn.clicked.connect(lambda: self._on_store(self.ch))
-        self.clear_btn = QPushButton("Clear")
-        self.clear_btn.clicked.connect(self.clear)
         compact(self.store_btn)
-        compact(self.clear_btn)
+        if on_load is None:
+            last = self.clear_btn = compact(QPushButton("Clear"))
+            self.clear_btn.clicked.connect(self.clear)
+            self._need_data = [self.clear_btn]
+        else:
+            last = self.menu_btn = QToolButton()
+            self.menu_btn.setText("⋯")
+            self.menu_btn.setToolTip("Load, export or clear this reference")
+            self.menu_btn.setPopupMode(QToolButton.InstantPopup)
+            menu = QMenu(self)
+            self.act_load = QAction("Load CSV…", self, triggered=lambda: on_load(self.ch))
+            self.act_export = QAction("Export CSV…", self,
+                                      triggered=lambda: on_export(self.ch))
+            self.act_clear = QAction("Clear", self, triggered=lambda: self.clear())
+            menu.addActions([self.act_load, self.act_export, self.act_clear])
+            self.menu_btn.setMenu(menu)
+            self._need_data = [self.act_export, self.act_clear]
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 3, 6, 3)
         lay.addWidget(self.swatch)
         lay.addWidget(self.show_box, 1)
         lay.addWidget(self.store_btn)
-        lay.addWidget(self.clear_btn)
+        lay.addWidget(last)
         self._refresh()
 
     def set_data(self, data):
@@ -140,4 +157,5 @@ class ChannelRefSlot(QFrame):
         name = self.data["name"] if self.data else "(empty)"
         self.show_box.setText(f"{self.label} · {name}" if self.data else f"{self.label} {name}")
         self.show_box.setEnabled(self.data is not None)
-        self.clear_btn.setEnabled(self.data is not None)
+        for w in self._need_data:
+            w.setEnabled(self.data is not None)

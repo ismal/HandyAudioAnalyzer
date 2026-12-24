@@ -83,6 +83,7 @@ CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: y
 from ref_slot import REF_COLORS, ChannelRefSlot
 from scope_tab import AxisOnlyViewBox
 from plot_cursors import CursorSet, SpectrumXCursor, YCursor, info_label
+import spectrum_csv
 import theme
 
 CHANNEL_CHOICES = [("CH1", [0]), ("CH2", [1]), ("CH1 + CH2", [0, 1])]
@@ -967,7 +968,8 @@ class ThdTab(QWidget):
         self.spec_plot.scene().sigMouseMoved.connect(self._on_mouse)
 
         # reference slots (one per channel)
-        self.ref_slots = [ChannelRefSlot(ch, self._store_ref, self._redraw_refs, what="spectrum")
+        self.ref_slots = [ChannelRefSlot(ch, self._store_ref, self._redraw_refs, what="spectrum",
+                                         on_load=self._load_ref, on_export=self._export_ref)
                           for ch in (0, 1)]
         self.fit_y_btn = QPushButton("Fit Y")
         self.fit_y_btn.setToolTip("Auto-scale the level axes.\nTwo channels: scroll or drag "
@@ -1658,15 +1660,77 @@ class ThdTab(QWidget):
             QMessageBox.information(self, "Nothing to store",
                                     f"Measure CH{ch + 1} first, then store it as its reference.")
             return
-        res = c["res"]
+        res, cfg = c["res"], self.last.get("cfg") or self.last_cfg
         with np.errstate(divide="ignore"):
             dbv = 20 * np.log10(np.maximum(res.spectrum_vrms[1:], 1e-15))
-        # the acquisition is stored too: the noise floor per bin depends on it
+        # the acquisition is stored too: the noise floor per bin depends on it. The rest is
+        # for the file: the amplifier now, not the one connected when it is exported
         self.ref_slots[ch].set_data(dict(f=np.array(res.freqs[1:]), dbv=dbv,
                                          v1_dbv=res.v1_dbv, f0=res.f0,
                                          fs=res.fs, n=res.n_samples, window=res.window,
-                                         df=res.df, enbw=res.enbw_bins,
+                                         df=res.df, enbw=res.enbw_bins, ch=ch,
+                                         simulate=None if cfg is None else bool(cfg.simulate),
+                                         dut=dut_rows(getattr(self, "setup", None)),
+                                         stored=time.strftime("%Y-%m-%d %H:%M:%S"),
                                          name=time.strftime("%H:%M:%S")))
+
+    def _load_ref(self, ch):
+        import settings_store
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"Load the CH{ch + 1} reference", self._export_dir
+            or settings_store.default_folder(), "CSV (*.csv *.txt);;All files (*)")
+        if not path:
+            return
+        try:
+            data = spectrum_csv.load(path)
+        except Exception as e:
+            QMessageBox.warning(self, "Can't load file", f"{os.path.basename(path)}:\n{e}")
+            return
+        self._export_dir = os.path.dirname(path)
+        data["file"] = os.path.basename(path)
+        data["name"] = ("(simulated) " if data.get("simulate") else "") \
+            + os.path.splitext(data["file"])[0]     # a long name is cut at its end
+        self.ref_slots[ch].set_data(data)
+        if self.last is None:                       # nothing else sets the frequency range
+            x = data["f"][[0, -1]]
+            self.spec_plot.setXRange(*(np.log10(x) if self.logx.isChecked() else x),
+                                     padding=0.02)
+        self._fit_y()
+
+    def _export_ref(self, ch):
+        data = self.ref_slots[ch].data
+        if data is None:
+            return
+        import settings_store
+        path, _ = QFileDialog.getSaveFileName(
+            self, f"Export the CH{ch + 1} reference",
+            os.path.join(self._export_dir or settings_store.default_folder(),
+                         f"fft_reference_ch{ch + 1}.csv"), "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            spectrum_csv.save(data, path)
+        except OSError as e:
+            QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}\n\n"
+                                "Is the file open in another program?")
+            return
+        self._export_dir = os.path.dirname(path)
+        theme.saved_status(self.status, path)
+
+    @staticmethod
+    def _ref_details(r):
+        """What the reference in a slot is, for its tooltip."""
+        what = [f"From {r['file']}" if "file" in r else "",
+                f"CH{r['ch'] + 1}" if r.get("ch") is not None else "",
+                f"fundamental {r['f0']:.5g} Hz, {r['v1_dbv']:.2f} dBV",
+                f"stored {r['stored']}" if r.get("stored") else "",
+                "simulated" if r.get("simulate") else ""]
+        rows = [", ".join(w for w in what if w)]
+        rows += [f"{k.lstrip('# ')}: {v}" for k, v in r.get("dut", [])]
+        if "df" not in r:
+            rows.append("Its bin width and window are not known: tones compare directly, the "
+                        "noise floor may not.")
+        return "\n".join(rows)
 
     def _ref_mismatch(self, ch):
         """None, or (short text, details) when the channel's reference was taken with
@@ -1677,10 +1741,10 @@ class ThdTab(QWidget):
                    None)
         if r is None or cur is None or "df" not in r:
             return None
-        same_df = abs(r["df"] / cur.df - 1) < 1e-6
-        if same_df and r["window"] == cur.window:
-            return None
         shift = 10 * math.log10(r["df"] * r["enbw"] / (cur.df * cur.enbw_bins))
+        # a file saved again by a spreadsheet has a rounded bin width: no "floor -0.0 dB"
+        if abs(shift) < 0.05 and r["window"] == cur.window:
+            return None
         wn = ta.WINDOW_NAMES
         details = (f"Reference: {fmt_rate(r['fs'])}, {r['n']} points (bin {r['df']:.3g} Hz), "
                    f"{wn.get(r['window'], r['window'])}.\n"
@@ -1688,7 +1752,7 @@ class ThdTab(QWidget):
                    f"{wn.get(cur.window, cur.window)}.\n"
                    f"Tones compare directly, but the reference's noise floor is {shift:+.1f} dB "
                    "off because of the different bin width / window.")
-        return f"⚠ floor {shift:+.1f} dB (other bin/window)", details
+        return f"⚠ floor {shift:+.1f} dB", details
 
     def _redraw_refs(self):
         logx = self.logx.isChecked()
@@ -1701,9 +1765,10 @@ class ThdTab(QWidget):
             # key: warn when the reference was measured differently (B15)
             if slot.data is not None:
                 mm = self._ref_mismatch(ch)
-                slot.show_box.setText(f"Ref CH{ch + 1} · {slot.data['name']}"
-                                      + (f"  {mm[0]}" if mm else ""))
-                slot.show_box.setToolTip(mm[1] if mm else "")
+                slot.show_box.setText(f"Ref CH{ch + 1} · " + (f"{mm[0]} · " if mm else "")
+                                      + slot.data["name"])
+                slot.show_box.setToolTip(self._ref_details(slot.data)
+                                         + (f"\n{mm[1]}" if mm else ""))
             else:
                 slot.show_box.setToolTip("")
             if not slot.visible():

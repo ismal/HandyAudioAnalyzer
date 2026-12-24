@@ -2246,13 +2246,31 @@ Above the spectrum there is one reference slot per channel:
 | Colour swatch | Click to choose the reference colour |
 | Checkbox | Show / hide the reference (labelled with the time it was stored) |
 | **Store** | Keep the channel's current spectrum as its reference |
-| **Clear** | Remove the reference |
+| **⋯** menu | **Load CSV…**, **Export CSV…**, **Clear** |
 
 References are drawn dashed, behind the live spectrum, on their channel's axis. They follow the
 dBV / dBc and log-axis settings (dBc is relative to the reference's own fundamental), so you
 can compare a new measurement with an earlier one directly. A reference stored with another
 bin width or window gets "⚠ floor ±x dB" in its label (details in the tooltip): its tones still
 compare directly, its noise floor does not.
+
+*Export CSV* saves the reference with everything needed to compare it later: the whole spectrum
+in dBV, its fundamental, sample rate, record length, bin width and window, the channel, the
+time it was stored, and the device and notes of the Amplifier tab at that time. *Load CSV*
+reads it back into either slot, so the left channel's file can be laid over the right channel.
+The slot then shows the file's name (after *(simulated)* if it was measured in Simulate), and
+the tooltip says what it is. A file replaces what is in the slot without asking.
+
+A file that a spreadsheet has saved again is still read, also with decimal commas or grouped
+thousands. If its numbers can't be read for certain, the program says so and the slot keeps
+what it had.
+
+Files of other programs load too if they have a frequency (Hz, kHz or MHz) and a level column
+in dB, separated by commas, semicolons, tabs or spaces, with or without column names. Their
+levels are taken as dBV and their highest line as the fundamental. Their bin width is not
+known, so there is no *⚠ floor* warning; the tooltip says that the noise floor may not compare.
+This program's other CSV files (also the one from this tab's own *Export CSV…* button, which
+holds the harmonics) and levels in volts are refused with a message.
 
 ### Cursors
 The buttons at the right of the reference slots work as on the
@@ -3311,10 +3329,12 @@ that look real.
   can always be read back. A settings
   file saved by an earlier version that holds such a character still opens; the character reads
   as a space.
-- Not stored: measurement results and reference traces (save those with *Export CSV…*), and
-  the theme and the start-up tab, which the Settings menu remembers on its own. A settings file
-reopened at start-up does not change the start-up tab; opening one later shows its saved tab. The **Show** checkboxes of THD vs power
-  and THD vs frequency (THD, THD+N, H2, H3) are stored; older files simply lack them.
+- Not stored: measurement results (save those with *Export CSV…*), reference traces (the Bode,
+  Feedback loop and FFT tabs export them from the slot's ⋯ menu), and the theme and the
+  start-up tab, which the Settings menu remembers on its own. A settings file reopened at
+  start-up does not change the start-up tab; opening one later shows its saved tab. The
+  **Show** checkboxes of THD vs power and THD vs frequency (THD, THD+N, H2, H3) are stored;
+  older files simply lack them.
 
 ## 22. Light and dark theme
 
@@ -3324,9 +3344,10 @@ remembered (per Windows user, like the theme) and takes effect at the next start
 **Settings → Theme**: *Light*, *Dark* or *Follow Windows* (default). Switching is immediate and the
 choice is remembered. In the dark theme CH1 / gain traces are yellow and CH2 / phase traces
 cyan, as on most bench oscilloscopes; panels are blue-grey, plot areas a shade darker, and the
-selected tab's name is orange and bold. In both themes a progress bar's text is dark over the
-filled part and light over the empty part, so it stays readable from 0 to 100 %. A reference
-colour chosen as white stays white in the dark theme instead of becoming the plot background.
+selected tab's name is orange and bold, the others are light grey. In both themes a progress
+bar's text is dark over the filled part and light over the empty part, so it stays readable
+from 0 to 100 %. A reference colour chosen as white stays white in the dark theme instead of
+becoming the plot background.
 
 ## 23. Command-line Bode sweep
 
@@ -3401,7 +3422,8 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `bode_cal.py` | Bode loop-back calibration (store, interpolate, apply, file) |
 | `scope_tab.py` | Oscilloscope tab and the shared instrument lock (`DeviceGuard`) |
 | `plot_cursors.py` | Measuring cursors of the plots (Oscilloscope, Bode, FFT, Square & stability): pairs of lines, placing and dragging, the readout |
-| `ref_slot.py` | Reference slots per channel (Oscilloscope, FFT, Square & stability): colour, show / hide, Store, Clear |
+| `ref_slot.py` | Reference slots per channel (Oscilloscope, FFT, Square & stability): colour, show / hide, Store, Clear; on the FFT tab a menu with Load and Export |
+| `spectrum_csv.py` | CSV files of the FFT tab's reference spectra: save and load |
 | `hs3_common.py` | Shared HS3 helpers: stop on request, generator ramp-down, probe factors, safe release (generator off, device freed) |
 | `levels.py` | Output-level fields (power in W, shown and typed as W, V rms, dBV or dBu) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and its pure-numpy analysis |
@@ -3439,7 +3461,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-3152 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+3182 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3514,7 +3536,8 @@ layout (vertical axis titles next to their tick labels, the left and right margi
 wide as their labels and stacked plots still lined up), the progress-bar
 text colours and the selected tab in the dark theme, and the Qt message filter (the
 harmless "precise timer" start-up warning), the THD vs frequency progress and empty-plot
-range, the cursors on the Oscilloscope, Bode, FFT and Square & stability tabs, and the drawn
+range, the cursors on the Oscilloscope, Bode, FFT and Square & stability tabs, the FFT tab's
+reference files (saved and loaded, saved again by a spreadsheet, from other programs), and the drawn
 wiring sketches of the Amplifier and Output impedance tabs (in their tabs, following the
 method, in the text and accent colours of both themes); and the fixes of the eleventh review
 (`test_fix11_*.py`): a CH2 or CH1 lost mid-run in the Feedback loop and B+ sag never driving

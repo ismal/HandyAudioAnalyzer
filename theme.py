@@ -43,7 +43,8 @@ DARK = dict(
     name="dark",
     window="#232830", panel="#2A3039", base="#171B21", plot="#12161B",
     border="#38404B", text="#D8DEE6", muted="#8C96A3", accent="#3FB6C9",
-    axis="#AEB7C2", highlight_text="#0E1116", tab_selected="#F5A623",
+    axis="#AEB7C2", highlight_text="#0E1116", tab="#B4BDC9",
+    tab_selected="#F5A623",                # tab: between muted and text
 )
 THEMES = {"light": LIGHT, "dark": DARK}
 
@@ -589,7 +590,7 @@ def _app_css(t):
                  margin-top:14px; padding-top:6px; }}
     QGroupBox::title {{ subcontrol-origin:margin; left:10px; padding:0 4px; color:{t['muted']}; }}
     QTabWidget::pane {{ border:1px solid {t['border']}; border-radius:6px; top:-1px; }}
-    QTabBar::tab {{ background:{t['window']}; color:{t['muted']}; padding:7px 9px;
+    QTabBar::tab {{ background:{t['window']}; color:{t.get('tab', t['muted'])}; padding:7px 9px;
                     border:1px solid transparent; border-top-left-radius:6px;
                     border-top-right-radius:6px; }}
     QTabBar::tab:selected {{ background:{t['panel']}; color:{t.get('tab_selected', t['text'])};
