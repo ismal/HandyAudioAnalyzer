@@ -27,6 +27,7 @@ import cmath
 import csv
 import math
 import os
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -44,7 +45,7 @@ import bode_hs3
 import theme
 from wiring_sketch import ZoutSketch
 from dut_info import dut_rows
-from bode_refs import _looks_numeric, _number, number_format
+from bode_refs import _looks_numeric, _number, number_format, read_text
 from hs3_common import Aborted, driver_error, generator_off, wait
 from power_tab import LogAxis
 from scope_tab import CH_COLORS
@@ -187,13 +188,20 @@ def speaker_model(f):
             + 4.0 / (1 + 1j * 1.5 * x))
 
 
+def _ungroup(line):
+    """The line without no-break or thin spaces that group thousands ('15\u00a0886.6;10.5'):
+    str.split would cut there. Not where nothing else separates the columns."""
+    if re.search('[;\t "]', line) or "." in line and "," in line:
+        return re.sub("(?<=\\d)[\u00a0\u202f\u2009](?=\\d{3}(?!\\d))", "", line)
+    return line
+
+
 def load_speaker(path):
     """A speaker impedance file: frequency (Hz), |Z| (Ω) and, optionally, phase (°) per line
     (.zma / .txt / .csv as written by REW, ARTA, LIMP, DATS and others: spaces, tabs,
     commas or semicolons; lines that do not start with numbers are skipped). Returns
     (sorted list of (f, complex Z), has_phase)."""
-    with open(path, encoding="utf-8-sig", errors="replace") as fh:
-        lines = [ln.strip() for ln in fh.read().splitlines()]
+    lines = [_ungroup(ln).strip() for ln in read_text(path).splitlines()]
     # a line starting with '"' may be a quoted comma-separated row ("1,000",6.1,-3): kept,
     # it is skipped below when it does not start with numbers (review SH10-2)
     lines = [ln for ln in lines if ln and ln[0] not in "*#;!'"]

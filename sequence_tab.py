@@ -951,7 +951,7 @@ class SequenceTab(QWidget):
             # the step ran, but not as asked (e.g. the Bode level cut by the generator
             # limit): the tab's own 'Done' must not read as a clean pass (review SEQ-3)
             st = f"{st} · ⚠ see the note" if st else "⚠ see the note"
-        if key in ("gain", "square") and result_warning(tab, widgets) and "⚠" not in st:
+        if key in ("gain", "square", "xy") and result_warning(tab, widgets) and "⚠" not in st:
             # a warning kept in the summary or note, with a bare 'Done' status: the step
             # must not count as done (review SEQ4-4)
             st = f"{st} · ⚠ see the summary" if st else "⚠ see the summary"

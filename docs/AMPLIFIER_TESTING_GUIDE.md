@@ -541,8 +541,10 @@ up. Keep one hand away from the chassis while you move the probe.
 
 **Sag under load**: **THD vs power → Mode → B+ sag** with CH2 on B+ through the 1:10 probe and
 CH1 on one output (both channels driven): B+ against output power. 5–15 % is normal with a
-tube rectifier; more points at a tired rectifier, a weak winding or a small reservoir. Store
-it as a reference before a rectifier or capacitor change, and compare.
+tube rectifier; more points at a tired rectifier, a weak winding or a small reservoir. *No
+verdict* means that the run ended before full power (the generator limit, or distortion at a small
+output): it says nothing about the supply. Store it as a reference before a rectifier or
+capacitor change, and compare.
 
 ---
 
@@ -601,8 +603,8 @@ every tap and shows which one rings.
    Trigger **5 × idle rms**.
 3. Click **Arm** and keep your hands off for 3 seconds (the idle noise). When the status says
    *Armed*, tap each tube once with a pencil or a wooden stick (insulated: B+ is near), the
-   same way each time, about every two seconds, in a fixed order. Tap the chassis between
-   them too, for comparison.
+   same way each time, about every two seconds, in a fixed order. Two thumps in the waveform:
+   the pencil bounced, tap again. Tap the chassis between them too, for comparison.
 4. **Stop**. Double-click each tap's name and type the tube (V1a, V1b, V2 …).
 
 Reading the result:
@@ -630,7 +632,8 @@ its time, its size and whether the other channel had it too.
 1. For the warm-up as well, start the log with the amplifier **off** (Duration 30 min or 1 h),
    then switch it on.
 2. Leave it; the log runs on while you look at other tabs. Afterwards read the summary:
-   - **one channel only**, a rate of one a minute or more: a part in that channel. Keep the log
+   - **one channel only** (both logged), a rate of one a minute or more: a part in that channel.
+     With one channel logged the summary can't tell it from the mains or the supply. Keep the log
      running (*Until Stop*) and tap, warm (hair dryer) or cool (freezer spray) one part at a
      time: carbon plate resistors first, then the coupling capacitors, the tubes (swap L↔R:
      the crackle moves with a tube), the solder joints.

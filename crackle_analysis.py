@@ -978,6 +978,13 @@ class PulseFinder:
         self.last = {0: [], 1: []}
         self.mains = []                         # as measured from the hum, either channel
 
+    def _step(self, t):
+        """_in_step at the mains frequency found in the hum, else at 50 or 60 Hz."""
+        if self.mains:
+            return _in_step(t, float(np.median(self.mains)), PULSE_DF)
+        return max((_in_step(t, f, PULSE_DF_FREE) for f in (50.0, 60.0)),
+                   key=np.count_nonzero)
+
     def add(self, stats, events):
         """stats: the record's {channel: stats}; events: those that came with it. Returns
         whether an event that came before has another name now."""
@@ -995,9 +1002,12 @@ class PulseFinder:
             ev = sorted(last + add, key=lambda e: e["t"])[-PULSE_EVENTS:]
             self.last[ch] = ev = [e for e in ev if e["t"] >= ev[-1]["t"] - PULSE_SPAN_S]
             t = np.array([e["t"] for e in ev])
-            step = (_in_step(t, float(np.median(self.mains)), PULSE_DF) if self.mains else
-                    max((_in_step(t, f, PULSE_DF_FREE) for f in (50.0, 60.0)),
-                        key=np.count_nonzero))
+            step = self._step(t)
+            # … or in step with those of its own record: nothing there depends on when the
+            # record began, and one that began a few ms later than t says (the driver, a busy
+            # PC) was the channel's own crackle (review HB20-4)
+            own = np.array([id(e) in new for e in ev])
+            step[own] = np.where(step[own] > 0, step[own], self._step(t[own]))
             if not step.any():
                 continue
             pk, dur = (np.array([e[q] for e in ev]) for q in ("peak", "dur"))
@@ -1173,7 +1183,8 @@ def summarize(records, events, channels, elapsed=None, series=None, more=None):
 
 
 def verdict(summary, channels):
-    """Lines of (level, text) for the result."""
+    """Lines of (level, text) for the result. With one channel logged nothing tells its own
+    crackle from what both channels share: no verdict on its parts then (review HB20-3)."""
     lines = []
     chs = summary["ch"]
     if not chs:
@@ -1195,6 +1206,16 @@ def verdict(summary, channels):
         if r is None:
             continue
         short = (c["n_only"] - c["n_long"]) / minutes
+        if len(channels) == 1:
+            if r >= 0.1 or c["n_long"]:
+                long_ = (f", and {c['long_s']:.1f} s of frying or dense crackle"
+                         if c["n_long"] else "")
+                lines.append(("warn", f"CH{ch + 1} crackles ({r:.2g} per minute{long_}). With "
+                              "one channel logged this is either a part in it (a carbon plate "
+                              "resistor, a coupling capacitor, a tube, a solder joint) or "
+                              "something both channels share (the mains, the rectifier, the B+ "
+                              "capacitors, the heater supply): log CH1 + CH2 to tell which."))
+            continue
         if r >= 1.0:
             lines.append(("bad", f"CH{ch + 1} crackles on its own ({r:.1f} per minute): a part "
                           "in that channel — a carbon plate resistor, a coupling capacitor, a "

@@ -336,6 +336,7 @@ class StepWorker(QThread):
         self._lock = threading.Lock()
         self._pending = {}
         self._driven = None
+        self._captured = None       # … and during the last record (review OD20-1)
         self._limited = None             # (output V pk, level) when the generator limit cut it
         self._dead = []                  # channels with hardly any signal (HIS9-1, XY5-1)
         self._burst_gain = None          # Overload recovery bursts: the gain (HIS9-3)
@@ -496,6 +497,7 @@ class StepWorker(QThread):
             lim = self._drive_cap()
             if lim is not None and self._driven is not None and self._driven > lim:
                 self._set_amp(dev, lim)           # lowered during a capture
+            self._captured = self._driven         # the drive of the record returned
             fs_act, x1, x2 = dev.acquire(fs, n)
             if not autorange or attempt == 6:
                 break
@@ -763,10 +765,13 @@ class StepWorker(QThread):
         self._emit_level(amp, gain)
         self._settle(settle, dev)
         amp = self._target_amp(gain, amp, dev, force=True)
-        mp0 = c.max_power
+        mp0, load0 = c.max_power, c.load
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
-        # a limit lowered during the capture must not stop the run (HIS8-1)
-        self._check_square_power(xs, fs, max(mp0, c.max_power), f_act)
+        # a limit lowered during the capture must not stop the run (HIS8-1), nor a changed
+        # Load: the power is that of the new one only once the level is set for it. The loop
+        # below measures and checks again (review SQ20-4)
+        if c.load == load0:
+            self._check_square_power(xs, fs, max(mp0, c.max_power), f_act)
         amp = self._sync_after_capture(dev, amp, gain)
         amp_rng = amp                     # the drive the HS3 ranges were set for (HIS10-5)
         rnd = 0

@@ -78,6 +78,11 @@ SIM_EXT_FREQ = 997.0      # simulated "external" source
 # record's AC power to count as the fundamental (a square wave's holds 81 %), so a
 # noise bin is never taken for it (review FFT-R3-1).
 PROBE_TONE_SHARE = 0.25
+LINE_DB = 20.0            # a line, not the highest noise bin: this far above the level around it
+MOVES_MAX = 5             # an external source that keeps moving: a result after so many moves
+HUM_TOL = 0.01            # 50, 100 and 150 Hz (or 60 …) are hum within this
+REPROBE_S = 3.0           # the longest record of a search while measuring: with the 86 s of the
+                          # lowest rates a source switched off held the results up for 3 min
 MAINS_COLOR = "#ff7f0e"                    # hum lines and supply sidebands
 CH_COLORS = ("#1f77b4", "#d62728")        # same as the scope tab (dark theme: yellow / cyan)
 from ref_slot import REF_COLORS, ChannelRefSlot
@@ -421,6 +426,10 @@ class ThdWorker(QThread):
         self.cfg = cfg
         self._stop = False
         self._new_amp = None
+        self._low_tried = False     # external source: a tone below the first bins was looked for
+        self._seen = None           # … f0 and spectrum of the last result with a clear tone
+        self._hum_f = None          # … it was left for this frequency, a mains harmonic
+        self._probed = None         # the line _probe found
 
     def stop(self):
         self._stop = True
@@ -502,46 +511,12 @@ class ThdWorker(QThread):
                 self.status.emit("Stopped")
                 return
 
-            if c.auto_acq:
-                if f0 is None:
-                    self.status.emit("Looking for the fundamental…")
-                    f0, rng = self._probe(dev, rates, rng)
-                bits, fs, ok = ta.choose_acquisition(
-                    f0, c.n_harm, c.record_length, {b: v[0] for b, v in rates.items()})
-                fs_min = 2 * 1.25 * c.n_harm * f0 if ok else None
-                # The reported maximum rate can depend on record length etc.: if the
-                # rate actually set is too low, fall back to the next lower resolution.
-                for b in [b for b in sorted(rates, reverse=True) if b <= bits]:
-                    n = min(c.record_length, rates[b][1])
-                    fs_act, n_act = dev.configure(b, fs if b == bits else max(fs, fs_min or 0),
-                                                  n, fs_min=fs_min)
-                    bits = b
-                    if fs_min is None or fs_act >= fs_min * 0.999:
-                        break
-                # Bins of <= ~2 Hz (longer record, up to the instrument's maximum), so
-                # mains sidebands (f0 +/- 50 / 100 Hz) stay outside the component lobes.
-                n_want = ta.choose_record(fs_act, n_act, rates[bits][1])
-                if n_want > n_act:
-                    fs_act, n_act = dev.configure(bits, fs_act, n_want, fs_min=fs_min)
-            else:
-                bits, fs = c.bits, c.fs
-                n = min(c.record_length, rates[bits][1])
-                fs_act, n_act = dev.configure(bits, fs, n)
-            info = (f"{bits} bit · {fmt_rate(fs_act)} · {n_act} pts "
-                    f"({n_act / fs_act * 1e3:.4g} ms) · bin {fs_act / n_act:.4g} Hz")
-            lobe = ta.lobe_hz(c.window, fs_act / n_act)
-            if lobe > ta.LOBE_WARN_HZ:
-                info += f" · ⚠ lobe ±{lobe:.0f} Hz"
-            self.info.emit(info)
+            if c.auto_acq and f0 is None:
+                self.status.emit("Looking for the fundamental…")
+                f0, rng = self._probe(dev, rates, rng)
+            bits, fs_act, n_act, rng = self._acquisition(dev, rates, f0, rng)
 
-            if c.range is None:
-                self.status.emit("Auto ranging…")
-                rng = self._autorange(dev, rng)
-            if self._stop:
-                self.status.emit("Stopped")
-                return
-
-            first = True
+            first, moves = True, 0
             self.status.emit("Measuring…" if not c.continuous else "Measuring continuously…")
             while not self._stop:
                 self._adopt_amplitude(dev)
@@ -579,22 +554,51 @@ class ThdWorker(QThread):
                     caps.append(xs)
                 if self._stop and len(caps) < c.n_avg:     # discard a partial average
                     break
-                per = []
+                per, note = [], None
                 for i, ch in enumerate(chs):
                     xi = [xs[i] for xs in caps]
                     res = ta.analyze(xi, fs_act, f0_hint=f0, n_harmonics=c.n_harm,
                                      window=c.window, bandwidth=c.bandwidth, f_low=c.f_low,
                                      full_scale=rng[i], mains=getattr(c, "mains", 50.0))
-                    check_band(res.f0, c.f_low, c.bandwidth)
+                    if i == 0 and c.source == "ext":
+                        was = f0
+                        f0, moved, note = self._follow(res, xi, f0)
+                        if moved or note:
+                            f0, moved, note = self._other_channel(caps, chs, fs_act, was) or (
+                                f0, moved, note)
+                        moves = moves + 1 if moved else 0
+                        if 0 < moves <= MOVES_MAX:
+                            break
+                        if moved:
+                            note = ("the source's frequency keeps changing: these readings are "
+                                    "not of a steady tone")
+                        self._low_tried = self._low_tried and note is not None
+                    if not note:
+                        check_band(res.f0, c.f_low, c.bandwidth)
                     per.append(dict(ch=ch, res=res, x=xi[-1], range=rng[i],
                                     clipped=clipped[i]))
-                if c.source == "ext":
-                    f0 = per[0]["res"].f0             # track a drifting external source
+                if not per:
+                    # the external source has another frequency now: found anew, with the
+                    # rate and the ranges for it, and measured again (review DS20-1)
+                    self.status.emit("The source has another frequency: measuring again…"
+                                     if f0 != was else "Looking for the fundamental…")
+                    if c.auto_acq:
+                        try:
+                            f, rng = self._probe(dev, rates, rng, REPROBE_S)
+                            if not self._background(self._probed):
+                                f0 = f
+                        except RuntimeError:
+                            pass                      # as found in this record
+                    self._hum_f = f0 if self._is_hum(f0) else None
+                    if c.auto_acq:
+                        bits, fs_act, n_act, rng = self._acquisition(dev, rates, f0, rng)
+                        first = True
+                    continue
                 # the result carries its own frozen settings: the worker's cfg keeps
                 # changing in a continuous run, the previous result must not (LIM6-2)
                 self.result.emit(dict(chans=per, fs=fs_act, bits=bits, f_gen=f_gen,
                                       first=first, n_avg=len(caps), n=n_act,
-                                      cfg=copy.copy(c)))
+                                      cfg=copy.copy(c), note=note))
                 first = False
                 if c.range is None:                    # down-range if the signal shrank
                     for i, ch in enumerate(chs):
@@ -617,6 +621,139 @@ class ThdWorker(QThread):
                     dev.close()
                 except Exception:
                     pass
+
+    def _acquisition(self, dev, rates, f0, rng):
+        """Resolution, rate and record for a fundamental at f0 (or the ones chosen), then the
+        ranges. Returns (bits, fs, n, ranges)."""
+        c = self.cfg
+        if c.auto_acq:
+            bits, fs, ok = ta.choose_acquisition(
+                f0, c.n_harm, c.record_length, {b: v[0] for b, v in rates.items()})
+            fs_min = 2 * 1.25 * c.n_harm * f0 if ok else None
+            # The reported maximum rate can depend on record length etc.: if the
+            # rate actually set is too low, fall back to the next lower resolution.
+            for b in [b for b in sorted(rates, reverse=True) if b <= bits]:
+                n = min(c.record_length, rates[b][1])
+                fs_act, n_act = dev.configure(b, fs if b == bits else max(fs, fs_min or 0),
+                                              n, fs_min=fs_min)
+                bits = b
+                if fs_min is None or fs_act >= fs_min * 0.999:
+                    break
+            # Bins of <= ~2 Hz (longer record, up to the instrument's maximum), so
+            # mains sidebands (f0 +/- 50 / 100 Hz) stay outside the component lobes.
+            n_want = ta.choose_record(fs_act, n_act, rates[bits][1])
+            if n_want > n_act:
+                fs_act, n_act = dev.configure(bits, fs_act, n_want, fs_min=fs_min)
+        else:
+            bits, fs = c.bits, c.fs
+            n = min(c.record_length, rates[bits][1])
+            fs_act, n_act = dev.configure(bits, fs, n)
+        info = (f"{bits} bit · {fmt_rate(fs_act)} · {n_act} pts "
+                f"({n_act / fs_act * 1e3:.4g} ms) · bin {fs_act / n_act:.4g} Hz")
+        lobe = ta.lobe_hz(c.window, fs_act / n_act)
+        if lobe > ta.LOBE_WARN_HZ:
+            info += f" · ⚠ lobe ±{lobe:.0f} Hz"
+        self.info.emit(info)
+        if c.range is None:
+            self.status.emit("Auto ranging…")
+            rng = self._autorange(dev, rng)
+        if self._stop:
+            raise InterruptedError
+        return bits, fs_act, n_act, rng
+
+    def _follow(self, res, recs, f0):
+        """External source: is the peak found within ±10 % of f0 (res, of the records recs) the
+        fundamental? Returns (where to look from now on, moved, note). A drift is followed. One
+        that went further, or off, left the highest noise bin there, or another line's harmonic,
+        and that was followed from then on, with a THD of noise and no message (review DS20-1).
+        The fundamental holds PROBE_TONE_SHARE of the record's AC power. A smaller line at the
+        hint typed in is kept, with a note (a small tone in hum). Else the whole band is looked
+        at: moved, when another line holds that share, or most of the power is below the first
+        bins searched; else a line is followed, with that note, and noise is said to be noise.
+        A line that was there beside the tone, or outside the THD+N band, is not moved to: a
+        source switched off, or turned down below the hum, was measured as 100 Hz, or ended the
+        run at the low edge."""
+        c = self.cfg
+        ac = float(np.mean([np.var(x) for x in recs]))
+        share = res.v1_rms ** 2 / ac if ac > 0 else 0.0
+        near = np.abs(res.freqs - res.f0)
+        around = (near < max(0.1 * res.f0, 40 * res.df)) & (near > 1.5 * res.lobe_hz)
+        line = np.any(around) and res.v1_rms >= 10 ** (LINE_DB / 20) * float(
+            np.median(res.spectrum_vrms[around]))
+        if share >= PROBE_TONE_SHARE:
+            if self._hum_f and abs(res.f0 / self._hum_f - 1) < 0.01:
+                return res.f0, False, (f"{fmt_freq(res.f0)} is a mains harmonic: is the source "
+                                       "on, or is this hum?")
+            self._hum_f = None
+            self._seen = (res.f0, res.freqs, res.spectrum_vrms)
+            if c.hint and abs(res.f0 / c.hint - 1) > 0.1:
+                return res.f0, False, (f"nothing near the hint ({fmt_freq(c.hint)}): measured at "
+                                       f"{fmt_freq(res.f0)}")
+            return res.f0, False, None
+        small = (f"the line at {fmt_freq(res.f0)} holds only {100 * share:.2g} % of the signal's "
+                 "power: is that the fundamental?")
+        if line and c.hint and abs(res.f0 / c.hint - 1) <= 0.1:
+            return f0, False, small
+        other = ""
+        try:
+            r = ta.analyze(recs, res.fs, n_harmonics=2, window=c.window)
+            if r.v1_rms ** 2 >= PROBE_TONE_SHARE * ac:
+                other = self._background(r)
+                if not other:
+                    return r.f0, True, None
+        except ValueError:
+            pass
+        if c.auto_acq and not self._low_tried and not other:
+            p = np.mean([np.abs(np.fft.rfft((x - np.mean(x)) * np.hanning(len(x)))) ** 2
+                         for x in recs], axis=0)
+            if p[:2 * int(res.lobe_hz / res.df) + 4].sum() > 0.5 * p.sum():
+                self._low_tried = True              # once: it may be drift
+                return f0, True, None
+        if line:
+            return res.f0, False, small
+        return f0, False, (f"no clear fundamental near {fmt_freq(f0 or res.f0)}: is the source "
+                           f"on? {other or 'These readings are noise'}")
+
+    def _background(self, r):
+        """Why the line r found is not the source's tone, "" when it may be: outside the THD+N
+        band, where it can't be measured, or there already beside the last clear tone at half
+        its level or more (hum; not that tone itself or a harmonic of it, where a new source
+        can be)."""
+        c = self.cfg
+        if r is None:
+            return ""
+        if (c.f_low and r.f0 <= c.f_low) or (c.bandwidth and r.f0 >= c.bandwidth):
+            return f"The line at {fmt_freq(r.f0)} lies outside the THD+N band"
+        if self._seen is None:
+            return ""
+        f0, f, v = self._seen
+        tol = max(0.005 * r.f0, 2 * (f[1] - f[0]))
+        k = round(r.f0 / f0)
+        near = np.abs(f - r.f0) <= tol
+        if (k >= 1 and abs(r.f0 - k * f0) <= tol or not near.any()
+                or r.v1_rms >= 2 * float(np.max(v[near]))):
+            return ""
+        return f"The line at {fmt_freq(r.f0)} was there before (hum?)"
+
+    def _is_hum(self, f):
+        """f, where a run that had a clear tone went to, is 1 … 3 × the mains."""
+        k = round(f / getattr(self.cfg, "mains", 50.0)) if self._seen and f else 0
+        return 1 <= k <= 3 and abs(f / (k * getattr(self.cfg, "mains", 50.0)) - 1) < HUM_TOL
+
+    def _other_channel(self, caps, chs, fs, f0):
+        """CH1 has no clear tone at f0, but another channel measured has: CH1's lead is off, or
+        its amplifier. (f0, not moved, note) then, else None."""
+        for i in range(1, len(chs)):
+            xi = [xs[i] for xs in caps]
+            ac = float(np.mean([np.var(x) for x in xi]))
+            try:
+                r = ta.analyze(xi, fs, f0_hint=f0, n_harmonics=2, window=self.cfg.window)
+            except ValueError:
+                continue
+            if ac > 0 and r.v1_rms ** 2 >= PROBE_TONE_SHARE * ac:
+                return r.f0, False, (f"no clear fundamental at CH{chs[0] + 1}: measured at the "
+                                     f"{fmt_freq(r.f0)} of CH{chs[i] + 1}")
+        return None
 
     def _autorange(self, dev, rng):
         """rng: list of ranges, one per measured channel (changed in place and returned)."""
@@ -643,8 +780,9 @@ class ThdWorker(QThread):
                 break
         return rng
 
-    def _probe(self, dev, rates, rng):
-        """Find an unknown external fundamental: fast capture, then slower if it's low."""
+    def _probe(self, dev, rates, rng, t_max=math.inf):
+        """Find an unknown external fundamental: fast capture, then slower if it's low, with
+        records of up to about t_max (s)."""
         bits = 14 if 14 in rates else max(rates)
         fs = rates[bits][0]
         n = min(65536, rates[bits][1])
@@ -669,14 +807,16 @@ class ThdWorker(QThread):
                 # next lower rate (review FFT-R3-1).
                 ac = float(np.var(x))
                 if ac > 0 and r.v1_rms ** 2 >= PROBE_TONE_SHARE * ac:
-                    f0 = r.f0
+                    f0, self._probed = r.f0, r
                     if r.f0 / r.df > 200:
                         return f0, rng
             except ValueError:
                 pass
-            if fs_act / 10 < 200:
+            if fs_act / 10 < 200 or n_act / fs_act >= 0.5 * t_max:
                 break
             fs = fs_act / 10
+            if n > t_max * fs:                  # the last one: as long as it may be
+                n = 2 ** int(math.log2(t_max * fs))
         if f0 is None:
             raise RuntimeError("Could not find a fundamental in the input signal.")
         return f0, rng
@@ -1483,6 +1623,8 @@ class ThdTab(QWidget):
         clipped = [f"CH{c['ch'] + 1}" for c in chans if c["clipped"]]
         if clipped:
             msg += f"  ⚠ {' and '.join(clipped)} clipped – choose a larger range"
+        if d.get("note"):               # an external source that is off (review DS20-1)
+            msg += f"  ⚠ {d['note']}"
         if self.setup is not None:
             for c in chans:
                 res, name = c["res"], f"CH{c['ch'] + 1}"

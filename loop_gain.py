@@ -163,6 +163,15 @@ def t_from_foot(H, zk, zfb):
         return X / (1 - X)
 
 
+def known_range(f, v):
+    """(lowest, highest) frequency at which v (Zs, a predicted T) is known, i.e. not NaN; None
+    when it is known on all of f. (nan, nan): nowhere."""
+    f, ok = np.asarray(f, float), np.isfinite(np.asarray(v, complex))
+    if ok.all():
+        return None
+    return (float(f[ok].min()), float(f[ok].max())) if ok.any() else (math.nan, math.nan)
+
+
 def interp_t(f, T, f_new, outside=np.nan):
     """T at f_new: |T| in dB and the unwrapped phase, each linear in log f between the valid
     points; `outside` (NaN) beyond the sweep."""
@@ -848,7 +857,8 @@ def correct_loading(T, zs, z_load, zk, rfb, cfb=0.0, f=None):
     high by (1 + Zs∥ZL/Zin), Zin = Zfb + Zk (needs f for Cfb)."""
     zfb = rfb if not cfb else z_fb(f, rfb, cfb)
     zp = np.asarray(zs, complex) * _load_factor(zs, z_load)       # Zs ∥ ZL
-    return np.asarray(T, complex) / (1 + zp / (zfb + zk))
+    with np.errstate(invalid="ignore"):                              # (NaN: Zs not known there)
+        return np.asarray(T, complex) / (1 + zp / (zfb + zk))
 
 
 def whatif(f, T, *, zs=None, z_from=OPEN, z_to=None, zk=None, rfb=None, cfb=0.0,
@@ -867,7 +877,8 @@ def whatif(f, T, *, zs=None, z_from=OPEN, z_to=None, zk=None, rfb=None, cfb=0.0,
     if z_to is not None:
         if zs is None:
             raise ValueError("a load change needs Zs (two load runs)")
-        load = _load_factor(zs, z_to) / _load_factor(zs, z_from)
+        with np.errstate(invalid="ignore"):                  # (NaN: Zs not known there)
+            load = _load_factor(zs, z_to) / _load_factor(zs, z_from)
     b = one
     if rfb_new is not None or cfb_new is not None:
         if zk is None or rfb is None:
@@ -958,7 +969,7 @@ def summary(m):
                 pm_lf_deg=m["lf"]["pm_deg"], gm_lf_db=m["lf"]["gm_db"],
                 ms_lf_db=m["lf"]["ms_db"], ms_db=m["ms_db"], stable=m["stable"],
                 conditional=m["conditional"], verdict=m["verdict"],
-                feedback_db=m["feedback_db"])
+                covered_hf=m["hf"]["coverage_ok"], feedback_db=m["feedback_db"])
 
 
 def _gm_warn(rise, g0, g1):
@@ -1000,17 +1011,25 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
     worst case of each candidate. With zs (two load runs) T_open is T measured unloaded and
     loads a list of Load (or complex impedance arrays, or OPEN), the first one nominal; without
     zs T_open is the one measured T and the loads are only that one. rk may be a complex Zk.
+    Where zs is NaN T is not known (review FL20-1): a value at which |T| at some load has not
+    fallen to COVERAGE_DB at the highest frequency with a zs is not judged (worst: None, known
+    False).
     Proposed: the lowest worst-case Ms of the HF side (Cfb does not change the LF side) among
     the values with PM_HF ≥ pm_min and a stable loop at the nominal load. Returns dict(values, loads (labels), rows, current, proposed (F or
-    None), proposed_row, reason, warnings); a row is dict(cfb, per_load [summary], worst
+    None), proposed_row, reason, warnings); a row is dict(cfb, per_load [summary], known, worst
     (pm_hf_deg, gm_hf_db, ms_db, stable), resonance_rise_db, warnings)."""
     f = np.asarray(f, float)
     T_open = np.asarray(T_open, complex)
     if values is None:
         values = e12_values()
+    zs_top = None                # Zs known only up to here, short of the sweep's top
     if zs is None:
         bases, labels = [T_open], ["as measured"]
     else:
+        zs = np.broadcast_to(np.asarray(zs, complex), f.shape)
+        rng = known_range(f, zs)
+        if rng is not None and not rng[1] >= f.max():
+            zs_top = rng[1]
         loads = loads if loads else [OPEN]
         bases, labels = [], []
         for ld in loads:
@@ -1037,8 +1056,11 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
         worst = dict(pm_hf_deg=min(pms) if pms else None, gm_hf_db=min(gms) if gms else None,
                      ms_db=max(mss) if mss else None,
                      stable=all(p["stable"] is not False for p in per))
-        return dict(cfb=c, per_load=per, worst=worst, t_nominal=trs[0], resonance_rise_db=None,
-                    warnings=[])
+        known = zs_top is None or all(p["covered_hf"] for p in per)
+        if not known:
+            worst.update(pm_hf_deg=None, gm_hf_db=None, ms_db=None)
+        return dict(cfb=c, per_load=per, known=known, worst=worst, t_nominal=trs[0],
+                    resonance_rise_db=None, warnings=[])
 
     current = row(cfb_now)
     rows = [row(c) for c in values]
@@ -1055,23 +1077,38 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
                 r["warnings"].append(f"{_fmt_c(r['cfb']) if r['cfb'] else 'No Cfb'} raises |T| "
                                      f"by {res[1]:.1f} dB at the {fmt_freq(res[0])} resonance: "
                                      f"the gain margin at {labels[0]} drops{gtxt}.")
-    ok = [r for r in rows if r["per_load"][0]["pm_hf_deg"] is not None
+    ok = [r for r in rows if r["known"] and r["per_load"][0]["pm_hf_deg"] is not None
           and r["per_load"][0]["pm_hf_deg"] >= pm_min and r["per_load"][0]["stable"] is not False
           and r["worst"]["ms_db"] is not None]
     out = dict(values=list(values), loads=labels, rows=rows, current=current, proposed=None,
                proposed_row=None, reason="", warnings=[])
+    blind = sum(not r["known"] for r in rows)
+    if blind:
+        top = (f"up to {fmt_freq(zs_top)} only" if math.isfinite(zs_top) else
+               "nowhere in this sweep")
+        why = (f"Zs is known {top}, and at some load |T| is still above {COVERAGE_DB:.0f} dB "
+               "there: the margins lie outside that range. Measure both load runs with the "
+               "same Start and Stop")
     if not ok:
-        out["reason"] = (f"No value keeps PM_HF ≥ {pm_min:.0f}° at the nominal load "
+        out["reason"] = (f"{why}." if blind else
+                         f"No value keeps PM_HF ≥ {pm_min:.0f}° at the nominal load "
                          f"({labels[0]}).")
         return out
     # a loop that is unstable at some load has no meaningful Ms: stable ones first
     best = min(ok, key=lambda r: (not r["worst"]["stable"], r["worst"]["ms_db"], r["cfb"]))
     w = best["worst"]
+    if blind and not w["stable"]:
+        # a better value may be among those that could not be judged
+        out["reason"] = (f"The values that could be judged are unstable at some load, and "
+                         f"{blind} of the {len(rows)} could not be judged. {why}.")
+        return out
     out.update(proposed=best["cfb"], proposed_row=best, warnings=list(best["warnings"]),
                reason=(f"{_fmt_c(best['cfb']) if best['cfb'] else 'No Cfb'}: the lowest "
                        f"worst-case HF Ms ({w['ms_db']:.1f} dB) over {len(labels)} load(s) with "
                        f"PM_HF ≥ {pm_min:.0f}° at {labels[0]}"
                        + ("" if w["stable"] else "; unstable at some load") + "."))
+    if blind:
+        out["warnings"].append(f"{blind} of the {len(rows)} values could not be judged. {why}.")
     return out
 
 

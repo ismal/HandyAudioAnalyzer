@@ -658,6 +658,8 @@ class HumTab(QWidget):
         if self.setup is not None:
             self.load_info.setText(f"{self.setup.load_ohm():g} Ω, mains "
                                    f"{self.setup.mains_hz():g} Hz")
+            if getattr(self, "ripple", None) is not None:
+                self.ripple._recompute()        # Expected follows the mains (review HB20-7)
 
     def _read_settings(self, continuous, floor=False):
         f_low = parse_freq(self.f_low.text()) if self.f_low.text().strip() else 0.0

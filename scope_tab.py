@@ -747,10 +747,10 @@ class ScopeWorker(QThread):
                 if self.single:
                     break
         except Exception as e:                          # report to GUI instead of dying
-            traceback.print_exc()                       # full trace on the console
             # a missing python-libtiepie / driver: the friendly text the other tabs show
             # instead of a raw "ImportError: ..." (review BOD9-8)
             self.failed.emit(driver_error(e) or f"{type(e).__name__}: {e}")
+            traceback.print_exc()       # full trace on the console, last: it may fail (SH20-1)
         finally:
             if dev is not None:
                 dev.close()
@@ -1483,11 +1483,12 @@ class ScopeTab(QWidget):
             r = self.ch_range[i].currentData() or 8.0
             ln.setBounds((-r, r))
         src = self.trig_source.currentIndex()
-        if src in (0, 1):
-            r = self.ch_range[src].currentData() or 8.0
-            self.trig_level.blockSignals(True)        # callers push the new settings
-            self.trig_level.setRange(-r, r)
-            self.trig_level.blockSignals(False)
+        # Free run: the level is not used, but saved with the settings, and loading them
+        # must find room for it (review SH20-5)
+        r = max(self.ch_range[i].currentData() or 8.0 for i in ((src,) if src < 2 else (0, 1)))
+        self.trig_level.blockSignals(True)            # callers push the new settings
+        self.trig_level.setRange(-r, r)
+        self.trig_level.blockSignals(False)
 
     def _update_trigger_line(self):
         self._update_trig_level_range()

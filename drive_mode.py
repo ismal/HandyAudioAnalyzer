@@ -184,10 +184,14 @@ class DriveWorker(StepWorker):
         return None
 
     def _step(self, dev, c, f, fs, rng, idle, amp):
-        """Set the drive, settle, capture and analyse. Returns (metrics, amp used)."""
+        """Set the drive, settle, capture and analyse. Returns (metrics, amp now); the
+        metrics' vgen is the drive of the record. A generator limit lowered while it was taken
+        lowers the drive after it: with that one its power was up to 4x too low, a false hump
+        in the current curves (review OD20-1)."""
         self._settle(SETTLE_S, dev)
         fs_a, xs, clip = self._capture(dev, fs, N_REC, rng)
-        amp = self._sync_after_capture(dev, amp)
+        now = self._sync_after_capture(dev, amp)
+        amp = self._captured if self._captured is not None else amp
         va, vb = (xs[ch] * c.probes[ch] for ch in (0, 1))
         m = da.step_metrics(va, vb, fs_a, f, c.r_ohm[0], c.r_ohm[1], idle,
                             turns=c.turns or None, load=c.load)
@@ -211,7 +215,7 @@ class DriveWorker(StepWorker):
                 f"The two AC currents are in phase ({m['rel_phase_deg']:.0f}° apart), not in "
                 f"antiphase: one shared cathode resistor read twice, or a probe on the wrong "
                 f"tube. Each output tube needs its own sense resistor.")
-        return m, amp
+        return m, now
 
     def _next_amp(self, c, amp, m, goal):
         lim = m["power_limit"]
@@ -248,12 +252,13 @@ class DriveWorker(StepWorker):
             if lim is not None and lim >= LIMIT_NEAR * c.max_power:
                 done = f"Reached Max. output power ({c.max_power:g} W)."
                 break
-            if prev is not None and amp > prev["vgen"] * 1.05 and prev["d1"] > 0:
-                asked = 20 * math.log10(amp / prev["vgen"])
+            used = m["vgen"]                # the drive of this record; amp: the drive now
+            if prev is not None and used > prev["vgen"] * 1.05 and prev["d1"] > 0:
+                asked = 20 * math.log10(used / prev["vgen"])
                 got = 20 * math.log10(max(m["d1"], 1e-12) / prev["d1"])
                 # no AC current to speak of at a drive any power amplifier answers counts
                 # as not following too (noise alone can rise from step to step)
-                dead = m["d1"] < MIN_AC_A and amp >= NO_AC_VPK
+                dead = m["d1"] < MIN_AC_A and used >= NO_AC_VPK
                 stuck = stuck + 1 if got < FOLLOW_FRAC * asked or dead else 0
                 if stuck >= FOLLOW_COUNT:
                     done = ("The difference current no longer rises with the drive: the "
@@ -276,7 +281,7 @@ class DriveWorker(StepWorker):
                             f"output power ({c.max_power:g} W).")
                     break
                 goal = c.max_power * LIMIT_AIM
-            amp = self._next_amp(c, amp, m, goal)
+            amp = self._next_amp(c, used, m, goal)
             self._drive(dev, f, amp)
         else:
             done = f"{MAX_STEPS} steps."
@@ -305,14 +310,14 @@ class DriveWorker(StepWorker):
                 n += 1
                 if lim is not None and lim > LIVE_HIGH * goal:
                     # above the Live-trim power: lower the drive to it (review OS11-1)
-                    amp = min(amp * math.sqrt(goal / lim), c.gen_limit)
+                    amp = min(m["vgen"] * math.sqrt(goal / lim), c.gen_limit)
                     self._drive(dev, f, amp)
                     self.status.emit(f"Live trim: going to {da.fmt_w(goal)}…")
                     continue
                 if lim is not None and lim >= LIVE_LOW * goal or amp >= c.gen_limit * 0.999:
                     reached = True
                 else:
-                    amp = self._next_amp(c, amp, m, goal)
+                    amp = self._next_amp(c, m["vgen"], m, goal)
                     self._drive(dev, f, amp)
                     self.status.emit(f"Live trim: going to {da.fmt_w(goal)}…")
                     continue
@@ -323,7 +328,7 @@ class DriveWorker(StepWorker):
             # above Max. output power (lowered on the Amplifier tab) or well above the
             # Live-trim power: back to it (review OS11-1)
             if lim is not None and (lim > c.max_power or lim > LIVE_HIGH * goal):
-                amp *= math.sqrt(goal / lim)
+                amp = min(m["vgen"] * math.sqrt(goal / lim), c.gen_limit)
                 self._drive(dev, f, amp)
         self.status.emit("Stopped")
 

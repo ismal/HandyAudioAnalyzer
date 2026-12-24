@@ -814,7 +814,6 @@ def save_csv(results, path, comments=()):
         w = csv.DictWriter(fh, fieldnames=keys, restval="")
         w.writeheader()
         w.writerows(rows)
-    print(f"Saved {path}")
 
 
 def plot(results, path, show):
@@ -869,6 +868,7 @@ def main():
         args.settle = args.settle_periods = 0
     results = sweep(dev, args)
     save_csv(results, args.out + ".csv")
+    print(f"Saved {args.out}.csv")
     plot(results, args.out + ".png", show=not args.no_show)
 
 

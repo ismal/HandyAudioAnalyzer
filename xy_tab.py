@@ -43,8 +43,8 @@ MODES = ["Input (CH1) and output (CH2)", "Both outputs (CH1, CH2)"]
 N_REC = 131072
 CYCLES = 20               # at least this many cycles per record
 PEAK_MARGIN = 2.0         # raw sample peak: power allowed over the limit (HIS9-7)
-KINK_MIN_F = 200.0        # Hz: below it "no kink" is said with a caution (TS19-4),
-KINK_SURE_F = 30.0        # Hz: below it a kink as well
+KINK_MIN_F = 200.0        # Hz: below it a kink, and none, is said with a caution (TS19-4,
+                          # SQ20-2)
 REF_COLOR = "#7f7f7f"
 
 
@@ -210,11 +210,13 @@ class XYWorker(StepWorker):
         self.level.emit(amp, gain)
         self._settle(0.3 + 5 / f, dev)
         amp = self._sync_xy_amp(dev, gain, amp, force=True)
-        mp0 = c.max_power
+        mp0, load0 = c.max_power, c.load
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
-        # a limit lowered during the capture must not stop the run (HIS8-1)
-        self._check_xy_power(xs, [xa.fold(x, fs, f, m) for x in xs], dead,
-                             max(mp0, c.max_power))
+        # a limit lowered during the capture must not stop the run (HIS8-1), nor a changed
+        # Load: the loop below measures and checks again (review SQ20-4)
+        if c.load == load0:
+            self._check_xy_power(xs, [xa.fold(x, fs, f, m) for x in xs], dead,
+                                 max(mp0, c.max_power))
         amp = self._sync_after_capture(dev, amp, gain)
         amp_rng = amp                     # the drive the HS3 ranges were set for (HIS10-5)
         rnd = 0
@@ -704,18 +706,14 @@ class XYTab(QWidget):
                          f"{m['dev_neg']:+.2f} %, rms {m['dev_rms']:.2f} %")
         lines.append("<span style='color:gray'>gain at a point relative to the fitted gain: "
                      "100 % = linear</span>")
-        kinks = [d["m"]["kink"] for d in r["chans"].values()]
-        if r["f"] < 0.999 * KINK_MIN_F and not any(kinks):
-            # the harmonics' other phase shift smears a kink out there (review TS19-4)
-            lines.append("<span style='color:gray'>no kink seen here is no proof: below about "
-                         f"{KINK_MIN_F:g} Hz the output transformer's phase shift can hide "
-                         "it; check at 400 Hz or 1 kHz</span>")
-        elif r["f"] < 0.999 * KINK_SURE_F and any(kinks):
-            # nor is a kink sure at 20 and 25 Hz: with much hum and noise, or clipping, up to
-            # one reading in five showed one that is not there (review TS19-4, repair)
-            lines.append("<span style='color:gray'>a crossover kink is uncertain below about "
-                         f"{KINK_SURE_F:g} Hz: hum, noise or clipping can look like one; "
-                         "check at 400 Hz or 1 kHz</span>")
+        if r["f"] < 0.999 * KINK_MIN_F:
+            # the harmonics' other phase shift smears a kink out there (review TS19-4), and hum
+            # of 1 … 2 % of the peak looked like one up to 80 Hz (review SQ20-2). Both are said
+            # whatever was found: the two channels can differ
+            lines.append("<span style='color:gray'>crossover kink: uncertain below about "
+                         f"{KINK_MIN_F:g} Hz. The output transformer's phase shift can hide "
+                         "one; hum, noise or clipping can look like one. Check at 400 Hz or "
+                         "1 kHz</span>")
         if r["round"] > 1:
             lines.append(f"<span style='color:gray'>round {r['round']}</span>")
         self.summary.setText("<br>".join(lines))

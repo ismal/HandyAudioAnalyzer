@@ -166,6 +166,7 @@ class SimTap:
 
     def __init__(self, cfg):
         self.chs = list(cfg.channels)
+        self.k = [1.0, 1.0]
         self.range = {0: 8.0, 1: 8.0}
         self.rng = np.random.default_rng()
         self.fs, self.n = FS, N_REC
@@ -371,7 +372,10 @@ class TapWorker(QThread):
         c = self.cfg
         chs = list(c.channels)
         fs, n = dev.configure(16, FS, N_REC)
-        rng = {ch: dev.set_range(c.range if c.range else IDLE_RANGE, ch) for ch in chs}
+        # Range is the HS3's own, as in the other modes of the tab: with a ×10 probe ±8 V is
+        # ±80 V at the tip (review HB20-5)
+        rng = {ch: dev.set_range(c.range * dev.k[ch] if c.range else IDLE_RANGE, ch)
+               for ch in chs}
         self.status.emit("Measuring the idle noise (hands off the amplifier)…")
         idle, idle_clip = self._idle(dev, rng, fs)
         rms0, peak0 = idle[chs[0]]

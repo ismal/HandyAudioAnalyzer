@@ -12,7 +12,7 @@ import numpy as np
 
 import thd_analysis as ta
 from bode_refs import (_COMMA_GROUPED, _decimal_marks, _delimiter, _looks_numeric, _number,
-                       number_format)
+                       number_format, read_text)
 
 TITLE = "# FFT reference spectrum"
 # (name in the file, key in the slot's data) of the numbers
@@ -49,10 +49,10 @@ def load(path):
     """A slot's data (without 'name') from a file. The keys df, enbw, fs, n and window are
     left out when the file does not tell them. ValueError: no spectrum in it, or one that
     cannot be read for certain."""
-    rows, delim = _rows(_text(path))
+    rows, delim = _rows(read_text(path))
     if not rows:
         raise ValueError("The file is empty.")
-    _refuse_other_exports(rows[0])
+    _refuse_other_exports(rows)
     names, start, own = _table(rows)
     n = max(map(len, rows[start:start + 50]), default=0)
     if delim is None and len(names) != n:
@@ -64,7 +64,8 @@ def load(path):
         f *= 1e3 if "khz" in names[fi] else 1e6 if "mhz" in names[fi] else 1.0
     ok = np.isfinite(f) & np.isfinite(dbv) & (f > 0)
     d = _own_header(rows[:start - 1], delim, f[ok], dbv[ok]) if own else {}
-    if own and (np.sum(~ok) > 0.01 * len(f) or f[ok].max(initial=0) > 0.501 * d.get("fs", np.inf)):
+    if own and (np.sum(~ok) > 0.01 * len(f) or f[ok].max(initial=0) > 0.501 * d.get("fs", np.inf)
+                or _other_bins(f[ok], d.get("df"))):
         raise ValueError("Its frequencies or levels cannot be read for certain: another program "
                          "has changed the numbers. Export the reference again, or load the "
                          "original file.")
@@ -77,17 +78,6 @@ def load(path):
         k = int(np.argmax(d["dbv"]))
         d["f0"], d["v1_dbv"] = float(d["f"][k]), float(d["dbv"][k])
     return d
-
-
-def _text(path):
-    with open(path, "rb") as fh:
-        raw = fh.read()
-    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return raw.decode("utf-16")                    # a spreadsheet's 'Unicode text'
-    try:
-        return raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return raw.decode("cp1252", errors="replace")  # 'ANSI': an umlaut in a name
 
 
 def _rows(text):
@@ -114,11 +104,21 @@ def _is_number(s):
     return _looks_numeric(_clean(s))
 
 
-def _refuse_other_exports(first):
-    """This program's other CSV files: a '# title' and a date in the first row."""
-    title = first[0].strip()
-    if title.startswith("#") and not title.startswith(TITLE) \
-            and any(re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", c.strip()) for c in first):
+def _other_bins(f, df):
+    """The table's lines are not one bin width apart, by far (review DS20-3)."""
+    if df is None or len(f) < 3:
+        return False
+    step = float(np.median(np.diff(np.sort(f))))
+    return not 0.01 < step / df
+
+
+def _refuse_other_exports(rows):
+    """This program's other CSV files: a '# title' and a date in the first row, or after the
+    amplifier's name and notes (dut_info.dut_rows; review DS20-2)."""
+    r = next((r for r in rows if r[0].strip() not in ("# Device", "# Notes")), [""])
+    title = r[0].strip()
+    if title.startswith("#") and not title.startswith(TITLE) and any(
+            re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", c.strip()) for c in r):
         raise ValueError(f"This file holds '{title.lstrip('# ')}' results, not a spectrum.\n"
                          "To save a spectrum, store it as a reference on the FFT tab and "
                          "export that (⋯ menu).")
@@ -221,8 +221,14 @@ def _own_header(rows, delim, f, dbv):
     acq = {key: num(name) for name, key, _ in _ACQ}
     if len(f):              # '48,000' and '1.500' alone may be 48000 and 1500: the table tells
         d["f0"] = max(d["f0"], 1e3 * d["f0"], key=lambda v: dbv[np.argmin(np.abs(f - v))])
-        if acq["fs"] > 0 and abs(f.max() / (500 * acq["fs"]) - 1) < 0.01:
-            acq["fs"] *= 1e3
+        # … the sample rate against record length × bin width, since the table's top row can
+        # be changed as well: '48828.125' saved as 48828125 made the rate fit it, and the
+        # check of the frequencies against the rate passed (review DS20-3)
+        rate = acq["df"] * acq["n"] * (1e3 if acq["n"] < 1000 else 1)     # '65,536', '64,000'
+        k = next((k for k in (1, 1e3, 1e-3) if abs(k * acq["fs"] - rate) < 0.01 * rate), None)
+        if k is None:
+            k = 1e3 if abs(f.max() - 500 * acq["fs"]) < 5 * acq["fs"] else 1
+        acq["fs"] *= k
     if par.get("Window") and all(math.isfinite(v) and v > 0 for v in acq.values()):
         keys = {v: k for k, v in ta.WINDOW_NAMES.items()}
         n = acq["fs"] / acq["df"]                      # '65,536' may read as 65.536

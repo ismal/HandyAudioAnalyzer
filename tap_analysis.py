@@ -8,18 +8,21 @@ tube with a loose electrode gives crackle: separate broadband bursts. Per tap:
 
 - peak level (V pk, and dB above the idle noise rms),
 - decay time: how long the envelope (10 ms rms windows, 1 ms steps: half a period of 50 Hz
-  hum) stays within 20 dB of its maximum, from its rise until it stays below (or until it
-  stays within 6 dB of the idle noise, when the tap was less than 26 dB above it). For a
-  tap that rises at once and decays this is the time to fall 20 dB; for a crackle whose
-  loudest burst comes late it is the time over which it crackles,
+  hum) stays within 20 dB of its maximum (or 6 dB above the idle noise, when the tap was
+  less than 26 dB above it): its longest stretch there, dips of up to 10 ms bridged, so the
+  second touch of a pencil that bounces does not count as decay. For a tap that rises at
+  once and decays this is the time to fall 20 dB; for a crackle it is the time over which
+  it crackles, from the first burst to the last,
 - ring frequency: the strongest line of the tail (from 10 ms after the envelope's rise to
   its last time above the decay target, at least 40 ms) and how much of the tail's energy
   lies within ±6 % of it (the tonal fraction),
 - bursts: 1 ms blocks within 20 dB of the loudest one (and 12 dB above the noise), counted
-  as separate bursts when they are 5 ms or more apart,
-- verdict: rings (decays in 50 ms or more, tonal fraction ≥ 0.5), crackle (3 bursts or
-  more, not tonal), slow (decays in 50 ms or more, no clear tone) or quiet. A tap whose
-  envelope stays within 12 dB of the idle noise is quiet: too small to ring audibly.
+  as separate bursts when they are 5 ms or more apart and the level fell 6 dB below that
+  in between,
+- verdict: rings (decays in 50 ms or more, tonal fraction ≥ 0.5, 8 periods or more: fewer
+  is a tap that bounced), crackle (3 bursts or more, not tonal), slow (decays in 50 ms or
+  more, no clear tone) or quiet. A tap whose envelope stays within 12 dB of the idle noise
+  is quiet: too small to ring audibly.
 
 The record is band-limited to 20 Hz … 20 kHz first with gentle (second- and fourth-order)
 zero-phase slopes, so a subsonic recovery of the coupling capacitors after a thump does not
@@ -42,12 +45,18 @@ QUIET_DB = 12.0             # an envelope within 12 dB of the idle noise: quiet
 TAIL_SKIP_S = 0.010         # the ring frequency: from 10 ms after the maximum on
 TAIL_MIN_S = 0.040
 RING_MIN_S = 0.050          # decays in 50 ms or more ...
-TONAL_MIN = 0.5             # ... with half of its tail's energy within ±TONE_REL: rings
+TONAL_MIN = 0.5             # ... with half of its tail's energy within ±TONE_REL: rings,
+RING_MIN_PERIODS = 8        # ... for this many periods: a pencil that bounces after 25 … 50 ms
+                            # gave a "ring" at 40 … 150 Hz of 2 … 7 (a tube's: 50 and more)
 TONE_REL = 0.06
 BURST_BLOCK_S = 0.001       # crackle: 1 ms blocks ...
 BURST_DB = 20.0             # ... within 20 dB of the loudest ...
 BURST_NOISE_DB = 12.0       # ... and 12 dB above the idle noise ...
-BURST_GAP_S = 0.005         # ... are separate bursts when 5 ms or more apart
+BURST_GAP_S = 0.005         # ... are separate bursts when 5 ms or more apart ...
+BURST_DIP_DB = 6.0          # ... and the level fell 6 dB below that in between
+DECAY_DIP_S = 0.010         # the decay: the longest stretch above the target, dips up to 10 ms
+                            # bridged. A pencil that bounces gives two short thumps, not one
+                            # long decay (review HB20-1)
 CRACKLE_MIN_BURSTS = 3
 PEAK_MARGIN = 1.25          # trigger level: at least 1.25 x the idle record's peak
 KINDS = ("quiet", "slow", "ring", "crackle")
@@ -131,7 +140,9 @@ def ring_frequency(seg, fs, band=BAND):
 
 def count_bursts(y, fs, i0, trig, noise_rms):
     """(bursts, span s): runs of 1 ms blocks within BURST_DB of the loudest block and
-    BURST_NOISE_DB above the noise, runs less than BURST_GAP_S apart merged."""
+    BURST_NOISE_DB above the noise, runs less than BURST_GAP_S apart merged, and so are those
+    between which the level did not fall BURST_DIP_DB below that: the tail of a slow decay
+    flickers around it (review HB20-6)."""
     t, e = envelope(y, fs, i0, trig, BURST_BLOCK_S, BURST_BLOCK_S)
     if not len(e) or e.max() <= 0:
         return 0, 0.0
@@ -140,8 +151,20 @@ def count_bursts(y, fs, i0, trig, noise_rms):
     if not len(on):
         return 0, 0.0
     gap = max(1, int(round(BURST_GAP_S / BURST_BLOCK_S)))
-    bursts = 1 + int(np.sum(np.diff(on) > gap))
+    low = thr * 10 ** (-BURST_DIP_DB / 20)
+    bursts = 1 + sum(float(e[a + 1:b].min()) < low
+                     for a, b in zip(on[:-1], on[1:]) if b - a > gap)
     return bursts, float(t[on[-1]] - t[on[0]] + BURST_BLOCK_S)
+
+
+def _longest_run(on, gap):
+    """(first, last) of the longest run in the sorted indices on, gaps of up to `gap` bridged
+    (the first of equals)."""
+    cut = np.flatnonzero(np.diff(on) > gap)
+    a = np.concatenate([[0], cut + 1])
+    b = np.concatenate([cut, [len(on) - 1]])
+    i = int(np.argmax(on[b] - on[a]))
+    return int(on[a[i]]), int(on[b[i]])
 
 
 def analyze(x, fs, trig, noise_rms=None):
@@ -179,27 +202,38 @@ def analyze(x, fs, trig, noise_rms=None):
     if floor > target:
         target, out["decay_to"] = floor, "noise"
     above = np.flatnonzero(e >= target)
-    first, last = (int(above[0]), int(above[-1])) if len(above) else (ip, ip)  # no tap
-    out["decay_open"] = bool(last >= len(e) - 1)
-    out["decay_s"] = float(t[last] - t[first])
-    # the ring frequency: the tail from 10 ms after the envelope's rise until it decayed
+    if not len(above):                                                          # no tap
+        above = np.array([ip])
     h = int(round(ENV_HOP_S * fs))
     w = int(round(ENV_WIN_S * fs))
-    a = s0 + first * h + w // 2 + int(round(TAIL_SKIP_S * fs))
-    dur = min(max(float(t[last] - t[first]) - TAIL_SKIP_S, TAIL_MIN_S), 1.0)
-    b = min(n, a + int(round(dur * fs)))
-    if b - a >= 256:
-        out["ring_hz"], out["tonal"] = ring_frequency(y[a:b], fs)
+
+    def stretch(first, last):
+        """The decay from first to last, and the ring frequency of its tail: from 10 ms after
+        the envelope's rise until it decayed. Returns whether that is a tone."""
+        out["decay_open"] = bool(last >= len(e) - 1)
+        out["decay_s"] = float(t[last] - t[first])
+        a = s0 + first * h + w // 2 + int(round(TAIL_SKIP_S * fs))
+        dur = min(max(out["decay_s"] - TAIL_SKIP_S, TAIL_MIN_S), 1.0)
+        b = min(n, a + int(round(dur * fs)))
+        out["ring_hz"], out["tonal"] = (ring_frequency(y[a:b], fs) if b - a >= 256
+                                        else (float("nan"), 0.0))
+        return out["tonal"] >= TONAL_MIN and out["ring_hz"] == out["ring_hz"]
+
     out["bursts"], out["span_s"] = count_bursts(y, fs, s0, trig, noise_rms)
-    long_ = out["decay_s"] >= RING_MIN_S and e_pk >= noise_rms * 10 ** (QUIET_DB / 20)
-    tonal = out["tonal"] >= TONAL_MIN and out["ring_hz"] == out["ring_hz"]
-    if long_ and tonal:
-        out["kind"] = "ring"
-    elif (out["bursts"] >= CRACKLE_MIN_BURSTS and not tonal
-          and e_pk >= noise_rms * 10 ** (QUIET_DB / 20)):
-        out["kind"] = "crackle"
-    elif long_:
-        out["kind"] = "slow"
+    loud = e_pk >= noise_rms * 10 ** (QUIET_DB / 20)
+    whole = (int(above[0]), int(above[-1]))
+    run = _longest_run(above, max(1, int(round(DECAY_DIP_S / ENV_HOP_S))))
+    tonal = stretch(*whole)
+    if loud and out["bursts"] >= CRACKLE_MIN_BURSTS and not tonal:
+        out["kind"] = "crackle"                 # over the time it crackles
+    else:
+        if run != whole:
+            tonal = stretch(*run)
+        if loud and out["decay_s"] >= RING_MIN_S:
+            if not tonal:
+                out["kind"] = "slow"
+            elif out["ring_hz"] * out["decay_s"] >= RING_MIN_PERIODS:
+                out["kind"] = "ring"            # fewer periods: the tap bounced, quiet
     # the worst tap: a ringing one before a crackle before a slow one, then the longest
     if out["kind"] != "quiet":
         out["score"] = {"ring": 3.0, "crackle": 2.0, "slow": 1.0}[out["kind"]] \

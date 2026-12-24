@@ -149,14 +149,26 @@ def _delimiter(lines):
     return ","
 
 
+def read_text(path):
+    """The text of a file of another program: UTF-16 (a spreadsheet's 'Unicode text'), UTF-8,
+    or else 'ANSI' (cp1252: an umlaut or a degree sign in a name; review OD20-2)."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
 def load_bode_csv(path):
     """Read a Bode CSV. Uses named columns (freq/gain/phase) when present, otherwise the
     first numeric columns. Lines starting with '#' are comments (this program writes the
     device name and notes there). Accepts ',', ';' or tab separators and a decimal comma
     (European spreadsheets: '1,5;-3,2'). A file with only frequency and gain gives a gain
     curve without phase. Returns a list of dicts (phase_deg None when there is none)."""
-    with open(path, newline="", encoding="utf-8-sig") as fh:
-        text = fh.read()
+    text = read_text(path)
     # physical lines split at CR / LF only (str.splitlines also splits at VT, FF, ...)
     lines = [ln for ln in re.split(r"\r\n|\r|\n", text) if ln.strip() and
              not ln.lstrip().startswith("#")]

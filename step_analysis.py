@@ -232,6 +232,14 @@ RING_FIND_ZETA = 0.5      # and only ringing damped less than this
 RING_TAU_K = 4.0          # _plateau(): with ringing, τ ≥ this many of its decay times,
 RING_SEARCH_AT = 0.3      # and its frequency and decay refined from here at the latest
 TILT_CAP = 99.9           # %: tilt is reported up to this, f_L only below it
+BENT_TILT = 2.0           # %: a tilt above this must show in the late plateau (_bent),
+BENT_FALL = 0.1           # which falls at least this part of it over 50 … 95 %, or, when all
+BENT_LEFT = 0.1           # has decayed, is below this part of the waveform's peak to peak;
+BENT_RING = (4, 0.1, 0.05)    # else ringing has bent the exponential: so many swings, each no
+                          # longer than this part of the half period, after this part of it;
+BENT_AGAIN = 0.35         # but not when a fit from here on finds the same tilt within
+BENT_SAME = 0.25          # this part of it
+BENT_REST = 2.0           # a tilt below this × the ringing left at the end is not measured
 EDGE_SETTLE = 5.0         # _plateau(): after a slow edge the fit starts this many 10 … 90 % rise
 EDGE_END = 1.0            # times after it (at most RING_START_MAX), ends this many before the
 EDGE_MIN_FIT = 0.25       # next one, but spans at least this fraction of the half period
@@ -434,6 +442,37 @@ def _plateau(y2, e0, e1, use_line, ring=None, curve=True, at=0.2, tau_min=PLATEA
                                     max(tau_min, RING_TAU_K / (alpha * ka * h) if alpha > 0
                                         else 25.0), stride)
     return level, at_bound, tau
+
+
+def _bent(y2, e_r, e_f, m, claim, all_):
+    """Whether the tilt claimed (%, all_: a decay of all of it) by the exponential plateaus is
+    no LF roll-off but ringing they followed: one clipped by the amplifier is no damped sine,
+    and its rest at 20 % of the half period, extrapolated back to the edge, was up to 60 % of
+    the step (1 kHz, 30 kHz ζ 0.05 clipped at 1.2 … 1.8 × the plateau: 11.2 V pk for 7.5, and
+    the run stopped above the power limit; review SQ20-1). An LF roll-off's plateau still
+    falls in its late part, and one that decays that fast leaves nothing there. The ringing
+    is looked for as swings about the late plateau's line: a clipped one has no regular decay
+    to measure."""
+    fall, level, parts = 0.0, 0.0, []
+    for a, b, s in ((e_r, e_f, 1), (e_f, e_r + m, -1)):
+        h = b - a
+        i0, i1, i2 = (int(a + q * h) for q in (BENT_RING[2], 0.5, 0.95))
+        v = s * y2[i0:i2]
+        c = np.polyfit(np.arange(i1 - i0, i2 - i0), v[i1 - i0:], 1)
+        fall -= 0.45 * h * c[0]
+        level += float(np.median(v[i1 - i0:]))
+        parts.append((h, v - np.polyval(c, np.arange(len(v)))))
+    if all_:
+        return level > BENT_LEFT * float(np.ptp(y2))
+    if 100 * fall / claim >= BENT_FALL * level:
+        return False
+    for h, d in parts:
+        big = np.flatnonzero(np.abs(d) > max(0.0015 * level,
+                                             3 * float(np.std(np.diff(d[len(d) // 2:])))))
+        turn = big[1:][np.diff(np.sign(d[big])) != 0]        # where the next swing begins
+        if len(turn) >= BENT_RING[0] and np.median(np.diff(turn)) <= BENT_RING[1] * h:
+            return True
+    return False
 
 
 def _edge(y2, e0, e1, before, after, dt):
@@ -848,6 +887,27 @@ def square_metrics(y, period_s):
             # (review DSP8-1)
             r, f, at_bound, _ = passes(True, ring_r, ring_f, tau_min=tau_min, edge=edge,
                                        settle=settle)
+        all_ = at_bound and tau_min < PLATEAU_TAU_MIN
+        claim = TILT_CAP if all_ else 0.5 * (r["tilt"] + f["tilt"])
+        if abs(claim) > BENT_TILT:
+            if _bent(y2, e_r, e_f, m, claim, all_):
+                # a real decay (a shelf's) is found again by a fit that starts later
+                again = 0.0
+                if not all_:
+                    r2, f2, _, _ = passes(True, ring_r, ring_f, tau_min=tau_min, edge=edge,
+                                          settle=settle, at=BENT_AGAIN)
+                    again = 0.5 * (r2["tilt"] + f2["tilt"])
+                if abs(again - claim) > BENT_SAME * abs(claim) or _bent(
+                        y2, e_r, e_f, m, again, False):
+                    # the late half alone, with what is left of the ringing: there it no
+                    # longer clips, and is a damped sine
+                    r, f, _, _ = passes(True, ring_r, ring_f, curve=False, at=RING_FIND_AT,
+                                        edge=edge)
+                    if abs(r["tilt"] + f["tilt"]) < BENT_REST * (r["ring_left"]
+                                                                 + f["ring_left"]):
+                        # its line follows what is left of the ringing: the level is its median
+                        r, f, _, _ = passes(False)
+                    at_bound = False
     fast = at_bound and tau_min < PLATEAU_TAU_MIN
     hi = float(np.median(y2[int(e_r + 0.5 * (e_f - e_r)):int(e_r + 0.95 * (e_f - e_r))]))
     lo = float(np.median(y2[int(e_f + 0.5 * (m - e_f + e_r)):int(e_f + 0.95 * (m - e_f + e_r))]))
@@ -1398,8 +1458,10 @@ def min_burst(f):
 
 
 def burst_ends(t, amp):
-    """Times where the envelope falls from the burst to the quiet level."""
-    lo, hi = np.percentile(amp, [20, 97])
+    """Times where the envelope falls from the burst to the quiet level. The record holds at
+    least two whole bursts: two of 20 ms are 2.98 % of it, and the 97th percentile, taken for
+    their level, missed them at 4 … 5 kHz (review SQ20-3)."""
+    lo, hi = np.percentile(amp, [20, 98])
     if hi <= 1.5 * lo:
         return []
     thr = math.sqrt(lo * hi)

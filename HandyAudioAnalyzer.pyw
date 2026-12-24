@@ -41,10 +41,11 @@ def _report(exc_type, exc, tb):
         pass
 
 
-if sys.stdout is None:                      # pythonw: print() would fail
-    sys.stdout = open(os.devnull, "w")
+# pythonw: print() would fail, and with the PC's code page also for 'output 8 Ω.csv' (SH20-1)
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="backslashreplace")
 if sys.stderr is None:
-    sys.stderr = open(os.devnull, "w")
+    sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="backslashreplace")
 sys.excepthook = _report
 
 try:

@@ -618,25 +618,17 @@ def test_ts19_4_second_harmonic_is_no_kink(f, h2):
 
 def test_ts19_4_caution_below_200_hz(app):
     tab = xy_tab.XYTab()
+    # below 200 Hz the caution is there whatever was found (reviews TS19-4, SQ20-2)
     for f, curve, told in ((50.0, np.array, True), (1000.0, np.array, False),
-                           (50.0, _kinked, False)):
-        d = xa.metrics(_xy(f, curve))
+                           (50.0, _kinked, True), (20.0, _kinked, True), (199.0, np.array, True),
+                           (200.0, _kinked, False), (1000.0, _kinked, False)):
+        d = xa.metrics(_xy(f if f > 50 else 50.0, curve))
         tab._summary(dict(mode=1, f=f, power=1.0, round=1,
                           chans={0: dict(m=dict(d, peak_pos=4.0, peak_neg=-4.0), clip=False)}))
-        assert ("can hide" in tab.summary.text()) == told
-        assert ("crossover kink" in tab.summary.text()) == d["kink"]
-    tab.deleteLater()
-
-
-def test_ts19_4_a_kink_below_30_hz_is_uncertain(app):
-    # repair: a kink flagged at 20 or 25 Hz was given without the caution
-    tab = xy_tab.XYTab()
-    for f, curve, told in ((20.0, _kinked, True), (25.0, _kinked, True),
-                           (30.0, _kinked, False), (1000.0, _kinked, False), (20.0, np.array, False)):
-        d = dict(xa.metrics(_xy(50.0, curve)), peak_pos=4.0, peak_neg=-4.0)
-        tab._summary(dict(mode=1, f=f, power=1.0, round=1, chans={0: dict(m=d, clip=False)}))
         text = tab.summary.text()
-        assert ("kink is uncertain" in text) == told and ("400 Hz" in text) == (f < 30)
+        assert ("can hide one" in text and "can look like one" in text) == told
+        assert ("uncertain below about 200 Hz" in text and "400 Hz" in text) == told
+        assert ("⚠ crossover kink" in text) == d["kink"]
     tab.deleteLater()
 
 

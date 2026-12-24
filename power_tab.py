@@ -1292,7 +1292,7 @@ class PowerTab(QWidget):
             self.limits.setText(
                 "Load 8 Ω · continuous up to 15 W, bursts up to 30 W · generator ≤ 12 V pk"
                 if self.mode.currentIndex() == HEADROOM
-                else "Load 8 Ω · up to 15 W or 10 % THD+N · generator ≤ 12 V pk"
+                else "Load 8 Ω · up to 15 W or 10 % THD · generator ≤ 12 V pk"
                 if self.mode.currentIndex() == SAG
                 else "Load 8 Ω · max. 15 W · max. THD 10 % · generator ≤ 12 V pk")
             return
@@ -1300,7 +1300,7 @@ class PowerTab(QWidget):
         load = s.load_ohm()
         if self.mode.currentIndex() == SAG:
             self.limits.setText(f"Load {load:g} Ω · up to {s.max_power_w():g} W or "
-                                f"{s.max_thd_pct():g} % THD+N · generator ≤ {lim:g} V pk")
+                                f"{s.max_thd_pct():g} % THD · generator ≤ {lim:g} V pk")
         elif self.mode.currentIndex() == HEADROOM:
             self.limits.setText(f"Load {load:g} Ω · continuous up to {s.max_power_w():g} W, "
                                 f"bursts up to {2 * s.max_power_w():g} W · generator ≤ "

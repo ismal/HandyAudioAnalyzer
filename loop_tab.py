@@ -212,6 +212,13 @@ MAINS_WOB = 3e-4            # … and moves by less than this within a record: a
 DRIFT_SEP = 1.5             # bins a mains harmonic is clear of f's to show the real mains
 MAINS_K, MAINS_LOW = 60, 20     # mains harmonics looked for (3 kHz: rectifier buzz); those
                             # above MAINS_LOW, weak, do not claim a harmonic of f …
+LONE_PERIODS = 10           # a record of fewer mains periods than this does not separate the
+                            # mains harmonics (± MASK_BINS each): all below 3 kHz was hum, an
+                            # oscillation there too. One line is told from them by its frequency:
+LONE_OFF = 0.25             # this many bins …
+LONE_TOL = 1e-3             # … and this share of it away from every mains harmonic,
+LONE_REST = 0.05            # and pure: one sine leaves no more than this share of the power
+                            # within MASK_BINS of it (review FL20-2)
 OWN_K = 50                  # … of which this many are looked for
 CH2_DOUBT = 0.5             # A reading below this × the output the last valid T expects, after
                             # a point without CH2, or with no valid T yet (the first point:
@@ -252,8 +259,8 @@ FIRST_PROBE = 16.0          # series injection / divider foot: a first point awa
                             # review FL16-4)
 FOOT_TOL = 0.02             # divider foot: Rk/Rfb taken as known to ±2 % for the polarity and
                             # the feedback amount at the reference (review FL11-2)
-SIM_KTR = 1.0
-REPORT_FONT_SCALE = 1.15        # the result, what-if and Suggest Cfb texts               # Simulate, series injection: injected voltage / generator
+SIM_KTR = 1.0               # Simulate, series injection: injected voltage / generator
+REPORT_FONT_SCALE = 1.15        # the result, what-if and Suggest Cfb texts
 WIRING_TEXTS = (
     "<b>Wiring</b> (power off to rewire): lift the secondary end of Rfb (with Cfb) = X; "
     "R_keep 47 Ω from X to ground; generator → X and CH1; CH2 → the secondary tap Rfb came "
@@ -585,6 +592,8 @@ def results_rows(m, pred=None, search=None, trim=None):
                      [f"what-if GM_{tag}", s["gm_db"], "dB"]]
         rows += [["what-if Ms", a["ms_db"], "dB"], ["what-if verdict", a["verdict"], ""]]
         rows += [["what-if warning", w, ""] for w in pred["compare"]["warnings"]]
+        if pred.get("note"):
+            rows.append(["what-if note", pred["note"], ""])
     if search is not None:
         rows.append(["Suggest Cfb loads", " | ".join(search["loads"]), ""])
         for r in search["rows"]:
@@ -592,7 +601,8 @@ def results_rows(m, pred=None, search=None, trim=None):
             rows.append([f"Cfb {fmt_c(r['cfb'])}",
                          f"PM_HF {_fmt(w['pm_hf_deg'], '.1f')} / GM_HF "
                          f"{_fmt(w['gm_hf_db'], '.1f')} / Ms {_fmt(w['ms_db'], '.1f')}"
-                         + ("" if w["stable"] else " / unstable"), "worst case"])
+                         + (" / unstable" if not w["stable"] else
+                            "" if r.get("known", True) else " / not known"), "worst case"])
         rows.append(["Cfb proposed", search["proposed"], "F"])
         rows.append(["Cfb reason", search["reason"], ""])
     if trim is not None:
@@ -835,6 +845,32 @@ def kept(l0, v0, l1, v1):
     return v0 > 0 and 0 < l1 < l0 and v1 >= v0 * (l1 / l0) ** KEEP_EXP
 
 
+def _lone_line(r, w, fs, p, mains):
+    """The frequency of the strongest line in p (the part of the spectrum of r, a residual
+    already tapered with w, called hum) when it is one sine clear of every mains harmonic: an
+    oscillation (LONE_OFF; review FL20-2); 0.0 for hum, buzz or noise. Not below the harmonics
+    dist_hum fits: there the fit has changed the residual."""
+    n, T = len(r), len(r) / fs
+    lo = int(math.ceil(DIST_HUM_HARMONICS * mains * T + MASK_BINS))
+    b = lo + int(np.argmax(p[lo:-1])) if lo < len(p) - 1 else 0
+    if b < 2 or p[b] <= 0:
+        return 0.0
+    s = np.abs(np.fft.rfft(r)[b - 1:b + 2])
+    side = 1 if s[2] > s[0] else -1
+    a = s[1 + side] / s[1]
+    fl = (b + side * (2 * a - 1) / (a + 1)) / T              # (Hann: between the two bins)
+    k = max(1, round(fl / mains))
+    if abs(fl - k * mains) < LONE_OFF / T + LONE_TOL * fl:
+        return 0.0
+    ph = 2 * np.pi * fl * np.arange(n) / fs
+    c = np.column_stack([np.cos(ph) * w, np.sin(ph) * w])
+    rest = r - c @ np.linalg.lstsq(c.T @ c, c.T @ r, rcond=None)[0]
+    m = int(MASK_BINS)
+    i = slice(b - m, b + m + 1)
+    e0, e1 = (float(np.sum(np.abs(np.fft.rfft(v)[i]) ** 2)) for v in (r, rest))
+    return fl if e1 <= LONE_REST * e0 else 0.0
+
+
 def residual_parts(fs, x2, f, mains):
     """What is in a CH2 capture besides f and the hum dist_hum fits, from the spectrum of the
     residual (V rms, a namespace): mains, at the mains harmonics up to MAINS_K (f's own
@@ -867,6 +903,11 @@ def residual_parts(fs, x2, f, mains):
         hum |= m if k <= MAINS_LOW else m & ~own
     at_f = near(0.0) | near(f)
     hum &= ~at_f
+    if mains and T * mains < LONE_PERIODS:
+        fl = _lone_line(r, w, fs, np.where(hum & ~own, p, 0.0), mains)
+        if fl and all(abs(abs(fl - f) - k * mains) * T > MASK_BINS
+                      for k in range(1, SIDE_K + 1)):
+            hum &= ~near(fl)
     foreign = hum & ~own
     own &= ~(at_f | hum)
     slow = (near(0.0) | (b < SLOW_F * T)) & ~(own | hum | near(f))
@@ -1453,8 +1494,8 @@ class LoopWorker(QThread):
                 follows, s = self._follows(chk + [q], FOLLOW_SHARE_1 if q0.buried
                                            else FOLLOW_SHARE)
                 follows = follows and (len(chk) % 2 == 1 or not q.dead2)
-                if not follows and not (self._too_much(q, steady)
-                                        and not kept(q.amp, q.v, q0.amp, q0.v)):
+                spoilt = not follows and self._spoilt(q, q0, steady)
+                if not follows and not spoilt:
                     if retry and len(chk) == 1 and q.p2 > q0.p2 * 1.5 and not q.dead2:
                         # it rose: the lead came on during the first reading. Once more from
                         # that level
@@ -1480,7 +1521,8 @@ class LoopWorker(QThread):
                     # at most CH2_UP × (or to where the last valid T expects the target), and
                     # that reading must follow as well (review FL18-2)
                     k = 1.0
-                    if may_up and not up and 0 < s < target / VY_LOW:
+                    # (not on a reading that is excused: nothing vouches for CH2 yet)
+                    if may_up and not up and not spoilt and 0 < s < target / VY_LOW:
                         k = min(target / s,
                                 max(CH2_UP, target / q0.exp if q0.exp > 0 else 0.0),
                                 c.vx_max / q0.level)
@@ -1691,6 +1733,17 @@ class LoopWorker(QThread):
             return bool(self._residual_kind(q))
         return q.dist > DIST_MAX and (q.vy >= DIST_MIN_V or bool(self._residual_kind(q, vy)))
 
+    def _spoilt(self, q, q0, steady):
+        """A reading of the check of CH2 that does not follow because the output is distorted
+        or oscillates, which is told as such (_too_much): above q0's level a residual that did
+        not keep its volts, at it or below one that is not mostly hum. Hum there is that of a
+        lead that is off (review FL20-3)."""
+        if not self._too_much(q, steady):
+            return False
+        if q.amp > 1.1 * q0.amp:
+            return not kept(q.amp, q.v, q0.amp, q0.v)
+        return q.parts().mains ** 2 <= 0.5 * q.v ** 2
+
     @staticmethod
     def _ch2_doubt(q, exp_vy):
         """A reading that may be hum on a floating tip: below CH2_DOUBT of the expected output
@@ -1739,6 +1792,16 @@ class LoopWorker(QThread):
                     "target so the output stands above it.")
         if first and lad and not kind:
             # its level does not come from the target: the wiring first
+            if stays and self._stuck(lad) and q.parts().mains ** 2 > 0.5 * q.v ** 2:
+                # neither the hum nor the amplitude at f fell with the level: a floating tip,
+                # not an overloaded amplifier (review FL20-3), or an amplifier whose buzz
+                # reaches f (1 kHz is the 20th harmonic of 50 Hz)
+                return (f"No signal of the generator found at CH2 at {fmt_freq(q.f)}: what CH2 "
+                        f"shows ({volts}) sits at the mains harmonics and did not fall after "
+                        f"{low}. Either its lead is not connected: check it and its ground on "
+                        f"the secondary tap ({self._hint()}), and that the amplifier is on. Or "
+                        "the amplifier itself hums that much: reduce the hum, or raise the Vy "
+                        "target so the output stands above it.")
             return self._first_bad_text(q.f, f"distorted ({lad[0].dist * 100:.0f} % residual)",
                                         lad[0].vx)
         head = (f"Stopped: the output at {fmt_freq(q.f)} was still {why} after "
@@ -3242,7 +3305,8 @@ class LoopTab(QWidget):
         return self.load_r.value(), self.load_c.value() * 1e-6
 
     def _zs(self, f):
-        """(Zs on f, note) from two runs (Zs from) or the typed Zs; (None, why) without."""
+        """(Zs on f, note) from two runs (Zs from) or the typed Zs, NaN where it is not known
+        (outside the band both runs cover); (None, why) without."""
         src = self.zs_src.currentIndex()
         if src == ZS_MODEL:
             bt = self.balance_tab
@@ -3298,7 +3362,16 @@ class LoopTab(QWidget):
         with np.errstate(divide="ignore", invalid="ignore"):
             zs, _ = lg.zs_from_loads(Ta, za, Tb_a, zb)
         zs = lg.interp_t(fa, zs, f)
-        return zs, f"Zs from {na} ({load_text(la)}) and {nb} ({load_text(lb)})"
+        # NaN where one of the runs has no valid point: Zs is not known there, not 0 (review
+        # FL20-1)
+        note = f"Zs from {na} ({load_text(la)}) and {nb} ({load_text(lb)})"
+        rng = lg.known_range(f, zs)
+        if rng is None:
+            return zs, note
+        if not _finite(rng[0]):
+            return None, (f"{na} and {nb} have no valid points at the same frequencies in the "
+                          "sweep shown: measure both with the same Start and Stop")
+        return zs, note + f", known from {fmt_freq(rng[0])} to {fmt_freq(rng[1])} only"
 
     def _analyse(self):
         """Margins of the shown sweep (corrected for the opened loop when asked), then the
@@ -3320,15 +3393,21 @@ class LoopTab(QWidget):
             note += ("No loading correction: measured with the loop closed, Rfb loading the "
                      "secondary as in use.")
         elif self.correct.isChecked():
-            zs, why = self._zs(f)
+            ok = np.isfinite(T)
+            fv = f[ok]
+            zs, why = self._zs(fv)
             if zs is None:
                 note = f"Loading correction not applied: {why}."
             else:
-                z_run = load_z(f, self._run_load())
-                zsf = np.where(np.isfinite(zs), zs, 0)
-                T = lg.correct_loading(T, zsf, z_run, self._zk(), self.rfb.value(),
-                                       self.cfb.value() * 1e-12, f)
-                note = f"Corrected for the opened loop ({why})."
+                Tc = lg.correct_loading(T[ok], zs, load_z(fv, self._run_load()), self._zk(),
+                                        self.rfb.value(), self.cfb.value() * 1e-12, fv)
+                # as measured where Zs is not known: the correction is small, and a shorter
+                # reference must not cut the sweep's own margins (review FL20-1)
+                part = not np.isfinite(Tc).all()
+                T = T.copy()
+                T[ok] = np.where(np.isfinite(Tc), Tc, T[ok])
+                note = (f"Corrected for the opened loop ({why}"
+                        + ("; not corrected outside that" if part else "") + ").")
         self._base = (f, T)
         self._base_note = note
         # divider foot: the polarity from T at 1 kHz is checked against the Rk/Rfb tolerance
@@ -3468,10 +3547,11 @@ class LoopTab(QWidget):
         # the prediction
         p = self.pred
         if p is not None:
-            pph, pdb = lg.nichols(p["T"], p["f"])
-            self.pred_mag.setData(p["f"], pdb)
-            self.pred_ph.setData(p["f"], pph)
-            c = lg.compress(p["T"])
+            ok = np.isfinite(p["T"])            # (not where Zs is not known: FL20-1)
+            pph, pdb = lg.nichols(p["T"][ok], p["f"][ok])
+            self.pred_mag.setData(p["f"][ok], pdb)
+            self.pred_ph.setData(p["f"][ok], pph)
+            c = lg.compress(p["T"][ok])
             self.ny_pred.setData(c.real, c.imag)
             self.ni_pred.setData(pph, pdb)
         else:
@@ -3684,8 +3764,7 @@ class LoopTab(QWidget):
             zs, why = self._zs(f)
             if zs is None:
                 raise ValueError(f"A load change needs Zs: {why}.")
-            kw.update(zs=np.where(np.isfinite(zs), zs, 0), z_from=load_z(f, self._run_load()),
-                      z_to=ld.z(f))
+            kw.update(zs=zs, z_from=load_z(f, self._run_load()), z_to=ld.z(f))
             parts.append(f"load {load_text(self._run_load())} → {ld.label}")
         return kw, ", ".join(parts)
 
@@ -3779,11 +3858,34 @@ class LoopTab(QWidget):
                                   "network (Cs new) or another load.")
             return
         res = lg.whatif(f, T, **kw)
+        cut = lg.known_range(f, res["T"])        # Zs not known on all of the sweep
+        if cut is not None and np.isfinite(res["T"]).sum() < 2:
+            self._drop_prediction("Nothing can be predicted: Zs is not known in this sweep. "
+                                  "Measure both load runs with the same Start and Stop.")
+            return
         cmp_ = lg.compare(f, T, res["T"],               # (review FL11-2)
                           polarity_check=self._points_wiring() != FOOT_W)
+        note = ""
+        if cut is not None:
+            note = (f"Predicted from {fmt_freq(cut[0])} to {fmt_freq(cut[1])} only, where Zs "
+                    "is known (both load runs have valid points)")
+            a = cmp_["after"]
+            sides = [s for s, gone in (("hf", cut[1] < f.max()), ("lf", cut[0] > f.min()))
+                     if gone and not a[s]["coverage_ok"]]
+            out = [f"{_fmt(a[s]['end_db'], '.1f', ' dB')} at {fmt_freq(a[s]['end_hz'])}"
+                   for s in sides]
+            if out:
+                # a margin may lie in the part that is not known, and so may the largest Ms
+                # (review FL20-1)
+                for m in [a[s] for s in sides] + [a]:
+                    m["ms_db"] = None
+                cmp_["warnings"].append(
+                    f"{note}. |T| is still {' and '.join(out)} there, so the margins beyond are "
+                    "not known: measure both load runs with the same Start and Stop.")
+                note = ""
         ratio = lg.closed_loop_ratio(T, res["T"], res["fwd"])
         self.pred = dict(f=f, T0=T, T=res["T"], fwd=res["fwd"], ratio=ratio, compare=cmp_,
-                         label=label, kw=kw)
+                         label=label, kw=kw, cut=cut, note=note)
         self._pred_basis = self._basis(use_zs="zs" in kw)
         self._redraw()                      # also the square-wave note for the text
         self._whatif_html()
@@ -3804,6 +3906,8 @@ class LoopTab(QWidget):
                  self._margins_table(a),
                  f"Ms {_fmt(b['ms_db'], '.1f', ' dB')} → {_fmt(a['ms_db'], '.1f', ' dB')}"]
         lines += [f"<span style='color:#b35900'>⚠ {w}</span>" for w in p["compare"]["warnings"]]
+        if p.get("note"):
+            lines.append(f"<span style='color:gray'>{p['note']}.</span>")
         sq = getattr(self, "_sq_note", "")
         if sq:
             lines.append(sq)
@@ -3841,12 +3945,18 @@ class LoopTab(QWidget):
             self.cl_new.setData(*empty)
             return
         fb, H = bode
+        # beyond the sweep taken as unchanged; where only Zs is missing the change is not known
+        # and nothing is drawn (review FL20-1)
         r = lg.interp_t(p["f"], p["ratio"], fb, outside=1.0)
         r = np.where(np.isfinite(r), r, 1.0)
+        if p.get("cut") is not None:
+            r[(fb < p["cut"][0]) | (fb > p["cut"][1])] = np.nan
         ref = lg.interp_t(fb, H, [F_REF])[0]
         norm = abs(ref) if np.isfinite(ref) and abs(ref) > 0 else 1.0
         self.cl_meas.setData(fb, 20 * np.log10(np.maximum(np.abs(H) / norm, 1e-12)))
-        self.cl_new.setData(fb, 20 * np.log10(np.maximum(np.abs(H * r) / norm, 1e-12)))
+        ok = np.isfinite(r)
+        self.cl_new.setData(fb[ok], 20 * np.log10(np.maximum(np.abs((H * r)[ok]) / norm,
+                                                             1e-12)))
 
     def _square_record(self):
         """(y, period s, label) of the Square & stability tab's last square wave, or None."""
@@ -3866,11 +3976,27 @@ class LoopTab(QWidget):
             self.sq_meas.setData([], [])
             self.sq_new.setData([], [])
             return
+        if p["compare"]["after"]["stable"] is False:
+            self.sq_meas.setData([], [])
+            self.sq_new.setData([], [])
+            self._sq_note = "Square wave: not predicted, the amplifier would oscillate."
+            return
         rec = self._square_record()
+        ratio, cut = p["ratio"], p.get("cut")
+        if cut is not None:
+            a = p["compare"]["after"]
+            if (cut[0] > (1 / rec[1] if rec is not None else F_REF)
+                    or cut[1] < p["f"].max() and not a["hf"]["coverage_ok"]):
+                self.sq_meas.setData([], [])
+                self.sq_new.setData([], [])
+                self._sq_note = ("Square wave: not predicted, Zs is not known over the band it "
+                                 "needs.")
+                return
+            # |T| is small beyond: the change goes on as it is at the end (review FL20-1)
+            ratio = np.where(p["f"] > cut[1], ratio[p["f"] == cut[1]][0], ratio)
         if rec is not None:
             y, period, label = rec
-            out = lg.predict_square(y, period, p["f"], np.where(np.isfinite(p["ratio"]),
-                                                                p["ratio"], 1.0))
+            out = lg.predict_square(y, period, p["f"], np.where(np.isfinite(ratio), ratio, 1.0))
             t = (np.arange(len(y)) / len(y) - sa.EDGE_AT) * period
             self.sq_meas.setData(t, y)
             self.sq_new.setData(t, out["y"])
@@ -3924,7 +4050,6 @@ class LoopTab(QWidget):
         loads = None
         note = ""
         if zs is not None:
-            zs = np.where(np.isfinite(zs), zs, 0)
             z_run = load_z(f, self._run_load())
             T = lg.whatif(f, T, zs=zs, z_from=z_run, z_to=lg.OPEN)["T"]     # unloaded
             r_nom = self._run_load()[0] or (self._limits()[0])
@@ -3951,8 +4076,10 @@ class LoopTab(QWidget):
         for i, (name, r) in enumerate(rows):
             w = r["worst"]
             cells = [name, _fmt(w["pm_hf_deg"], ".1f", "°"), _fmt(w["gm_hf_db"], ".1f", " dB"),
-                     _fmt(w["ms_db"], ".1f", " dB"), "yes" if w["stable"] else "no"]
+                     _fmt(w["ms_db"], ".1f", " dB"),
+                     "no" if not w["stable"] else "yes" if r["known"] else "not known"]
             tip = "\n".join(
+                f"{lab}: not known" if not (r["known"] or s["covered_hf"]) else
                 f"{lab}: PM_HF {_fmt(s['pm_hf_deg'], '.1f', '°')}, GM_HF "
                 f"{_fmt(s['gm_hf_db'], '.1f', ' dB')}, Ms {_fmt(s['ms_db'], '.1f', ' dB')}"
                 for lab, s in zip(res["loads"], r["per_load"]))

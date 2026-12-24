@@ -666,7 +666,8 @@ def summary_html(records, events, channels, duration=None, series=None, more=Non
         lines.append(f"<span style='color:{col}'><b>CH{ch + 1}</b></span>: {c['n']} events"
                      f"{rate} ({c['n_click']} clicks, {c['n_burst']} bursts"
                      + (f", {c['n_pulse']} mains pulses" if c["n_pulse"] else "")
-                     + f"; {c['n_only']} in this channel only)")
+                     # (nothing to compare with when one channel is logged: HB20-3)
+                     + (f"; {c['n_only']} in this channel only)" if len(channels) > 1 else ")"))
         if c["biggest"] is not None:
             b = c["biggest"]
             lines.append(f"&nbsp;&nbsp;biggest {fmt_v(b['peak'])} at {fmt_clock(b['t'])}")
@@ -883,7 +884,9 @@ def write_csv(path, page, cfg=None, setup=None):
         w.writerow(head)
         for ch in chs:
             c = s["ch"][ch]
-            w.writerow([f"CH{ch + 1}", "events", c["n"], "only this channel", c["n_only"],
+            # with one channel logged nobody knows whether the other had them (HB20-3)
+            only = c["n_only"] if len(chs) > 1 else ""
+            w.writerow([f"CH{ch + 1}", "events", c["n"], "only this channel", only,
                         "per minute", "" if c["rate"] is None else c["rate"],
                         "hum settled after (s)", "" if c["hum_settle"] is None
                         else c["hum_settle"], "mains pulses", c["n_pulse"]])

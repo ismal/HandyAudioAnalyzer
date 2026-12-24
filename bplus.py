@@ -38,7 +38,8 @@ from PySide6.QtWidgets import (
 import bplus_analysis as ba
 from dut_info import dut_rows
 from hs3_common import driver_error, generator_off, probe_factors
-from power_tab import MIN_GAIN, LogAxis, dead_channels, fmt_w, no_signal_reason
+from power_tab import (MIN_GAIN, PROBE_VRMS, LogAxis, dead_channels, fmt_w,
+                       no_signal_reason)
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, HS3_RANGES, Hs3Backend
 import theme
@@ -62,7 +63,14 @@ DEFAULT_NODES = (("Reservoir", ba.FIRST), ("After the choke", ba.LC),
 
 # sag
 FS_SAG, N_SAG = 97656.25, 65536         # 0.67 s, bin 1.5 Hz
-GAIN_VIN = 0.05                         # V pk: the first, small level
+GAIN_VIN = PROBE_VRMS * math.sqrt(2)    # V pk: the first, small level, as the THD vs power
+                                        # sweep: 50 mV pk gave 3 × Max. output power on an
+                                        # amplifier with a sensitive input (review HB20-9)
+FIRST_LOOK = 0.1                        # … with a tenth of it first: an instrument amplifier
+                                        # for 5 mV gave 18 W with Max. output power at 5 W
+CLIMB = 3.0                             # the drive goes up at most × this between two readings
+COMPRESSED = 0.05                       # clipping: the gain is this share or more below that
+                                        # of a smaller level (hard clipping: at 5.5 % THD)
 SAG_F_RANGE = (400.0, 5000.0)
 
 # where the probe factors are set (review BP11-7: there is no Settings → Probes)
@@ -1097,6 +1105,19 @@ class SagWorker(QThread):
                 break
         return x1, x2, r1, r2
 
+    def _read_gain(self, dev, fs, f, r1, rl1):
+        """(gain, r1) at the drive applied; the range goes up where CH1 clips."""
+        while True:
+            self._wait(0.3)
+            x1, _ = self._cap(dev)
+            if self._adopt(dev):
+                continue                     # a lower limit came in: read again
+            if float(np.max(np.abs(x1))) >= CLIP * r1 and r1 < rl1[-1]:
+                r1 = dev.set_range(r1 * 1.01, 0)
+                continue
+            a = self._applied
+            return (ba.sine_fit(x1, fs, f)[0] / a if a > 0 else 0.0), r1
+
     def _run(self, dev, fs):
         c = self.cfg
         tags = dict(run=c.run, simulated=bool(c.simulate))      # review BP11-3
@@ -1127,33 +1148,42 @@ class SagWorker(QThread):
         a = min(GAIN_VIN, c.gen_limit)
         if self._stop:
             raise InterruptedError
-        f = dev.start_gen("Sine", c.f, a)
-        self._applied = a
-        while True:
-            self._wait(0.3)
-            x1, _ = self._cap(dev)
-            if self._adopt(dev):
-                continue                     # a lower limit came in: read again
-            if float(np.max(np.abs(x1))) >= CLIP * r1 and r1 < rl1[-1]:
-                r1 = dev.set_range(r1 * 1.01, 0)
-                continue
-            break
+        f = dev.start_gen("Sine", c.f, FIRST_LOOK * a)
+        self._applied = FIRST_LOOK * a
+        gain, r1 = self._read_gain(dev, fs, f, r1, rl1)
+        # the whole of it only when it stays below the first level: a sensitive amplifier
+        # goes on from here (its output is far above CH1's noise)
+        if (gain * a) ** 2 / (2 * c.load) <= c.max_power / 100:
+            self._set_amp(dev, min(a, c.gen_limit))
+            gain, r1 = self._read_gain(dev, fs, f, r1, rl1)
         a = self._applied
-        amp, _, _ = ba.sine_fit(x1, fs, f)
-        gain = amp / a if a > 0 else 0.0
         if not gain >= MIN_GAIN:
             raise SettingsError(
                 f"No signal at CH1 (gain {gain:.3g} at {fmt_v(a)} pk): is CH1 on the "
                 "amplifier's output and the generator on its input? Is the amplifier on, "
                 "warmed up, with the volume up?")
         self._gain = gain
+        gains = [(a, gain)]                 # drive and gain of the levels so far
 
         for p_target in np.geomspace(c.max_power / 100, c.max_power, c.steps):
             self._adopt(dev)
             if p_target > c.max_power * 1.001:
                 break
             vpk = math.sqrt(2 * p_target * c.load)
+            # a gain read in the crossover notch of output tubes almost cut off at idle is far
+            # too low: the first level, planned at 1 % of Max. output power, was 2.8 × it. So
+            # up in small steps, with the gain read again at each
             a_want = vpk / gain
+            while a_want > CLIMB * self._applied * (1 + 1e-9) and 0 < self._applied < c.gen_limit:
+                self.status.emit(f"{fmt_w(p_target)}: setting the level…")
+                self._set_amp(dev, min(CLIMB * self._applied, c.gen_limit))
+                g, r1 = self._read_gain(dev, fs, f, r1, rl1)
+                if dead_channels(dict(v1=[g]), [0], expect=gain):
+                    a_want = self._applied      # a lead has come off: told below, and the
+                    break                       # drive goes no further
+                self._gain = gain = g
+                gains.append((self._applied, gain))
+                a_want = vpk / gain
             r1 = dev.set_range(min(1.3 * vpk, rl1[-1]), 0)
             self._set_amp(dev, min(a_want, c.gen_limit))
             while True:
@@ -1195,6 +1225,7 @@ class SagWorker(QThread):
                     "kept.")
             p_w = v_rms ** 2 / c.load
             thdn = 100 * res / v_rms if v_rms > 0 else float("nan")
+            thd = 100 * ba.harmonic_rms(x1, fs, f) / v_rms if v_rms > 0 else float("nan")
             if b_lost:
                 raise SettingsError(
                     f"No B+ at CH2: it reads {fmt_dc(sp['b_plus'])} where it was "
@@ -1202,15 +1233,22 @@ class SagWorker(QThread):
                     "on the chassis? If it is, the supply collapsed under load: switch off and "
                     "check the rectifier and the fuse. B+ sag stopped; the levels before are "
                     "kept.")
-            clipped = thdn > c.max_thd
-            sp.update(kind="step", p_w=p_w, v_rms=v_rms, vin=a, thdn_pct=thdn,
-                      clipped=clipped, capped=capped, max_power=c.max_power, **tags)
-            self.point.emit(sp)
+            # the harmonics alone, as the THD vs power sweep: with the hum in it (THD+N) a run
+            # ended at its first small level, read as full power (review HB20-2)
+            clipped = thd > c.max_thd
             if amp > 0 and a > 0:
                 gain = amp / a
                 self._gain = gain
+            # less gain than at a smaller level is clipping; less than at a larger one is the
+            # crossover notch (a first gain read in it sends the next level too high)
+            compressed = gain <= max((g for v, g in gains if v < a), default=0) * (1 - COMPRESSED)
+            gains.append((a, gain))
+            sp.update(kind="step", p_w=p_w, v_rms=v_rms, vin=a, thdn_pct=thdn, thd_pct=thd,
+                      clipped=clipped, compressed=compressed, capped=capped,
+                      max_power=c.max_power, **tags)
+            self.point.emit(sp)
             if clipped:
-                self.status.emit(f"Done: THD+N {thdn:.1f} % at {fmt_w(p_w)}, over the limit "
+                self.status.emit(f"Done: THD {thd:.1f} % at {fmt_w(p_w)}, over the limit "
                                  f"({c.max_thd:g} %)")
                 return
             if capped:
@@ -1224,7 +1262,8 @@ class SagWorker(QThread):
 # --------------------------------------------------------------------------- #
 # Sag: page
 # --------------------------------------------------------------------------- #
-SAG_COLS = ["Power", "Out V rms", "THD+N", "B+", "Sag", "Ripple at 2×mains", "At mains"]
+SAG_COLS = ["Power", "Out V rms", "THD", "THD+N", "B+", "Sag", "Ripple at 2×mains",
+            "At mains"]
 
 
 class SagPage(QWidget):
@@ -1333,15 +1372,16 @@ class SagPage(QWidget):
         idle, steps = self.split(self.points)
         k = ba.ripple_k(self.rectifier)
         self.table.setHorizontalHeaderLabels(
-            SAG_COLS[:5] + (["Ripple at 2×mains", "At mains"] if k == 2
-                            else ["Ripple at mains", "At 2×mains"]))
+            SAG_COLS[:-2] + (["Ripple at 2×mains", "At mains"] if k == 2
+                             else ["Ripple at mains", "At 2×mains"]))
         rows = ([idle] if idle else []) + steps
         self.table.setRowCount(len(rows))
         b0 = idle["b_plus"] if idle else None
         for r, p in enumerate(rows):
-            sag = (100 * (b0 - p["b_plus"]) / abs(b0)) if b0 else None
+            sag = ba.sag_pct(b0, p["b_plus"]) if b0 else None
             vals = ["no signal" if p["kind"] == "idle" else fmt_w(p["p_w"]),
                     "" if p["kind"] == "idle" else f"{p['v_rms']:.3g} V",
+                    "" if p.get("thd_pct") is None else f"{p['thd_pct']:.2f} %",
                     "" if p["thdn_pct"] is None else f"{p['thdn_pct']:.2f} %",
                     fmt_dc(p["b_plus"]), "" if sag is None else f"{sag:.1f} %",
                     fmt_v(p["lines"].get(k, 0.0)) if p["present"].get(k) else "–",
@@ -1370,7 +1410,8 @@ def sag_html(points, ref=None, rectifier=ba.FULL):
         if s["ripple_last"]:
             lines.append(f"ripple {fmt_v(s['ripple_last'])} rms at {fmt_w(s['p_last'])}")
         if s["p_clip"] is not None:
-            lines.append(f"clipping (THD+N over the limit) at {fmt_w(s['p_clip'])}")
+            lines.append(("clipping (THD over the limit)" if steps[-1].get("compressed", True)
+                          else "THD over the limit") + f" at {fmt_w(s['p_clip'])}")
     if ref:
         ri, rs = SagPage.split(ref)
         r = ba.sag_summary(rs, ri, rectifier)
@@ -1544,7 +1585,7 @@ class SagMode(QObject):
 
 SAG_CSV_HEADER = ["kind", "power_W", "out_Vrms", "gen_Vpk", "thdn_pct", "b_plus_V", "sag_pct",
                   "ripple_fr_Vrms", "line_1x_Vrms", "line_2x_Vrms", "clipped",
-                  "generator_limit"]
+                  "generator_limit", "thd_pct"]
 
 
 def write_sag_csv(path, points, cfg=None, setup=None, rectifier=ba.FULL):
@@ -1568,9 +1609,10 @@ def write_sag_csv(path, points, cfg=None, setup=None, rectifier=ba.FULL):
         w.writerow([])
         w.writerow(SAG_CSV_HEADER)
         for p in ([idle] if idle else []) + steps:
-            sag = 100 * (b0 - p["b_plus"]) / abs(b0) if b0 else ""
+            sag = ba.sag_pct(b0, p["b_plus"]) if b0 else ""
             w.writerow([p["kind"], p["p_w"], p["v_rms"], p["vin"],
                         "" if p["thdn_pct"] is None else p["thdn_pct"], p["b_plus"], sag,
                         p["lines"].get(k, 0.0), p["lines"].get(1, 0.0),
                         p["lines"].get(2, 0.0), "yes" if p.get("clipped") else "no",
-                        "yes" if p.get("capped") else "no"])
+                        "yes" if p.get("capped") else "no",
+                        "" if p.get("thd_pct") is None else p["thd_pct"]])
