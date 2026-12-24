@@ -43,6 +43,9 @@ DEFAULT_DURATION = 2
 CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 MAX_SNIPPETS = 400                  # events whose waveform is kept
 MAX_TABLE = 2000                    # rows in the events table (the newest)
+MAX_EVENTS = 20000                  # events kept one by one, so hours of them fill neither the
+MAX_PULSES = 2000                   # memory nor the page (review HB19-3); pulses in step with
+KEEP_EVERY_S = 10.0                 # the mains: then one this often; all are counted
 REDRAW_MS = 500
 SIM_TIME = 1.0                      # tests set 0: simulated time passes at once
 SIM_DEAD = 0.02                     # s between simulated records (the HS3's dead time)
@@ -52,11 +55,16 @@ def fmt_v(v):
     if v is None or not math.isfinite(v):
         return "–"
     a = abs(v)
-    if a >= 1:
-        return f"{v:.3g} V"
-    if a >= 1e-3:
+    if a >= 0.9995:                 # the unit of the rounded value: 0.9997 V is 1 V, not
+        return f"{v:.3g} V"         # 1e+03 mV (review OD19-3)
+    if a >= 0.9995e-3:
         return f"{v * 1e3:.3g} mV"
     return f"{v * 1e6:.3g} µV"
+
+
+def kind_text(e):
+    """An event's kind, for the table and the CSV."""
+    return "mains pulse" if e.get("pulse") else e["kind"]
 
 
 def fmt_clock(s):
@@ -193,7 +201,7 @@ class CrackleWorker(QThread):
             k = [1.0, 1.0] if c.simulate else list(dev.k)
             rng = {ch: dev.set_range(c.range * k[ch], ch) for ch in c.channels}
             tracker = ca.SigmaTracker()
-            tails, carries, kept = {}, {}, []
+            tails, carries, kept, near = {}, {}, [], []
             n_ev = 0
             t_end = 0.0                 # the end of the last record analysed
 
@@ -217,12 +225,15 @@ class CrackleWorker(QThread):
                     tails[ch], carries[ch] = st["tail"], st.pop("carry")
                     rec["ch"][ch] = st
                     rec["events"] += ev
-                # one at a stretch in the other channel that the next record judges comes
-                # with that record
-                evs = ca.mark_both(kept + rec["events"])
-                rec["events"], kept[:] = ca.hold_back(
-                    evs, [] if nxt is None else
-                    [e for v in carries.values() for e in ca.waiting(v)])
+                # one that a stretch in the other channel, which the next record judges, may
+                # put in both comes with that record; those given out before (near), and the
+                # stretch as it is now, count for the marks of the others
+                wait = ([] if nxt is None else
+                        [e for v in carries.values() for e in ca.waiting(v)])
+                evs = ca.mark_both(kept + rec["events"], near + (
+                    [v["event"] for v in carries.values() if "event" in v] if wait else []))
+                rec["events"], kept[:] = ca.hold_back(evs, wait)
+                near[:] = ca.still_near(near + rec["events"], kept + wait)
                 n_ev += len(rec["events"])
                 t_end = t_rec + n / fs
                 total = "" if c.duration is None else f" / {fmt_clock(c.duration)}"
@@ -232,7 +243,8 @@ class CrackleWorker(QThread):
             # The records are analysed in a second thread while the next one is captured, so
             # the analysis (about 0.2 s a record) does not add to the HS3's dead time between
             # records (review HB14-4). This thread alone uses the instrument and emits the
-            # signals; the analysis thread alone touches tracker, tails, carries, kept and n_ev.
+            # signals; the analysis thread alone touches tracker, tails, carries, kept, near
+            # and n_ev.
             todo = queue.Queue(maxsize=2)   # captured (t_rec, caps); None: the log ends
             done = queue.Queue()            # (record, status), or the analysis's error
 
@@ -423,7 +435,11 @@ class CracklePage(QWidget):
         if channels is not None:
             self.channels = list(channels)
         self.records = []
-        self.events = []
+        self.events = []                # those kept one by one; more: the tally of the rest
+        self.more = None
+        self._kept, self._next = [0, 0], [0.0, 0.0]     # crackle, mains pulses (see _keep)
+        self._finder = ca.PulseFinder()
+        self._renamed = False
         self._reset_series()
         self.duration = duration
         self.elapsed = 0.0
@@ -447,15 +463,39 @@ class CracklePage(QWidget):
         self._ev_pts = {(ch, both): ([], []) for ch in (0, 1) for both in (False, True)}
         self._items = None
 
+    def _keep(self, events):
+        """Those of a record's events to keep one by one: the first MAX_EVENTS, and of pulses
+        in step with the mains the first MAX_PULSES, then one (with what is there in the
+        other channel) every KEEP_EVERY_S, so the time line goes on. The others are only
+        counted (review HB19-3)."""
+        keep = []
+        for pulses, most in enumerate((MAX_EVENTS, MAX_PULSES)):
+            part = sorted((e for e in events if bool(e["pulse"]) == bool(pulses)),
+                          key=lambda e: e["t"])
+            if part and self._kept[pulses] >= most:
+                first, more = part[0], part
+                part = []
+                if first["t"] >= self._next[pulses]:
+                    self._next[pulses] = first["t"] + KEEP_EVERY_S
+                    part = [e for e in more if ca.touch(e, first)]
+                    more = [e for e in more if not ca.touch(e, first)]
+                self.more = ca.tally(more, self.more)
+            self._kept[pulses] += len(part)
+            keep += part
+        return sorted(keep, key=lambda e: e["t"])
+
     def add_record(self, rec):
-        self.records.append(rec)
-        self.events += rec["events"]
+        # without its events: those that are only counted would stay in the memory
+        self.records.append({k: v for k, v in rec.items() if k != "events"})
+        self._renamed |= self._finder.add(rec["ch"], rec["events"])
+        new = self._keep(rec["events"])
+        self.events += new
         for ch, st in rec["ch"].items():
             ser = self.series[ch]
             ser["t"].append(rec["t"])
             for key in ("hum", "noise", "dc"):
                 ser[key].append(st[key])
-        for e in rec["events"]:        # "both" is set by the worker before the record comes
+        for e in new:                  # "both" is set before (the worker, the finder)
             xs, ys = self._ev_pts[(e["ch"], e["both"])]
             xs.append(e["t"] / 60)
             ys.append(e["peak"])
@@ -520,7 +560,7 @@ class CracklePage(QWidget):
         self._span.set_span(self.elapsed / 60 if self.records else None)
         self._fill_table()
         self.summary.setText(summary_html(self.records, self.events, self.channels,
-                                          self.duration, self.series))
+                                          self.duration, self.series, self.more))
 
     def _ch_cols(self):
         return [QColor(theme_color(c)) for c in CH_COLORS[:2]]
@@ -563,13 +603,16 @@ class CracklePage(QWidget):
             if [c.name() for c in cols] != self._row_cols:
                 self.recolour()
             have = t.rowCount()
+            if self._renamed:               # events before turned out to be mains pulses
+                self._renamed = False
+                for r in range(have):
+                    t.item(r, 4).setText(self._kind(ev[r]))
             t.setRowCount(len(ev))
             for r in range(have, len(ev)):
                 e = ev[r]
                 vals = [fmt_clock(e["t"]) + f".{int((e['t'] % 1) * 1000):03d}",
                         "both" if e["both"] else f"CH{e['ch'] + 1}", fmt_v(e["peak"]),
-                        f"{e['dur'] * 1e3:.1f} ms",
-                        e["kind"] + (" (clipped)" if e["clipped"] else "")]
+                        f"{e['dur'] * 1e3:.1f} ms", self._kind(e)]
                 for c, v in enumerate(vals):
                     it = QTableWidgetItem(v)
                     if c == 1:
@@ -581,6 +624,10 @@ class CracklePage(QWidget):
             t.blockSignals(False)
         if sel is not None and self._selected_event() is not sel:
             self._show_snippet()
+
+    @staticmethod
+    def _kind(e):
+        return kind_text(e) + (" (clipped)" if e["clipped"] else "")
 
     def _show_snippet(self):
         self.snip_plot.clear()
@@ -598,17 +645,17 @@ class CracklePage(QWidget):
         if "snippet_hp" in e:
             self.snip_plot.plot(t, np.asarray(e["snippet_hp"], float),
                                 pen=pg.mkPen(CH_COLORS[e["ch"]], width=1.2))
-        self.snip_label.setText(f"CH{e['ch'] + 1} at {fmt_clock(e['t'])}: {e['kind']}, peak "
-                                f"{fmt_v(e['peak'])}, {e['dur'] * 1e3:.1f} ms"
+        self.snip_label.setText(f"CH{e['ch'] + 1} at {fmt_clock(e['t'])}: {kind_text(e)}, "
+                                f"peak {fmt_v(e['peak'])}, {e['dur'] * 1e3:.1f} ms"
                                 + (" — also in the other channel" if e["both"] else "")
                                 + "<br><span style='color:#888'>grey: the output; colour: "
                                 "above 1 kHz (what is detected)</span>")
 
 
-def summary_html(records, events, channels, duration=None, series=None):
+def summary_html(records, events, channels, duration=None, series=None, more=None):
     if not records:
         return "Start the log: the result appears here."
-    s = ca.summarize(records, events, channels, series=series)
+    s = ca.summarize(records, events, channels, series=series, more=more)
     lines = [f"<b>Logged {ca.fmt_minutes(s['elapsed'])}</b>"
              + ("" if duration is None else f" of {ca.fmt_minutes(duration)}")
              + (f" · {100 * s['coverage']:.0f} % recorded" if s["coverage"] else "")]
@@ -617,8 +664,9 @@ def summary_html(records, events, channels, duration=None, series=None):
         col = CH_COLORS[ch]
         rate = "" if c["rate"] is None else f", {c['rate']:.2f}/min"
         lines.append(f"<span style='color:{col}'><b>CH{ch + 1}</b></span>: {c['n']} events"
-                     f"{rate} ({c['n_click']} clicks, {c['n_burst']} bursts; "
-                     f"{c['n_only']} in this channel only)")
+                     f"{rate} ({c['n_click']} clicks, {c['n_burst']} bursts"
+                     + (f", {c['n_pulse']} mains pulses" if c["n_pulse"] else "")
+                     + f"; {c['n_only']} in this channel only)")
         if c["biggest"] is not None:
             b = c["biggest"]
             lines.append(f"&nbsp;&nbsp;biggest {fmt_v(b['peak'])} at {fmt_clock(b['t'])}")
@@ -628,10 +676,19 @@ def summary_html(records, events, channels, duration=None, series=None):
                          f"DC {fmt_v(c['dc_first'])} → {fmt_v(c['dc_last'])}")
     if len(channels) > 1:
         lines.append(f"<b>Both channels at once</b>: {s['n_both']}")
+    if more is not None:
+        lines.append(listed_text(events, s))
     for level, text in ca.verdict(s, channels):
         col = {"ok": "#2a8a2a", "warn": "#c07000", "bad": "#c62828"}.get(level)
         lines.append(f"<span style='color:{col}'>{text}</span>" if col else text)
     return "<br>".join(lines)
+
+
+def listed_text(events, summary):
+    n = sum(c["n"] for c in summary["ch"].values())
+    return (f"{len(events)} of the {n} events are listed one by one, the others only counted "
+            f"(from {MAX_EVENTS} events or {MAX_PULSES} mains pulses on, one every "
+            f"{KEEP_EVERY_S:g} s is listed).")
 
 
 # --------------------------------------------------------------------------- #
@@ -815,7 +872,7 @@ EVENT_HEADER = ["time_s", "channel", "both_channels", "kind", "peak_V", "duratio
 
 def write_csv(path, page, cfg=None, setup=None):
     chs = page.channels
-    s = ca.summarize(page.records, page.events, chs)
+    s = ca.summarize(page.records, page.events, chs, more=page.more)
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerows(dut_rows(setup))
@@ -829,8 +886,10 @@ def write_csv(path, page, cfg=None, setup=None):
             w.writerow([f"CH{ch + 1}", "events", c["n"], "only this channel", c["n_only"],
                         "per minute", "" if c["rate"] is None else c["rate"],
                         "hum settled after (s)", "" if c["hum_settle"] is None
-                        else c["hum_settle"]])
+                        else c["hum_settle"], "mains pulses", c["n_pulse"]])
         w.writerow(["both channels at once", s["n_both"]])
+        if page.more is not None:
+            w.writerow([listed_text(page.events, s)])
         w.writerow([])
         w.writerow(["time_s"] + [f"CH{ch + 1}_{q}" for ch in chs
                                  for q in ("dc_V", "hum_Vrms", "noise_Vrms", "clipped")])
@@ -844,5 +903,5 @@ def write_csv(path, page, cfg=None, setup=None):
         w.writerow([])
         w.writerow(EVENT_HEADER)
         for e in sorted(page.events, key=lambda e: (e["t"], e["ch"])):
-            w.writerow([e["t"], f"CH{e['ch'] + 1}", "yes" if e["both"] else "no", e["kind"],
+            w.writerow([e["t"], f"CH{e['ch'] + 1}", "yes" if e["both"] else "no", kind_text(e),
                         e["peak"], e["dur"] * 1e3, "yes" if e["clipped"] else "no"])

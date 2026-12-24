@@ -9,10 +9,11 @@ Wiring (one direction at a time; amplifier on, dummy loads on both outputs):
 
 Crosstalk = V(CH2) / V(CH1), from the Bode transfer measurement (bode_hs3.measure_point:
 sine fit with the mains-hum terms fitted away), averaged as complex numbers. Fitting at the
-known frequency is synchronous detection, so the amplifier's own hum and noise at the
-undriven output average out and crosstalk reads down to about −100 dB. With several averages
-the scatter of the complex readings gives each point's noise floor: a point not clearly above
-it is drawn as an upper limit (▽ "below ...").
+known frequency is synchronous detection, so the amplifier's own noise at the undriven output
+averages out and crosstalk reads down to about −100 dB. Hum exactly at the test frequency does
+not: a point on a mains harmonic is measured a few Hz beside it (bode_hs3.clear_of_mains). With
+several averages the scatter of the complex readings gives each point's noise floor: a point
+not clearly above it is drawn as an upper limit (▽ "below ...").
 
 Three stored curves: Left → Right, Right → Left, and the HS3's own floor (generator to CH1,
 CH2 shorted), which is the limit of the measurement.
@@ -391,6 +392,9 @@ class CrosstalkWorker(QThread):
         try:
             self.status.emit("Opening instrument…")
             dev = SimCrosstalk(c.direction, c.resolution) if c.simulate else bode_hs3.HS3(c.resolution)
+            if c.simulate:
+                dev.mains = getattr(c, "mains", 0) or dev.mains
+            c.mains_cleared = True                  # measure_point: see clear_of_mains below
             if self._stop:                          # stopped while opening (BIC7-8)
                 self.status.emit("Stopped")
                 return
@@ -567,7 +571,11 @@ class CrosstalkWorker(QThread):
                 if start < self._amp:
                     self._set_amp(dev, start)
                 state["g_pt"] = None              # no gain measured at this frequency yet
-                f_act = dev.set_frequency(f)
+                # off a mains harmonic, where the hum would read as crosstalk (TS19-1); the
+                # ends of the sweep outwards, so that it still spans what was asked for
+                f_set = bode_hs3.clear_of_mains(
+                    dev, f, c, -1 if i == 0 else 1 if i == len(c.freqs) - 1 else 0)
+                f_act = dev.set_frequency(f_set)
                 wait_here(0.03 if c.simulate else 0.05 + 5.0 / f_act)
                 # the gain falls at the band edges: re-level each frequency to the same
                 # output power (the crosstalk is relative, but the supply coupling is not)
@@ -617,7 +625,8 @@ class CrosstalkWorker(QThread):
                 xt_db, phase, measured = crosstalk_point(hs)
                 m, se = average_complex(hs)
                 self.point.emit(dict(
-                    dir=c.direction, run=c.run, freq=f_act, db=xt_db, phase=phase,
+                    dir=c.direction, run=c.run, freq=f_act,
+                    asked=f if f_set != f else None, db=xt_db, phase=phase,
                     measured=measured, H=m, se=se, v1=v1, gen_vpk=amp_avg,
                     power=v1 * v1 / 2 / c.load, load=c.load, clip=clip,
                     captures=caps, range1=rng[0], range2=rng[1], low_cause=why))
@@ -1030,6 +1039,9 @@ class CrosstalkTab(QWidget):
                              "the real crosstalk may be lower.")
         if any(not p["measured"] for d in (0, 1, 2) for p in self.data[d]):
             lines.append("<span style='color:gray'>▽ / &lt; : in the noise, an upper limit</span>")
+        note = bode_hs3.moved_note([p for d in (0, 1, 2) for p in self.data[d]])
+        if note:
+            lines.append(f"<span style='color:gray'>{note}</span>")
         self.summary.setText("<br>".join(lines))
 
     def _on_mouse(self, pos):

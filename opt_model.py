@@ -56,10 +56,12 @@ SIM_N = 25.0
 
 
 def z_secondary(f, p):
-    """The model's impedance at the secondary (primary open), complex, for f (Hz)."""
+    """The model's impedance at the secondary (primary open), complex, for f (Hz); with rl in
+    p a load across the secondary (series_f)."""
     s = 2j * np.pi * np.asarray(f, float)
     ysh = 1 / (s * p["lm"]) + 1 / p["rc"] + s * p["c"]
-    return p["rw"] + s * p["ll"] + 1 / ysh
+    z = p["rw"] + s * p["ll"] + 1 / ysh
+    return 1 / (1 / z + 1 / p["rl"]) if "rl" in p else z
 
 
 def z_from_h(h, rs, y_scope=0.0):
@@ -188,6 +190,16 @@ def fit(f, z):
 
 
 PARALLEL_ONLY = dict(rw=1e-12, ll=1e-15, c=1e-18)   # series_f: only Lm and Rc left
+LOAD_KEYS = ("rw", "ll", "lm", "c", "rl")           # … or a load across all of the winding
+SERIES_LEFT = 3.0          # … a winding leaves at most this × the points' uncertainty (rms) of
+                           # the misfit it explains; hum on some of the points, read as if they
+                           # were sure, leaves more (review OD19-1). Simulated shorted turns
+                           # close to pickup's shape (eddy currents, a core that depends on the
+                           # level, up to 30 mV of hum on CH2) leave 0.2-2.6 ×, a floating tip
+                           # with 10-400 mV of hum mostly 3.5-80 ×. A load of 2-7 Ω left on,
+                           # read through a ×10 probe, leaves up to 7.6 × as a low Rc (of 32
+                           # taken for pickup half over 4 ×), but 0.5-4.4 × as the load it is
+                           # (half below 1.7 ×): hence LOAD_KEYS
 
 
 def series_f(f, z, sigma=None):
@@ -195,11 +207,14 @@ def series_f(f, z, sigma=None):
     through a picofarad reads (H / (1 - H), a first-order high pass): the improvement its
     winding resistance, leakage and winding capacitance bring, per value, over the misfit
     left. An F statistic: about 1 where they only absorb noise, far more for a winding. 0
-    where they explain less than half of the misfit: a winding explains nearly all of it, hum
-    on a few points is no winding. sigma: each point's relative uncertainty (real and
-    imaginary part), so that a point counts as well as it was read; only what exceeds it is
-    misfit then, and what is left counts as sigma at least. None: every point alike (review
-    OD17-2, OD18-1). ValueError without an inductance at the low end or with too few points."""
+    where they explain less than half of the misfit, or leave more than SERIES_LEFT × the
+    uncertainty: a winding explains nearly all of it, hum on some of the points is no winding
+    (review OD19-1). A load left on counts as a winding too, where it reads the dip that the
+    leakage and the winding capacitance make across it. sigma: each point's relative
+    uncertainty (real and imaginary part), so that a point counts as well as it was read; only
+    what exceeds it is misfit then, and what is left counts as sigma at least. None: every
+    point alike (review OD17-2, OD18-1). ValueError without an inductance at the low end or
+    with too few points."""
     f, z, s = _clean(f, z, np.ones(len(f)) if sigma is None else sigma)
     if len(f) < MIN_POINTS:
         raise ValueError(f"too few points ({len(f)}; at least {MIN_POINTS})")
@@ -212,9 +227,22 @@ def series_f(f, z, sigma=None):
     p1 = dict(rw=0.03 * abs(z[0]), ll=0.03 * rc / (2 * math.pi * f[-1]), lm=lm, rc=rc,
               c=0.03 / (2 * math.pi * f[-1] * rc))
     c1 = min(_lm(f, z, np.log([p[k] for k in KEYS]), weight=w)[2] for p in (p0, p1))
+    # a load of a few ohms left on is not Rc: it sits across the leakage as well, whose series
+    # resonance with C cuts a dip into the flat part. It was taken for pickup (the check of
+    # OD19-1). The start has the dip at the lowest reading there. A fit whose leakage is not
+    # well below Lm is no load: hum on pickup can fit so, mostly with the "dip" at 4-90 Hz
+    flat = f > 3 * rc / (2 * math.pi * lm)
+    if flat.any():
+        wd = 2 * math.pi * f[flat][np.argmin(np.abs(z[flat]))]
+        x, _, cl = _lm(f, z, np.log([0.03 * rc, rc / wd, lm, 1 / (wd * rc), rc]), LOAD_KEYS,
+                       dict(rc=math.inf), w)
+        if x[1] < x[2] - math.log(10):
+            c1 = min(c1, cl)
     dof = 2 * len(f) - len(KEYS)
     left, gain, misfit = c1 / dof, max(0.0, c0 - c1), c0
     if sigma is not None:
+        if left > SERIES_LEFT ** 2:
+            return 0.0
         left, misfit = max(left, 1.0), c0 - dof
     if gain < 0.5 * misfit:
         return 0.0
@@ -286,28 +314,30 @@ def _cross(f, db, i, j):
 
 
 # ------------------------------------------------------------------------ report
+# the unit is chosen from the value as it is printed, rounded to three digits: 0.9998 mH reads
+# '1 mH', not '1e+03 µH' (review OD19-3)
 def fmt_h(v):
-    if v >= 1:
+    if v >= 0.9995:
         return f"{v:.3g} H"
-    if v >= 1e-3:
+    if v >= 0.9995e-3:
         return f"{v * 1e3:.3g} mH"
     return f"{v * 1e6:.3g} µH"
 
 
 def fmt_c(v):
-    if v >= 1e-6:
+    if v >= 0.9995e-6:
         return f"{v * 1e6:.3g} µF"
-    if v >= 1e-9:
+    if v >= 0.9995e-9:
         return f"{v * 1e9:.3g} nF"
     return f"{v * 1e12:.3g} pF"
 
 
 def fmt_r(v):
-    if v >= 1e6:
+    if v >= 0.9995e6:
         return f"{v / 1e6:.3g} MΩ"
-    if v >= 1e3:
+    if v >= 0.9995e3:
         return f"{v / 1e3:.3g} kΩ"
-    if v >= 1:
+    if v >= 0.9995:
         return f"{v:.3g} Ω"
     return f"{v * 1e3:.3g} mΩ"
 
@@ -315,7 +345,9 @@ def fmt_r(v):
 def fmt_f(v):
     if v is None:
         return "–"
-    if v >= 1e3:
+    if v >= 0.9995e6:                # a leakage resonance estimated above the sweep
+        return f"{v / 1e6:.3g} MHz"
+    if v >= 0.9995e3:
         return f"{v / 1e3:.3g} kHz"
     return f"{v:.3g} Hz"
 
@@ -347,9 +379,11 @@ def model_warnings(res, rl):
     CSV, review OD14-4): a fit shown in red, and an Rc low against the load rl."""
     out = []
     if fit_colour(res) == BAD:
-        # the phase counts as well (review OT11-3); a shorted turn fits, see Rc below
-        out.append("The model does not fit well: a load or a Zobel left on the secondary, "
-                   "or a second resonance. The values are rough.")
+        # the phase counts as well (review OT11-3), and Lm that changes along the sweep with
+        # the core's flux fits badly too (review OD19-2); a shorted turn fits, see Rc below
+        out.append("The model does not fit well: a load or a Zobel left on the secondary, a "
+                   "second resonance, or a core whose permeability depends on the level (a "
+                   "sweep at a lower generator level then fits better). The values are rough.")
     k = rc_low(res["p"], rl)
     if k is not None:
         # a shorted turn or a load fits perfectly as a low Rc (review OT11-2)

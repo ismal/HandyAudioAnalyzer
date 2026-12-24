@@ -120,10 +120,10 @@ def fmt_freq_precise(f):
 def fmt_volt(v):
     if v != v:
         return "–"
-    a = abs(v)
     for div, unit in ((1, "V"), (1e-3, "mV"), (1e-6, "µV")):
-        if a >= div * 0.999999:
-            return f"{v / div:.4g} {unit}"
+        text = f"{v / div:.4g}"
+        if abs(float(text)) >= 1:       # the rounded value: 0.99996 V is 1 V, not 1000 mV
+            return f"{text} {unit}"
     return f"{v / 1e-9:.4g} nV"
 
 

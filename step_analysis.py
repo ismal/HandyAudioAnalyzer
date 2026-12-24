@@ -14,6 +14,9 @@ Square wave
              f_L = 2 f atanh(tilt) / π (below a tilt of 99.9 %), and the bandwidth equivalent of
              the rise time 0.35 / t_r. A plateau that decays within a few % of the half period
              (f_L above ≈ 6 f) has no level at the edge: overshoot NaN, no rise time.
+             Above 1 kHz a plateau that still rings when the next edge comes is fitted together
+             with its ringing (a damped sine); where the half period is too short for that,
+             "unsettled": no figures, and the waveform's peak as the level.
 
 Oscillation check
   oscillation()
@@ -105,11 +108,17 @@ def edges(x, rising=True):
     return np.array(out)
 
 
-def period_fit(e):
-    """(t0, period) from edge positions: a straight line through them."""
+def period_fit(e, p0=None):
+    """(t0, period) from edge positions: a straight line through them. p0: the period in
+    samples where the generator's frequency is known. It only numbers the edges; the median
+    distance does that without it, but an oscillation of 5 % on the output moves the edges
+    by so much at 20 kHz that the numbers slipped and the periods were averaged out of step:
+    the level read down to 0.06 of the truth (review TS19-3, second check). Edges in noise may
+    all lie within half of it: the median then, or the line had one number for all of them."""
     if len(e) < 2:
         return None, None
-    p0 = float(np.median(np.diff(e)))
+    if p0 is None or e[-1] - e[0] <= 0.5 * p0:
+        p0 = float(np.median(np.diff(e)))
     k = np.round((e - e[0]) / p0)
     p, t0 = np.polyfit(k, e, 1)
     return float(t0), float(p)
@@ -231,6 +240,22 @@ SETTLE_OS = 2.0           # %: a slow edge with less overshoot settles as an exp
 SETTLE_TAU = (0.15, 1.0)  # with the plateau, its τ within these multiples of the rise time
 LEVEL_CURVE = 0.5         # square_metrics(): a plateau line bent more than this is not tilt
 LEVEL_OS = 25.0           # %: above this without ringing an "overshoot" is an LF decay
+FLAT_MAX = 2.0            # %: above TILT_MAX_F a late plateau that moves more is not flat, and
+FLAT_AGREE = 0.01         # its median must be this close to a level fitted with the ringing
+RINGFIT_FROM = 0.1        # _ring_plateau(): the window's earliest start and its shortest
+RINGFIT_MIN = 0.15        # length, in half periods, and its points;
+RINGFIT_N = 200
+RINGFIT_GAIN = 2.5        # the fitted level's noise gain up to which it is known (a slow
+RINGFIT_SEARCH = 8.0      # sine can stand for a level; searched up to this),
+RINGFIT_RMS = 0.03        # the misfit allowed, of the step, and a slope is only taken when it
+RINGFIT_TILT = 0.33       # lowers the misfit to this;
+RINGFIT_ZETA = 0.55       # damped more than this there is no second cycle to call ringing
+RINGFIT_CUT = 0.15        # the fit without this part of the window at either end gives a
+RINGFIT_SAME = 0.02       # level within this part of the step, or it is not known;
+RINGFIT_HUMP = 0.07       # nor is it when this much of the step stands above it with no turn
+RINGFIT_TURN = 0.005      # back up of this much after it: one hump into the next edge
+EDGE_PLAIN = 0.45         # a plain edge: its 25 … 75 % take this part of its 10 … 90 % time,
+PLAIN_CLEAR = 0.7         # and it is over this many of that time before and after its middle
 
 
 def _ring_bins(e, dt, zeta_max=1.0):
@@ -475,6 +500,202 @@ def _edge(y2, e0, e1, before, after, dt):
                 tilt=tilt, step=a, ring_left=left, top=hi)
 
 
+def _ring_batch(v, k, h, w, a, tilt=None):
+    """Least squares of the two half periods v (2, len(k)) as a level (with tilt, the plateau's
+    droop at k: and that) and a damped sine each, the ringing's frequency and decay common to
+    both, for many of them at once: w, a in radians and 1/e per half period h; k: bins after
+    the edge. Returns the residual sums of squares, the coefficients (n, 3 or 4, 2: level,
+    [droop,] cos, sin) and the noise gain of the level (1: that of the plain mean)."""
+    env, ph = np.exp(-np.outer(a, (k - k[0]) / h)), np.outer(w, k / h)
+    one = np.ones_like(env)
+    x = np.stack([one] + ([] if tilt is None else [one * tilt])
+                 + [env * np.cos(ph), env * np.sin(ph)], 1)
+    g, b = x @ x.transpose(0, 2, 1), x @ v.T
+    d = np.sqrt(np.einsum("nii->ni", g))
+    gn = g / d[:, :, None] / d[:, None, :] + 1e-12 * np.eye(x.shape[1])
+    c = np.linalg.solve(gn, b / d[:, :, None]) / d[:, :, None]
+    return (np.sum(v * v) - np.einsum("nij,nij->n", b, c), c,
+            np.sqrt(np.linalg.inv(gn)[:, 0, 0]))
+
+
+def _unflat(y2, e_r, e_f, m, edge, step, plain=0.0):
+    """How far the late plateaus are from flat: their peak to peak from the middle of the half
+    period on, % of the step (smoothed against noise; the larger of the two). plain: the length
+    of a plain edge (_plain_edge), then all between the two edges."""
+    out = 0.0
+    for e0, h in ((e_r, e_f - e_r), (e_f, m - (e_f - e_r))):
+        # up to where the next edge starts, 1.2 rise times before its mid crossing
+        end = max(0.6 * h, min(0.95 * h, h - 1.2 * edge))
+        start = 0.5 * h
+        if plain:
+            start, end = PLAIN_CLEAR * plain, h - PLAIN_CLEAR * plain
+            if end - start < EDGE_MIN_FIT * h:
+                return math.inf
+        v = y2[int(e0 + start):int(e0 + end)]
+        nb = max(1, len(v) // 20)
+        if len(v) > nb + 1:
+            # 20 averages of noise spread over 4 … 5 of their sigma: 6 are no ringing (a gain
+            # capture of 5 mV in 2 mV of noise)
+            noise = float(np.std(np.diff(v))) / math.sqrt(2 * nb)
+            v = np.convolve(v, np.ones(nb) / nb, mode="valid")
+            out = max(out, (float(np.ptp(v)) - 6 * noise) / step * 100)
+    return out
+
+
+def _edge_bins(y2, e_r, e_f, m, r, f, dt):
+    """The edges' length in bins, for a plateau that may not be flat: the rise time is measured
+    against it and can be far off (a 90 % point on the ringing's back), 0.6 of the time to the
+    first peak bounds it."""
+    n = max(1, int(0.9 * min(e_f - e_r, m - (e_f - e_r))))      # noise: two edges in one bin
+    to_peak = max(int(np.argmax(y2[int(e_r):int(e_r) + n])),
+                  int(np.argmin(y2[int(e_f):int(e_f) + n]))) + 1
+    return min(max([e["rise"] / dt for e in (r, f) if e["rise"]], default=math.inf),
+               0.6 * to_peak)
+
+
+def _plain_edge(y2, e_r, e_f, m, r, f, dt):
+    """The edges' length in bins where both are plain ones, their middle half taking its share
+    of the time, or 0. A slow or a slew-limited edge is longer than _edge_bins' bound: the
+    fit's window reached into the next edge and found ringing that is not there, 15 … 20 %
+    above a level that much too low (review TS19-3, repair)."""
+    n = int(0.5 * min(e_f - e_r, m - (e_f - e_r)))
+    for e, e0, sign in ((r, e_r + m, 1), (f, e_f, -1)):
+        if not e["rise"]:
+            return 0.0
+        v = (sign * y2[int(e0 - n):int(e0 + n)] - e["top"]) / e["step"] + 1
+        up, down = np.where(v[n:] >= 0.75)[0], np.where(v[:n + 1] <= 0.25)[0]
+        if not (len(up) and len(down)) or n + up[0] - down[-1] < EDGE_PLAIN * e["rise"] / dt:
+            return 0.0
+    return max(r["rise"], f["rise"]) / dt
+
+
+def _droops(y2, e_r, e_f, m, edge, step):
+    """True where both plateaus fall in a straight line from the edge to the next one, within
+    1 % of the step: LF tilt, not ringing."""
+    for e0, h, sign in ((e_r, e_f - e_r, 1), (e_f, m - (e_f - e_r), -1)):
+        v = sign * y2[int(e0 + max(edge, RINGFIT_FROM * h)):int(e0 + h - 1.2 * edge)]
+        if len(v) < max(EDGE_MIN_FIT * h, 8):
+            return False
+        c = np.polyfit(np.arange(len(v)), v, 1)
+        nb = max(1, len(v) // 20)
+        r = np.convolve(v - np.polyval(c, np.arange(len(v))), np.ones(nb) / nb, mode="valid")
+        if c[0] >= 0 or np.std(r) > FLAT_AGREE * step:
+            return False
+    return True
+
+
+def _ring_plateau(y2, e_r, e_f, m, edge):
+    """The plateaus of a square wave that still rings (or settles) when the next edge comes,
+    from a level and a damped sine fitted to both half periods, or None where the half period
+    does not tell the level (review TS19-3). edge: the edges' length in bins; the window is
+    from one of it after the mid crossing to 1.2 of it before the next. Returns the plateaus
+    and the ringing on them (high, low, ring_r, ring_f: functions of the bins after the
+    edge), the ringing's w, a per bin, its amplitude at the start of the window and whether
+    the waveform bears the level out."""
+    h = min(e_f - e_r, m - (e_f - e_r))
+    k0, k1 = max(edge, RINGFIT_FROM * h), h - 1.2 * edge
+    if k1 - k0 < max(RINGFIT_MIN * h, 8):
+        return None
+    k = np.linspace(k0, k1, min(RINGFIT_N, int(k1 - k0)))
+    nb = max(1, int(k[1] - k[0]))                    # the bins between two points: averaged
+    ys = np.convolve(y2, np.ones(nb) / nb, mode="same")
+    at = np.arange(len(y2)) - 0.5 * ((nb - 1) % 2)   # an even number is centred half a bin off
+    v = np.stack([np.interp(e_r + k, at, ys), np.interp(e_f + k, at, ys)])
+
+    def droop(n, q):
+        """An LF corner's decay by q per half period: from 0 in the middle of the window, its
+        slope there 1 per half period (a straight line read the level at the edge 5 % low with
+        a corner at a fifth of the frequency)."""
+        u = (np.asarray(n, float) - 0.5 * (k0 + k1)) / h
+        return np.expm1(q * u) / q if abs(q) > 1e-6 else u
+
+    def best(kk, vv, w, a, q):
+        ww, aa = (x.ravel() for x in np.meshgrid(w, a))
+        rss, c, gain = _ring_batch(vv, kk, h, ww, aa, None if q is None else droop(kk, q))
+        i = int(np.argmin(np.where(gain > RINGFIT_SEARCH, np.inf, rss)))
+        return ww[i], aa[i], c[i], float(gain[i]), max(float(rss[i]), 0.0)
+
+    def refine(kk, vv, w, a, q, dw, da, n):
+        for _ in range(n):
+            w, a, c, gain, rss = best(kk, vv, np.maximum(w + np.linspace(-dw, dw, 5), 0.3),
+                                      a * np.exp(np.linspace(-da, da, 5)), q)
+            dw, da = 0.4 * dw, 0.4 * da
+        return w, a, c, gain, rss
+
+    def fit(q):
+        # up to 15 cycles per half period: faster ringing the late median averages out
+        s = max(1, len(k) // 100)
+        w, a = best(k[::s], v[:, ::s],
+                    np.arange(1.0, min(30 * math.pi, 2 * math.pi * h / 8), 1.2),
+                    np.geomspace(0.3, 14.0, 8), q)[:2]
+        w, a, c, gain, rss = refine(k, v, w, a, q, 1.2, 0.55, 8)
+        step = float(c[0, 0] - c[0, 1])
+        rms = math.sqrt(rss / (2 * len(k)))
+        return (step > 0 and gain <= RINGFIT_GAIN and rms <= RINGFIT_RMS * step), w, a, c, rms
+
+    # with LF tilt the plateau slopes under the ringing; a slope the window cannot tell from
+    # the ringing is left out
+    q, (ok, w, a, c, rms) = None, fit(None)
+    tilted = fit(0.0)
+    if tilted[0] and (not ok or tilted[-1] < RINGFIT_TILT * rms):
+        q, (ok, w, a, c, rms) = 0.0, tilted
+        for _ in range(2):
+            q = float(np.clip((c[1, 0] - c[1, 1]) / (c[0, 0] - c[0, 1]), -6, 6))
+            w, a, c = refine(k, v, w, a, q, 0.6, 0.3, 4)[:3]
+    if not ok:
+        return None
+
+    def level(j):
+        slope = 0.0 if q is None else c[1, j]
+        return lambda n: c[0, j] + slope * droop(n, q or 0.0)
+
+    # A slow amplifier's half period is one hump that falls into the next edge: a level and a
+    # ringing fit that as well, 15 … 20 % below what the output reaches, and the generator was
+    # raised by that much. The level counts when the waveform turns back up after its highest
+    # point, as ringing does, and when the fit without either end of the window finds the same
+    # (review TS19-3, repair)
+    step, sure = float(c[0, 0] - c[0, 1]), True
+    n = np.arange(int(h))
+    nb = max(1, int(h / 25))                         # noise turns up and down as well
+    ys = np.convolve(y2, np.ones(nb) / nb, mode="same")
+    for e0, j, sign in ((e_r, 0, 1), (e_f, 1, -1)):
+        above = sign * (ys[int(e0) + n] - level(j)(n))
+        rest = above[int(np.argmax(above)):]
+        if np.max(above) > RINGFIT_HUMP * step \
+                and np.max(rest - np.minimum.accumulate(rest)) < RINGFIT_TURN * step:
+            sure = False
+    cut = int(RINGFIT_CUT * len(k))
+    for part in (slice(cut, None), slice(None, -cut)) if sure else ():
+        c_part = refine(k[part], v[:, part], w, a, q, 0.6, 0.3, 5)[2]
+        sure = sure and np.max(np.abs(c_part[0] - c[0])) <= RINGFIT_SAME * step
+
+    def ring(j):
+        def at_bin(n):
+            n = np.asarray(n, float)
+            return np.exp(-a * (n - k0) / h) * (c[-2, j] * np.cos(w * n / h)
+                                                 + c[-1, j] * np.sin(w * n / h))
+        return at_bin
+    return (level(0), level(1), ring(0), ring(1), w / h, a / h,
+            float(np.max(np.hypot(c[-2], c[-1]))), sure)
+
+
+def _single_edges(y2, e_r, e_f, m, fitted, dt):
+    """Both edges' metrics from _ring_plateau's levels. What is left of the previous edge's
+    ringing goes on under the edge and after it, so it is part of the level on either side:
+    the rise time, the overshoot and the ringing are then those of one step."""
+    high, low, ring_r, ring_f, w, a, amp, _sure = fitted
+    r0, f0 = e_r + m, e_f + m                       # the edges, one period on
+    out = (_edge(y2, r0, f0, lambda i: low(i - e_f) + ring_f(i - e_f),
+                 lambda i: high(i - r0) + ring_f(i - e_f), dt),
+           _edge(-y2, e_f, r0, lambda i: -high(i - e_r) - ring_r(i - e_r),
+                 lambda i: -low(i - e_f) - ring_r(i - e_r), dt))
+    zeta = a / math.hypot(a, w)
+    for e in out:
+        if zeta < RINGFIT_ZETA and amp > FLAT_MAX / 100 * e["step"]:
+            e.update(ring_hz=w / (2 * math.pi) / dt, zeta=zeta)
+    return out
+
+
 def square_metrics(y, period_s):
     """Metrics of one folded period y (rising edge at EDGE_AT). None if it is no square wave.
     overshoot / undershoot are NaN (and rise / fall None) when the plateau decays faster than
@@ -486,7 +707,12 @@ def square_metrics(y, period_s):
     peak without overshoot. Above TILT_MAX_F jump is pp, and edge_pp from the plateaus' lines
     extended back to the edges, where there is no plateau the highest level after a monotonic
     settling, or pp after ringing (never the ringing itself); after a fast decay jump is pp and
-    edge_pp the waveform's peak to peak, an upper estimate. edge_pp ≥ pp always."""
+    edge_pp the waveform's peak to peak, an upper estimate. edge_pp ≥ pp always.
+    Above TILT_MAX_F the half period can end before the ringing: a plateau that is not flat
+    is fitted together with it (_ring_plateau), and all of the above is that of one step.
+    one_step: True then. unsettled: True where that is not possible either. Then there is no
+    overshoot (NaN), rise time or ringing, and jump and edge_pp are the waveform's peak to
+    peak, never too low a level (review TS19-3)."""
     y = np.asarray(y, float)
     m = len(y)
     dt = period_s / m
@@ -533,6 +759,43 @@ def square_metrics(y, period_s):
         return edges_with(high, low_) + (fh or fl, min(th * h_hi, tl * h_lo))
 
     r, f, at_bound, _ = passes(tilt_ok)
+    fitted, unsettled, at_edge = None, False, 0.0
+    if not tilt_ok:
+        edge = _edge_bins(y2, e_r, e_f, m, r, f, dt)
+        step = abs(r["step"]) or math.inf
+        unflat = _unflat(y2, e_r, e_f, m, edge, step)
+        plain = _plain_edge(y2, e_r, e_f, m, r, f, dt)
+        if plain > edge:
+            # a slow edge: a slew-limited one that starts in the late part is no ringing.
+            # Where it leaves no room for a fit, the late part alone is no proof either: the
+            # hump of a slow amplifier is flat there
+            clear = _unflat(y2, e_r, e_f, m, edge, step, plain)
+            room = min(h_hi, h_lo) - 2.2 * plain >= RINGFIT_MIN * min(h_hi, h_lo)
+            unflat = min(unflat, clear) if room else clear
+        window = max(edge, plain)
+        fitted = _ring_plateau(y2, e_r, e_f, m, window)
+        if fitted and unflat <= FLAT_MAX and abs(
+                (fitted[0](0.7 * h_hi) - fitted[1](0.7 * h_lo)) / step - 1) <= FLAT_AGREE:
+            # flat, and the same level: as measured, but not below the fitted level at the edge
+            at_edge = float(fitted[0](0.0) - fitted[1](0.0))
+            fitted = None
+        elif fitted:
+            one = _single_edges(y2, e_r, e_f, m, fitted, dt)
+            longer = max(_edge_bins(y2, e_r, e_f, m, *one, dt),
+                         _plain_edge(y2, e_r, e_f, m, *one, dt))
+            if longer > 1.05 * window:
+                # against a plateau read far too low the edge was too short, and the window
+                # reached into the next one
+                again = _ring_plateau(y2, e_r, e_f, m, longer)
+                if again:
+                    fitted = again
+                    one = _single_edges(y2, e_r, e_f, m, fitted, dt)
+            if fitted[-1]:
+                r, f = one
+            else:
+                fitted = None
+        if not (fitted or at_edge):
+            unsettled = unflat > FLAT_MAX and not _droops(y2, e_r, e_f, m, edge, step)
     # rings of a first pass not at the τ bound (at it, its misfit reads as ringing)
     ring0 = (None, None) if at_bound else (_ring_bins(r, dt), _ring_bins(f, dt))
     # a slow edge (HF roll-off: 1 kHz through an 8 kHz ζ 0.7 low-pass rises in 43 µs) is still
@@ -603,6 +866,8 @@ def square_metrics(y, period_s):
         tilt = min(tilt, TILT_CAP)
         if 0.05 < tilt < TILT_CAP:
             f_l = 2 / period_s * math.atanh(tilt / 100) / math.pi
+    if fitted:
+        hi, lo = float(fitted[0](0.7 * h_hi)), float(fitted[1](0.7 * h_lo))
     pp = hi - lo
     # the step and the output's peak at the edges, for the level and the power check: with LF
     # tilt the late-plateau median pp is below both (40 Hz with f_L 10 Hz: pp 0.78 of the
@@ -612,10 +877,16 @@ def square_metrics(y, period_s):
         edge_pp = r["top"] + f["top"]
     else:
         jump = pp
-        if tilt_ok:
+        if fitted:
+            edge_pp = max(pp, float(fitted[0](0.0) - fitted[1](0.0)))
+        elif tilt_ok or unsettled:
             # a fast decay, or a tilt of all of it (no better known; 51 Hz with f_L 320 Hz read
-            # an edge_pp of 0.09 for a spike of 3.5): all of it is the decaying spike
+            # an edge_pp of 0.09 for a spike of 3.5): all of it is the decaying spike. Nor is
+            # a plateau known that still rings: the median of it was up to 2x too low, and
+            # the output was driven that much above the Output level (review TS19-3)
             edge_pp = float(np.ptp(y))
+            if unsettled:
+                jump = edge_pp               # nor is there a step to measure the gain from
         else:
             def settled(e, h):
                 """bins after the edge to its overshoot and ringing's end"""
@@ -663,7 +934,11 @@ def square_metrics(y, period_s):
                     return None
                 c = np.linalg.lstsq(np.column_stack([np.ones_like(u), u] + extra), v,
                                     rcond=None)[0]
-                return float(c[0] - c[1] * k.mean() / w)
+                # an LF corner's decay, not a line: towards the middle of the two plateaus
+                mid_ = sign * 0.5 * (hi + lo)
+                a = max(c[0] - mid_, 1e-3 * (hi - lo))
+                # (the exponent only runs away in noise)
+                return float(mid_ + a * math.exp(min(50.0, -c[1] * k.mean() / w / a)))
 
             def level(e0, e, h, sign):
                 """the plateau's level right after the edge, without overshoot or ringing:
@@ -699,7 +974,8 @@ def square_metrics(y, period_s):
 
             # where there is no plateau to extrapolate, the late median as in pp
             lv_r, lv_f = level(e_r, r, h_hi, 1), level(e_f, f, h_lo, -1)
-            edge_pp = (hi if lv_r is None else lv_r) + (-lo if lv_f is None else lv_f)
+            edge_pp = max(at_edge, (hi if lv_r is None else lv_r)
+                          + (-lo if lv_f is None else lv_f))
     # neither is above the waveform's own peak to peak: a plateau extrapolated over a slow
     # edge can be (f_L 3 f with an 8 kHz edge: jump 5.3 for 2) (review DSP10-1)
     top = float(np.ptp(y))
@@ -707,6 +983,9 @@ def square_metrics(y, period_s):
     edge_pp = min(edge_pp, top)
     if not edge_pp >= pp:
         edge_pp = pp
+    if unsettled:
+        for e in (r, f):
+            e.update(overshoot=math.nan, rise=None, ring_hz=None, zeta=None)
     rises = [v for v in (r["rise"], f["rise"]) if v]
     rings = [(e["ring_hz"], e["zeta"]) for e in (r, f) if e["ring_hz"]]
     return dict(
@@ -716,7 +995,8 @@ def square_metrics(y, period_s):
         zeta=float(np.mean([v[1] for v in rings])) if rings else None,
         tilt=tilt, f_l=f_l, f_h=0.35 / float(np.mean(rises)) if rises else None,
         e_r=e_r, e_f=e_f, dt=dt, duty=(e_f - e_r) / m,
-        ring_left=max(r["ring_left"], f["ring_left"]))
+        ring_left=max(r["ring_left"], f["ring_left"]), one_step=bool(fitted),
+        unsettled=unsettled)
 
 
 # --------------------------------------------------------------------------- #

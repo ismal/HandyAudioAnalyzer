@@ -503,7 +503,11 @@ def test_fhi6_2_grid_stays_inside_range_and_band(mains):
     assert all(2 * f <= 80e3 + 1e-9 for f in gb)
 
 
-def test_fhi6_2_power_bandwidth_40k_with_80k_band_starts(app, monkeypatch, no_dialogs):
+def test_fhi6_2_power_bandwidth_40k_needs_the_3rd_harmonic_in_the_band(app, monkeypatch,
+                                                                       no_dialogs):
+    """Up to 40 kHz with an 80 kHz band only H2 of the top points counts: a push-pull
+    amplifier's clipping is H3, so the THD limit could not end the ramp. Refused with the band
+    to set (review DS19-1); with that band it starts, and the top frequency is kept (FHI6-2)."""
     started = []
     monkeypatch.setattr(freq_tab.FreqSweepWorker, "start", lambda self: started.append(1))
     monkeypatch.setattr(freq_tab.FreqSweepWorker, "isRunning", lambda self: False)
@@ -515,10 +519,15 @@ def test_fhi6_2_power_bandwidth_40k_with_80k_band_starts(app, monkeypatch, no_di
         tab.fstop.setText("40k")
         tab.bandwidth.setText("80k")
         tab.start()
+        assert not started and len(no_dialogs) == 1 and "3rd harmonic" in str(no_dialogs[0])
+        assert "120 kHz" in str(no_dialogs[0])
+        no_dialogs.clear()
+        tab.bandwidth.setText("120k")
+        tab.start()
         assert not no_dialogs, no_dialogs
         assert started == [1]
         freqs = tab.cfg.freqs
-        assert max(freqs) <= 40e3 and all(2 * f <= 80e3 + 1e-6 for f in freqs)
+        assert 39e3 < max(freqs) <= 40e3 and all(3 * f <= 120e3 + 1e-6 for f in freqs)
     finally:
         tab.worker = None
         tab.close()

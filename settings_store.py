@@ -17,9 +17,11 @@ program gains or loses settings.
 """
 
 import datetime
+import errno
 import math
 import os
 import re
+import shutil
 import xml.etree.ElementTree as ET
 
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox,
@@ -151,11 +153,15 @@ def _get(w, kind):
     return w.text()
 
 
+def _truth(text):
+    return text.strip().lower() in ("1", "true", "yes")
+
+
 def _set(w, kind, text):
     """Apply one value. Returns None, or a note when the value could not be applied as it
     is (not in the list, or outside the allowed range and so limited)."""
     if kind == "bool":
-        w.setChecked(text.strip().lower() in ("1", "true", "yes"))
+        w.setChecked(_truth(text))
     elif kind == "choice":
         i = w.findText(text)
         if i < 0:
@@ -228,6 +234,45 @@ def snapshot(window):
     return snap
 
 
+def write_whole(path, write):
+    """Write a file with write(file name) so that a write that fails half way (full disk,
+    power loss) leaves the old file as it was, with the limits in it (review SH19-3): into a
+    new file beside it, which then takes its place. Also for the Bode calibration."""
+    # a link stays a link: its target is the file replaced
+    dest = os.path.realpath(path) if os.path.islink(path) else path
+    tmp = f"{dest}.{os.getpid()}.tmp"
+    try:
+        open(tmp, "wb").close()
+    except OSError as e:
+        if e.errno == errno.ENOSPC:
+            e.filename = path           # the user's file, not the one beside it
+            raise
+        write(path)                     # no new file allowed here: only the old way is left
+        return
+    try:
+        write(tmp)
+        try:
+            with open(tmp, "r+b") as fh:
+                os.fsync(fh.fileno())   # on the disk before the old file goes
+        except OSError:                 # some network drives cannot do this
+            pass
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            # refused, e.g. a sync program holds the old file open: written over it, now
+            # that the new content is known to be complete
+            shutil.copyfile(tmp, dest)
+    except OSError as e:
+        if e.filename is not None:
+            e.filename = path           # the user's file, as above
+        raise
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:                 # it has taken the old file's place
+            pass
+
+
 def save(window, path):
     root = ET.Element(app_info.NAME, version=app_info.VERSION,
                       saved=datetime.datetime.now().isoformat(timespec="seconds"))
@@ -246,7 +291,8 @@ def save(window, path):
                                repr(v) if kind == "float" else str(v))
     ET.indent(root)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+    write_whole(path, lambda file: ET.ElementTree(root).write(file, encoding="utf-8",
+                                                              xml_declaration=True))
 
 
 OLD_TAB_NAMES = {"THD": "FFT"}       # tabs renamed since: files saved before still load
@@ -264,11 +310,14 @@ def load(window, path):
         if tab is None:
             continue
         widgets = {n: (w, k) for n, w, k in _widgets(tab)}
+        boxes = {}
         for p in el.findall("param"):
             name = p.get("name")
             if name not in widgets:
                 continue
             w, kind = widgets[name]
+            if kind == "bool":
+                boxes[name] = (w, p.text or "")
             try:
                 note = _set(w, kind, p.text or "")
             except (ValueError, TypeError, OverflowError):
@@ -277,6 +326,11 @@ def load(window, path):
                 continue
             if note:
                 problems.append(f"{el.get('name')} / {name}: {note}")
+        # a box that another one held back takes its value now that the other has its own:
+        # the Oscilloscope keeps one channel on, so CH1 stayed on until CH2 was (SH19-5)
+        for w, text in boxes.values():
+            if w.isChecked() != _truth(text):
+                _set(w, "bool", text)
     win = root.find("window")
     if win is not None:
         titles = [t for t, _ in _tabs(window)]

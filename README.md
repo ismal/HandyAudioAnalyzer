@@ -70,7 +70,7 @@ light and dark themes.
   motorboating check (0.2–20 Hz, hum pumping); and tone-burst overload recovery (grid blocking, optionally seen at the output-tube grid).
 - **XY transfer** — the transfer curve (output against input) with the straight line taken out:
   crossover kinks (bias too cold), soft and hard clipping, asymmetric clipping; incremental gain
-  at the peaks and around zero; repeat mode for adjusting the bias.
+  at the peaks and near zero; repeat mode for adjusting the bias.
 - **Bias & balance** — live cathode currents of two output tubes (match, ripple, dissipation);
   push-pull balance of the phase splitter through B+-rated probes (imbalance and phase error
   from 180°); input impedance through a series resistor; the output transformer unpowered
@@ -179,6 +179,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `loop_tab.py`, `loop_gain.py` | Feedback loop tab and its analysis |
 | `amp_tab.py` | Amplifier tab: shared setup, limits, gain test |
 | `wiring_sketch.py` | Drawn wiring sketches (Amplifier, Output impedance) |
+| `sequence_tab.py` | Test sequence tab: the other tabs' measurements in turn, with one report |
 | `bode_hs3.py` | Bode measurement core and command-line sweep tool |
 | `bode_balance.py` | Bode response summary and channel balance |
 | `bode_refs.py` | Bode reference traces |
@@ -207,6 +208,9 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `tests/` | Tests of the hum & noise analysis, the THD-vs-power and THD-vs-frequency helpers, the Bode summary, the output impedance, the crosstalk, the IMD, the square-wave / stability analysis, the XY transfer and the bias / balance maths |
 | `theme.py` | Light/dark themes |
 | `docs/` | User manual, amplifier testing guide (Markdown + PDF; `docs/guide/` has its images and the scripts that rebuild them), screenshots |
+
+The small shared modules (settings files, plot cursors, reference slots, units) are in the full
+list: section 26 of the [user manual](docs/MANUAL.md#26-project-structure).
 
 Tests: `python -m pytest tests diana/tests -q`.
 

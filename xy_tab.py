@@ -43,6 +43,8 @@ MODES = ["Input (CH1) and output (CH2)", "Both outputs (CH1, CH2)"]
 N_REC = 131072
 CYCLES = 20               # at least this many cycles per record
 PEAK_MARGIN = 2.0         # raw sample peak: power allowed over the limit (HIS9-7)
+KINK_MIN_F = 200.0        # Hz: below it "no kink" is said with a caution (TS19-4),
+KINK_SURE_F = 30.0        # Hz: below it a kink as well
 REF_COLOR = "#7f7f7f"
 
 
@@ -315,7 +317,8 @@ class XYTab(QWidget):
             "Both outputs: each output against its own fundamental, both channels at once.")
         self.freq = QLineEdit("1k")
         self.freq.setToolTip("Test frequency (20 Hz … 5 kHz). 1 kHz: clear of the output\n"
-                             "transformer's low end and of the HF roll-off.")
+                             "transformer's low end and of the HF roll-off. Below about\n"
+                             "200 Hz a crossover kink can be missed.")
         self.power = PowerSpin()
         self.power.setRange(0.001, 100)
         self.power.setDecimals(3)
@@ -693,7 +696,7 @@ class XYTab(QWidget):
                              + f", phase {m['phase']:+.1f}°")
             lines.append(f"&nbsp;&nbsp;+ peak: gain {g(m['g_pos'])} ({m['kind_pos']})")
             lines.append(f"&nbsp;&nbsp;− peak: gain {g(m['g_neg'])} ({m['kind_neg']})")
-            z = f"&nbsp;&nbsp;around zero: gain {g(m['g_zero'])}"
+            z = f"&nbsp;&nbsp;near zero: smallest gain {g(m['g_zero'])}"
             if m["kink"]:
                 z += " <b>⚠ crossover kink</b>"
             lines.append(z)
@@ -701,6 +704,18 @@ class XYTab(QWidget):
                          f"{m['dev_neg']:+.2f} %, rms {m['dev_rms']:.2f} %")
         lines.append("<span style='color:gray'>gain at a point relative to the fitted gain: "
                      "100 % = linear</span>")
+        kinks = [d["m"]["kink"] for d in r["chans"].values()]
+        if r["f"] < 0.999 * KINK_MIN_F and not any(kinks):
+            # the harmonics' other phase shift smears a kink out there (review TS19-4)
+            lines.append("<span style='color:gray'>no kink seen here is no proof: below about "
+                         f"{KINK_MIN_F:g} Hz the output transformer's phase shift can hide "
+                         "it; check at 400 Hz or 1 kHz</span>")
+        elif r["f"] < 0.999 * KINK_SURE_F and any(kinks):
+            # nor is a kink sure at 20 and 25 Hz: with much hum and noise, or clipping, up to
+            # one reading in five showed one that is not there (review TS19-4, repair)
+            lines.append("<span style='color:gray'>a crossover kink is uncertain below about "
+                         f"{KINK_SURE_F:g} Hz: hum, noise or clipping can look like one; "
+                         "check at 400 Hz or 1 kHz</span>")
         if r["round"] > 1:
             lines.append(f"<span style='color:gray'>round {r['round']}</span>")
         self.summary.setText("<br>".join(lines))

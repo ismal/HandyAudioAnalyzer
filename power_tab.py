@@ -55,6 +55,18 @@ MIN_BINS = 40         # fundamental at least this many bins from DC (as choose_a
 NO_SIGNAL = 0.01      # a channel below 1 % (−40 dB) of the expected output has no signal
 FOLLOW_FRAC = 0.1     # a step that gives less than 10 % of the rise asked for (in dB) ...
 FOLLOW_MIN = 1.2      # ... of at least 1.2x the power, twice in a row: output stuck (FFT9-5)
+THD_STOP_ORDER = 3    # H2 and H3 must lie in the THD+N band for a THD limit (review DS19-1)
+# Mains hum in the harmonics' lobes (review DS19-2). analyze() sums +-8 bins around each
+# harmonic; the main lobe of its window holds all but 0.0014 % of the power within +-4, so
+# that is enough next to a mains line, and the line may lie 3.7 bins closer
+HARM_BINS = 4         # harmonics are summed over +-4 bins where a mains line is near ...
+MAINS_NEAR = 11.0     # ... i.e. within 11 bins (+-8, and 3 for the line's own width)
+MAINS_TOP = 10        # mains lines up to 10 x mains, as the FFT tab's hum lines
+MAINS_TOL = 0.001     # the mains is up to 0.1 % off nominal (49.95 ... 50.05 Hz)
+# share of a mains line's power that counts as harmonic, against its distance (bins)
+HUM_BINS = (3.0, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5)
+HUM_SHARE = (1.0, 0.84, 0.69, 0.5, 0.31, 0.16, 0.067, 0.022, 0.006, 0.001, 0.0)
+HUM_FLAG = 0.1        # hum above a tenth of the THD's power: THD reads 5 % high or more
 NAN = float("nan")
 
 
@@ -137,17 +149,62 @@ def no_thd_stop(p, chs):
     return ""
 
 
+def band_for(f):
+    """THD+N band high (Hz) a power ramp needs at test frequency f, rounded up to three
+    digits: the value in a message must be enough when it is typed in as shown."""
+    x = THD_STOP_ORDER * f
+    step = 10 ** (math.floor(math.log10(x)) - 2)
+    return math.ceil(x / step - 1e-6) * step
+
+
 def check_band(freqs, bandwidth):
-    """Raise ValueError for a test frequency whose 2nd harmonic lies above the THD+N band:
-    no THD there, so the Max. THD stop could not protect the amplifier (review DPF3-1)."""
-    bad = [f for f in freqs if 2 * f > bandwidth]
+    """Raise ValueError for a test frequency whose 3rd harmonic lies above the THD+N band.
+    A push-pull amplifier clips symmetrically: its distortion is H3, H5 ... With only H2 in
+    the band THD read 0.06 % at a true 20 %, and the ramp went on to Max. output power
+    (review DS19-1; with no harmonic at all: DPF3-1)."""
+    bad = [f for f in freqs if THD_STOP_ORDER * f > bandwidth * (1 + 1e-9)]
     if bad:
         raise ValueError(
             f"Test frequency {', '.join(fmt_freq(f) for f in bad[:3])}"
-            f"{' …' if len(bad) > 3 else ''}: the 2nd harmonic "
-            f"({fmt_freq(2 * max(bad))}) lies above the THD+N band ({fmt_freq(bandwidth)}), so "
-            "there would be no THD and the THD limit could not stop the sweep. Raise "
-            f"'THD+N band high' to at least {fmt_freq(2 * max(bad))} or lower the frequency.")
+            f"{' …' if len(bad) > 3 else ''}: the 3rd harmonic "
+            f"({fmt_freq(THD_STOP_ORDER * max(bad))}) lies above the THD+N band "
+            f"({fmt_freq(bandwidth)}). A push-pull amplifier clips mostly in H3, so the THD "
+            "limit could not stop the sweep. Set 'THD+N band high' to "
+            f"{fmt_freq(band_for(max(bad)))} or more, or lower the frequency.")
+
+
+def mains_bins(f, mains, df, n_harm):
+    """Distance in bins (width df) from the harmonics H2 ... Hn of f to the mains lines
+    1 ... MAINS_TOP x mains, less the mains' own tolerance: [..., harmonic, line]. f and df
+    may be arrays (the candidates of the frequency grid)."""
+    n = np.arange(2, int(n_harm) + 1)[:, None]
+    line = np.arange(1, MAINS_TOP + 1) * float(mains)
+    f, df = (np.asarray(v, float)[..., None, None] for v in (f, df))
+    return np.maximum(np.abs(n * f - line) - MAINS_TOL * line, 0.0) / df
+
+
+def hum_share(d):
+    """Share of a mains line's power that a harmonic d bins away takes in (+-HARM_BINS)."""
+    return np.interp(d, HUM_BINS, HUM_SHARE)
+
+
+def hum_in_thd(res, mains):
+    """True when the mains lines inside the harmonics' sums carry more than HUM_FLAG of the
+    THD's power: read from the spectrum at each line, 3 bins or more from the harmonic where
+    that is possible (closer, the two can't be told apart; review DS19-2)."""
+    if res.thd_upper_limit or not res.thd_ratio > 0:
+        return False
+    tone, hum = res.spectrum_vrms, 0.0
+    for h in res.harmonics:
+        for k in range(1, MAINS_TOP + 1) if h.available else ():
+            x = k * mains / res.df
+            # from the middle of the bins summed; HUM_SHARE is for the worst half bin
+            share = float(hum_share(abs(x - round(h.freq / res.df)) + 0.5))
+            if share > 0:
+                c = int(round(x))
+                js = [j for j in (c - 1, c, c + 1) if abs(j - h.freq / res.df) >= HUM_BINS[0]]
+                hum += share * max(tone[j] for j in js or [c]) ** 2
+    return hum > HUM_FLAG * (res.thd_ratio * res.v1_rms) ** 2
 
 
 def nominal_acquisition(f, n_harm, record_length, bandwidth, rates=None):
@@ -281,15 +338,33 @@ def parse_freqs(text):
     return out
 
 
+def thd_points(points, ch):
+    """(power, THD) of the points at which channel `ch` has both."""
+    return [(p["power"][ch], p["thd"][ch]) for p in points
+            if p["power"][ch] > 0 and p["thd"][ch] == p["thd"][ch]]
+
+
 def power_at_thd(points, ch, level_pct):
     """Output power where the THD of channel `ch` first crosses level_pct (log-log
-    interpolation between the two points around it), or None."""
-    pts = [(p["power"][ch], p["thd"][ch]) for p in points if p["power"][ch] > 0]
+    interpolation between the two points around it), or None. When the output fell at that
+    step (blocking, foldback) there is nothing to interpolate: the power of the last point
+    below the level (review DS19-3)."""
+    pts = thd_points(points, ch)
     for (p0, t0), (p1, t1) in zip(pts, pts[1:]):
-        if t0 < level_pct <= t1 and p1 > p0 and t0 > 0:
+        if t0 < level_pct <= t1:
+            if p1 <= p0 or t0 <= 0:
+                return p0
             a = (math.log(level_pct) - math.log(t0)) / (math.log(t1) - math.log(t0))
             return math.exp(math.log(p0) + a * (math.log(p1) - math.log(p0)))
     return None
+
+
+def power_below_start(points, ch, level_pct):
+    """The first point's power when THD is at or above level_pct at every point: the power
+    at that level lies below it. None otherwise, also when only the first points are above
+    it (hum at a few mW) and THD is below the level at the end (review DS19-3)."""
+    pts = thd_points(points, ch)
+    return pts[0][0] if pts and min(t for _, t in pts) >= level_pct else None
 
 
 # --------------------------------------------------------------------------- #
@@ -917,30 +992,40 @@ class PowerSweepWorker(QThread):
         clip = [any(np.max(np.abs(x[i])) >= CLIP_FRACTION * rng[i] for x in caps)
                 for i in range(len(chs))]
         p = dict(freq=f, vin=vin, ch=chs, v1=[], power=[], thd=[], thdn=[], h=[], clip=clip,
-                 range=list(rng), thd_limit=[], n_avail=[], f_high=[])
+                 range=list(rng), thd_limit=[], n_avail=[], f_high=[], hum=[])
         f_low = min(20.0, 0.5 * f)
+        mains = getattr(c, "mains", None)
         for i in range(len(chs)):
-            res = ta.analyze([x[i] for x in caps], fs, f0_hint=f, n_harmonics=c.n_harm,
-                             bandwidth=c.bandwidth, f_low=f_low, full_scale=rng[i])
+            def analyse(**kw):
+                return ta.analyze([x[i] for x in caps], fs, f0_hint=f, n_harmonics=c.n_harm,
+                                  bandwidth=c.bandwidth, f_low=f_low, full_scale=rng[i], **kw)
+            res = har = analyse()
+            hum = False
+            if mains and mains_bins(res.f0, mains, res.df, c.n_harm).min() < MAINS_NEAR:
+                # a mains line beside a harmonic counted as a part of it. THD+N keeps the
+                # wide sums: the fundamental's skirt would show in it (review DS19-2)
+                har = analyse(lobe_extra=HARM_BINS - ta.lobe_halfwidth("bh7"))
+                hum = hum_in_thd(har, mains)
             # a harmonic not above the noise is only an upper limit: not plotted or exported
             hp = {h.order: (h.pct if h.available and not h.upper_limit else float("nan"))
-                  for h in res.harmonics}
+                  for h in har.harmonics}
             p["v1"].append(res.v1_rms)
             p["power"].append(res.v1_rms ** 2 / c.load)
-            p["thd"].append(res.thd_pct)
+            p["thd"].append(har.thd_pct)
             p["thdn"].append(res.thdn_pct)
             p["h"].append(hp)
-            p["thd_limit"].append(bool(res.thd_upper_limit))
-            p["n_avail"].append(sum(1 for h in res.harmonics if h.available))   # in the band
+            p["thd_limit"].append(bool(har.thd_upper_limit))
+            p["n_avail"].append(sum(1 for h in har.harmonics if h.available))   # in the band
+            p["hum"].append(hum)                    # hum in the THD (review DS19-2)
             p["f_high"].append(res.f_high)          # THD+N band used (review DPF3-3)
         # results are indexed by channel number (0/1); fill the unmeasured one with NaN
         out = dict(freq=f, vin=vin, clip=[False, False], range=[0.0, 0.0],
                    v1=[float("nan")] * 2, power=[float("nan")] * 2, thd=[float("nan")] * 2,
                    thdn=[float("nan")] * 2, h=[{}, {}], chs=chs, thd_limit=[False, False],
-                   n_avail=[0, 0], f_high=[float("nan")] * 2)
+                   n_avail=[0, 0], f_high=[float("nan")] * 2, hum=[False, False])
         for i, ch in enumerate(chs):
             for key in ("v1", "power", "thd", "thdn", "h", "clip", "range", "thd_limit",
-                        "n_avail", "f_high"):
+                        "n_avail", "f_high", "hum"):
                 out[key][ch] = p[key][i]
         # '–' / '< x' as the table, not "THD nan %" (review FFT10-4)
         self.status.emit(f"{fmt_freq(f)}: " + ", ".join(
@@ -994,7 +1079,9 @@ class PowerTab(QWidget):
         self.n_avg.setValue(2)
         self.n_avg.setToolTip("Captures averaged per point (power average).")
         self.bandwidth = QLineEdit("20k")
-        self.bandwidth.setToolTip("Upper band edge for THD+N (Hz).")
+        self.bandwidth.setToolTip("Upper band edge for THD and THD+N (Hz). At least three "
+                                  "times the highest test\nfrequency (10 kHz needs 30k): "
+                                  "without H3 the THD limit can't stop the sweep.")
         self.simulate = QCheckBox("Simulate (tube amplifier, no hardware)")
         self.mode = QComboBox()
         self.mode.addItems(MODES)
@@ -1279,6 +1366,7 @@ class PowerTab(QWidget):
                               n_harm=self.n_harm.value(), n_avg=self.n_avg.value(),
                               bandwidth=bw, record_length=65536, load=load, max_power=max_p,
                               max_thd=max_thd, gen_limit=gen_lim,
+                              mains=getattr(self.setup, "mains_hz", lambda: 50.0)(),
                               simulate=self.simulate.isChecked(), open_timeout=self.open_timeout)
         if not cfg.simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
@@ -1449,15 +1537,15 @@ class PowerTab(QWidget):
             pts = [p for p in self.points if p["freq"] == f]
             for ch in pts[0]["chs"]:
                 vals = []
-                top = finite_max(p["thd"][ch] for p in pts)
                 for lvl in THD_MARKS:
                     pw = power_at_thd(pts, ch, lvl)
-                    # no THD at all (no harmonic in the band): "< start" claimed the level was
-                    # passed from the first point (review DPF3-1)
+                    # "< start" only when no point lies below the level: it also stood where
+                    # the output fell as THD passed the level (review DS19-3), and where there
+                    # was no THD at all (review DPF3-1)
                     # finite_max: a point that lost this channel (no signal, FFT9-2) is NaN
-                    vals.append(fmt_w(pw) if pw else "–" if top != top else
-                                f"> {fmt_w(finite_max(p['power'][ch] for p in pts))}"
-                                if top < lvl else "< start")
+                    vals.append(fmt_w(pw) if pw else "–" if not thd_points(pts, ch) else
+                                "< start" if power_below_start(pts, ch, lvl) else
+                                f"> {fmt_w(finite_max(p['power'][ch] for p in pts))}")
                 rows.append((fmt_freq(f), ch, vals))
         self.summary.setRowCount(len(rows))
         for i, (f, ch, vals) in enumerate(rows):

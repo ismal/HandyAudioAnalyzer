@@ -210,7 +210,8 @@ class HumWorker(QThread):
                 for i, ch in enumerate(chs):
                     res = ha.analyze([x[i] for x in caps], fs, mains=c.mains,
                                      n_harmonics=c.n_lines, f_low=c.f_low, f_high=c.f_high)
-                    per.append(dict(ch=ch, res=res, range=rng[i], clipped=clipped[i]))
+                    per.append(dict(ch=ch, res=res, range=rng[i], clipped=clipped[i],
+                                    steps=ha.few_steps([x[i] for x in caps])))
                 self.result.emit(dict(chans=per, fs=fs, bits=bits, n=n, cfg=c, probe=k))
                 if not c.continuous:
                     break
@@ -927,6 +928,17 @@ class HumTab(QWidget):
         for x in chans:
             res, ch = x["res"], x["ch"]
             warn = "⚠ " if x["clipped"] else ""
+            if x.get("steps"):
+                # hum, noise and S/N would be the converter's steps, not the amplifier's
+                # (S/N 114 dB for 96 dB, 733 dB on a flat record; review HB19-4)
+                why = ("clipped" if x["clipped"] else "no signal" if x["steps"] == "flat"
+                       else "below the converter's steps")
+                for k, sub in (("hum", why), ("noise", why), ("a", ""), ("total", ""),
+                               ("sn", ""), ("mains", "")):
+                    tiles[k].append((ch, warn + "–", sub))
+                warnings.append(f"CH{ch + 1} clipped: choose a larger range" if x["clipped"]
+                                else self._steps_warning(x, c))
+                continue
             fl, fl_note, amp = self._floor_correction(x, d)
             noise_sub = f"{fmt_dbv(res.noise_rms)} · BW {fmt_freq(res.f_low)}–{fmt_freq(res.f_high)}"
             if fl_note:
@@ -974,7 +986,19 @@ class HumTab(QWidget):
         if update_status and not self._stopping:
             self.status.setText(msg)
 
+    @staticmethod
+    def _steps_warning(x, c):
+        what = (f"CH{x['ch'] + 1} " + ("is flat" if x["steps"] == "flat" else
+                                       "stays below the converter's steps")
+                + f" on ±{x['range']:g} V: ")
+        if c.range is not None and c.range > HS3_RANGES[0]:
+            return what + "choose a smaller range or Auto"
+        if x["steps"] == "flat":
+            return what + "no signal arrives, check the lead"
+        return what + ("measure again" if c.coupling_ac else "use AC coupling")
+
     def _fill_table(self, chans):
+        steps = {x["ch"] for x in chans if x.get("steps")}
         by = {x["ch"]: x["res"] for x in chans}
         ref = chans[0]["res"]
         self.table.setRowCount(len(ref.lines))
@@ -989,13 +1013,15 @@ class HumTab(QWidget):
                     present.append(True)
                     continue
                 l2 = r.lines[i]
-                if l2.present:
+                if ch in steps:
+                    cells += ["–", "–"]
+                elif l2.present:
                     cells += [fmt_volt(l2.vrms), f"{l2.dbv:.1f}"]
                 else:
                     # the real upper limit: a line up to ~2.5 x the noise in its lobe can
                     # go undetected, so "< noise in lobe" understated it (review HUM-R3-1)
                     cells += [f"< {fmt_volt(l2.upper_vrms)}", "–"]
-                present.append(l2.present)
+                present.append(l2.present and ch not in steps)
             cells.append(ln.cause)
             for j, text in enumerate(cells):
                 it = QTableWidgetItem(text)
@@ -1003,7 +1029,9 @@ class HumTab(QWidget):
                                     else Qt.AlignRight | Qt.AlignVCenter)
                 if j in (2, 3) and not present[0] or j in (4, 5) and not present[1]:
                     it.setForeground(grey)
-                    it.setToolTip("Not above the noise: the line is smaller than this.")
+                    it.setToolTip("Not measured: see the status line."
+                                  if (0 if j < 4 else 1) in steps else
+                                  "Not above the noise: the line is smaller than this.")
                 elif j in (2, 3, 4, 5):
                     it.setForeground(QColor(theme_color(CH_COLORS[0 if j < 4 else 1])))
                 self.table.setItem(i, j, it)
@@ -1024,8 +1052,10 @@ class HumTab(QWidget):
             f = res.freqs[1:]
             y = 20 * np.log10(np.maximum(res.spectrum_vrms[1:], 1e-12))
             self.spec_curves[ch].setData(*log_peak_decimate(f, y))
-            pres = [ln for ln in res.lines if ln.present]
+            pres = [ln for ln in res.lines if ln.present and not x.get("steps")]
             self.line_marks[ch].setData([ln.freq for ln in pres], [ln.dbv for ln in pres])
+            if x.get("steps") == "flat":        # no spectrum: no scale from it
+                continue
             # the band actually analysed; a band high at or below ~20 Hz left nothing
             # between 20 Hz and it, and np.percentile of nothing raised (review HUM-R3-2)
             sel = y[(f >= res.f_low) & (f <= res.f_high)]
@@ -1057,13 +1087,17 @@ class HumTab(QWidget):
         both = len(chans) > 1
         base = None
         if not mv:
-            vals = [ln.dbv for x in chans for ln in x["res"].lines if ln.present]
+            vals = [ln.dbv for x in chans for ln in x["res"].lines
+                    if ln.present and not x.get("steps")]
             base = 10 * math.floor((min(vals) if vals else -100) / 10) - 10
         for x in chans:
             res, ch = x["res"], x["ch"]
             off = (-0.2 if ch == 0 else 0.2) if both else 0.0
             ks = [ln.k + off for ln in res.lines]
-            if mv:
+            if x.get("steps"):              # not measured: no bars
+                self.bars[ch].setOpts(x=ks, height=[0.0] * len(ks), y0=[base or 0.0] * len(ks),
+                                      width=0.38 if both else 0.6)
+            elif mv:
                 h = [ln.vrms * 1e3 for ln in res.lines]
                 self.bars[ch].setOpts(x=ks, height=h, y0=[0.0] * len(h),
                                       width=0.38 if both else 0.6)
@@ -1125,8 +1159,13 @@ class HumTab(QWidget):
                     w.writerow([f"CH{x['ch'] + 1}", "value", "unit"])
                     w.writerow(["Range", x["range"], "V"])
                     w.writerow(["Input clipped", "yes" if x["clipped"] else "no", ""])
+                    if x.get("steps"):          # no figures made of steps (review HB19-4)
+                        w.writerow(["Not measured", self._steps_warning(x, c), ""])
                     for row in res.summary():
-                        w.writerow(row)
+                        if not x.get("steps") or row[2] != "V rms" and row[1] != res.mains:
+                            w.writerow(row)
+                    if x.get("steps"):
+                        continue
                     vref = math.sqrt(c.ref_power * c.load)
                     if res.a_rms > 0:
                         w.writerow(["S/N A-weighted", _db(vref / res.a_rms), "dB"])

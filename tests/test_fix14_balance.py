@@ -156,8 +156,9 @@ def test_od14_1_pickup_shape_with_hum_near_mains():
     pk = bt.opt_pickup(f, hum, near)
     assert pk is not None and pk["h"] == pytest.approx(1 / 101, rel=0.05)
     assert pk["cc"] == pytest.approx(1e-12, rel=0.1)
-    # the same misfit away from mains is not taken as hum: no pickup verdict on it
-    assert bt.opt_pickup(f, hum, np.zeros(len(f), bool)) is None
+    # the same misfit away from mains, where hum leaks into a few points too, does not hide
+    # the pickup either (review OD19-1; it did, and the sweep ended "Done")
+    assert bt.opt_pickup(f, hum, np.zeros(len(f), bool))["cc"] == pytest.approx(1e-12, rel=0.1)
     # a secondary stays a secondary with or without near flags
     for z in (om.z_secondary(f, om.SIM), om.z_secondary(f, dict(om.SIM, rc=40.0))):
         for rs in (100.0, 1e3, 10e3):

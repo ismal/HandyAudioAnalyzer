@@ -700,7 +700,8 @@ Response and balance box on the left.*
    CH1 (left) and CH2 (right).
 2. Check **Apply to the results** in the *Loop-back calibration* box.
 3. Click **Start sweep**. A sweep from 10 Hz takes a few minutes: the low frequencies need long
-   captures, and points near 50 and 100 Hz are averaged 8 times to reject hum.
+   captures, and points near 50 and 100 Hz are averaged 8 times against hum. Exactly on 50 or
+   100 Hz that does not help: a small step there is hum, not the amplifier.
 4. Hover over the plot to read a point; **Fit axes** scales all axes to the data.
 5. **Store** the sweep in one of the four reference slots above the plots, so the next sweep
    (e.g. after replacing capacitors) can be compared with it, and **Save CSV…**.
@@ -988,7 +989,8 @@ Reading the result:
   50–100 Hz with H3** leading is output transformer saturation (more at higher power); with H2
   leading, an unbalanced push-pull stage or single-ended transformer.
 - A rise **above 5–10 kHz** means less feedback there (the open-loop gain falls) or a driver
-  stage that slews; H3 above 20 kHz is not measured (the harmonic is above the band).
+  stage that slews. Harmonics above *THD+N band high* (default 80 kHz) are not measured, so H3
+  is there up to a test frequency of about 26 kHz.
 - **Power bandwidth**: a good push-pull amplifier keeps its 1 % power from about 30 Hz to beyond
   20 kHz; the −3 dB (half power) points in the Result box show where it falls to half. A small
   or single-ended output transformer loses power below 50–80 Hz.
@@ -1306,13 +1308,14 @@ does into a capacitive load).*
 1. *Mode* **Square wave**, *Frequency* **1k**, *Output level* **2 V pk** (0.5 W into 8 Ω; keep
    square waves low: they heat the load twice as much as a sine), *Load* `8 Ω`. **Measure**.
 2. **Resistive load**: a clean edge with at most one or two small, quickly decaying overshoots
-   is good. Click **Keep as reference**.
+   is good. Click **Store** in the slot **Ref 1** above the plots.
 3. **Capacitive load**: amplifier off, put a film capacitor **in parallel with the dummy load**
    (0.1 µF, then 0.47, 1 and 2.2 µF), write it in *Load* (`8 Ω ∥ 1 µF`), switch on and measure
-   again. The ringing grows with C and its frequency falls; the grey trace is the resistive
-   load.
-4. **10k** shows the high-frequency response and ringing in more detail; **40** and **100**
-   show the tilt of the flat tops.
+   again. The ringing grows with C and its frequency falls; the dashed trace (Ref 1) is
+   the resistive load.
+4. **10k** shows the high-frequency response of a fast amplifier in more detail. If the Result
+   box says *⚠ not settled within the half period*, use the figures at **1k**. **40** and
+   **100** show the tilt of the flat tops.
 5. Adjusting a compensation capacitor or Zobel network: tick **Repeat until Stop**.
 
 Reading it:
@@ -1422,7 +1425,7 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 | Idle current match of the two output tubes | within 2–5 % | – | > 10 %, or drifting after warm-up |
 | Idle plate dissipation (class AB) | 60–70 % of the rating | 70–90 % (class A) | > 100 % |
 | Phase splitter balance, 100 Hz – 10 kHz | ±2 %, ±2° | – | > 5 %, or > 5° at 20 kHz |
-| Gain around zero (XY transfer, 0.5 W) | 95–100 % | 95–100 % | below 90 %: crossover kink |
+| Smallest gain near zero (XY transfer, 0.5 W) | 95–100 % | 95–100 % | below 95 % (marked ⚠): crossover kink |
 | Input impedance at 1 kHz | 47 kΩ – 1 MΩ ∥ 50–300 pF | same | far below the volume pot's value |
 | Output transformer primary resonance | 40–100 kHz | 30–80 kHz | < 30 kHz, or > 15 dB high |
 

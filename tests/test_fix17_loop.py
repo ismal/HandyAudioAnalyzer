@@ -432,11 +432,13 @@ def test_xc17_1_an_undistorted_reading_lower_down_is_kept(app, monkeypatch, clip
     assert st.startswith("Done") and "clipped or distorted" in st, st
     p = [q for q in t.points if abs(q["freq_hz"] - 46.42) < 0.01]
     assert p and math.isfinite(p[0]["gain_db"]) and p[0]["low_dist"]
-    assert p[0]["vy_pk"] <= clip * 1.05 and p[0]["distortion"] <= loop_tab.DIST_MAX
+    assert p[0]["vy_pk"] <= clip * 1.1 and p[0]["distortion"] <= loop_tab.DIST_MAX
     # never raised again after a lowering for distortion at that point: every re-level there
-    # is one of its lowerings
-    seen = [m for m in msgs if m.startswith("46.42 Hz") and "measured again lower" in m]
-    assert seen and p[0]["relevels"] == len(seen) <= loop_tab.RELEVEL_TRIES, (seen, p[0])
+    # is one of its lowerings, or one of the two raises before them (it starts at the first
+    # point's level: that one is on a mains harmonic, review FL19-1)
+    seen = [m for m in msgs if m.startswith("46.42 Hz") and "distorted" in m]
+    assert 0 < len(seen) <= loop_tab.RELEVEL_TRIES, seen
+    assert len(seen) <= p[0]["relevels"] <= len(seen) + 2, (seen, p[0])
 
 
 class _Last:

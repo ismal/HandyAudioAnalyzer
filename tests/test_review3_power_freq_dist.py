@@ -97,9 +97,10 @@ def test_dpf3_1_thd_done_keeps_the_limit_of_a_channel_with_thd(app):
 
 
 def test_dpf3_1_start_refuses_frequencies_above_half_the_band(app, monkeypatch):
-    with pytest.raises(ValueError, match="2nd harmonic"):
+    # 3rd harmonic since review DS19-1: H2 alone does not show a push-pull amplifier's clipping
+    with pytest.raises(ValueError, match="3rd harmonic"):
         check_band([997.0, 12e3], 20e3)
-    check_band([997.0, 10e3], 20e3)                       # H2 at 20 kHz: in the band
+    check_band([997.0, 10e3], 30e3)                       # H3 at 30 kHz: in the band
     warned = []
     monkeypatch.setattr(power_tab.QMessageBox, "warning",
                         staticmethod(lambda *a, **k: warned.append(a[2])))
@@ -118,7 +119,7 @@ def test_dpf3_1_start_refuses_frequencies_above_half_the_band(app, monkeypatch):
     ft.fstop.setText("20k")
     ft.bandwidth.setText("20k")
     ft.start()
-    assert ft.worker is None and "2nd harmonic" in warned[-1]
+    assert ft.worker is None and "3rd harmonic" in warned[-1]
 
 
 def test_dpf3_1_summary_shows_dash_without_thd(app):

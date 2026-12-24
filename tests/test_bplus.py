@@ -166,8 +166,10 @@ def test_reservoir_ripple_high_and_more_ripple_downstream():
 
 
 def test_stage_without_values():
-    """Without R and C: under 6 dB is "hardly filters" (warn), more is OK; the note asks for
-    the values of an RC stage. A stage whose node before is not measured gets no figure."""
+    """Without R and C: under 6 dB is "hardly filters" (warn). More is OK for a node without
+    a filter given; an RC stage gets no verdict, and the note asks for its values: a quarter
+    of the capacitance can still give 30 dB (review HB19-2; it was OK). A stage whose node
+    before is not measured gets no figure."""
     m1 = _node({2: 1.0}, 400.0, seed=4)
     for att, level in ((3.0, "warn"), (20.0, "ok")):
         m2 = _node({2: 10 ** (-att / 20)}, 390.0, seed=5)
@@ -176,7 +178,9 @@ def test_stage_without_values():
                                dict(name="B", kind=kind, value=None, c_uf=None, meas=m2)],
                               ba.FULL, 50.0)[1]
             assert r["atten_db"] == pytest.approx(att, abs=0.1)
-            assert r["level"] == level, (att, kind)
+            want = None if kind == ba.RC and level == "ok" else level
+            assert r["level"] == want, (att, kind)
+            assert any("enter R and C" in t for t in r["notes"]) == (kind == ba.RC)
     r = ba.ripple_map([dict(name="A", kind=ba.FIRST, meas=None),
                        dict(name="B", kind=ba.RC, value=4700, c_uf=47, meas=m1)],
                       ba.FULL, 50.0)[1]

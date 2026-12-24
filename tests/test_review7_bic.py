@@ -293,7 +293,8 @@ def test_bic7_4_crosstalk_load_change_stops_sweep_with_message(monkeypatch):
 
         def set_frequency(self, f):
             f = orig_set_f(self, f)
-            if f >= 200.0 and not self.triggered:
+            # the 200 Hz point is measured a little beside the mains harmonic (TS19-1)
+            if f >= 150.0 and not self.triggered:
                 self.triggered = True
                 holder["w"].set_load(4.0)
             return f
@@ -315,7 +316,7 @@ def test_bic7_4_crosstalk_load_change_stops_sweep_with_message(monkeypatch):
     assert pts[0]["load"] == pytest.approx(8.0)
     assert cfg.load == pytest.approx(8.0)
     # no capture at the sweep frequencies after the load change
-    assert capture_freqs and not any(f in (200.0, 400.0) for f in capture_freqs), \
+    assert capture_freqs and not any(150.0 <= f <= 500.0 for f in capture_freqs), \
         capture_freqs
 
 

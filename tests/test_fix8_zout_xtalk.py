@@ -167,8 +167,10 @@ def test_bic8_3_zout_dead_ch1_not_shown_as_open(app, monkeypatch, tmp_path):
     tab.fstop.setText("1k")
     tab.ppd.setValue(2)
     tab.averages.setValue(1)
+    done = []                     # the thread stops before its finished signal is handled
     tab.start()
-    assert wait_until(app, lambda: not tab.is_running() and tab.data[0], 30)
+    tab.worker.finished.connect(lambda: done.append(1))
+    assert wait_until(app, lambda: done and not tab.is_running() and tab.data[0], 30)
     pts = tab.data[0]
     assert pts and all(p["no_ch1"] and p["zout"] is None and p["znode"] is None
                        for p in pts)

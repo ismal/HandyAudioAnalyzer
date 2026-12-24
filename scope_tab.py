@@ -22,7 +22,7 @@ from PySide6.QtCore import QEvent, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QScrollArea, QSlider, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
 from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, OFFSET_MIN, driver_error, generator_off,
@@ -40,14 +40,17 @@ def _themed(c):
     except Exception:
         return c
 
-from plot_cursors import (CH_COLORS, CursorSet, XCursor, YCursor, fmt_dt,  # noqa: E402
-                          fmt_volt, info_label)
+from plot_cursors import (CH_COLORS, CLICK_HINT, CursorSet, XCursor, YCursor,  # noqa: E402
+                          fmt_dt, fmt_volt, info_label)
 DEFAULT_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0, 20.0, 40.0, 80.0]
 SPANS = [k * 10.0 ** e for e in range(-5, 1) for k in (1, 2, 5)]          # 10 µs … 5 s
 RECORD_LENGTHS = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 131072]   # HS3 max 131 072
 # the widest values the channel table can show (±80 V range, less than one period on screen,
 # over range): its width is fixed to them
 MEAS_WIDEST = dict(vpp=160.0, vrms=56.5685, mean=-80.0, freq=None, over=True, partial=True)
+# the cursor readout beside that table never wraps, so it never needs more height: it takes
+# the first of these forms whose widest text fits the width left (font size in px, separator)
+READOUT_FORMS = ((13, " · "), (12, " · "), (11, " · "), (11, " "))
 PRE_SAMPLE_RATIO = 0.5                       # trigger point mid-screen
 AUTO_TIMEOUT_MIN = 0.1                       # s, Auto mode: free-run after this
 MAX_FPS = 30
@@ -130,11 +133,15 @@ class ScopeSettings:
     gen_freq: float = 1e3
     gen_amp: float = 1.0               # V peak
     gen_offset: float = 0.0
+    # generator limit in V peak; gen_amp and gen_offset keep to it already. In neither key
+    # below: it only matters while the offset is still ramping to them (review SH19-2)
+    gen_limit: float = math.inf
 
     _GEN = ("gen_on", "gen_wave", "gen_freq", "gen_amp", "gen_offset")
 
     def scope_key(self):
-        return tuple(getattr(self, f.name) for f in fields(self) if f.name not in self._GEN)
+        return tuple(getattr(self, f.name) for f in fields(self)
+                     if f.name not in self._GEN and f.name != "gen_limit")
 
     def gen_key(self):
         return tuple(getattr(self, n) for n in self._GEN)
@@ -381,6 +388,12 @@ class SimScope:
 class HwScope:
     """The real HS3 via libtiepie."""
 
+    # set by the worker: true once Stop is asked for or newer generator settings or a lower
+    # limit wait, so an offset ramp ends at once. The close ramps down from there (review
+    # BOD10-2), the newer settings go on from there (review SH19-2)
+    stop_requested = None
+    unfinished = False             # set_generator ended early: its settings are not reached
+
     def __init__(self):
         import libtiepie
         self.lt = libtiepie
@@ -390,9 +403,6 @@ class HwScope:
         self.pre_ratio = 0.0
         self.trig_on = False
         self.k = (1.0, 1.0)            # probe factors: ranges and data in V at the tip
-        # set by the worker: true once Stop is asked for, so an offset ramp-up ends at once
-        # (the close then ramps down from there; review BOD10-2)
-        self.stop_requested = None
 
     def open(self):
         lt = self.lt
@@ -491,6 +501,7 @@ class HwScope:
 
     def set_generator(self, s):
         lt, gen = self.lt, self.gen
+        ramping, self.unfinished = self.unfinished, False
         if not s.gen_on:
             generator_off(gen)
             return dict(on=False)
@@ -502,6 +513,11 @@ class HwScope:
                 # amplifier (reviews BOD9-8, BOD10-2)
                 ramp_down(gen)
                 gen.stop()
+                if self.stop_requested is not None and self.stop_requested():
+                    # Stop or newer settings came meanwhile: no restart at the old level,
+                    # which may be above a lowered limit (review SH19-2)
+                    self.unfinished = True
+                    return dict(on=False)
             gen.signal_type = st
         # (noise reports has_frequency but frequency_max = 0 on the HS3: leave it alone)
         if gen.has_frequency and s.gen_wave not in ("DC", "Noise"):
@@ -515,6 +531,12 @@ class HwScope:
         ramp_to = None
         if off is not None and abs(off) >= OFFSET_MIN and not gen.is_running:
             ramp_to, off = off, 0.0
+        elif off is not None and ramping and gen.is_running:
+            # these settings cut a ramp-up short: the offset goes on from the level it has,
+            # also without a step. Only what a lowered limit no longer allows goes at once
+            # (review SH19-2)
+            cap = s.gen_limit if s.gen_wave == "DC" else max(0.0, s.gen_limit - (amp or 0.0))
+            ramp_to, off = off, min(max(gen.offset, -cap), cap)
         # on a running output, write the offset first when it shrinks or the amplitude
         # rises, so amplitude + |offset| never passes the limit in between (review BOD8-2)
         offset_first = False
@@ -533,7 +555,7 @@ class HwScope:
         if not gen.is_running:
             gen.start()
         if ramp_to is not None:
-            ramp_offset(gen, ramp_to, should_stop=getattr(self, "stop_requested", None))
+            self.unfinished = not ramp_offset(gen, ramp_to, should_stop=self.stop_requested)
         return dict(on=True, wave=s.gen_wave,
                     freq=gen.frequency if gen.has_frequency else None,
                     amp=gen.amplitude if gen.has_amplitude else None,
@@ -621,6 +643,18 @@ class ScopeWorker(QThread):
             self._settings = s
             self._version += 1
 
+    @property
+    def gen_limit(self):
+        return self._settings.gen_limit
+
+    @gen_limit.setter
+    def gen_limit(self, v):
+        """A new generator limit that the settings keep to already. Only an offset still on
+        its way to them is ended by it, so it is no new version: a capture goes on
+        (review SH19-2)."""
+        with self._lock:
+            self._settings = replace(self._settings, gen_limit=v)
+
     def stop(self):
         self._stop.set()
 
@@ -635,7 +669,6 @@ class ScopeWorker(QThread):
                 s = self._settings
             self.status.emit("Opening instrument…")
             dev = SimScope() if s.simulate else HwScope()
-            dev.stop_requested = self._stop.is_set      # ends an offset ramp-up (BOD10-2)
             self.info.emit(dev.open())
             applied, scope_key, gen_key = 0, None, None
             last_emit = last_frame = time.monotonic()
@@ -657,7 +690,21 @@ class ScopeWorker(QThread):
                         except Exception:
                             no_trig_after = 0.5
                     if s.gen_key() != gen_key:
+                        # Stop (review BOD10-2) or other generator settings than these
+                        # (generator off, a new offset) end an offset ramp. So does a lower
+                        # limit alone: on the way down to an offset within it the output can
+                        # still be above it (review SH19-2)
+                        dev.stop_requested = lambda s=s: (
+                            self._stop.is_set() or self._settings.gen_key() != s.gen_key()
+                            or self._settings.gen_limit < s.gen_limit)
                         self.gen_state.emit(dev.set_generator(s))
+                        if getattr(dev, "unfinished", False):
+                            # not at these settings: the next pass applies the newest ones,
+                            # also when they are these again (review SH19-2). Before any
+                            # capture: a lower limit alone would not end it. Not None: no
+                            # wait below for a generator that runs already
+                            gen_key = ()
+                            continue
                         if s.gen_on and gen_key is None:
                             time.sleep(0.05)            # let the generator start up
                         gen_key = s.gen_key()
@@ -1082,25 +1129,25 @@ class ScopeTab(QWidget):
                         "Click the button again to remove the lines.", [self.xcursor])
         self.cur_btns = self.cset.buttons
         # the readout: right of the channel table, the time pair on its header row and each
-        # channel's pair on that channel's row, in a space that is always there (a cursor
-        # switched on never moves the plot) and no higher than the table
+        # channel's pair on that channel's row, in a space that is always there and no higher
+        # than the table: a cursor switched on or placed never moves the plot, at any width
         self.cursor_info = info_label()
+        self.cursor_info.setWordWrap(False)
         self.cursor_info.setText(self._cursor_table(["x"] * 3))
         self.cursor_info.ensurePolished()      # its style sheet's font (Consolas 13 px) now
         self.cursor_info.setFixedHeight(self.cursor_info.sizeHint().height())
-        self._cursor_min_h = self.cursor_info.height()        # the table's header and rows
-        # its height follows its width: the widest readout (both Y pairs and the X pair, not
-        # yet fixed) wrapped as it would be, so a narrow window never cuts off 1/Δt, and
-        # placing a pair still never moves the plot (review SH11-2)
+        # its form follows its width instead, so a narrow window never cuts off 1/Δt (review
+        # SH11-2): measured on a label of its own, with the widest values. A label that is
+        # never shown takes its style sheet's font only when polished (review UI12-1)
         self._cursor_probe = info_label()
-        self._cursor_probe.setText(self._cursor_table(self._widest_cursor_lines()))
-        # a label that is never shown takes its style sheet's font only when polished: the
-        # first Resize comes inside MainWindow.show() before any event is processed, so with
-        # the Oscilloscope as start-up tab it measured in the default font (review UI12-1)
+        self._cursor_probe.setWordWrap(False)
         self._cursor_probe.ensurePolished()
+        self._cursor_form, self._cursor_hint = READOUT_FORMS[0], (True, True)
+        self.cursor_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.cursor_info.setMinimumWidth(self._cursor_width(      # the last form always fits
+            [self._cursor_row(s, READOUT_FORMS[-1], False)
+             for s in self._widest_cursor_lines(1000.0)]))
         self.cursor_info.installEventFilter(self)
-        for b in self.cur_btns:                 # the room for a wrapped readout: only while
-            b.toggled.connect(lambda *_: self._fit_cursor_height())   # a cursor is on
         self.cset.refresh()
 
         self.reset_y_btn = QPushButton("Reset Y axes")
@@ -1152,9 +1199,18 @@ class ScopeTab(QWidget):
         combo.setCurrentIndex(best)
         combo.blockSignals(False)
 
+    def _checked_span(self):
+        """The time span in s; ValueError when it can't be read or is out of range. One rule
+        for the field, Run and the rate estimate: a refused value such as 0 stays in the
+        field, and the estimate divided by it (review SH19-6)."""
+        span = parse_time(self.span.currentText())
+        if not 1e-6 <= span <= 10:
+            raise ValueError("Time span must be between 1 µs and 10 s.")
+        return span
+
     def _span_value(self):
         try:
-            return parse_time(self.span.currentText())
+            return self._checked_span()
         except ValueError:
             return 5e-3
 
@@ -1167,9 +1223,7 @@ class ScopeTab(QWidget):
 
     def settings(self):
         """Current control values -> ScopeSettings (raises ValueError if invalid)."""
-        span = parse_time(self.span.currentText())
-        if not 1e-6 <= span <= 10:
-            raise ValueError("Time span must be between 1 µs and 10 s.")
+        span = self._checked_span()
         src = self.trig_source.currentIndex()
         wave = self.gen_wave.currentText()
         if wave in ("DC", "Noise"):
@@ -1199,6 +1253,7 @@ class ScopeTab(QWidget):
             gen_freq=gen_freq,
             gen_amp=amp,
             gen_offset=offset,
+            gen_limit=lim,
         )
 
     def is_running(self):
@@ -1261,9 +1316,7 @@ class ScopeTab(QWidget):
 
     def _on_span_edited(self):
         try:
-            span = parse_time(self.span.currentText())
-            if not 1e-6 <= span <= 10:
-                raise ValueError("Time span must be between 1 µs and 10 s.")
+            span = self._checked_span()
         except ValueError as e:
             self._push_error = True
             self._set_status(str(e), error=True)
@@ -1372,6 +1425,10 @@ class ScopeTab(QWidget):
         if (self.gen_amp.value() != before or self.gen_offset.value() != before_off
                 or (self.is_running() and over)):
             self._push_amp_limit(amp_max, off_max)
+        elif self.is_running():
+            # nothing to send, but the offset may still be ramping down to the settings
+            # from above the new limit (review SH19-2)
+            self.worker.gen_limit = amp_max
         self.gen_amp.setToolTip(
             f"Peak amplitude, 0 … {amp_max:g} V (arrow keys 10 mV, Page Up/Down 1 V; "
             "double-click the value for 1 V)."
@@ -1407,7 +1464,8 @@ class ScopeTab(QWidget):
             # clamp with the worker's own amplitude and waveform, not the UI's (BOD8-1)
             amp, off_lim = self._worker_gen_caps(base, amp_max)
             s = replace(base, gen_on=self.gen_btn.isChecked(), gen_amp=amp,
-                        gen_offset=max(-off_lim, min(off_lim, base.gen_offset)))
+                        gen_offset=max(-off_lim, min(off_lim, base.gen_offset)),
+                        gen_limit=amp_max)
             self._last_settings = s
             self.worker.update_settings(s)
             return
@@ -1505,37 +1563,51 @@ class ScopeTab(QWidget):
         return f"<table cellspacing=4>{rows}</table>"
 
     @staticmethod
-    def _widest_cursor_lines():
-        """The longest readout lines the scope shows: both Y pairs and the X pair, each with
-        '(click to fix)' (review SH11-2)."""
-        fix = " <span style='color:gray'>(click to fix)</span>"
-        v = fmt_volt(-888.888)
-        y = [f"<b>CH{i + 1}</b> Y1 {v} · Y2 {v} · <b>ΔV {v}</b>{fix}" for i in range(2)]
+    def _cursor_row(s, form, hint):
+        """The readout line s (CursorSet.line) in one of the READOUT_FORMS, with or without
+        its '(click to fix)'."""
+        size, sep = form
+        if not hint:
+            s = s.removesuffix(CLICK_HINT)
+        s = s.replace(" · ", sep)
+        if s and size != 13:                   # the row stays as high as the channel table's
+            s = f"&#8203;<span style='font-size:{size}px'>{s}</span>"
+        return s
+
+    @staticmethod
+    def _widest_cursor_lines(k=1.0):
+        """The longest readout lines the scope shows (the X pair, both Y pairs), each with
+        '(click to fix)' (review SH11-2); k: the largest probe factor."""
+        v = fmt_volt(-888.888 * max(1.0, abs(float(k))))
+        y = [f"<b>CH{i + 1}</b> Y1 {v} · Y2 {v} · <b>ΔV {v}</b>{CLICK_HINT}" for i in range(2)]
         t = fmt_dt(-888.888e-3)
-        x = (f"<b>X</b> T1 {t} · T2 {t} · <b>Δt {t}</b> · 1/Δt {fmt_freq(888.888)}{fix}")
+        f = fmt_freq(888.888e3)
+        x = f"<b>X</b> T1 {t} · T2 {t} · <b>Δt {t}</b> · 1/Δt {f}{CLICK_HINT}"
         return [x] + y
+
+    def _cursor_width(self, rows):
+        self._cursor_probe.setText(self._cursor_table(rows))
+        return self._cursor_probe.sizeHint().width()
 
     def eventFilter(self, obj, ev):
         if obj is getattr(self, "cursor_info", None) and ev.type() == QEvent.Resize:
-            self._fit_cursor_height(ev.size().width())
+            self._fit_cursor_form(ev.size().width())
         return super().eventFilter(obj, ev)
 
-    def _fit_cursor_height(self, w=None):
-        """The readout's height: the channel table's, and while a cursor is switched on
-        that of the widest readout wrapped at this width, so placing a pair never moves the
-        plot (review SH11-2) and with no cursor on no empty band is left under the table."""
-        obj = self.cursor_info
-        w = obj.width() if w is None else w
-        if w <= 0:
-            return
-        need = self._cursor_min_h
-        if any(b.isChecked() for b in self.cur_btns):
-            # not the template's sizeHint: for a wrapped label Qt takes that at a narrow
-            # width of its own, 140 px, a gap under the channel table at any window width
-            self._cursor_probe.ensurePolished()
-            need = max(self._cursor_probe.heightForWidth(w), need)
-        if need != obj.height():
-            obj.setFixedHeight(need)
+    def _fit_cursor_form(self, w=None):
+        """The readout's form for its width w, from the widest values and not those shown,
+        so it does not change while a line is dragged. '(click to fix)' goes first, on the
+        time pair's row and on the channels' rows separately."""
+        w = self.cursor_info.width() if w is None else w
+        widest = self._widest_cursor_lines(max(map(abs, self._probe_k)))
+        self._cursor_form = next(
+            (f for f in READOUT_FORMS
+             if self._cursor_width([self._cursor_row(s, f, False) for s in widest]) <= w),
+            READOUT_FORMS[-1])
+        self._cursor_hint = tuple(
+            self._cursor_width([self._cursor_row(s, self._cursor_form, True)]) <= w
+            for s in widest[:2])
+        self._set_cursor_text()
 
     def _fit_meas_width(self, k):
         """The channel table's fixed width: that of the widest values at the probe factors
@@ -1555,7 +1627,9 @@ class ScopeTab(QWidget):
     def _set_cursor_text(self, _html=None):
         if not hasattr(self, "cursor_info"):
             return
-        line = self.cset.line
+        def line(c):
+            return self._cursor_row(self.cset.line(c), self._cursor_form,
+                                    self._cursor_hint[0 if c is self.xcursor else 1])
         on = [i for i in range(2) if self.ch_en[i].isChecked()]
         lines = [line(self.xcursor)]                             # beside the table's header
         lines += [line(self.ycursors[i]) for i in on]            # beside the channel's row
@@ -1570,7 +1644,7 @@ class ScopeTab(QWidget):
         if self.is_running():
             return                                      # actual values come from the worker
         try:
-            span = parse_time(self.span.currentText())
+            span = self._checked_span()
         except ValueError:
             return
         n = self.record_length.currentData()
@@ -1694,6 +1768,7 @@ class ScopeTab(QWidget):
             c.blockSignals(False)
         self._probe_k = k
         self._fit_meas_width(k)
+        self._fit_cursor_form()
         self._on_range_changed()
 
     def _on_info(self, info):

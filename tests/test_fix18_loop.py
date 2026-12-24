@@ -289,8 +289,8 @@ def test_xc18_3_hum_stays_hum_with_the_mains_off_nominal(monkeypatch, off, wirin
     with the opened loop and exactly 50 Hz it was right before too)."""
     m = 50.0 + off
 
-    def hook(dev, n):
-        sc["tones"] = [(3 * m, 0.10), (7 * m, 0.04)] if dev.f < 600.0 and n > 8 else []
+    def hook(dev, n):       # (n > 8 before FL19-1: the first point makes more captures now)
+        sc["tones"] = [(3 * m, 0.10), (7 * m, 0.04)] if dev.f < 600.0 and n > 10 else []
     sc = dict(hook=hook, seed=3)
     r = run_shared(monkeypatch, sc, 0.05, wiring, fstart=60.0, fstop=2e3)
     assert "it is hum at CH2, not distortion" in r.st and "raise the Vy target" in r.st, r.st
@@ -379,10 +379,11 @@ def test_fl18_1_a_slow_wander_of_the_output_is_no_oscillation(monkeypatch, wirin
 
 
 def test_fl18_1_a_wander_at_the_first_point_names_the_motorboating_check(monkeypatch):
-    """60 mV rms at 8 Hz beside the first point's small output: the run stops there as before,
-    and the message names the check that finds it."""
+    """60 mV rms at 8 Hz beside the first point's small output: it keeps its volts, so it no
+    longer stops the run as distortion (review FL19-2), but the status names the check that
+    finds it."""
     r = run(monkeypatch, 0.3, slow=lambda t: 0.06 * RMS * np.sin(2 * np.pi * 8.0 * t))
-    assert r.st.startswith("Error") and "Motorboating check" in r.st, r.st
+    assert "Motorboating check" in r.st, r.st
 
 
 def test_fl18_1_a_wander_larger_than_the_target_is_named(monkeypatch):

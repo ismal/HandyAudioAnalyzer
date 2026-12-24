@@ -25,19 +25,21 @@ Y- / X-cursors (plot_cursors) measure on any of the plots.
 
 import array
 import csv
+import html
 import math
 import os
+import re
 import threading
 import time
 from types import SimpleNamespace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, Qt, QThread, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-    QSpinBox, QStackedWidget, QStyle, QVBoxLayout, QWidget,
+    QSizePolicy, QSpinBox, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
 import bode_hs3
@@ -49,8 +51,8 @@ from hs3_common import HS3_FS_MAX, Aborted, driver_error, probe_factors, ramp_do
 from power_tab import CHANNEL_CHOICES, LogAxis, fmt_w
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, HS3_RANGES
-from plot_cursors import (CursorSet, CursorViewBox, FreqXCursor, XCursor, YCursor, fmt_dbv,
-                          fmt_db, fmt_pct, fmt_volt, info_label)
+from plot_cursors import (CLICK_HINT, CursorSet, CursorViewBox, FreqXCursor, XCursor, YCursor,
+                          fmt_dbv, fmt_db, fmt_pct, fmt_volt)
 from ref_slot import ChannelRefSlot
 
 OWNER = "Square & stability"
@@ -82,18 +84,21 @@ MB_RANGE_N = 8192        # a 1.3 s record first, to set the ranges
 REF_COLOR = "#7f7f7f"
 
 
+def _fmt_3g(v, units):
+    """v with 3 digits in the largest of the units ((factor, name), …, largest first) in which
+    it still reads 1 or more once rounded: 0.99996 V is 1 V, not 1e+03 mV (review OD19-3)."""
+    for k, name in units:
+        s = f"{v / k:.3g}"
+        if abs(float(s)) >= 1 or (k, name) == units[-1]:
+            return f"{f'{v / k:.0f}' if abs(float(s)) >= 1000 else s} {name}"
+
+
 def fmt_t(s):
-    if s is None:
-        return "–"
-    if s >= 1:
-        return f"{s:.3g} s"
-    if s >= 1e-3:
-        return f"{s * 1e3:.3g} ms"
-    return f"{s * 1e6:.3g} µs"
+    return "–" if s is None else _fmt_3g(s, ((1, "s"), (1e-3, "ms"), (1e-6, "µs")))
 
 
 def fmt_v(v):
-    return f"{v:.3g} V" if abs(v) >= 1 else f"{v * 1e3:.3g} mV"
+    return _fmt_3g(v, ((1, "V"), (1e-3, "mV")))
 
 
 def unsettled_edge(m, half_s):
@@ -335,6 +340,7 @@ class StepWorker(QThread):
         self._dead = []                  # channels with hardly any signal (HIS9-1, XY5-1)
         self._burst_gain = None          # Overload recovery bursts: the gain (HIS9-3)
         self._gain_shown = None          # Square: the midband gain shown (HIS10-1)
+        self._power_share = 1.0          # Square: _level_cap (TS19-3)
 
     def stop(self):
         self._stop = True
@@ -552,15 +558,19 @@ class StepWorker(QThread):
         return [ch for ch in chans
                 if amps[ch] < 2e-3 or amps[ch] / probe < 0.05 or amps[ch] < 0.05 * v]
 
-    def _level_cap(self):
+    def _level_cap(self, share=None):
         """Square wave: the output level, never above the power limit (V pk² / R). The tab
         pushes Max. output power and the clamped level separately, and the square wave's
         power check would stop on a level not yet clamped (review HIS8-1). The oscillation
-        check keeps its own check of the predicted power."""
+        check keeps its own check of the predicted power.
+        _power_share: below 1 where ringing lasts through the half period and the waveform's
+        rms is above its plateau: the power is rms² / R then (review TS19-3, repair); share 1:
+        the level asked for, without that."""
         c = self.cfg
         if getattr(c, "mode", 0) != 0:
             return c.level
-        return min(c.level, math.sqrt(c.max_power * c.load))
+        return min(c.level, math.sqrt(c.max_power * c.load)
+                   * (self._power_share if share is None else share))
 
     def _check_output_power(self, vpk, max_power, square, margin=POWER_MARGIN, advice=None):
         """Stop if a captured output is above Max. output power (review HIS8-1; the
@@ -588,6 +598,7 @@ class StepWorker(QThread):
             self._dead = []
             self._burst_gain = None
             self._gain_shown = None
+            self._power_share = 1.0
             (self._square, self._oscillation, self._recovery)[c.mode](dev)
             if self._stop:
                 self.status.emit("Stopped")
@@ -606,6 +617,10 @@ class StepWorker(QThread):
                     got, want = self._limited
                     notes.append(f"generator limit: output {got:.3g} V pk instead of "
                                  f"{want:.3g} V pk")
+                elif self._power_share < 0.95 and self._level_cap() < 0.999 * c.level:
+                    notes.append(f"output {self._level_cap():.3g} V pk instead of "
+                                 f"{c.level:.3g} V pk: with its ringing that is Max. output "
+                                 "power")
                 self.status.emit("Done" + (" · ⚠ " + "; ".join(notes) if notes else ""))
         except Aborted:
             self.status.emit("Stopped")
@@ -617,13 +632,22 @@ class StepWorker(QThread):
 
     # ---- square wave
     @staticmethod
-    def _square_levels(x, fs):
+    def _square_levels(x, fs, f=None):
         """(midband amplitude, output peak) of a square wave: _square_readings without its
         midband flag."""
-        return StepWorker._square_readings(x, fs)[:2]
+        return StepWorker._square_readings(x, fs, f)[:2]
 
     @staticmethod
-    def _square_readings(x, fs):
+    def _square_metrics(x, fs, f=None):
+        """(square_metrics or None, period in samples or None) of a record; f: the
+        generator's frequency (see step_analysis.period_fit)."""
+        t0, p = sa.period_fit(sa.edges(x), fs / f if f else None)
+        if p is None:
+            return None, None
+        return sa.square_metrics(sa.fold(x, t0, p, sa.fold_bins(p)), p / fs), p
+
+    @staticmethod
+    def _square_readings(x, fs, f=None):
         """(midband amplitude, output peak, midband) of a square wave, both without
         overshoot or ringing. The peak is that of the plateaus right after the edges
         (square_metrics' edge_pp / 2): with LF tilt the late-plateau median (pp) read
@@ -637,52 +661,68 @@ class StepWorker(QThread):
         A channel with no signal (edges found in its noise) can give no finite plateaus:
         the 95/5 % spread then; a NaN here made the gain NaN through max() and the square
         wave's averaging restart for ever (review HIS9-1, square part)."""
-        t0, p = sa.period_fit(sa.edges(x))
-        if p is not None:
-            m = sa.square_metrics(sa.fold(x, t0, p, sa.fold_bins(p)), p / fs)
-            if m is not None and np.isfinite(m["pp"]):
-                pk = m.get("edge_pp", m["pp"])
-                if not (np.isfinite(pk) and pk >= m["pp"]):
-                    pk = m["pp"]
-                if pk > 0:
-                    mid = m.get("jump", m["pp"])
-                    tilt = m.get("tilt")
-                    midband = tilt is not None
-                    if not (np.isfinite(mid) and mid > MID_MIN * pk) \
-                            or (tilt is not None and tilt >= sa.TILT_CAP):
-                        mid, midband = None, False
-                    elif tilt is not None and tilt < 0 and unsettled_edge(m, p / fs / 2):
-                        # a negative tilt behind a slow edge: the plateau still rises, the
-                        # edge has not settled (a bandwidth near the square-wave frequency).
-                        # The step extrapolated to the edge is then far below the gain (1 kHz
-                        # through 4 kHz ζ 1.5: 14.6 for 20); the midband is never below the
-                        # peak there, which is the late plateau (fix-verifier note on
-                        # HIS10-1). Behind a fast edge a rising plateau is a real LF boost (a
-                        # bass shelf: 40 Hz, ×1.2 below 20 Hz) and the step is the midband
-                        # (review-10 residual: the peak read it 9 … 24 % high)
-                        mid, midband = pk, False
-                    return (None if mid is None else mid / 2), pk / 2, midband
+        return StepWorker._readings(x, fs, *StepWorker._square_metrics(x, fs, f))
+
+    @staticmethod
+    def _readings(x, fs, m, p):
+        """_square_readings from the record's _square_metrics."""
+        if m is not None and np.isfinite(m["pp"]):
+            pk = m.get("edge_pp", m["pp"])
+            if not (np.isfinite(pk) and pk >= m["pp"]):
+                pk = m["pp"]
+            if pk > 0:
+                mid = m.get("jump", m["pp"])
+                tilt = m.get("tilt")
+                midband = tilt is not None
+                if not (np.isfinite(mid) and mid > MID_MIN * pk) \
+                        or (tilt is not None and tilt >= sa.TILT_CAP):
+                    mid, midband = None, False
+                elif tilt is not None and tilt < 0 and unsettled_edge(m, p / fs / 2):
+                    # a negative tilt behind a slow edge: the plateau still rises, the edge
+                    # has not settled (a bandwidth near the square-wave frequency). The step
+                    # extrapolated to the edge is then far below the gain (1 kHz through
+                    # 4 kHz ζ 1.5: 14.6 for 20); the midband is never below the peak there,
+                    # which is the late plateau (fix-verifier note on HIS10-1). Behind a fast
+                    # edge a rising plateau is a real LF boost (a bass shelf: 40 Hz, ×1.2
+                    # below 20 Hz) and the step is the midband (review-10 residual: the peak
+                    # read it 9 … 24 % high)
+                    mid, midband = pk, False
+                return (None if mid is None else mid / 2), pk / 2, midband
         v = 0.5 * float(np.subtract(*np.percentile(x, [95, 5])))
         return v, v, False
 
     @staticmethod
-    def _square_amp(x, fs):
+    def _square_amp(x, fs, f=None):
         """Peak of a square wave at the edges, without overshoot (review HIS10-1)."""
-        return StepWorker._square_levels(x, fs)[1]
+        return StepWorker._square_levels(x, fs, f)[1]
+
+    @staticmethod
+    def _square_rms(x, fs, f=None):
+        """Rms of a square wave about its mean, over its periods: rms² / R is its power.
+        Ringing through the half period makes it larger than the plateaus' level (TS19-3)."""
+        t0, p = sa.period_fit(sa.edges(x), fs / f if f else None)
+        return 0.0 if p is None else float(np.std(sa.fold(x, t0, p, sa.fold_bins(p))))
 
     def _note_limited(self, amp, gain):
         """Remember whether the result's level was cut by the generator limit (HIS8-6)."""
-        want = self._level_cap()
-        self._limited = (gain * amp, want) if amp is not None \
-            and gain * amp < 0.999 * want else None
+        self._limited = (gain * amp, self._level_cap(1.0)) if amp is not None \
+            and gain * amp < 0.999 * self._level_cap() else None
 
-    def _check_square_power(self, xs, fs, max_power):
+    def _check_square_power(self, xs, fs, max_power, f=None):
         """Stop if a captured square wave's plateau is above Max. output power (HIS8-1),
-        judged at the edges, where the output is highest with LF tilt (HIS10-1).
+        judged at the edges, where the output is highest with LF tilt (HIS10-1), or by its
+        rms, the peak of a flat square wave of that power, where ringing makes it larger.
+        Where the half period is too short to tell the plateau, by the rms alone: the level is
+        the waveform's peak there, and an overshoot clipped at the working level, no damped
+        sine any more, stopped runs at half the limit (review TS19-3, final check).
         A channel with no signal is left out: its noise has no plateaus (HIS9-1)."""
-        live = [ch for ch in self.cfg.channels if ch not in self._dead]
-        self._check_output_power(max(self._square_amp(xs[ch], fs) for ch in live),
-                                 max_power, square=True)
+        def level(x):
+            m, p = self._square_metrics(x, fs, f)
+            rms = self._square_rms(x, fs, f)
+            return rms if m is not None and m.get("unsettled") \
+                else max(rms, self._readings(x, fs, m, p)[1])
+        self._check_output_power(max(level(xs[ch]) for ch in self.cfg.channels
+                                     if ch not in self._dead), max_power, square=True)
 
     def _square(self, dev):
         c = self.cfg
@@ -701,7 +741,7 @@ class StepWorker(QThread):
         self._settle(settle, dev)
         (fs, xs, _), probe = self._gain_capture(
             dev, settle, lambda: self._capture(dev, fs, N_REC, rng))
-        levels = [self._square_readings(x, fs) for x in xs]
+        levels = [self._square_readings(x, fs, f_act) for x in xs]
         # the drive from the output's peak at the edges: the Output level is the peak
         # output voltage, also with LF tilt (review HIS10-1)
         amps = [pk for _mid, pk, _ in levels]
@@ -716,6 +756,8 @@ class StepWorker(QThread):
         # other's noise must not be reported as a step response (review HIS9-1, square part)
         self._dead = self._no_signal(amps, probe)
         live = [ch for ch in c.channels if ch not in self._dead]
+        rms = max([self._square_rms(xs[ch], fs, f_act) for ch in live], default=0.0)
+        self._power_share = min(1.0, max(amps[ch] for ch in live) / rms) if rms > 0 else 1.0
         amp = min(self._level_cap() / gain, c.gen_limit)
         self._set_amp(dev, amp)
         self._emit_level(amp, gain)
@@ -724,7 +766,7 @@ class StepWorker(QThread):
         mp0 = c.max_power
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
         # a limit lowered during the capture must not stop the run (HIS8-1)
-        self._check_square_power(xs, fs, max(mp0, c.max_power))
+        self._check_square_power(xs, fs, max(mp0, c.max_power), f_act)
         amp = self._sync_after_capture(dev, amp, gain)
         amp_rng = amp                     # the drive the HS3 ranges were set for (HIS10-5)
         rnd = 0
@@ -750,7 +792,7 @@ class StepWorker(QThread):
                     if a1 != amp or (c.level, c.gen_limit, c.load, c.max_power) != setup0:
                         amp = a1                       # changed meanwhile: range again
                         continue
-                    self._check_square_power(xs, fs, c.max_power)      # HIS8-1
+                    self._check_square_power(xs, fs, c.max_power, f_act)      # HIS8-1
                     amp_rng = amp
                 sums = {ch: None for ch in c.channels}
                 periods, clipped, m = [], [False, False], None
@@ -769,7 +811,7 @@ class StepWorker(QThread):
                     if amp != a0 or (c.level, c.gen_limit, c.load, c.max_power) != setup0:
                         restart = True                 # changed during the capture
                         break
-                    self._check_square_power(xs, fs, c.max_power)      # HIS8-1
+                    self._check_square_power(xs, fs, c.max_power, f_act)      # HIS8-1
                     fit = None
                     for ch in live + self._dead:
                         if ch in self._dead:
@@ -778,7 +820,7 @@ class StepWorker(QThread):
                             t0, p = fit
                         else:
                             e = sa.edges(xs[ch])
-                            t0, p = sa.period_fit(e)
+                            t0, p = sa.period_fit(e, fs / f_act)
                             if p is None:
                                 raise RuntimeError(f"No square wave found on CH{ch + 1}.")
                             periods.append(p)
@@ -1311,6 +1353,139 @@ def _plot(label_b, unit_b, label_l, unit_l, axis=None):
     return p
 
 
+class KeyRow(QWidget):
+    """The line under the plots: the colour key and, at its right while cursor pairs are
+    placed, their values. It is always as high as the whole key needs at its width, so a
+    cursor never moves the plots. Where both do not fit, the values get smaller and then
+    shorter (13 … 11 px, the differences only: the positions stand at the lines), and the key
+    leaves out entries, its explanations first and the channels last; the tooltip has the
+    whole text."""
+
+    FORMS = ((13, True, True), (13, False, True), (12, False, True), (11, False, True),
+             (11, False, False))               # font px, '(click to fix)', the positions
+    KEY_SEP, VALUE_SEP, GAP = " &nbsp;&nbsp; ", "&nbsp;" * 4, 16
+
+    def __init__(self):
+        super().__init__()
+        self.key, self.info = QLabel(" ", self), QLabel("&nbsp;", self)
+        self._key_probe, self._info_probe = QLabel(self), QLabel(self)      # to measure with
+        for lb in (self.key, self._key_probe):
+            lb.setTextFormat(Qt.RichText)
+            lb.setWordWrap(True)
+        for lb in (self.info, self._info_probe):
+            lb.setTextFormat(Qt.RichText)
+            lb.setStyleSheet("font-family: Consolas, monospace; font-size: 13px;")
+        self.info.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        for lb in (self.info, self._key_probe, self._info_probe):
+            lb.hide()
+        self._parts, self._lines, self._widest = [], [], []
+        p = self.sizePolicy()
+        p.setHeightForWidth(True)
+        p.setVerticalPolicy(QSizePolicy.Fixed)
+        self.setSizePolicy(p)
+
+    def set_key(self, channels=(), notes=(), refs=(), tail=()):
+        """The key's entries (rich text), shown in this order."""
+        self._parts = ([(s, 0) for s in channels] + [(s, 2) for s in notes]
+                       + [(s, 1) for s in refs] + [(s, 2) for s in tail])
+        self.updateGeometry()                  # another result: another height
+        self._fit()
+
+    def set_values(self, lines, widest):
+        """The placed pairs' readouts and the widest each can become."""
+        self._lines, self._widest = list(lines), list(widest)
+        self._fit()
+
+    # ---- size
+    def _key_html(self, parts):
+        return self.KEY_SEP.join(s for s, _ in parts) or " "
+
+    def _key_height(self, parts, w):
+        self._key_probe.ensurePolished()
+        self._key_probe.setText(self._key_html(parts))
+        return self._key_probe.heightForWidth(w)
+
+    def _info_size(self, lines, form):
+        self._info_probe.ensurePolished()
+        self._info_probe.setText(self._values_html(lines, form))
+        return self._info_probe.sizeHint()
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return max(self._key_height(self._parts, w),
+                   self._info_size(["<b>X</b>"], self.FORMS[0]).height())
+
+    def sizeHint(self):
+        return QSize(300, self.heightForWidth(max(self.width(), 300)))
+
+    def minimumSizeHint(self):
+        return QSize(100, self.sizeHint().height())
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._fit()
+
+    def changeEvent(self, ev):
+        super().changeEvent(ev)
+        if ev.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self.updateGeometry()
+            self._fit()
+
+    # ---- what is shown
+    def _values_html(self, lines, form):
+        size, hint, ends = form
+        out = []
+        for s in lines:
+            fix = s.endswith(CLICK_HINT)
+            s = s.removesuffix(CLICK_HINT)
+            if not ends:                       # name and position, position, difference(s)
+                name, rest = s.split("</b> ", 1)
+                s = f"{name}</b> " + " · ".join(rest.split(" · ")[2:])
+            out.append(s + (CLICK_HINT if fix and hint else ""))
+        return f"<span style='font-size:{size}px'>{self.VALUE_SEP.join(out)}</span>"
+
+    def _fit(self):
+        w, h = self.width(), self.height()
+        parts, tip = list(self._parts), ""
+        self.info.setVisible(bool(self._lines))
+        if self._lines:
+            # the channels' squares keep their place if the values fit beside them
+            chans = [p for p in parts if p[1] == 0]
+            self._key_probe.setText(self._key_html(chans))
+            room = w - (self._key_probe.sizeHint().width() + self.GAP if chans else 0)
+            for form in self.FORMS:
+                need = max(self._info_size(ls, form).width() for ls in (self._lines, self._widest))
+                if need <= room:
+                    break
+            need = min(need, w)
+            self.info.setText(self._values_html(self._lines, form))
+            self.info.setGeometry(w - need, 0, need, h)
+            self.info.setToolTip("" if form == self.FORMS[0] else _plain_text(self._lines))
+            w -= need + self.GAP
+            while parts and (w < 1 or self._key_height(parts, w) > h):
+                last = max(r for _, r in parts)
+                del parts[max(i for i, (_, r) in enumerate(parts) if r == last)]
+            if len(parts) < len(self._parts):
+                tip = _plain_text([s for s, _ in self._parts])
+        else:
+            self.info.setText("&nbsp;")
+        self.key.setText(self._key_html(parts))
+        self.key.setToolTip(tip)
+        self.key.setGeometry(0, 0, max(w, 0), h)
+
+
+def _channel_key(r):
+    return [f"<span style='color:{CH_COLORS[ch]}'>■ CH{ch + 1}</span>"
+            for ch in sorted(r["chans"])]
+
+
+def _plain_text(lines):
+    """Rich-text lines as plain text, one below the other, for a tooltip."""
+    return "\n".join(html.unescape(re.sub("<[^>]+>", "", s)).replace("\xa0", " ") for s in lines)
+
+
 class StepTab(QWidget):
     def __init__(self, busy=None):
         super().__init__()
@@ -1337,7 +1512,9 @@ class StepTab(QWidget):
         self.freq.addItems(["40", "100", "1k", "10k"])
         self.freq.setCurrentText("1k")
         self.freq.setToolTip("40–100 Hz: LF tilt (output transformer, coupling capacitors).\n"
-                             "1 kHz and 10 kHz: rise time, overshoot and ringing.")
+                             "1 kHz: rise time, overshoot and ringing. 10 kHz: fast amplifiers\n"
+                             "only (a half period is 50 µs; ringing below about 20 kHz has not\n"
+                             "settled in it).")
         self.level = QDoubleSpinBox()
         self.level.setRange(0.05, 100)
         self.level.setDecimals(2)
@@ -1490,9 +1667,9 @@ class StepTab(QWidget):
         for p in (self.plots[1][1],):
             p.setDownsampling(auto=True, mode="peak")
             p.setClipToView(True)
-        self.key = QLabel(" ")
-        self.key.setTextFormat(Qt.RichText)
-        self.key.setWordWrap(True)
+        # the key and the cursors' values share one line, of a height that no cursor changes
+        self.key_row = KeyRow()
+        self.key, self.cursor_info = self.key_row.key, self.key_row.info
 
         # two reference slots: each keeps a whole result (both channels), drawn dashed in its
         # colour on the plots of the mode it was measured in
@@ -1512,10 +1689,6 @@ class StepTab(QWidget):
                          for ch in (0, 1)]
         self.xcursors = [(FreqXCursor if k == 2 else XCursor)(vb, lambda: None)
                          for k, vb in enumerate(vbs)]
-        # two lines, fixed: all three cursor kinds wrap onto a second line while the X pair
-        # is placed or in a narrower window; the fixed height keeps the plots still (UI5-1)
-        self.cursor_info = info_label()   # fixed height: the plot stays put
-        self.cursor_info.setVisible(False)   # no empty row until a cursor is switched on
         self.cset = CursorSet(list(zip(plots, vbs)), self._set_cursor_text)
         y_tip = ("Measure levels and their difference for CH{n} in either plot, in that plot's\n"
                  "units: click for the first line, move the mouse up or down, click again to\n"
@@ -1529,8 +1702,6 @@ class StepTab(QWidget):
                         "two frequencies and their ratio. Click, move, click (or press, drag\n"
                         "and release). Click the button again to remove the lines.",
             self.xcursors)
-        for b in self.cset.buttons:
-            b.toggled.connect(self._cursor_row_visible)
         self.cset.refresh()
         top_row = QHBoxLayout()
         for slot in self.ref_slots:
@@ -1541,11 +1712,10 @@ class StepTab(QWidget):
         right.setSpacing(2)
         right.addLayout(top_row)
         right.addWidget(self.pages, 1)
-        # the key (and the cursor row) a normal layout gap below the plots, as on the XY
-        # transfer tab, not 2 px under the time axis's label
+        # the key a normal layout gap below the plots, as on the XY transfer tab, not 2 px
+        # under the time axis's label
         right.addSpacing(max(0, self.style().pixelMetric(QStyle.PM_LayoutVerticalSpacing) - 2))
-        right.addWidget(self.cursor_info)
-        right.addWidget(self.key)
+        right.addWidget(self.key_row)
 
         layout = QHBoxLayout(self)
         layout.addWidget(scroll)
@@ -1581,12 +1751,16 @@ class StepTab(QWidget):
                 if callable(level_setter):
                     level_setter(self.level.value())
 
-    def _set_cursor_text(self, html):
-        self.cursor_info.setText(html)
-
-    def _cursor_row_visible(self, *_):
-        """The readout line exists only while a cursor button is on."""
-        self.cursor_info.setVisible(self.cset.armed is not None)
+    def _set_cursor_text(self, _html=None):
+        if not hasattr(self, "cset"):
+            return
+        placed = [c for c in self.cset.all_cursors() if c.state]
+        # the widest values: five digits, a sign and the longer units
+        wide = {YCursor: (-888.888, -1777.777), XCursor: (-445.1e-6, -888.8e-6),
+                FreqXCursor: (math.log10(888.8e3), math.log10(4.444e6))}
+        self.key_row.set_values(
+            [self.cset.line(c) for c in placed],
+            [c.readout(wide[type(c)]) + (CLICK_HINT if c.state != 2 else "") for c in placed])
 
     def _mode_changed(self, *_):
         mode = self.mode.currentIndex()
@@ -1624,8 +1798,7 @@ class StepTab(QWidget):
         else:
             self._clear_plots()
             self.summary.setText("")
-            ref_key = self._draw_refs(mode) if hasattr(self, "ref_slots") else []
-            self.key.setText(" &nbsp;&nbsp; ".join(ref_key) or " ")
+            self.key_row.set_key(refs=self._draw_refs(mode) if hasattr(self, "ref_slots") else [])
 
     # ------------------------------------------------------------------ run
     def is_running(self):
@@ -1681,7 +1854,7 @@ class StepTab(QWidget):
         # FFT4-1): plots, summary and key go; the stored references stay
         self._clear_plots()
         self.summary.setText("")
-        self.key.setText(" &nbsp;&nbsp; ".join(self._draw_refs(mode)) or " ")
+        self.key_row.set_key(refs=self._draw_refs(mode))
         self._update_ref_buttons()
         # keep the previous worker alive: its signals still queued then carry it as sender()
         # and are dropped (review HIS10-9, as AMP9-7)
@@ -1817,7 +1990,7 @@ class StepTab(QWidget):
             ref_key = self._draw_refs(self.mode.currentIndex())
             # rebuild the key too: a cleared or hidden reference would otherwise keep its
             # old legend entry while a result of another mode is shown (review SEQ4-9)
-            self.key.setText(" &nbsp;&nbsp; ".join(ref_key) or " ")
+            self.key_row.set_key(refs=ref_key)
 
     def _refs_for(self, mode, r=None):
         """(slot, result) of the shown references of this mode (not the result itself)."""
@@ -1934,13 +2107,11 @@ class StepTab(QWidget):
         top.enableAutoRange()
         bot.setXRange(lo, hi, padding=0.02)
         bot.enableAutoRange(axis="y")
-        key = [f"<span style='color:{CH_COLORS[ch]}'>■ CH{ch + 1}</span>"
-               for ch in sorted(r["chans"])]
-        key.append(f"{fmt_freq(r['f'])} square, {r['bits']} bit · {r['fs'] / 1e6:.4g} MSa/s, "
-                   f"load {r['load']}")
-        key += ref_key
-        key.append("Bottom: the rising edge as % of the step (0, 10, 90, 100 % dashed)")
-        self.key.setText(" &nbsp;&nbsp; ".join(key))
+        self.key_row.set_key(
+            _channel_key(r),
+            [f"{fmt_freq(r['f'])} square, {r['bits']} bit · {r['fs'] / 1e6:.4g} MSa/s, "
+             f"load {r['load']}"],
+            ref_key, ["Bottom: the rising edge as % of the step (0, 10, 90, 100 % dashed)"])
         lines = []
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
@@ -1971,6 +2142,14 @@ class StepTab(QWidget):
             if m is None:
                 lines.append("&nbsp;&nbsp;no square wave found")
                 continue
+            if m.get("unsettled"):
+                # no overshoot, rise time or ringing of one step, and no level: said instead
+                # of numbers that are wrong by up to 2x (review TS19-3)
+                lines.append("&nbsp;&nbsp;rise – · fall – · overshoot – · ringing –")
+                lines.append("&nbsp;&nbsp;<span style='color:#d62728'>⚠ not settled within "
+                             "the half period (the level is the waveform's peak): measure at "
+                             "1 kHz</span>")
+                continue
             lines.append(f"&nbsp;&nbsp;rise {fmt_t(m['rise'])} · fall {fmt_t(m['fall'])}"
                          + (f" (≈ {fmt_freq(m['f_h'])})" if m["f_h"] else ""))
             if m["rise"] and 1 / r["fs"] > m["rise"] / 5:
@@ -1992,7 +2171,9 @@ class StepTab(QWidget):
             # ringing that has not died away by the next edge: the plateaus, the overshoot and
             # ζ are then not those of one step - say so instead of a bare "no ringing" for an
             # amplifier that rings hard (review STEP-R1)
+            # (one_step: what is left of the edge before has been taken out, review TS19-3)
             left = m.get("ring_left", 0.0) > sa.RING_LEFT_WARN
+            apart, left = left and m.get("one_step"), left and not m.get("one_step")
             if m["ring_hz"]:
                 warn = " ⚠ little damping" if m["zeta"] < 0.2 or left else ""
                 q, tau = sa.pole_figures(m["ring_hz"], m["zeta"])
@@ -2008,6 +2189,10 @@ class StepTab(QWidget):
                 lines.append(f"&nbsp;&nbsp;<span style='color:#d62728'>⚠ still ringing at the "
                              f"next edge ({m['ring_left']:.0f} % of the step): overshoot and ζ "
                              f"approximate - measure at a lower frequency</span>")
+            elif apart:
+                lines.append("&nbsp;&nbsp;<span style='color:gray'>(still ringing at the next "
+                             f"edge, {m['ring_left']:.0f} % of the step: taken out of these "
+                             "figures)</span>")
             if m["tilt"] is not None:
                 lines.append(f"&nbsp;&nbsp;tilt {m['tilt']:.2f} %"
                              + (f" (≈ f<sub>L</sub> {fmt_freq(m['f_l'])})" if m["f_l"] else ""))
@@ -2045,13 +2230,11 @@ class StepTab(QWidget):
         top.setXRange(math.log10(5e3), math.log10(5e6), padding=0.01)
         top.setYRange(-110, 10)
         bot.enableAutoRange()
-        key = [f"<span style='color:{CH_COLORS[ch]}'>■ CH{ch + 1}</span>"
-               for ch in sorted(r["chans"])]
-        key.append(f"····· idle &nbsp; —— driven ({fmt_freq(r['f'])}); lines below 20 kHz "
-                   "(grey) are not checked. Bottom: what is left above 20 kHz with the tone and "
-                   "its harmonics removed — where in the cycle it oscillates")
-        key += ref_key
-        self.key.setText(" &nbsp;&nbsp; ".join(key))
+        self.key_row.set_key(
+            _channel_key(r),
+            [f"····· idle &nbsp; —— driven ({fmt_freq(r['f'])}); lines below 20 kHz "
+             "(grey) are not checked. Bottom: what is left above 20 kHz with the tone and "
+             "its harmonics removed — where in the cycle it oscillates"], ref_key)
 
         def verdict(o):
             if o["verdict"] == "no signal":           # review HIS9-1
@@ -2127,18 +2310,15 @@ class StepTab(QWidget):
         top.setYRange(min(-3.0, lo - 1), 2.0)
         top.enableAutoRange(axis="x")
         bot.enableAutoRange()
-        key = [f"<span style='color:{CH_COLORS[ch]}'>■ CH{ch + 1}</span>"
-               for ch in sorted(r["chans"])]
-        key.append(f"{fmt_freq(r['f'])}: burst {fmt_t(r['burst_s'])} at {r['overdrive']:+.1f} dB, "
-                   f"then the tone at {r['quiet_db']:g} dB. Gain change re the small-signal gain; "
-                   "during the burst it shows the compression (clipping). Load "
-                   f"{r['load']}")
+        notes = [f"{fmt_freq(r['f'])}: burst {fmt_t(r['burst_s'])} at {r['overdrive']:+.1f} dB, "
+                 f"then the tone at {r['quiet_db']:g} dB. Gain change re the small-signal gain; "
+                 "during the burst it shows the compression (clipping). Load "
+                 f"{r['load']}"]
         if gr is not None:
-            key.append(f"Bottom: <span style='color:{CH_COLORS[0]}'>CH1 at the grid</span> — "
-                       "its DC (thick) and positive / negative peaks (thin); bias and clamp "
-                       "dashed")
-        key += ref_key
-        self.key.setText(" &nbsp;&nbsp; ".join(key))
+            notes.append(f"Bottom: <span style='color:{CH_COLORS[0]}'>CH1 at the grid</span> — "
+                         "its DC (thick) and positive / negative peaks (thin); bias and clamp "
+                         "dashed")
+        self.key_row.set_key(_channel_key(r), notes, ref_key)
         lines = []
         if r.get("overdrive") is not None:
             lines.append(f"<span style='color:gray'>burst {r['overdrive']:+.1f} dB, quiet tone "
@@ -2238,7 +2418,8 @@ class StepTab(QWidget):
                 w.writerow(head)
                 if r["mode"] == 0:
                     keys = ("pp", "rise", "fall", "overshoot", "undershoot", "ring_hz", "zeta",
-                            "tilt", "f_l", "f_h", "jump", "edge_pp")           # HIS10-1
+                            "tilt", "f_l", "f_h", "jump", "edge_pp",           # HIS10-1
+                            "unsettled")                                       # TS19-3
                     for ch in chs:
                         if r["chans"][ch].get("no_signal"):            # HIS9-1
                             w.writerow([f"# CH{ch + 1}", "no signal"])

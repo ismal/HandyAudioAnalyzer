@@ -1,7 +1,8 @@
 """Fifth review (2026-12), finding UI5-1: the one-line fixed-height cursor readouts of the
 Bode and Square & stability tabs clipped the combined readout (several lines of cursors)
-onto a second line. Two lines are reserved now, still of fixed height so the plots do not
-move while a cursor is placed. Simulation only; the HS3 is never opened."""
+onto a second line. Bode has two lines reserved now, still of fixed height so the plots do
+not move while a cursor is placed; Square & stability shows them on the key's line, smaller
+or shorter where they would not fit. Simulation only; the HS3 is never opened."""
 import os
 import sys
 import time
@@ -79,7 +80,7 @@ def test_ui5_1_bode_two_lines_reserved(app):
     t.close()
 
 
-def test_ui5_1_step_two_lines_reserved(app):
+def test_ui5_1_step_readout_is_not_clipped(app):
     t = st.StepTab()
     t.resize(1300, 900)
     t.show()
@@ -105,11 +106,19 @@ def test_ui5_1_step_two_lines_reserved(app):
     vp = bot.viewport()
     QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, _pt(bot, 0.0, 50))
     app.processEvents()
-    assert "click to fix" in t.cursor_info.text()           # while the X pair is placed
-    assert "CH1" in t.cursor_info.text() and "CH2" in t.cursor_info.text()
-    needed, have = _fits(t.cursor_info)
-    assert needed > 22, "the combined readout should need a second line at 1300 px"
-    assert have >= needed, f"readout clipped: needs {needed} px, has {have} px"
-    assert t.cursor_info.minimumHeight() == t.cursor_info.maximumHeight() == have
+    # while the X pair is placed, and with it placed: all three on one line, none cut off
+    for x in (None, 2e-5):
+        if x is not None:
+            QTest.mouseMove(vp, _pt(bot, x, 50))
+            app.processEvents()
+            QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, _pt(bot, x, 50))
+            app.processEvents()
+        info = t.cursor_info
+        assert all(s in info.text() for s in ("CH1", "CH2", "ΔV", "Δt")), info.text()
+        assert "click to fix" in info.text() or "Y1" in info.toolTip()   # the rest: the tooltip
+        need = info.sizeHint()
+        assert need.width() <= info.width() <= t.key_row.width(), (need, info.size())
+        assert need.height() <= info.height() == t.key_row.height(), (need, info.size())
+    assert "1/Δt" in info.text()
     t.stop()
     t.close()

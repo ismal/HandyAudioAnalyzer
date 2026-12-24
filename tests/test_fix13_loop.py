@@ -170,7 +170,8 @@ def test_fl13_lead_off_below_a_resonance_stays_near_the_target(app, monkeypatch,
     |T| rises towards the resonance between the unwatched points. Each lost point in a row
     halves the next drive, so the true output stays within twice the target until the
     three-in-a-row stop (was 0.928 V pk at 56 kHz, 2.2 × the 0.424 V pk target)."""
-    state = lead_off_from(monkeypatch, 9)
+    # (two captures later than before FL19-1: the first point is checked at half the level)
+    state = lead_off_from(monkeypatch, 11)
     t = make_tab(ppd=4, wiring=wiring, **LOW_RES)
     run(app, t)
     st = t.status.text()

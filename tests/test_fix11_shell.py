@@ -111,8 +111,6 @@ def _place_all_cursors(app, t):
 
     def click(p):
         QTest.mouseClick(t.plot.viewport(), Qt.LeftButton, Qt.NoModifier, p)
-    # switching a cursor on may reserve the readout's room (the plot may shrink then, not
-    # while a pair is placed): let the layout settle, so the clicks land where aimed
     t.ycur_btns[0].setChecked(True)
     pump(app, 0.1)
     click(vpt(t.vb1, 4.0))
@@ -139,24 +137,32 @@ def test_sh11_2_cursor_readout_is_never_cut_off_in_a_narrow_window(app, win):
     _place_all_cursors(app, t)
     ci = t.cursor_info
     assert "1/Δt" in ci.text()
+    assert not ci.wordWrap()
     for w in (1100, 1280, 1340, 1400, 1520, 1800):
         win.resize(w, 860)
         pump(app, 0.2)
-        assert ci.heightForWidth(ci.width()) <= ci.height(), (w, ci.width(), ci.height())
+        need = ci.sizeHint()
+        assert need.width() <= ci.width() and need.height() <= ci.height(), (w, need, ci.size())
 
 
-def test_sh11_2_placing_a_pair_does_not_move_the_plot(app, win):
+@pytest.mark.parametrize("w", [1100, 1400, 1500, 1800])
+def test_cursor_buttons_and_pairs_never_move_the_plot(app, win, w):
+    """Clicking a cursor button took up to 45 px from the plot in windows narrower than about
+    1540 px (room for a wrapped readout) and gave them back when it was switched off."""
     win.show()
     t = win.scope
     win.tabs.setCurrentWidget(t)
-    win.resize(1300, 860)
+    win.resize(w, 860)
     pump(app, 0.3)
-    t.ycur_btns[0].setChecked(True)   # a cursor on: the room is reserved before any click
-    pump(app, 0.3)
-    before = t.plot.height()
+    before = t.plot.geometry()
+    for on in (True, False):
+        for b in t.cset.buttons:
+            b.setChecked(on)
+            pump(app, 0.05)
+            assert t.plot.geometry() == before, (b.text(), on)
     _place_all_cursors(app, t)
-    pump(app, 0.2)
-    assert t.plot.height() == before
+    assert all(c.state == 2 for c in t.cursors)
+    assert t.plot.geometry() == before
 
 
 def _needed_width(t, m):
@@ -188,27 +194,40 @@ def test_sh11_2_probe_change_keeps_the_shown_values(app):
 
 
 def test_sh11_2_wide_window_keeps_the_readout_at_its_base_height(app, win):
-    """A wide window: the readout is as high as a header and three rows (80 px, as before
-    SH11-2), not the 140 px a wrapped label's sizeHint gives, which left a large gap between
-    the channel table and the status bar."""
+    """The readout is as high as the channel table beside it at every width, with a cursor on
+    or not: no empty band between the table and the status bar."""
     win.show()
     t = win.scope
     win.tabs.setCurrentWidget(t)
-    for w in (1700, 1920):
+    for w in (1300, 1700, 1920):
         win.resize(w, 900)
         pump(app, 0.3)
-        assert t.cursor_info.height() == t._cursor_min_h, (w, t.cursor_info.height())
-    win.resize(1300, 900)
-    pump(app, 0.3)
-    ci = t.cursor_info
-    # narrow, no cursor on: still the base height, no empty band under the table
-    assert ci.height() == t._cursor_min_h
-    t.ycur_btns[0].setChecked(True)   # a cursor on: room for the widest readout, wrapped
-    pump(app, 0.3)
-    assert t._cursor_min_h < ci.height() == t._cursor_probe.heightForWidth(ci.width())
-    t.ycur_btns[0].setChecked(False)
-    pump(app, 0.3)
-    assert ci.height() == t._cursor_min_h
+        for on in (True, False):
+            t.ycur_btns[0].setChecked(on)
+            pump(app, 0.1)
+            assert t.cursor_info.height() == t.meas.sizeHint().height(), (w, on)
+
+
+@pytest.mark.parametrize("k", [1.0, 10.0, 1000.0])
+def test_cursor_readout_form_follows_the_width(app, k):
+    """The widest values fit in the form chosen at every width down to the readout's minimum,
+    in rows as high as the channel table's; a wide window shows everything at 13 px, and
+    '(click to fix)' is the first thing to go."""
+    t = scope_tab.ScopeTab()
+    t.set_probe_factors((k, k))
+    widest = t._widest_cursor_lines(k)
+    seen = []
+    for w in range(t.cursor_info.minimumWidth(), 760, 7):
+        t._fit_cursor_form(w)
+        rows = [t._cursor_row(s, t._cursor_form, h)
+                for s, h in zip(widest, t._cursor_hint + t._cursor_hint[1:])]
+        assert t._cursor_width(rows) <= w, (w, t._cursor_form)
+        assert t._cursor_probe.sizeHint().height() == t.cursor_info.height(), (w, t._cursor_form)
+        assert ("1/Δt" in rows[0]) and all("Y1" in r and "ΔV" in r for r in rows[1:])
+        seen.append((scope_tab.READOUT_FORMS.index(t._cursor_form), t._cursor_hint))
+    assert [i for i, _ in seen] == sorted((i for i, _ in seen), reverse=True)
+    assert seen[-1] == (0, (True, True)) and (0, (False, False)) in seen
+    t.deleteLater()
 
 
 def _cell_chars(t, m, k=1.0):

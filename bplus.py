@@ -21,6 +21,7 @@ import csv
 import json
 import math
 import os
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -76,9 +77,11 @@ def fmt_v(v):
     if v is None or not math.isfinite(v):
         return "–"
     a = abs(v)
-    if a >= 1:
+    if a >= 999.5:                  # the unit of the rounded value, and no 1e+03: 0.9997 V
+        return f"{v:.0f} V"         # is 1 V, not 1e+03 mV (review OD19-3)
+    if a >= 0.9995:
         return f"{v:.3g} V"
-    if a >= 1e-3:
+    if a >= 0.9995e-3:
         return f"{v * 1e3:.3g} mV"
     return f"{v * 1e6:.3g} µV"
 
@@ -87,12 +90,40 @@ def fmt_dc(v):
     return "–" if v is None else f"{v:.1f} V"
 
 
-def _num(text):
-    text = (text or "").strip()
+# component values as they are written (review HB19-2): per cell the prefixes (C in µF), what
+# may follow the number, and the letters that may stand for its decimal point (4k7, 4R7, 4n7).
+# Not guessed: 47 F, and mF, once written for µF
+_PREFIX = {"R": {"k": 1e3, "K": 1e3, "M": 1e6, "meg": 1e6},
+           "L": {"m": 1e-3, "u": 1e-6, "µ": 1e-6},
+           "C": {"k": 1e3, "u": 1.0, "µ": 1.0, "n": 1e-3, "p": 1e-6}}
+_AFTER = {"R": r"(meg|[kKM])?\s*(?:[Oo]hms?|OHMS?|[ΩRr])?", "L": r"([muµ])?\s*h?",
+          "C": r"(?:([kuµnp])\s*f?)?"}
+_POINT = {"R": r"(\d+)(meg|[kKMRr])(\d+)\s*(?:[Oo]hms?|OHMS?|Ω)?",
+          "L": r"(\d+)([muµh])(\d+)\s*h?", "C": r"(\d+)([kuµnp])(\d+)\s*f?"}
+
+
+def _num(text, cell=""):
+    """A component's value in Ω, H or µF: '4.7k', '4,7 kΩ', '4k7', '10 H', '47', '47 µF',
+    '100n', '40 MFD'. cell: "R", "L" or "C"; "": R or L. None for an empty cell and for what
+    cannot be read as that (> 0)."""
+    text = (text or "").strip().replace("\u2126", "Ω").replace("\u03bc", "µ")
     if not text:
         return None
+    if not cell:
+        return _num(text, "R") or _num(text, "L")
+    text = re.sub("(?i)meg", "meg", text) if cell == "R" else text.lower()
+    if cell == "C":
+        text = text.replace("mfd", "µf")
+    m = re.fullmatch(_POINT[cell], text)
+    if m:
+        num, prefix = f"{m[1]}.{m[3]}", m[2]
+    else:
+        m = re.fullmatch(r"([\d.,]+(?:[eE][-+]?\d+)?)\s*" + _AFTER[cell], text)
+        if not m:
+            return None
+        num, prefix = m[1], m[2]
     try:
-        v = parse_freq(text)
+        v = parse_freq(num) * _PREFIX[cell].get(prefix, 1.0)
     except ValueError:
         return None
     return v if v > 0 else None
@@ -302,6 +333,8 @@ class RippleWorker(QThread):
 COLS = ["Node", "Filter", "R (Ω) / L (H)", "C (µF)", "DC", "Ripple total", "At 2×mains",
         "At mains", "Atten.", "Expected", "C works as", "Verdict"]
 C_NAME, C_KIND, C_VAL, C_CAP, C_DC, C_TOT, C_F2, C_F1, C_ATT, C_EXP, C_CEFF, C_VERD = range(12)
+CELL_FORMS = {C_VAL: "a resistor in Ω as 4700, 4.7k or 4k7, a choke in H as 10 or 10 H.",
+              C_CAP: "the capacitor in µF as 47, 47 µF, 4µ7 or 100n."}
 LEVEL_WORDS = {"ok": "OK", "warn": "check", "bad": "fault"}
 MAX_NODES = 100             # rows taken from a settings file at most
 
@@ -469,11 +502,16 @@ class RipplePage(QWidget):
         out = []
         for r in range(self.table.rowCount()):
             combo = self.table.cellWidget(r, C_KIND)
-            out.append(dict(name=self.node_name(r),
-                            kind=combo.currentIndex() if combo is not None else ba.OTHER,
-                            value=_num(self.table.item(r, C_VAL).text()),
-                            c_uf=_num(self.table.item(r, C_CAP).text()),
-                            meas=self.meas[r]))
+            kind = combo.currentIndex() if combo is not None else ba.OTHER
+            cell = {ba.RC: "R", ba.LC: "L"}.get(kind, "")
+            val, cap = (self.table.item(r, c).text().strip() for c in (C_VAL, C_CAP))
+            n = dict(name=self.node_name(r), kind=kind, value=_num(val, cell),
+                     c_uf=_num(cap, "C"), meas=self.meas[r], unread={})
+            if val and n["value"] is None:          # typed, but not a value (review HB19-2)
+                n["unread"][cell or "R or L"] = val
+            if cap and n["c_uf"] is None:
+                n["unread"]["C"] = cap
+            out.append(n)
         return out
 
     def _item_changed(self, item):
@@ -503,10 +541,19 @@ class RipplePage(QWidget):
                 if res["atten_db"] is not None:
                     vals[C_ATT] = ("≥ " if res["lower"] else "") + f"{res['atten_db']:.1f} dB"
                 if res["c_eff"] is not None:
-                    vals[C_CEFF] = ("≥ " if res["c_lower"] else "") + f"{res['c_eff']:.3g} µF"
-                vals[C_VERD] = LEVEL_WORDS.get(res["level"], "–")
+                    vals[C_CEFF] = ("≥ " if res["c_lower"] else "") + ba.fmt_uf(res["c_eff"])
+                vals[C_VERD] = LEVEL_WORDS.get(
+                    res["level"], "–" if not res["missing"] else
+                    f"can't read {' and '.join(n['unread'])}" if n["unread"] else
+                    f"{res['missing']} missing")
             if res["expected_db"] is not None:
                 vals[C_EXP] = f"{res['expected_db']:.1f} dB"
+            for col, bad in ((C_VAL, [t for c, t in n["unread"].items() if c != "C"]),
+                             (C_CAP, [t for c, t in n["unread"].items() if c == "C"])):
+                it = self.table.item(r, col)
+                it.setForeground(QColor(ba.LEVEL_COLORS["bad"]) if bad else
+                                 self.palette().text().color())
+                it.setToolTip("Can't read this value: " + CELL_FORMS[col] if bad else "")
             for col in range(C_DC, len(COLS)):
                 it = self.table.item(r, col)
                 it.setText(vals[col])

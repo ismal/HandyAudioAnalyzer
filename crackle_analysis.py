@@ -40,11 +40,17 @@ Per record (both channels, DC coupled)
   with no peak beyond TAIL_K, or a new noise level: a buzz's ring makes a record held,
   HB17-1). Samples less than GAP_S apart are one event: its time, peak (high-passed),
   duration; a click is shorter than CLICK_MAX_S, a longer one a burst.
-* Events in both channels within BOTH_S of each other are "both": a disturbance that reaches
-  both channels at once comes from what they share (the mains, the power switch or fuse
-  contacts, the rectifier, the B+ capacitors, a heater supply). An event in one channel only
-  comes from that channel's parts: carbon resistors (plate resistors above all), coupling
-  capacitors, a tube, a solder joint, a switch or pot in its path.
+* Events that start within BOTH_S of each other in the two channels are "both", and so are
+  events that overlap as one disturbance does that swells in or comes in pieces and is seen
+  later, and for less long, in the channel with the poorer signal-to-noise (see mark_both,
+  review HB19-1): a disturbance that reaches both channels at once comes from what they share
+  (the mains, the power switch or fuse contacts, the rectifier, the B+ capacitors, a heater
+  supply). An event in one channel only comes from that channel's parts: carbon resistors
+  (plate resistors above all), coupling capacitors, a tube, a solder joint, a switch or pot
+  in its path.
+* Events in step with the mains, at 1 or 2 x its frequency, are pulses (a rectifier's
+  switching, a lamp dimmer), whatever share of them passes the threshold: see PulseFinder
+  (review HB19-3). They are counted apart from the crackle.
 
 Over the log
 ------------
@@ -55,6 +61,7 @@ Over the log
   value (the median of the last tenth of the log), and the DC drift from start to end.
 """
 
+import copy
 import math
 from types import SimpleNamespace
 
@@ -65,7 +72,11 @@ import hum_analysis as ha
 HP_HZ = 1000.0              # events: above the hum and the rectifier buzz
 GAP_S = 0.005               # samples closer than this are one event
 CLICK_MAX_S = 0.002         # a click; longer: a burst
-BOTH_S = 0.003              # events in both channels this close: both
+BOTH_S = 0.003              # events in both channels whose starts are this close: both
+SHARED_S = 0.001            # ... and events that overlap, the other channel's this much wider:
+SHARED_K, INSIDE_K = 0.5, 0.8   # each covers this share of the other, and one of them that of
+                            # the other: the weaker channel's part lies inside the stronger's
+                            # (review HB19-1)
 MAD_K = 1.4826
 SIGMA_HISTORY = 30          # records in the running median of the noise sigma
 BLOCK_S = 0.005             # the noise is measured in blocks this long (review HN11-1)
@@ -111,6 +122,16 @@ CONT_S = 0.0005             # a record whose first CONT_S is loud goes on from t
                             # before (a burst across the dead time), judged by that part's
                             # own level: review HB15-1, HB15-2, HB16-1
 N_HUM = 10
+PULSE_TOL_S = 0.0006        # pulses in step with the mains keep their place in its half cycle
+                            # within this (review HB19-3)
+PULSE_SPAN_S = 10.0         # they are looked for in the last events of a channel within this
+PULSE_EVENTS = 400          # time, and at most so many
+PULSE_DF = 0.03             # Hz around the mains frequency measured from the hum
+PULSE_DF_FREE = 0.1         # ... without hum around 50 and 60 Hz
+POP_K = 3.0                 # an event is no pulse but a pop in both channels when one in the
+POP_MORE = 0.2              # other, no pulse, starts with it and it is higher or longer than
+POP_LONGER_S = 0.0005       # nearly all pulses (90 %) by POP_K x their own spread (from the
+                            # median to there), and by a share POP_MORE or by POP_LONGER_S
 
 
 def highpass(x, fs, f_hp=HP_HZ):
@@ -824,6 +845,7 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
     out["noise"] = more.noise
     stats = dict(dc=dc, hum=float(res.hum_rms), noise=float(res.noise_rms), sigma=sigma,
                  level=more.risen, held=held, clipped=clipped, mains=float(res.mains),
+                 mains_found=bool(getattr(res, "mains_found", False)),
                  tail=more.tail, carry=out)
     return stats, events
 
@@ -833,31 +855,227 @@ def waiting(carry):
     return [carry["event"], *carry["other"]] if "event" in carry else []
 
 
-def hold_back(events, wait, both_s=BOTH_S):
+def touch(e, w, s=BOTH_S):
+    """The events e and w overlap, or are at most s apart."""
+    return (w["t"] - s <= e["t"] + e.get("dur", 0.0)
+            and e["t"] <= w["t"] + w.get("dur", 0.0) + s)
+
+
+def hold_back(events, wait):
     """(the events to give out, those to keep for the next record) of events: kept are those
-    within both_s of one of wait (see waiting) in the other channel. The next record tells
-    whether that is an event at all: marked "both" before, an event kept the mark when the
-    other channel's stretch was only a new noise level (review HB18-7)."""
-    keep = [any(w["ch"] != e["ch"] and abs(w["t"] - e["t"]) <= both_s for w in wait)
-            for e in events]
-    return ([e for e, k in zip(events, keep) if not k],
-            [e for e, k in zip(events, keep) if k])
+    that one of wait (see waiting) in the other channel may make "both": overlapping it, or
+    within BOTH_S of it. The next record tells whether that is an event at all, and how long:
+    marked "both" before, an event kept the mark when the other channel's stretch was only a
+    new noise level (review HB18-7, HB19-1)."""
+    out, kept = [], []
+    for e in events:
+        if any(w["ch"] != e["ch"] and touch(e, w) for w in wait):
+            e["both"] = False                   # judged again with the next record
+            kept.append(e)
+        else:
+            out.append(e)
+    return out, kept
 
 
-def mark_both(events, both_s=BOTH_S):
-    """Mark events that have one in the other channel within both_s (in place)."""
-    by = {0: sorted((e for e in events if e["ch"] == 0), key=lambda e: e["t"]),
-          1: sorted((e for e in events if e["ch"] == 1), key=lambda e: e["t"])}
-    if not by[0] or not by[1]:
-        return events
-    t1 = np.array([e["t"] for e in by[1]])
-    for e in by[0]:
-        j = int(np.searchsorted(t1, e["t"]))
-        for k in (j - 1, j):
-            if 0 <= k < len(t1) and abs(t1[k] - e["t"]) <= both_s:
-                e["both"] = True
-                by[1][k]["both"] = True
+def still_near(events, wait):
+    """Those of events (given out before) that events still to come may overlap: what the
+    marks of the ones in wait (kept back, or waiting) need, see mark_both's others."""
+    t0 = min((w["t"] for w in wait), default=math.inf) - BOTH_S
+    return [e for e in events if e["t"] + e["dur"] >= t0]
+
+
+def _covered(t, u, a, b):
+    """The length of each span t .. u covered by the spans a .. b (sorted by a)."""
+    a = np.maximum(a, np.r_[-np.inf, np.maximum.accumulate(b)[:-1]])
+    b = np.maximum(a, b)                        # not overlapping, in turn
+    x = np.column_stack([a, b]).ravel()
+    c = np.cumsum(np.column_stack([np.zeros(len(a)), b - a]).ravel())
+    return np.interp(u, x, c) - np.interp(t, x, c)
+
+
+def mark_both(events, others=()):
+    """Mark (in place) which events are in both channels: one that starts within BOTH_S of one
+    in the other channel, or that overlaps the other channel's events as the two halves of
+    one disturbance do. One that swells in, or comes in pieces, crosses the threshold of the
+    channel with the poorer signal-to-noise later and leaves it earlier, so its part there
+    lies inside the other's: the events there, SHARED_S wider, cover at least SHARED_K of
+    this one, this channel's cover as much of them, and one of the two shares is INSIDE_K or
+    more (review HB19-1). Not just one of the shares: a click inside the other channel's own
+    frying is covered whole. others: events that count for this but are not marked themselves
+    (given out before, or waiting for the next record)."""
+    by = [sorted((e for e in (*events, *others) if e["ch"] == ch), key=lambda e: e["t"])
+          for ch in (0, 1)]
+    both = set()
+    if by[0] and by[1]:
+        t = [np.array([e["t"] for e in v]) for v in by]
+        u = [a + np.maximum([e["dur"] for e in v], 1e-6) for a, v in zip(t, by)]
+        share = [_covered(t[c], u[c], t[1 - c] - SHARED_S, u[1 - c] + SHARED_S)
+                 for c in (0, 1)]               # the length of each covered by the others
+        for c in (0, 1):
+            o = 1 - c
+            k = np.searchsorted(t[o], t[c])
+            near = np.minimum(np.abs(t[c] - t[o][np.maximum(k - 1, 0)]),
+                              np.abs(t[c] - t[o][np.minimum(k, len(t[o]) - 1)])) <= BOTH_S
+            # the other channel's events that overlap each one, together
+            i = np.searchsorted(np.maximum.accumulate(u[o]) + SHARED_S, t[c])
+            j = np.maximum(i, np.searchsorted(t[o] - SHARED_S, u[c], side="right"))
+            of = np.r_[0.0, np.cumsum(u[o] - t[o])]
+            cov = np.r_[0.0, np.cumsum(share[o])]
+            y = (cov[j] - cov[i]) / np.where(j > i, of[j] - of[i], 1.0)
+            x = share[c] / (u[c] - t[c])
+            in_both = near | ((np.minimum(x, y) >= SHARED_K) & (np.maximum(x, y) >= INSIDE_K))
+            both.update(id(e) for e, k in zip(by[c], in_both) if k)
+    for e in events:
+        e["both"] = id(e) in both
     return events
+
+
+def _in_step(t, mains, df):
+    """Which of the events at the times t (s, sorted) are pulses in step with the mains, whose
+    frequency is within df of mains: their rate in Hz, 1 or 2 x that, or 0. A pulse has far
+    more others at the same place in the mains' half cycle (within PULSE_TOL_S) than events
+    at random times do, by 5 sigmas and 3: at least 11, all in step; of 400 one in five."""
+    n = len(t)
+    out = np.zeros(n, int)
+    chance = (n - 1) * 4 * mains * PULSE_TOL_S
+    need = chance + 5 * math.sqrt(chance) + 3
+    if need > n - 1 or not t[-1] > t[0]:
+        return out
+    t = t - (t[0] + t[-1]) / 2
+    m = int(math.ceil(df * 2 * t[-1] / 0.04))   # steps of 0.04 cycles at the ends
+
+    def others(f, cycles=1):
+        """How many others are in the same place of so many half cycles."""
+        p = 2 * f * t % cycles
+        w = 2 * mains * PULSE_TOL_S
+        q = np.sort(p)
+        q = np.concatenate([q - cycles, q, q + cycles])
+        return np.searchsorted(q, p + w, side="right") - np.searchsorted(q, p - w) - 1
+
+    f = max((mains + np.linspace(-df, df, 2 * m + 1)).tolist(), key=lambda f: others(f).sum())
+    at, c = 2 * f * t, others(f)
+    out[c >= need] = round(2 * f)
+    out[(c >= need) & (others(f, 2) >= 0.9 * c)] = round(f)
+    # what ticks by itself, by chance once in so many half cycles, does so at the same
+    # distance nearly always; pulses of which only a few pass the threshold come at any
+    apart = np.round(np.diff(at[c >= need / 2])).astype(int)
+    if apart.size and np.median(apart) > 2 and 2 * np.bincount(apart).max() > apart.size:
+        out[:] = 0
+    return out
+
+
+class PulseFinder:
+    """Names the events that are pulses in step with the mains, 1 or 2 a cycle (a rectifier's
+    switching, a lamp dimmer: review HB19-3), record by record: add gives every event its
+    "pulse": the rate in Hz (see _in_step), or 0. An event far larger or longer than the
+    pulses it is in step with (more than 3 x the peak of nearly all, or 2.5 ms longer) is not
+    one: crackle that hides one. Nor is one less far beyond them (POP_K) that starts within
+    BOTH_S of an event in the other channel that is no pulse: a pop in both channels, whose
+    half here is in step by chance or on top of a pulse. Events that came before are named
+    too, once there are enough."""
+
+    def __init__(self):
+        self.last = {0: [], 1: []}
+        self.mains = []                         # as measured from the hum, either channel
+
+    def add(self, stats, events):
+        """stats: the record's {channel: stats}; events: those that came with it. Returns
+        whether an event that came before has another name now."""
+        self.mains += [st["mains"] for st in stats.values() if st.get("mains_found")]
+        del self.mains[:-SIGMA_HISTORY]
+        renamed = False
+        for e in events:
+            e["pulse"] = 0
+        new = set(map(id, events))
+        found = []
+        for ch, last in self.last.items():
+            add = [e for e in events if e["ch"] == ch]
+            if not add:
+                continue
+            ev = sorted(last + add, key=lambda e: e["t"])[-PULSE_EVENTS:]
+            self.last[ch] = ev = [e for e in ev if e["t"] >= ev[-1]["t"] - PULSE_SPAN_S]
+            t = np.array([e["t"] for e in ev])
+            step = (_in_step(t, float(np.median(self.mains)), PULSE_DF) if self.mains else
+                    max((_in_step(t, f, PULSE_DF_FREE) for f in (50.0, 60.0)),
+                        key=np.count_nonzero))
+            if not step.any():
+                continue
+            pk, dur = (np.array([e[q] for e in ev]) for q in ("peak", "dur"))
+            (pk5, pk9), (dur5, dur9) = (np.percentile(v[step > 0], (50, 90))
+                                        for v in (pk, dur))
+            step[(pk > 3 * pk9) | (dur > dur9 + 0.0025)] = 0
+            pop = ((pk > pk9 + max(POP_MORE * pk9, POP_K * (pk9 - pk5)))
+                   | (dur > dur9 + max(POP_LONGER_S, POP_K * (dur9 - dur5))))
+            found.append((ch, ev, step, np.flatnonzero(pop & (step > 0))))
+        named = {id(e) for _, ev, step, _ in found for e, s in zip(ev, step) if s}
+        for ch, ev, step, pop in found:
+            for i in pop:
+                e = ev[i]
+                half = [o for o in self.last[1 - ch] if abs(o["t"] - e["t"]) <= BOTH_S]
+                if half:                        # (else as before: it is no longer kept there)
+                    e["pop"] = not all(o["pulse"] or id(o) in named for o in half)
+                if e.get("pop"):
+                    step[i] = 0
+            for e, s in zip(ev, step.tolist()):
+                if s and not e["pulse"]:        # (once named, it keeps the name)
+                    e["pulse"] = s
+                    renamed |= id(e) not in new
+        if any(e["both"] and not e["pulse"] for e in events) and any(
+                e["pulse"] for e in events):
+            # a pulse and something else at the same moment are not one disturbance
+            for part in ([e for e in events if e["pulse"]],
+                         [e for e in events if not e["pulse"]]):
+                was = [e["both"] for e in part]
+                mark_both(part, [e for v in self.last.values() for e in v
+                                 if id(e) not in new and bool(e["pulse"])
+                                 == bool(part[0]["pulse"])])
+                for e, b in zip(part, was):
+                    e["both"] = b and e["both"]
+        return renamed
+
+
+def name_pulses(records, events):
+    """PulseFinder over a whole log's events, those without a "pulse" yet."""
+    if all("pulse" in e for e in events):
+        return
+    ev = sorted(events, key=lambda e: e["t"])
+    find, i = PulseFinder(), 0
+    for r in [*records, dict(t=math.inf, dur=0.0, ch={})]:
+        j = i
+        while j < len(ev) and (ev[j]["t"] < r["t"] + r["dur"] or r["t"] == math.inf):
+            j += 1
+        find.add(r["ch"], ev[i:j])
+        i = j
+
+
+def tally(events, into=None):
+    """The counts summarize needs, of events (each with its "pulse"), added to those in into:
+    dict(n_both, ch={0, 1: dict(n, n_click, n_burst, n_pulse {rate in Hz: number}, n_only,
+    n_long, long_s, biggest)}). n_both counts disturbances, not events: what overlaps, or is
+    within BOTH_S, in the two channels is one, whichever channel it is in more pieces in."""
+    out = into or dict(n_both=0, ch={ch: dict(
+        n=0, n_click=0, n_burst=0, n_pulse={}, n_only=0, n_long=0, long_s=0.0,
+        biggest=None) for ch in (0, 1)})
+    end = -math.inf
+    for e in sorted((e for e in events if e["both"] and not e["pulse"]),
+                    key=lambda e: e["t"]):
+        out["n_both"] += e["t"] > end + BOTH_S
+        end = max(end, e["t"] + e["dur"])
+    for e in events:
+        c = out["ch"][e["ch"]]
+        c["n"] += 1
+        if c["biggest"] is None or e["peak"] > c["biggest"]["peak"]:
+            c["biggest"] = e
+        if e["pulse"]:
+            c["n_pulse"][e["pulse"]] = c["n_pulse"].get(e["pulse"], 0) + 1
+            continue
+        c["n_click" if e["kind"] == "click" else "n_burst"] += 1
+        if not e["both"]:
+            c["n_only"] += 1
+            if e["dur"] > LONG_S:
+                c["n_long"] += 1
+                c["long_s"] += e["dur"]
+    return out
 
 
 class SigmaTracker:
@@ -915,23 +1133,23 @@ def settle_time(t, v, tol_db=SETTLE_DB):
     return float(t[i])
 
 
-def summarize(records, events, channels, elapsed=None, series=None):
-    """records: dicts t, dur, ch {ch: stats}; events: all events. Returns per channel counts,
-    rates, the biggest event, hum settle time, DC drift; coverage; both-channel count.
+def summarize(records, events, channels, elapsed=None, series=None, more=None):
+    """records: dicts t, dur, ch {ch: stats}; events: all events, or those kept one by one,
+    and more the tally of the rest (review HB19-3). Returns per channel counts, rates, the
+    biggest event, hum settle time, DC drift; coverage; both-channel count.
     series: optional {ch: dict(t, hum, noise, dc)} already collected from the records (the
     page keeps them), so an hours-long log is not walked again on every redraw."""
+    name_pulses(records, events)
+    counts = tally(events, None if more is None else copy.deepcopy(more))
     covered = sum(r["dur"] for r in records)
     if elapsed is None:
         elapsed = (records[-1]["t"] + records[-1]["dur"]) if records else 0.0
     minutes = covered / 60 if covered else 0.0
     out = dict(covered=covered, elapsed=elapsed,
                coverage=covered / elapsed if elapsed else None,
-               n_both=sum(1 for e in events if e["both"] and e["ch"] == channels[0]),
-               ch={})
+               n_both=counts["n_both"], ch={})
     for ch in channels:
-        ev = [e for e in events if e["ch"] == ch]
-        only = [e for e in ev if not e["both"]]
-        long = [e["dur"] for e in only if e["dur"] > LONG_S]
+        c = counts["ch"][ch]
         if series is not None:
             sr = series[ch]
             t, hum, noise, dc = sr["t"], sr["hum"], sr["noise"], sr["dc"]
@@ -940,14 +1158,13 @@ def summarize(records, events, channels, elapsed=None, series=None):
             hum = [r["ch"][ch]["hum"] for r in records if ch in r["ch"]]
             noise = [r["ch"][ch]["noise"] for r in records if ch in r["ch"]]
             dc = [r["ch"][ch]["dc"] for r in records if ch in r["ch"]]
-        biggest = max(ev, key=lambda e: e["peak"]) if ev else None
         out["ch"][ch] = dict(
-            n=len(ev), n_only=len(only), n_click=sum(1 for e in ev if e["kind"] == "click"),
-            n_burst=sum(1 for e in ev if e["kind"] == "burst"),
-            rate=len(ev) / minutes if minutes else None,
-            rate_only=len(only) / minutes if minutes else None,
-            n_long=len(long), long_s=sum(long),
-            biggest=biggest,
+            n=c["n"], n_only=c["n_only"], n_click=c["n_click"], n_burst=c["n_burst"],
+            n_pulse=sum(c["n_pulse"].values()),
+            pulse_hz=max(c["n_pulse"], key=c["n_pulse"].get, default=None),
+            rate=c["n"] / minutes if minutes else None,
+            rate_only=c["n_only"] / minutes if minutes else None,
+            n_long=c["n_long"], long_s=c["long_s"], biggest=c["biggest"],
             hum_settle=settle_time(t, hum), noise_settle=settle_time(t, noise),
             hum_first=hum[0] if hum else None, hum_last=hum[-1] if hum else None,
             dc_first=dc[0] if dc else None, dc_last=dc[-1] if dc else None,
@@ -963,6 +1180,15 @@ def verdict(summary, channels):
         return lines
     nb = summary["n_both"]
     minutes = summary["covered"] / 60 if summary["covered"] else 0.0
+    # pulses at the mains' rate are no crackle, whichever channels they reach (HB19-3)
+    pulses = [ch for ch in channels if chs[ch]["n_pulse"]]
+    if pulses:
+        n = " and ".join(f"{chs[ch]['n_pulse']} in CH{ch + 1}" for ch in pulses)
+        hz = " and ".join(str(f) for f in sorted({chs[ch]["pulse_hz"] for ch in pulses}))
+        lines.append(("warn", f"Pulses at {hz} Hz, in step with the mains ({n}): no crackle, "
+                      "but the rectifier's switching or a lamp dimmer on the same mains. "
+                      "Switch dimmers off; try a snubber across the rectifier or the HT "
+                      "winding."))
     for ch in channels:
         c = chs[ch]
         r = c["rate_only"]

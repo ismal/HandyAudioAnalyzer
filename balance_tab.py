@@ -87,16 +87,21 @@ OPT_CH2_MIN_VPK = 20e-6   # … the sine fit's standard error over 10,000 sample
                           # smallest range (12 bit): 20 µV at the HS3 input is a signal
 OPT_FOLLOW_TOL = 0.3      # a point vouches for CH2 only when it follows the generator: a
 OPT_FOLLOW_LEVEL = 0.5    # re-read at the end of the sweep, at half the level, gives the same
-OPT_FOLLOW_TRIES = 6      # CH2 / CH1 within 30 % of |H| (size and phase, ~17°). Hum and pickup
-                          # on a floating tip keep their volts at half the level (CH2 / CH1
-                          # doubles) and have a random phase against the generator; a passive
-                          # secondary's H is the same at both levels. 1 V pk of hum read as 3
-                          # "live" points (14.6, 98.3, 143.9 Hz) and the sweep ended "Done"
-                          # (review OD12-3). Leaving out the frequencies near mains (near_mains)
-                          # is not enough: within 3 bins of a harmonic up to 2 kHz is every
-                          # point from ~330 Hz to 2 kHz, the Lp-C peak through 100 kΩ. The
-                          # largest OPT_FOLLOW_TRIES readings, those away from hum first, are
-                          # re-read until OPT_LIVE_MIN agree
+OPT_FOLLOW_TRIES = 6      # CH2 / CH1 within 30 % and ~17°, or less of it, down to half: hum
+                          # and pickup on a floating tip keep their volts at half the level
+                          # (CH2 / CH1 doubles) and have a random phase against the generator,
+                          # while a secondary's CH2 / CH1 stays, or falls with the level where
+                          # its core's permeability does (at a low flux it rises with the
+                          # field, at most in proportion: Lm, and CH2 / CH1 below the Lp-C
+                          # peak, fall to half at most). The mirror image for a re-read at a
+                          # higher level. A sound transformer was called hum, or a probe tip
+                          # off the secondary, for that fall (review OD19-2).
+                          # 1 V pk of hum read as 3 "live" points (14.6, 98.3, 143.9 Hz) and
+                          # the sweep ended "Done" (review OD12-3). Leaving out the frequencies
+                          # near mains (near_mains) is not enough: within 3 bins of a harmonic
+                          # up to 2 kHz is every point from ~330 Hz to 2 kHz, the Lp-C peak
+                          # through 100 kΩ. The largest OPT_FOLLOW_TRIES readings, those away
+                          # from hum first, are re-read until OPT_LIVE_MIN agree
 OPT_FOLLOW_VPK = 40e-6    # a re-read tells only where CH2 reads at least this at the HS3 input
                           # (2 × OPT_CH2_MIN_VPK; ~3 µV of noise): below it at half the level
                           # the point is re-read at twice the level. 20-45 µV points re-read at
@@ -123,12 +128,12 @@ OPT_PICKUP_SPAN = 2.0     # H / (1 - H) = a × s τ / (1 + s τ), a first-order 
                           # corner at the tip's own 1 / 2π R Cin (100 Hz … 20 kHz), real and
                           # flat above it (review OD13-1). A secondary has it only where its
                           # winding resistance (the low end), winding capacitance and leakage
-                          # inductance (the top) do not show. The points fit it when the rms of
-                          # their relative complex misfit is within OPT_PICKUP_TOL and CH2's
-                          # noise, one of them is at or below 2 × the corner (the rise is seen)
-                          # and OPT_LIVE_MIN at 3 × it or above, spanning OPT_PICKUP_SPAN (the
-                          # flat part is seen, also in a sweep to 20 kHz above the 2.2 kHz of a
-                          # short lead's 70 pF)
+                          # inductance (the top) do not show. The points fit it when their
+                          # relative complex misfit is within OPT_PICKUP_TOL and CH2's noise
+                          # (OPT_PICKUP_MEDIAN), one of them is at or below 2 × the corner
+                          # (the rise is seen) and OPT_LIVE_MIN at 3 × it or above, spanning
+                          # OPT_PICKUP_SPAN (the flat part is seen, also in a sweep to 20 kHz
+                          # above the 2.2 kHz of a short lead's 70 pF)
 OPT_PICKUP_VPK = 60e-6    # judged are the points that carry information: the live ones and
                           # every unclipped one that CH2 reads at this or more at the HS3
                           # input, whatever the percentage bar. Pickup with its flat part at
@@ -140,6 +145,11 @@ OPT_CH2_NOISE_VPK = 3e-6  # … each weighted by how well it is read: CH2's nois
 OPT_PICKUP_NEAR_TOL = 0.06  # … and fitted to the live points away from mains: one near mains
                           # or below the bar counts only where it misfits by less than this.
                           # Hum on the floating tip misfits those by 10-100 % (review OD14-1)
+OPT_PICKUP_MEDIAN = math.sqrt(math.log(2))  # … judged by the median, which is this × the rms
+                          # of such a misfit (0.83): hum of 50-400 mV on the tip leaks 3-100 %
+                          # into a few points away from mains too (10-45 Hz, and above 40 kHz,
+                          # where the record is 1 ms and hum is not fitted), and those decided
+                          # an rms: Done with a shorted-turn diagnosis (review OD19-1)
 OPT_PICKUP_CC_MAX = 10e-12  # pickup is through a picofarad or so: the fit's coupling
                           # capacitance, Cc = a / (2π R fc) with R the HS3 input (1 MΩ × the
                           # CH2 probe), at most this, and its corner inside OPT_PICKUP_FC (not
@@ -289,12 +299,21 @@ def mode_max_vpk(mode):
     return math.inf
 
 
+# the unit is chosen from the value as it is printed, rounded to three digits: 0.9998 V read
+# '1e+03 mV' (review OD19-3)
 def fmt_a(i):
-    return f"{i * 1e3:.3g} mA" if abs(i) >= 1e-3 else f"{i * 1e6:.3g} µA"
+    if abs(i) >= 0.9995:
+        return f"{i:.3g} A"
+    return f"{i * 1e3:.3g} mA" if abs(i) >= 0.9995e-3 else f"{i * 1e6:.3g} µA"
 
 
 def fmt_v(v):
-    return f"{v:.4g} V" if abs(v) >= 1 else f"{v * 1e3:.3g} mV"
+    return f"{v:.4g} V" if abs(v) >= 0.9995 else f"{v * 1e3:.3g} mV"
+
+
+def fmt_uv(v):
+    """v in µV without the unit, also from 1 mV up: '2041', not '2.04e+03'."""
+    return f"{v * 1e6:.0f}" if abs(v) >= 0.9995e-3 else f"{v * 1e6:.3g}"
 
 
 # --------------------------------------------------------------------------- #
@@ -458,18 +477,21 @@ def opt_dead(live):
     return bool(live) and sum(live) < min(OPT_LIVE_MIN, len(live))
 
 
-def opt_follows(h, h2, v_exp, v2):
-    """Output transformer model: a re-read (H h2, CH2 v2 V pk at the HS3 input) follows the
-    generator where it gives the sweep's H within OPT_FOLLOW_TOL (size and phase) and CH2
-    reads what the level change predicts (v_exp) within the same: CH2's own amplitude scales
-    with the level. Near mains H is the mean of each capture's ratio, where hum leaking into
-    the sine fit averages down, but CH2's amplitude the mean of its sizes: at 143.9 Hz on a
-    dead CH2 the re-read at half the level agreed within 25 % while CH2 stayed at 903 µV
-    against 905 µV (review OD17-1)."""
-    if not (cmath.isfinite(h2) and math.isfinite(v2)) or not v_exp > 0:
+def opt_follows(h, h2, v_exp, v2, level=1.0):
+    """Output transformer model: a re-read (H h2, CH2 v2 V pk at the HS3 input, at level × the
+    sweep's level) follows the generator where |h2 / h| is within OPT_FOLLOW_TOL of 1 (a
+    linear secondary) or changed with the level, but no more than in proportion (a core whose
+    permeability depends on it; review OD19-2), its phase within asin(OPT_FOLLOW_TOL), ~17°,
+    and CH2 reads what the level change predicts (v_exp) within the same: CH2's own amplitude
+    scales with the level. Hum, whose volts stay, goes the other way, to 1 / level. Near mains
+    H is the mean of each capture's ratio, where hum leaking into the sine fit averages down,
+    but CH2's amplitude the mean of its sizes: at 143.9 Hz on a dead CH2 the re-read at half
+    the level agreed within 25 % while CH2 stayed at 903 µV against 905 µV (review OD17-1)."""
+    if not (cmath.isfinite(h2) and h and math.isfinite(v2)) or not v_exp > 0:
         return False
-    return (abs(h2 - h) <= OPT_FOLLOW_TOL * abs(h)
-            and abs(v2 - v_exp) <= OPT_FOLLOW_TOL * v_exp)
+    low, high = min(1 - OPT_FOLLOW_TOL, level), max(1 + OPT_FOLLOW_TOL, level)
+    return (low <= abs(h2 / h) <= high and low <= v2 / v_exp <= high
+            and abs(cmath.phase(h2 / h)) <= math.asin(OPT_FOLLOW_TOL))
 
 
 _PICKUP_FC = np.geomspace(OPT_PICKUP_FC[0], OPT_PICKUP_FC[1], 121)
@@ -480,11 +502,12 @@ def opt_pickup(f, h, near=None, probe=1.0, v2=None, live=None):
     probe factors) are capacitive pickup of the generator on a CH2 tip off the secondary
     rather than a secondary (review OD13-1): H / (1 - H) fits a first-order high pass
     a × jf/fc / (1 + jf/fc), a real, fc in OPT_PICKUP_FC, within OPT_PICKUP_TOL and CH2's
-    noise, with a point at or below 2 fc (where it reads 90 % of the flat part: the rise is
-    seen, a resistor's flat |Z| is not taken) and OPT_LIVE_MIN points from 3 fc up spanning
-    OPT_PICKUP_SPAN, through at most OPT_PICKUP_CC_MAX (Cc = a / (2π R fc), R = SCOPE_R ×
-    probe, the CH2 probe factor) with at most OPT_PICKUP_C_MAX (1 / (2π R fc)) at the tip,
-    the best fc not at either end of OPT_PICKUP_FC (OD14-3).
+    noise (the median of the points: some may carry hum, OD19-1), with a point at or below 2 fc
+    (where it reads 90 % of the flat part: the rise is seen, a resistor's flat |Z| is not
+    taken) and OPT_LIVE_MIN points from 3 fc up spanning OPT_PICKUP_SPAN, through at most
+    OPT_PICKUP_CC_MAX (Cc = a / (2π R fc), R = SCOPE_R × probe, the CH2 probe factor) with at
+    most OPT_PICKUP_C_MAX (1 / (2π R fc)) at the tip, the best fc not at either end of
+    OPT_PICKUP_FC (OD14-3).
     v2: CH2 at the HS3 input, V pk (None: noise-free). live: the points above the
     percentage bar (None: all). The live points away from mains always count (all points
     away from mains where fewer than OPT_LIVE_MIN are live); those near mains (near, a flag
@@ -492,10 +515,10 @@ def opt_pickup(f, h, near=None, probe=1.0, v2=None, live=None):
     OPT_PICKUP_NEAR_TOL: a few mV of hum on the floating tip misfit them by 10-100 %
     (review OD14-1, OD18-2). One left out costs as much as one that misfits by that when
     the corner is chosen.
-    A shorted turn (Rc ∥ Lm) has the same shape: it is pickup unless the points show a
-    winding (opt_model.series_f at least OPT_PICKUP_SERIES_F, each point weighted by its
-    uncertainty: CH2's noise and the instrument's error, which more points per decade do
-    not average; review OD15-2, OD18-1).
+    A shorted turn (Rc ∥ Lm) or a load of a few ohms has the same shape: it is pickup unless
+    the points show a winding (opt_model.series_f at least OPT_PICKUP_SERIES_F, each point
+    weighted by its uncertainty: CH2's noise and the instrument's error, which more points per
+    decade do not average; review OD15-2, OD18-1).
     Returns dict(fc, h (the flat |H|), cc, f_lo, f_hi (the flat part), rms (its misfit),
     tip_c (the capacitance at the tip where above the input's own, OPT_PICKUP_OWN_C, else
     None), series_f) or None."""
@@ -530,7 +553,7 @@ def opt_pickup(f, h, near=None, probe=1.0, v2=None, live=None):
     i = int(np.argmin(cost))
     use, r = use[i], r[i]
     if not (0 < i < len(_PICKUP_FC) - 1 and math.isfinite(cost[i])
-            and np.mean((r / may)[use] ** 2) <= 1):
+            and np.median((r / may)[use]) <= OPT_PICKUP_MEDIAN):
         return None
     fc = float(_PICKUP_FC[i])
     c_tip = 1.0 / (2 * math.pi * SCOPE_R * (probe or 1.0) * fc)
@@ -554,7 +577,7 @@ def opt_pickup(f, h, near=None, probe=1.0, v2=None, live=None):
     if sf >= OPT_PICKUP_SERIES_F:
         return None
     return dict(fc=fc, h=float(a[i] / (1 + a[i])), cc=cc, f_lo=float(flat.min()),
-                f_hi=float(flat.max()), rms=float(np.sqrt(np.mean(r[top] ** 2))),
+                f_hi=float(flat.max()), rms=float(np.median(r[top]) / OPT_PICKUP_MEDIAN),
                 tip_c=c_tip if c_tip > OPT_PICKUP_OWN_C[(probe or 1.0) > 1.0] else None,
                 series_f=sf)
 
@@ -1181,9 +1204,10 @@ class SweepWorker(QThread):
         """Output transformer model, at the end of a complete sweep: CH2 must carry the
         generator's signal at OPT_LIVE_MIN frequencies (all of them on a shorter sweep). A
         point counts when it is live (opt_live: its level against CH2's floor and the series
-        resistor) and a re-read at OPT_FOLLOW_LEVEL × the level agrees with it within
-        OPT_FOLLOW_TOL × |H|, size and phase: hum or pickup on a floating tip keeps its volts
-        and has a random phase against the generator (review XC11-6, OD12-1, OD12-3). The
+        resistor) and a re-read at OPT_FOLLOW_LEVEL × the level follows the generator
+        (opt_follows): hum or pickup on a floating tip keeps its volts and has a random phase
+        against it (review XC11-6, OD12-1, OD12-3). Where CH2 / CH1 changed with the level, as
+        on a core whose permeability does, a second re-read must repeat it (OD19-2). The
         points away from mains hum are tried first; a point that would read CH2 below
         OPT_FOLLOW_VPK at half the level is re-read at twice it, and one whose re-read is
         still that close to CH2's noise counts as too little signal, not as hum (OD14-2);
@@ -1220,8 +1244,8 @@ class SweepWorker(QThread):
             c.invalid = ("no signal from the secondary on CH2: it reads capacitive pickup of "
                          "the generator (probe tip off the secondary); check its probe tip and "
                          "ground clip on the secondary and run the sweep again"
-                         + (f" (on the secondary, {how}: through {by} a shorted turn can read "
-                            "the same)" if how else "")
+                         + (f" (on the secondary, {how}: through {by} a shorted turn or a load "
+                            "left on can read the same)" if how else "")
                          + (" (on the secondary, over 10 Hz-200 kHz: over a narrower sweep a "
                             "shorted turn can read the same)" if narrow else ""))
             raise RuntimeError(
@@ -1238,8 +1262,9 @@ class SweepWorker(QThread):
                 "and winding capacitance explain no more of it than CH2's noise does and the "
                 "instrument's own error can: pickup has none of them. Check the CH2 probe tip "
                 "and its ground clip on the secondary."
-                + (f" Through {by} a secondary with a shorted turn can read the same: if the "
-                   f"tip is on the secondary, sweep again {how}"
+                + (f" Through {by} a secondary with a shorted turn can read the same, or one "
+                   "with a load left on: if the tip is on the secondary, disconnect any load "
+                   f"and sweep again {how}"
                    + (f" or at a higher generator level (now {c.amplitude:g} V pk), where its "
                       "winding resistance and leakage stand out of the noise"
                       if louder else "") + "." if how else "")
@@ -1265,21 +1290,36 @@ class SweepWorker(QThread):
         short = len(cand) < need
         followed = []                   # the sweep points whose re-reads agreed
 
-        def reread(q):
-            """('follow' | 'weak' | 'moved' | 'unread', the moved or unread entry) for one
-            re-read of q."""
+        def reread(q, first=None):
+            """('follow' | 'weak' | 'moved' | 'unread', what it read (H, CH2, its level over
+            the sweep's) or the moved or unread entry) for one re-read of q. first: what an
+            earlier re-read of q gave, which this one must give again: a core that changes
+            CH2 / CH1 with the level does, at the same level (review OD19-2)."""
             level = self._optm_follow_level(c, q)[0]
             h2, v2, level, why = self._optm_reread(dev, c, rng, k, q["f"], level, q)
             if why:
                 return "unread", (q["f_act"], why)
             # CH2 at the level read at, where it follows the generator (_optm_follow_level)
-            v_exp = q["v2"] * level * (c.amplitude / q["amp"] if q.get("amp") else 1.0)
-            if v2 >= OPT_CH2_MIN_VPK and opt_follows(q["H"], h2, v_exp, v2):
-                return "follow", None
+            rel = level * (c.amplitude / q["amp"] if q.get("amp") else 1.0)
+            v_exp = q["v2"] * rel
+            # (H, CH2 expected, level) that the re-read must match
+            refs = [(q["H"], v_exp, rel)]
+            if first:
+                h1, v1, rel1 = first
+                refs.append((h1, v1 * rel / rel1, rel / rel1))
+            off = [r for r in refs if not opt_follows(r[0], h2, r[1], v2, r[2])]
+            if v2 >= OPT_CH2_MIN_VPK and not off:
+                return "follow", (h2, v2, rel)
             if v_exp < OPT_FOLLOW_VPK:
                 return "weak", None
-            agreed = abs(h2 - q["H"]) <= OPT_FOLLOW_TOL * abs(q["H"])
-            return "moved", (q["f_act"], level, v2, v_exp, agreed)
+            h, gives, _ = (off or refs)[0]
+            agreed = abs(h2 - h) <= OPT_FOLLOW_TOL * abs(h)
+            return "moved", (q["f_act"], level, v2, gives, agreed)
+
+        def linear(q, h2, v2, rel):
+            v_exp = q["v2"] * rel
+            return (abs(h2 - q["H"]) <= OPT_FOLLOW_TOL * abs(q["H"])
+                    and abs(v2 - v_exp) <= OPT_FOLLOW_TOL * v_exp)
 
         if cand:
             self.status.emit("Checking that CH2 follows the generator…")
@@ -1299,9 +1339,13 @@ class SweepWorker(QThread):
                     weak.append(q)
                     continue
                 what, m = reread(q)
+                if what == "follow" and not linear(q, *m):
+                    # H changed with the level: a core does it again, hum with its random
+                    # phase hardly ever (review OD19-2)
+                    what, m = reread(q, m)
                 told = True
                 if what == "follow":
-                    followed.append(q)
+                    followed.append((q, m))
                     if len(followed) >= need:
                         dev.set_amplitude(c.amplitude)
                         return
@@ -1325,17 +1369,17 @@ class SweepWorker(QThread):
             # again. Near mains CH2's own amplitude catches hum (opt_follows), and there,
             # from ~330 Hz to 2 kHz, is the Lp-C peak, a weak secondary's one reading: a
             # second re-read of it turned 4 of 132 connected runs into 'No signal'
-            for q in [q for q in followed if not q["near"]]:
-                what, m = reread(q)
+            for q, got in [x for x in followed if not x[0]["near"]]:
+                what, m = reread(q, got)
                 if what == "follow":
                     continue
-                followed.remove(q)
+                followed.remove((q, got))
                 if what == "weak":
                     weak.append(q)
                 else:
                     (unread if what == "unread" else moved).append(m)
             dev.set_amplitude(c.amplitude)
-        followed = [q["f_act"] for q in followed]
+        followed = [q["f_act"] for q, _ in followed]
         # a point that followed the generator: CH2 is on something it drives, and those
         # that did not follow read hum or noise larger than the signal there, not a probe
         # tip off the secondary. One hum-dominated point near mains gave the tip hint, or
@@ -1380,11 +1424,11 @@ class SweepWorker(QThread):
                 group.sort()
                 fs, lv = at_levels([e[:2] for e in group])
                 if group is faint:
-                    why = (f"CH2 read {max(e[2] for e in group) * 1e6:.3g} µV pk or less at "
+                    why = (f"CH2 read {fmt_uv(max(e[2] for e in group))} µV pk or less at "
                            "the HS3 input, where the generator's signal gives "
-                           f"{min(e[3] for e in group) * 1e6:.3g} µV or more")
+                           f"{fmt_uv(min(e[3] for e in group))} µV or more")
                 elif group[0][4]:
-                    read, gives = (", ".join(f"{e[n] * 1e6:.3g}" for e in group)
+                    read, gives = (", ".join(fmt_uv(e[n]) for e in group)
                                    for n in (2, 3))
                     why = (f"CH2 read {read} µV pk at the HS3 input, where the generator's "
                            f"signal gives {gives} µV")
@@ -1421,6 +1465,20 @@ class SweepWorker(QThread):
         # quiet only for CH2's level floor at the HS3 input: the generator level or the
         # series resistor, not the probe tip (review OD13-3)
         low = [q for q in pts if q["bar"] and not q["live"]]
+        # what does not follow though CH2 reads enough is nearly always hum, and on a
+        # connected secondary more signal cures that: of 159 such sweeps 144 ended Done at
+        # twice the level, 132 through a third of the resistor, none at a third of the level.
+        # The lower level comes second, for a core that changes by more than opt_follows allows
+        # (2 of 1500). Their sizes do not tell the two apart: the largest readings are re-read,
+        # where hum mostly added to the signal, so 56 % of those with hum fall by more than the
+        # level too (review OD19-2 and its check)
+        capped = c.amplitude >= mode_max_vpk(OPTM) * (1 - 1e-9)
+        lower = "" if low or weak else (
+            f" If it is the same {'then' if capped else 'at a higher level'}, sweep at a lower "
+            "generator level: a core whose permeability depends on the level follows there.")
+        # the generator limit holds the level down: raised there (review OD15-1)
+        held = (", the Amplifier tab's generator limit"
+                if c.amplitude >= self._gen_limit * (1 - 1e-9) else "")
         # a re-read that followed the generator: too little signal, however many readings
         # pass. With fewer live points than needed and none of them low, one that followed
         # was dropped and the run ended 'No signal … Check the CH2 probe tip' (review OD17-4)
@@ -1431,7 +1489,6 @@ class SweepWorker(QThread):
             # lead (where the bar is |Z| ≥ 1 Ω up to 1 kΩ) one below OPT_DEAD_RS (review
             # OD18-3)
             ratio = len(cand) + len(low) < need
-            capped = c.amplitude >= mode_max_vpk(OPTM) * (1 - 1e-9)
             smaller = "a smaller series resistor" + (
                 f" (below {OPT_DEAD_RS:g} Ω)"
                 if ratio and c.rs > OPT_DEAD_RS and h_min == opt_h_min(c.rs) else "")
@@ -1456,6 +1513,8 @@ class SweepWorker(QThread):
                          + (f": use {smaller}" if ratio or capped else
                             f": raise the generator level or use {smaller}")
                          + " and run the sweep again"
+                         + (" (if it is the same then: at a lower generator level)"
+                            if mixed and lower and not ratio else "")
                          + (" (readings that do not follow the generator: check the CH2 "
                             "probe tip on the secondary first)" if hum_moved else
                             " (a CH2 probe tip off the secondary can read the same: check it "
@@ -1494,9 +1553,6 @@ class SweepWorker(QThread):
                 # (review OD17-4)
                 but.append(f"only the readings at {hz(sorted(followed))} follow the "
                            f"generator, fewer than the {need} that vouch for CH2")
-            # the generator limit holds the level down: raised there (review OD15-1)
-            held = (", the Amplifier tab's generator limit"
-                    if c.amplitude >= self._gen_limit * (1 - 1e-9) else "")
             # too few live points to vouch, and those re-read do not follow the generator,
             # none of them did: hum, as on a probe tip off the secondary (review OD15-4,
             # OD16-1)
@@ -1512,12 +1568,16 @@ class SweepWorker(QThread):
                       f" (the generator is at this mode's {mode_max_vpk(OPTM):g} V pk limit).")
                    if ratio or capped else
                    f". Raise the generator level (now {c.amplitude:g} V pk{held}) "
-                   f"or use {smaller} (now {opt_model.fmt_r(c.rs)}).") + untold + hum
+                   f"or use {smaller} (now {opt_model.fmt_r(c.rs)}).")
+                + (" Check the CH2 lead and its ground clip." if mixed else "")
+                + (lower if mixed and not ratio else "") + untold + hum
                 + (f" CH2 / CH1 is the same from {opt_model.fmt_f(f_up)} up, as on a CH2 "
                    "probe tip off the secondary that picks up the generator: check the tip "
                    "and its ground clip on the secondary first." if flat else ""))
         c.invalid = ("no signal on CH2: check its probe tip and ground clip on the "
-                     "secondary and run the sweep again")
+                     "secondary and run the sweep again"
+                     + ((" (on the secondary: " + ("" if capped else "at a higher generator "
+                         "level or ") + "through a smaller series resistor)") if moved else ""))
         quiet = sum(not q["bar"] for q in pts)
         if low:
             quiet = (f"{quiet} of {len(pts)} frequencies (and below "
@@ -1525,7 +1585,14 @@ class SweepWorker(QThread):
         else:
             quiet = f"{quiet} of {len(pts)} frequencies"
         tail = (" A secondary reads far more at its primary-inductance peak. Check the CH2 "
-                "probe tip and its ground clip on the secondary.")
+                "probe tip and its ground clip on the secondary."
+                + ((" If they are on it, "
+                    + (f"use a smaller series resistor (now {opt_model.fmt_r(c.rs)}; the "
+                       f"generator is at this mode's {mode_max_vpk(OPTM):g} V pk limit)"
+                       if capped else
+                       f"raise the generator level (now {c.amplitude:g} V pk{held}) or use a "
+                       f"smaller series resistor (now {opt_model.fmt_r(c.rs)})")
+                    + ": hum on the CH2 lead then counts for less." + lower) if moved else ""))
         moved = moved or hum_moved
         if not moved:
             raise RuntimeError(

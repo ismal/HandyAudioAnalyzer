@@ -10,8 +10,9 @@ asymmetric (grid-current) flattening. Pure numpy.
               polarity), fits the gain over 20 … 60 % of the peak (clear of the crossover region
               and of compression), and returns the linear prediction u = gain·input, the output y
               and the deviation e = y − u − offset
-  metrics()   incremental gain at the + and − peaks and around zero (relative to the fitted
-              gain), the deviation at the peaks, the rms deviation and the loop width
+  metrics()   incremental gain at the + and − peaks and the smallest one near zero (relative
+              to the fitted gain), the deviation at the peaks, the rms deviation and the loop
+              width
 """
 
 import math
@@ -20,7 +21,10 @@ import numpy as np
 
 FIT_RANGE = (0.2, 0.6)    # gain fitted over this part of the peak (|u| / peak)
 PEAK_ZONE = 0.1           # incremental gain over the top 10 % of each peak
-ZERO_ZONE = 0.05          # … and within ±5 % of the peak around zero
+ZERO_ZONE = 0.05          # … and over ±5 % of the peak near zero,
+ZERO_REACH = 0.15         # the centre of that window moved up to 15 % of the peak from zero
+ZERO_STEPS = 13           # in this many places
+ZERO_NOISE = 2.5          # standard errors allowed for the noise in it
 LINEAR, HARD = 0.9, 0.2   # incremental gain ≥ 90 %: linear; < 20 %: hard clipping
 KINK = 0.95               # gain near zero below 95 % of the fit: crossover kink
 
@@ -101,6 +105,43 @@ def _slope(u, y, sel):
     return float(np.polyfit(u[sel], y[sel], 1)[0])
 
 
+def _zero_gain(u, y, peak):
+    """The smallest incremental gain near zero: over a window of ±ZERO_ZONE of the peak whose
+    centre moves within ±ZERO_REACH, on the rising and the falling branch separately. The
+    input is lined up on the fundamental only: at 20 … 100 Hz the output transformer's phase
+    shift is another one for the harmonics and moves a crossover kink to 10 … 20 % of the
+    peak, on opposite sides of zero on the two branches; a fixed window at zero then read 100 %
+    (review TS19-4). A 2nd harmonic is no dip: a single-ended stage's gain rises steadily from
+    one peak to the other, and with that phase shift one branch is steeper than the other. So
+    the trend of each branch, between its two parts in the range the gain is fitted over, and
+    its mean gain's distance from the other branch's are taken out. Of many windows the lowest
+    is also the noisiest: ZERO_NOISE of a window's standard error are added to its gain. The
+    noise is what a cubic leaves, as the kink's own bend is none."""
+    def gain(sel):
+        g = _slope(u, y, sel)
+        if g is None:
+            return None
+        du_ = u[sel] - u[sel].mean()
+        v, k = du_ / np.ptp(du_), min(3, len(du_) - 3)
+        r = y[sel] - np.polyval(np.polyfit(v, y[sel], k), v)
+        se = math.sqrt(np.sum(r * r) / (len(r) - k - 1) / np.sum(du_ * du_))
+        return g + ZERO_NOISE * se
+
+    du = np.gradient(u)
+    lo, hi = FIT_RANGE[0] * peak, FIT_RANGE[1] * peak
+    dips, means = [], []
+    for branch in (du > 0, du < 0):
+        ends = [_slope(u, y, branch & (s * u >= lo) & (s * u <= hi)) for s in (1, -1)]
+        up, down = ends if None not in ends else (1.0, 1.0)      # too few points: no trend
+        g = [(gain(branch & (np.abs(u - c) <= ZERO_ZONE * peak)), c)
+             for c in np.linspace(-ZERO_REACH, ZERO_REACH, ZERO_STEPS) * peak]
+        g = [v - (up - down) / (lo + hi) * c for v, c in g if v is not None]
+        if g:
+            dips.append(min(g))
+            means.append(0.5 * (up + down))
+    return min(d - m + sum(means) / len(means) for d, m in zip(dips, means)) if dips else None
+
+
 def metrics(t):
     """Numbers from transfer()'s result."""
     u, y, e = t["u"], t["y"], t["e"]
@@ -111,7 +152,7 @@ def metrics(t):
     top = u >= up - PEAK_ZONE * peak
     bot = u <= un + PEAK_ZONE * peak
     mid = np.abs(u) <= ZERO_ZONE * peak
-    g_pos, g_neg, g_zero = _slope(u, y, top), _slope(u, y, bot), _slope(u, y, mid)
+    g_pos, g_neg, g_zero = _slope(u, y, top), _slope(u, y, bot), _zero_gain(u, y, peak)
     m = len(u)
     # loop width at zero: deviation on the rising minus the falling branch
     du = np.gradient(u)

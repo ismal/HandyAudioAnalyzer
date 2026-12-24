@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication                           # noqa: E40
 
 import freq_tab                                                      # noqa: E402
 import power_tab                                                     # noqa: E402
+from si_units import fmt_freq                                        # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -57,7 +58,8 @@ def test_status_reports_each_levelling_step(app):
         app.processEvents()
         time.sleep(0.01)
     app.processEvents()
-    first = [m for m in msgs if m.startswith("20.4 Hz (1 of ")]
+    # the first point is no longer at 20.4 Hz: its H5 took in the 100 Hz hum (review DS19-2)
+    first = [m for m in msgs if m.startswith(f"{fmt_freq(tab.cfg.freqs[0])} (1 of ")]
     assert any("gain at a small level: measuring" in m for m in first), msgs[:6]
     assert any("levelling to 1 W, step 1: measuring" in m for m in first)
     assert any("levelling to 1 W, step 1: CH1 " in m for m in first)

@@ -127,9 +127,10 @@ class YCursor:
         f, p = self.fmt, self.prefix
         return f"{p} Y1 {f(a)}", f"{p} Y2 {f(b)}", f" {self.delta_name} {f(b - a)} "
 
-    def readout(self):
-        """One line for the label below the plot (rich text), '' without lines."""
-        v = self.values()
+    def readout(self, v=None):
+        """One line for the label below the plot (rich text), '' without lines; v: other
+        values than the lines' own (to see how wide the line can get)."""
+        v = self.values() if v is None else v
         if v is None:
             return ""
         a, b = v
@@ -240,8 +241,8 @@ class XCursor(YCursor):
         f = f" · 1/Δt {fmt_freq(1 / abs(dt))}" if dt else ""
         return f"T1 {fmt_dt(a)}", f"T2 {fmt_dt(b)}", f" Δt {fmt_dt(dt)}{f} "
 
-    def readout(self):
-        v = self.values()
+    def readout(self, v=None):
+        v = self.values() if v is None else v
         if v is None:
             return ""
         a, b = v
@@ -278,8 +279,8 @@ class FreqXCursor(XCursor):
         f1, f2 = 10 ** a, 10 ** b
         return f"f1 {fmt_freq(f1)}", f"f2 {fmt_freq(f2)}", f" f2/f1 {fmt_ratio(f2 / f1)} "
 
-    def readout(self):
-        v = self.values()
+    def readout(self, v=None):
+        v = self.values() if v is None else v
         if v is None:
             return ""
         f1, f2 = 10 ** v[0], 10 ** v[1]
@@ -353,6 +354,9 @@ class ElidedLabel(QLabel):
         painter = QStylePainter(self)
         painter.drawItemText(r, int(self.alignment()), self.palette(), self.isEnabled(), shown,
                              self.foregroundRole())
+
+
+CLICK_HINT = " <span style='color:gray'>(click to fix)</span>"    # after a pair not yet fixed
 
 
 def info_label(lines=2, size=13, cls=QLabel):
@@ -538,7 +542,7 @@ class CursorSet:
         line = c.readout()
         if not line:
             return ""
-        return line + ("" if c.state == 2 else " <span style='color:gray'>(click to fix)</span>")
+        return line + ("" if c.state == 2 else CLICK_HINT)
 
     def refresh(self):
         parts = []

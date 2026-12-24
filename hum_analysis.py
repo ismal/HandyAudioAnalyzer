@@ -35,6 +35,7 @@ import numpy as np
 import thd_analysis as ta
 
 LINE_FACTOR = 4.0          # lobe power / expected noise power for a line to count
+FEW_CODES, FEW_SHARE = 4, 0.999     # see few_steps (review HB19-4)
 
 
 def a_weight_db(f):
@@ -116,6 +117,21 @@ class HumNoiseResult:
             ("Averages", self.n_averages, ""),
             ("Bin width", self.df, "Hz"),
         ]
+
+
+def few_steps(captures):
+    """Whether a channel's captures hold too few converter codes to measure hum and noise:
+    "flat" (one code: no signal, or all of it inside one step), "few" (FEW_CODES of them hold
+    FEW_SHARE of the samples: noise below about half a step, and hum of about a step or less)
+    or "" (review HB19-4). The figures are then the converter's steps, by where the DC lies
+    between two of them: hum read 0 to 1.6 x too large, noise 18 dB too high or none. From 0.6
+    step of noise on they are right (hum within 1 %, noise 1 dB). Most captures count, so
+    that a pop in one does not hide it."""
+    counts = [np.sort(np.unique(x, return_counts=True)[1]) for x in captures]
+    if all(len(c) == 1 for c in counts):
+        return "flat"
+    share = [c[-FEW_CODES:].sum() / c.sum() for c in counts]
+    return "few" if np.median(share) >= FEW_SHARE else ""
 
 
 def _median_correction(n_avg):

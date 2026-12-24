@@ -39,6 +39,7 @@ import numpy as np
 
 from hs3_common import (HS3_FS_MAX, Aborted, close_instrument, halt, hw_range, probe_factors,
                         real_limits)
+from si_units import fmt_freq
 
 
 # --------------------------------------------------------------------------- #
@@ -84,19 +85,97 @@ RESULT_KEY_ORDER = (
 HUM_HARMONICS = 5          # mains harmonics considered: 50…250 Hz (60…300 Hz)
 
 
-def hum_terms(f, fs, n, mains):
+HUM_CLEAR = 1.43           # record bins between a point and a mains harmonic (clear_of_mains):
+                           # there the hum fitted at the nominal mains frequency leaks into the
+                           # reading least when the real one is a few hundredths of a hertz off
+                           # (tan πd = πd: 0.1 % of it at 0.05 Hz off, against 2 … 4 % at
+                           # exactly one bin, where the fit changes nothing)
+HUM_FIT_SEP = 0.5          # clear_of_mains() points: a harmonic this far away is fitted
+HUM_TOP = 800.0            # Hz: above it hum is small, and mostly too close to separate
+
+
+def point_rate(dev, f, args):
+    """The sample rate measure_point records f at: `periods` periods in `record_length`
+    samples, but never more than the instrument can do and, on the HS3, on its rate grid.
+    None: no clear rate (clear_rate)."""
+    fs_max = dev.sample_rate_max
+    return clear_rate(f, min(f * args.record_length / args.periods, fs_max),
+                      args.record_length, fs_max if getattr(dev, "rate_grid", False) else None)
+
+
+def clear_of_mains(dev, f, args, side=0):
+    """f, or the frequency next to it where the mains hum can be separated from the reading
+    (review TS19-1). On a mains harmonic it cannot: the generator and the mains both run on,
+    so their phase difference stays the same for seconds, and hum neither averages out nor
+    shows as scatter (it read as "measured" crosstalk, up to 35 dB too high). A point within
+    HUM_CLEAR record bins of a harmonic goes to that distance from it (at the rate the
+    instrument really sets; half way to the next harmonic where they are closer), to the
+    nearer side, or the lower (side < 0) or upper one (side > 0). Rising frequencies stay in
+    order. Above the frequency where the harmonics are less than two bins apart (500 … 780 Hz)
+    no record of this length separates them: f as it is, as above HUM_TOP."""
+    mains = getattr(args, "mains", 50.0)
+    if not mains:
+        return f
+
+    def room(x):
+        return x <= HUM_TOP and mains >= 2 * record_bin(x)
+
+    def record_bin(x):
+        fs = point_rate(dev, x, args)
+        return fs / args.record_length if fs else math.inf
+
+    def need(x):                              # Hz from the harmonic, for a point at x
+        return min(HUM_CLEAR * record_bin(x), mains / 2)
+
+    fh = max(1, round(f / mains)) * mains
+    if not room(f) or abs(f - fh) >= 0.999 * need(f):
+        return f
+    found = []
+    for s in (-1, 1):
+        x = f
+        for _ in range(12):                   # the bin depends on the frequency it goes to
+            last, x = x, fh + s * need(x)
+        # between two steps of the rate grid it goes back and forth: the farther one
+        x = fh + s * max(abs(last - fh), abs(x - fh))
+        if s < 0 or room(x):
+            found.append((s * side < 0, abs(x - f), x))
+    return min(found)[2]
+
+
+MOVED_SHOWN = 4            # moved_note(): frequencies listed at most
+
+
+def moved_note(points):
+    """A line for the Result box: the points (dicts) clear_of_mains() moved, from "asked" to
+    "freq", the frequency really used; "" without any."""
+    moved = sorted({(p["asked"], p["freq"]) for p in points if p.get("asked")})
+    if not moved:
+        return ""
+    more = f" and {len(moved) - MOVED_SHOWN} more" if len(moved) > MOVED_SHOWN else ""
+    return ("Moved off the mains hum: "
+            + ", ".join(f"{a:.4g} → {fmt_freq(f)}" for a, f in moved[:MOVED_SHOWN]) + more)
+
+
+def hum_terms(f, fs, n, mains, cleared=False):
     """Mains harmonics to fit next to f, and whether f lies too close to one to separate
     it within this record (then only averaging captures helps).
-    Resolvable means at least 1.5 bins (1.5 / record time) away from f."""
+    Resolvable means at least 1.5 bins (1.5 / record time) away from f.
+    cleared: f went through clear_of_mains(), so every harmonic up to the next one above f
+    is fitted, and at least up to the 6th (300 / 360 Hz), from HUM_FIT_SEP bins on."""
     if not mains:
         return [], False
     T = n / fs
+    last, sep = HUM_HARMONICS, 1.5
+    if cleared:
+        last, sep = HUM_HARMONICS + 1, HUM_FIT_SEP
+        if f <= HUM_TOP and mains * T >= 2:         # the harmonics around f are resolved too
+            last = max(last, math.ceil(f / mains) + 1)
     terms, near = [], False
-    for k in range(1, HUM_HARMONICS + 1):
+    for k in range(1, last + 1):
         fh = k * mains
         if fh >= fs / 2:
             break
-        if abs(fh - f) * T >= 1.5:
+        if abs(fh - f) * T >= sep:
             if abs(fh - f) * T < 40:        # far-away hum barely leaks: skip, keeps it cheap
                 terms.append(fh)
         else:
@@ -273,7 +352,18 @@ class HS3:
 # --------------------------------------------------------------------------- #
 # Simulated backend (RC low-pass, fc = 10 kHz) for testing without hardware
 # --------------------------------------------------------------------------- #
+SIM_GAP_S = 15e-3          # simulated time from one capture to the next (up to a period more)
+SIM_HUM = ((1, 1.0, 0.7), (2, 0.5, 2.1), (4, 0.15, 4.0), (6, 0.07, 5.2))
+                           # hum: (harmonic, amplitude re `hum`, phase at clock 0), the mains
+                           # and the ripple of a full-wave rectifier
+
+
 class Simulated:
+    """The generator and the mains run on between the captures, as on the instrument (`clock`,
+    simulated seconds: SIM_GAP_S and the record per capture, never the real time). At a mains
+    harmonic their phase difference then stays the same from capture to capture; with a new
+    random hum phase for each one, hum averaged out here but not on the HS3 (review
+    TS19-1)."""
     rate_grid = False                 # a simulator that sets the rate it is asked for
 
     def __init__(self, fc=10e3, noise=2e-3, hum=0.0, mains=50.0, gain=1.0, resolution=12):
@@ -281,8 +371,10 @@ class Simulated:
         self.resolution = int(resolution)
         self.sample_rate_max = HS3_FS_MAX.get(resolution, HS3_FS_MAX[12])
         self.fc, self.noise = fc, noise
-        self.hum, self.mains, self.gain = hum, mains, gain   # hum: V peak at mains, half at 2x
+        self.hum, self.mains, self.gain = hum, mains, gain   # V peak at mains (SIM_HUM)
         self.rng = np.random.default_rng(0)
+        self.clock = 0.0                  # s since the mains phases below
+        self.turns = 0.0                  # generator phase at `clock`, in turns
         self.f = 1e3
         self.amp = 1.0
         self.rng_v = [8.0, 8.0]
@@ -318,14 +410,27 @@ class Simulated:
         self.amp = a
         return a
 
+    def _run_on(self, seconds):
+        """The generator and the mains run on for `seconds` (simulated)."""
+        self.clock += seconds
+        self.turns = (self.turns + self.f * seconds) % 1.0
+
     def acquire(self, fs, n):
         if self.should_stop is not None and self.should_stop():
             raise Aborted
         fs = min(fs, self.sample_rate_max)
         H = self.transfer_h(self.f)
-        if self.stereo:                       # CH1, CH2 = two amplifier outputs,
-            t = np.arange(n) / fs             # capture starts at a generator period
-            w = 2 * np.pi * self.f * t
+        self._run_on(SIM_GAP_S)
+        # on to a random generator phase, or in stereo mode to the start of its period
+        start = 0.0 if self.stereo else (self.f * self.rng.uniform(0, 1)) % 1.0
+        self.clock += ((start - self.turns) % 1.0) / self.f
+        self.turns = start
+        self.rng.uniform(0, 1, 2)             # not used: keeps the noise of a seeded run
+        t = np.arange(n) / fs
+        tm = self.clock + t                   # mains is not locked to the HS3
+        w = 2 * np.pi * (self.f * t + self.turns)
+        self._run_on(n / fs)
+        if self.stereo:                       # CH1, CH2 = two amplifier outputs
             # coupling capacitors (8 / 10 Hz); CH2 0.9x the gain, narrower, with a 2nd-order
             # high-frequency roll-off (Q = 1, +1.25 dB peak) like a marginal feedback loop
             s = 1j * self.f
@@ -336,19 +441,15 @@ class Simulated:
             x1 = self.amp * abs(H) * np.sin(w + np.angle(H))
             x2 = self.amp * abs(H2) * np.sin(w + np.angle(H2))
         else:
-            t = np.arange(n) / fs + self.rng.uniform(0, 1)   # random start phase
-            w = 2 * np.pi * self.f * t
             x1 = self.amp * np.cos(w)
             x2 = self.amp * abs(H) * np.cos(w + np.angle(H))
         out = []
-        th = self.rng.uniform(0, 2 * np.pi, 2)            # mains is not locked to the HS3
-        tm = np.arange(n) / fs
         for ch, x in enumerate((x1, x2)):
             r = self.rng_v[ch]
             x = x + self.rng.normal(0, self.noise, n)
             if self.hum:
-                x = x + self.hum * (np.cos(2 * np.pi * self.mains * tm + th[0])
-                                    + 0.5 * np.cos(4 * np.pi * self.mains * tm + th[1]))
+                x = x + self.hum * sum(a * np.cos(2 * np.pi * k * self.mains * tm + p)
+                                       for k, a, p in SIM_HUM)
             q = 2 * r / 2 ** self.resolution                 # resolution-bit quantisation
             out.append(np.clip(np.round(x / q) * q, -r, r))
         return fs, out[0], out[1]
@@ -433,12 +534,10 @@ def measure_point(dev, f, args, rng_state):
     range), so the point is not valid."""
     stereo = getattr(args, "mode", "transfer") == "stereo"
     mains = getattr(args, "mains", 50.0)
-    # Sample rate: aim for `periods` periods in `record_length` samples,
-    # but never more than the instrument can do.
     n = args.record_length
     fs_max = dev.sample_rate_max
     grid = fs_max if getattr(dev, "rate_grid", False) else None
-    fs = clear_rate(f, min(f * n / args.periods, fs_max), n, grid)
+    fs = point_rate(dev, f, args)
     if fs is None:
         raise RuntimeError(
             f"{f / 1e3:.6g} kHz cannot be measured at {fs_max / 1e3:.6g} kSa/s: every "
@@ -518,7 +617,7 @@ def measure_point(dev, f, args, rng_state):
             if not rerange(out[1], out[2]):
                 return out
 
-    hum, near = hum_terms(f, fs_act, n, mains)
+    hum, near = hum_terms(f, fs_act, n, mains, getattr(args, "mains_cleared", False))
     check_clip(x1, x2)
     p1, sigma1 = _fit_sine(x1, fs_act, f, hum)
     p2 = sine_fit(x2, fs_act, f, hum)

@@ -11,7 +11,8 @@ The generator pushes a current I = (V1 − V2) / Rs into the output node, so the
 impedance (the amplifier's Zout in parallel with the load) is Z_node = V2 / I =
 Rs·H / (1 − H) with H = V2 / V1, and Zout = 1 / (1/Z_node − 1/R_L). H comes from the Bode
 transfer measurement (bode_hs3.measure_point: sine fit with mains-hum terms), complex, so
-Zout has its phase too. Damping factor = nominal load / |Zout|.
+Zout has its phase too. Damping factor = nominal load / |Zout|. A point on a mains harmonic is
+measured a few Hz beside it, where the hum can be separated (bode_hs3.clear_of_mains).
 
 Two loads (method 1, as in many audio analyzers): the amplifier is driven at its input,
 its output measured on load R1, then on R2 (the user swaps them when asked). With the
@@ -78,13 +79,11 @@ SAME_OUTPUT = 0.002    # |H2/H1 − 1| below this nearly everywhere: the load wa
 def fmt_ohm(z):
     if z is None or not math.isfinite(z):
         return "open"
-    if z >= 999.5e3:
-        return f"{z / 1e6:.3g} MΩ"
-    if z >= 999.5:
-        return f"{z / 1e3:.3g} kΩ"
-    if z >= 0.9995:
-        return f"{z:.3g} Ω"
-    return f"{z * 1e3:.3g} mΩ"
+    for k, unit in ((1e6, "MΩ"), (1e3, "kΩ"), (1, "Ω"), (1e-3, "mΩ")):
+        # the unit from the rounded value, and never 1e+03 of one (review OD19-3)
+        s = f"{z / k:.3g}"
+        if abs(float(s)) >= 1 or unit == "mΩ":
+            return f"{s if abs(float(s)) < 1000 else f'{z / k:.0f}'} {unit}"
 
 
 def fmt_df(df):
@@ -340,6 +339,7 @@ class ZoutWorker(QThread):
         self._power_cap = None          # two loads: cap from the measured output power (BIC9-3)
         self._power_what = self._power_note = ""
         self._ch2_seen = False          # two loads: CH2 has shown the output (BIC10-2)
+        self._asked = None
 
     def stop(self):
         self._stop = True
@@ -461,12 +461,18 @@ class ZoutWorker(QThread):
 
     def _sweep(self, dev, rng, power_sweep=None):
         """One sweep: (f, H, v1, v2, clip, captures) per frequency; ends early on Stop.
+        self._asked: the frequency asked for, for a point moved off a mains harmonic.
         power_sweep (two loads: 1 or 2): each capture's output is checked against Max. output
         power and the point measured again at a lowered level when above it (review BIC9-3),
         at the capture, not after all Averages of the point (review BIC10-4); in sweep 1 a
         dead CH2 stops the run at once (_check_ch2, review BIC10-2)."""
         c = self.cfg
-        for f in c.freqs:
+        for i, f_asked in enumerate(c.freqs):
+            # off a mains harmonic, where the hum would read as output (TS19-1), at the same
+            # frequency in both sweeps; the ends outwards, so the sweep spans what was asked
+            f = bode_hs3.clear_of_mains(
+                dev, f_asked, c, -1 if i == 0 else 1 if i == len(c.freqs) - 1 else 0)
+            self._asked = f_asked if f != f_asked else None
             lowered = 0
             while True:
                 if self._stop:
@@ -536,6 +542,9 @@ class ZoutWorker(QThread):
             if self._stop:                          # stopped while opening (BIC7-8)
                 self.status.emit("Stopped")
                 return
+            if c.simulate:
+                dev.mains = getattr(c, "mains", 0) or dev.mains
+            c.mains_cleared = True                  # measure_point: see clear_of_mains
             dev.should_stop = lambda: self._abort_check(dev)   # Stop / new amplitude
             # injection: CH2 sees a few mV; two loads: CH1 the small input, CH2 the output
             rng = ([dev.set_range(0, 0.8), dev.set_range(1, 8)] if two else
@@ -556,7 +565,8 @@ class ZoutWorker(QThread):
                     no1 = not cmath.isfinite(H)
                     dead = not no1 and not ch2_signal(v1, v2)
                     self.point.emit(dict(
-                        ch=c.channel, run=c.run, freq=f_act, H=H, v1=v1, v2=v2,
+                        ch=c.channel, run=c.run, freq=f_act, asked=self._asked, H=H,
+                        v1=v1, v2=v2,
                         znode=None if no1 else node_impedance(H, c.rs),
                         zout=None if dead or no1 else output_impedance(H, c.rs, c.load),
                         no_ch1=no1, no_ch2=dead, clip=clip, captures=caps,
@@ -615,8 +625,8 @@ class ZoutWorker(QThread):
                         dead = not no1 and not (ch2_signal(v1, v2, TWO_LOADS_CH2_MIN) and
                                                 ch2_signal(v1a, v2a, TWO_LOADS_CH2_MIN))
                         self.point.emit(dict(
-                            ch=c.channel, run=c.run, freq=f_act, H=H2, H1=H1, v1=v1, v2=v2,
-                            v2_r1=v2a, znode=None,
+                            ch=c.channel, run=c.run, freq=f_act, asked=self._asked, H=H2,
+                            H1=H1, v1=v1, v2=v2, v2_r1=v2a, znode=None,
                             zout=(None if dead or no1
                                   else two_load_impedance(H1, H2, c.r1, c.r2)),
                             no_ch1=no1, no_ch2=dead, clip=clip or clip1,
@@ -725,8 +735,9 @@ class ZoutTab(QWidget):
         self.averages.setRange(1, 16)
         self.averages.setValue(2)
         self.averages.setToolTip("Measurements averaged per frequency (complex). The amplifier's\n"
-                                 "own hum and noise are at the output too: average more if the\n"
-                                 "curve is noisy.")
+                                 "own noise is at the output too: average more if the curve is\n"
+                                 "noisy. Hum does not average out: a point on a mains harmonic\n"
+                                 "is measured beside it.")
         self.resolution = QComboBox()
         self.resolution.addItems(["12", "14", "16"])
         self.resolution.setCurrentText("14")
@@ -1307,6 +1318,9 @@ class ZoutTab(QWidget):
             if self._speaker is not None:
                 lines.append(f"<span style='color:gray'>Speaker: {self._speaker_name}; level "
                              f"re the {nom:g} Ω resistor</span>")
+            note = bode_hs3.moved_note(self.data[0] + self.data[1])
+            if note:
+                lines.append(f"<span style='color:gray'>{note}</span>")
         self.summary.setText("<br>".join(lines))
 
     def _on_mouse(self, plot, pos):

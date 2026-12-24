@@ -214,17 +214,23 @@ class Calibration:
 
     # ---- file ----
     def save(self, path):
+        import settings_store                  # not at the top: it brings in the scope tab
         keys = list(self.points[0])
         probes = ("" if self.probes is None else
                   f"; probe1={self.probes[0]:g}; probe2={self.probes[1]:g}")
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", newline="", encoding="utf-8") as fh:
-            fh.write(f"{_HEADER}; mode={self.mode}; amplitude={self.amplitude:g}; "
-                     f"resolution={self.resolution}; "
-                     f"created={self.created.isoformat(timespec='seconds')}{probes}\n")
-            w = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
-            w.writeheader()
-            w.writerows(self.points)
+
+        def write(file):
+            with open(file, "w", newline="", encoding="utf-8") as fh:
+                fh.write(f"{_HEADER}; mode={self.mode}; amplitude={self.amplitude:g}; "
+                         f"resolution={self.resolution}; "
+                         f"created={self.created.isoformat(timespec='seconds')}{probes}\n")
+                w = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(self.points)
+
+        # a failed save must not cost the old calibration (review SH19-3)
+        settings_store.write_whole(path, write)
 
     @classmethod
     def load(cls, path):

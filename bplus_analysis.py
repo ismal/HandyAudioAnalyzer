@@ -127,11 +127,18 @@ def _worst(levels):
     return None
 
 
+def fmt_uf(c):
+    """'47 µF', '1200 µF': three digits, but no 1.2e+03 (review OD19-3)."""
+    return f"{c:.0f} µF" if c >= 999.5 else f"{c:.3g} µF"
+
+
 def ripple_map(nodes, rectifier=FULL, mains=50.0):
     """nodes: list of dicts name, kind (FILTERS index), value (R Ω or L H), c_uf, meas
-    (analyze_node or None). Returns one dict per node: f_r, atten_db (None if unknown), lower
-    (the attenuation is a lower bound: no ripple left above the noise), expected_db, c_eff
-    (µF), c_lower, level ('ok' / 'warn' / 'bad' / None), notes (list of str)."""
+    (analyze_node or None), unread ({"R", "L" or "C": a text typed there that is no value},
+    may be left out). Returns one dict per node: f_r, atten_db (None if unknown), lower (the
+    attenuation is a lower bound: no ripple left above the noise), expected_db, c_eff (µF),
+    c_lower, missing (what an RC or LC stage's verdict lacks: 'R', 'C', 'R and C'; ''), level
+    ('ok' / 'warn' / 'bad' / None), notes (list of str)."""
     k = ripple_k(rectifier)
     out = []
     for i, n in enumerate(nodes):
@@ -140,11 +147,17 @@ def ripple_map(nodes, rectifier=FULL, mains=50.0):
         fm = m["mains"] if m is not None and m.get("mains_found") else mains
         f_r = k * fm
         r = dict(f_r=f_r, atten_db=None, lower=False, expected_db=None, c_eff=None,
-                 c_lower=False, level=None, notes=[])
+                 c_lower=False, missing="", level=None, notes=[])
+        if kind in (RC, LC):
+            r["missing"] = " and ".join(
+                nm for nm, q in (("R" if kind == RC else "L", "value"), ("C", "c_uf"))
+                if not n.get(q))
         exp = expected_atten(kind, f_r, n.get("value"), n.get("c_uf"))
         if exp is not None and exp > 0:
             r["expected_db"] = 20 * math.log10(exp)
         out.append(r)
+        for cell, text in (n.get("unread") or {}).items():
+            r["notes"].append(f"can't read {cell} “{text}”")
         if m is None:
             continue
         levels = []
@@ -229,26 +242,30 @@ def _stage(prev, m, n, k, f_r, r):
             if ratio >= C_WARN:
                 levels.append("ok")
                 r["notes"].append("ripple below the noise: the capacitor works as at least "
-                                  f"{c_eff:.3g} µF ({c_uf:g} µF fitted)")
+                                  f"{fmt_uf(c_eff)} ({c_uf:g} µF fitted)")
             else:
                 r["notes"].append(f"ripple below the noise (at least {r['atten_db']:.0f} dB): "
                                   "too little left to judge the capacitor")
         elif ratio < C_BAD:
             levels.append("bad")
-            r["notes"].append(f"the capacitor works as {c_eff:.3g} µF of the {c_uf:g} µF "
+            r["notes"].append(f"the capacitor works as {fmt_uf(c_eff)} of the {c_uf:g} µF "
                               "fitted: lost capacity (dried out) or open — replace it")
         elif ratio < C_WARN:
             levels.append("warn")
-            r["notes"].append(f"the capacitor works as {c_eff:.3g} µF of the {c_uf:g} µF "
+            r["notes"].append(f"the capacitor works as {fmt_uf(c_eff)} of the {c_uf:g} µF "
                               "fitted: ageing (tolerance is usually −20 %)")
         else:
             levels.append("ok")
-            r["notes"].append(f"the capacitor works as {c_eff:.3g} µF ({c_uf:g} µF fitted)")
+            r["notes"].append(f"the capacitor works as {fmt_uf(c_eff)} ({c_uf:g} µF fitted)")
     else:
-        if kind in (RC, LC) and not (n.get("value") and c_uf):
-            r["notes"].append("enter R (or L) and C for the expected attenuation and the "
-                              "capacitor's working value")
         levels += _atten_level(r)
+        if r["missing"]:
+            # enough attenuation says nothing about the capacitor: 31 dB can be a quarter of
+            # the 47 µF fitted (review HB19-2)
+            levels = [lv for lv in levels if lv != "ok"]
+            r["notes"].append(f"enter {r['missing']} for the expected attenuation and the "
+                              "capacitor's working value"
+                              + ("" if levels else ": no verdict without"))
     return levels
 
 

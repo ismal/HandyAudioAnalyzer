@@ -45,9 +45,8 @@ def pump(app, seconds):
 @pytest.mark.parametrize("k", [1.0, 10.0])
 def test_ui12_1_readout_fits_when_the_scope_is_the_start_up_tab(app, k):
     """As main() does: build the window, set the probes, make the Oscilloscope current and
-    show it with no event processed before, a cursor on (the room for the readout is kept
-    only then). The readout was sized in the default font and cut off its last row with ×10
-    probes (61 px where 76 were needed)."""
+    show it with no event processed before. The readout was sized in the default font and cut
+    off its last row with ×10 probes; now its form must be the one its own font needs."""
     w = tiepie_gui.MainWindow()
     w._offer_save = lambda *a: True
     t = w.scope
@@ -61,7 +60,13 @@ def test_ui12_1_readout_fits_when_the_scope_is_the_start_up_tab(app, k):
     try:
         ci, probe = t.cursor_info, t._cursor_probe
         assert probe.font().family() == ci.font().family()
-        assert ci.height() >= probe.heightForWidth(ci.width())
+        start = t._cursor_form, t._cursor_hint
+        rows = [t._cursor_row(s, t._cursor_form, h) for s, h in
+                zip(t._widest_cursor_lines(k), t._cursor_hint + t._cursor_hint[1:])]
+        ci.setText(t._cursor_table(rows))                  # the widest text, in the label itself
+        assert ci.sizeHint().width() <= ci.width() and ci.sizeHint().height() <= ci.height()
+        t._fit_cursor_form()                               # and nothing left to correct later
+        assert (t._cursor_form, t._cursor_hint) == start
     finally:
         w.close()
         w.deleteLater()

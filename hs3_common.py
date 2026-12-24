@@ -16,6 +16,7 @@ RAMP_STEPS = 15
 OFFSET_STEP = 0.2
 RAMP_STEPS_MAX = 60
 OFFSET_MIN = 1e-3
+RAMP_POLL = 0.02             # an offset ramp-up asks should_stop at least this often (s)
 
 # Probe / attenuator factor per channel (CH1, CH2); set from the Amplifier tab. A 10:1
 # probe or divider gives 10: the instrument sees a tenth of the voltage at the tip.
@@ -108,7 +109,8 @@ def _ramp(gen, seconds, amp=None, offset=None, should_stop=None):
     exactly o1. RAMP_STEPS steps, more for a large offset (at most OFFSET_STEP each, up to
     RAMP_STEPS_MAX). Each step waits for its own moment from the start, and a slow write
     skips steps rather than stretching the ramp, so it takes about `seconds` whatever the
-    USB does. should_stop() true: return at once, leaving the values where they are."""
+    USB does. should_stop() true: return at once, leaving the values where they are.
+    Returns False when it ended before its last step, else True."""
     n = RAMP_STEPS
     if offset is not None:
         n = max(n, min(RAMP_STEPS_MAX, math.ceil(abs(offset[1] - offset[0]) / OFFSET_STEP)))
@@ -116,7 +118,7 @@ def _ramp(gen, seconds, amp=None, offset=None, should_stop=None):
     k = 0
     while k < n:
         if should_stop is not None and should_stop():
-            return
+            return False
         k = min(n, max(k + 1, int((time.monotonic() - t0) / seconds * n)))
         x = k / n
         if offset is not None:
@@ -126,8 +128,15 @@ def _ramp(gen, seconds, amp=None, offset=None, should_stop=None):
             a0, a_min = amp
             gen.amplitude = max(a0 * 0.01 ** x, a_min)
         rem = t0 + seconds * x - time.monotonic()
+        # a step of a 3 s ramp lasts up to 0.2 s: asked in between too (review SH19-2)
+        while should_stop is not None and k < n and rem > RAMP_POLL:
+            time.sleep(RAMP_POLL)
+            if should_stop():
+                return False
+            rem = t0 + seconds * x - time.monotonic()
         if rem > 0:
             time.sleep(rem)
+    return True
 
 
 def ramp_down(gen, seconds=None):
@@ -160,17 +169,18 @@ def ramp_down(gen, seconds=None):
 def ramp_offset(gen, target, seconds=None, should_stop=None):
     """Move the DC offset of a running generator linearly from its present value to
     `target` in `seconds` (default RAMP_SECONDS), so switching an offset on is no step
-    into the amplifier (review BOD10-2). should_stop() true: stop where it is (a switch-off
-    ramps down from there). Without a ramp time the offset is set at once; never raises."""
+    into the amplifier (review BOD10-2). should_stop() true: stop where it is (a switch-off,
+    or the next ramp, goes on from there) and return False; otherwise True. Without a ramp
+    time the offset is set at once; never raises."""
     seconds = RAMP_SECONDS if seconds is None else seconds
     try:
         o0 = float(gen.offset)
         if seconds <= 0 or not math.isfinite(o0) or abs(target - o0) < OFFSET_MIN:
             gen.offset = target
-            return
-        _ramp(gen, seconds, offset=(o0, target), should_stop=should_stop)
+            return True
+        return _ramp(gen, seconds, offset=(o0, target), should_stop=should_stop)
     except Exception:
-        pass
+        return True                       # a failed write is not tried again
 
 
 def generator_off(gen, ramp=True):
