@@ -17,6 +17,7 @@ into the sums of their harmonics; where some still does, the point is marked.
 """
 
 import csv
+import html
 import math
 import os
 import time
@@ -816,8 +817,7 @@ class FreqTab(QWidget):
         scroll.setWidget(inner)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(300)
+        theme.fit_column(scroll)
 
         # ---- plot ----
         self.left_axis = LogAxis("left", fmt_pct_axis)
@@ -1221,7 +1221,7 @@ class FreqTab(QWidget):
                     if v is not None:
                         lim = self._interp_limit(pts, f)
                         lines.append(f"&nbsp;&nbsp;THD at {fmt_freq(f)}: "
-                                     f"{'< ' if lim else ''}{v:.3g} %{note(f)}")
+                                     f"{'&lt; ' if lim else ''}{v:.3g} %{note(f)}")
                 if any(not np.isfinite(p["thd"][ch]) for p in self.points):
                     lines.append("&nbsp;&nbsp;(no THD where no harmonic is in the band)")
                 if any(q[2] for q in pts):
@@ -1229,7 +1229,7 @@ class FreqTab(QWidget):
                                  "limit)")
                 if pts:
                     fw, vw, lw = max(pts, key=lambda q: q[1])[:3]
-                    lines.append(f"&nbsp;&nbsp;highest: {'< ' if lw else ''}{vw:.3g} % at "
+                    lines.append(f"&nbsp;&nbsp;highest: {'&lt; ' if lw else ''}{vw:.3g} % at "
                                  f"{fmt_freq(fw)}{note(fw)}")
                     pw = [p["power"][ch] for p in self.points if np.isfinite(p["power"][ch])]
                     lines.append(f"&nbsp;&nbsp;power {fmt_w(min(pw))} … {fmt_w(max(pw))}")
@@ -1239,8 +1239,8 @@ class FreqTab(QWidget):
                 if p_ref is not None:
                     lines.append(f"&nbsp;&nbsp;{fmt_w(p_ref)} at 1 kHz")
                     lines.append("&nbsp;&nbsp;−3 dB (half power): "
-                                 f"{fmt_freq(lo) if lo else '< ' + fmt_freq(self.points[0]['freq'])}"
-                                 f" … {fmt_freq(hi) if hi else '> ' + fmt_freq(self.points[-1]['freq'])}")
+                                 f"{fmt_freq(lo) if lo else '&lt; ' + fmt_freq(self.points[0]['freq'])}"
+                                 f" … {fmt_freq(hi) if hi else '&gt; ' + fmt_freq(self.points[-1]['freq'])}")
                 low = [p for p in self.points if _below(p, ch)]
                 if low:
                     lines.append(f"&nbsp;&nbsp;above {c_level:g} % from the ramp start at "
@@ -1342,7 +1342,7 @@ class FreqTab(QWidget):
         text = "   ".join(parts)
         self.cursor.setText(text)               # kept for compatibility, not shown
         self._hovering = True                   # the nearest-point readout takes the key line
-        self.key.setText(text)
+        self.key.setText(html.escape(text))     # rich text: "<" ate the rest (review DS22-1)
         self.key.setVisible(True)
 
     def changeEvent(self, e):

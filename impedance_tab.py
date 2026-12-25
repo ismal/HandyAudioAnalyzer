@@ -353,8 +353,9 @@ class ZoutWorker(QThread):
 
     def set_amplitude(self, amplitude):
         """Generator limit lowered while the sweep runs (Amplifier tab): apply it at the
-        next capture / frequency, lowering the drive at once if it was above it."""
-        self._new_amp = float(amplitude)
+        next capture / frequency, lowering the drive at once if it was above it. Never
+        raised in a running sweep (review SH22-1)."""
+        self._new_amp = min(float(amplitude), self.cfg.amplitude)
 
     def set_gen_limit(self, lim):
         """The Amplifier tab's generator limit changed: adopt it and lower the drive if
@@ -1269,11 +1270,12 @@ class ZoutTab(QWidget):
         self.speaker.setItemText(2, f"File: {name}")
         self.speaker.setCurrentIndex(2)
         self.speaker_file.setText(path)
-        if getattr(curve, "note", ""):              # (review OD21-1)
-            self.status.setText(f"⚠ {name}: {curve.note}.")
-        if not has_phase:
-            self.status.setText(f"{name}: no phase column, taken as 0°: the predicted "
-                                "response is only approximate.")
+        said = [f"⚠ {curve.note}"] if getattr(curve, "note", "") else []       # (OD21-1)
+        if not has_phase:                           # both (review OD22-6)
+            said.append("no phase column, taken as 0°: the predicted response is only "
+                        "approximate")
+        if said:
+            self.status.setText(f"{name}: {'; '.join(said)}.")
         self._redraw()
 
     def _restore_speaker_choice(self):

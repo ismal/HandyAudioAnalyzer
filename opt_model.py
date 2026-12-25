@@ -106,9 +106,19 @@ def _clean(f, z, *more):
     return tuple(np.asarray(a)[ok][order] for a in (f, z, *more))
 
 
-def initial(f, z):
+def _first_peak(z):
+    """Where the phase first goes from + to − for good (the next point too): the peak of Lm
+    with C, or None."""
+    ph = np.angle(z)
+    for i in range(1, len(z) - 1):
+        if ph[i - 1] > 0 >= ph[i] and ph[i + 1] < 0:
+            return i if abs(z[i]) >= abs(z[i - 1]) else i - 1
+    return None
+
+
+def initial(f, z, ip=None):
     """Starting values from the curve's features: Lm from the low end, the peak (Lm with
-    C, its height Rc), the dip above it (Ll with C)."""
+    C, its height Rc; at the index ip, None: the highest), the dip above it (Ll with C)."""
     w = 2 * np.pi * f
     k = max(2, len(f) // 10)
     lm = float(np.median(z.imag[:k] / w[:k]))
@@ -117,7 +127,7 @@ def initial(f, z):
                          "transformer winding (is CH2 on the secondary, the primary open?)")
     rw = max(float(np.median(z.real[:k])), 1e-3)
     mag = np.abs(z)
-    ip = int(np.argmax(mag))
+    ip = int(np.argmax(mag)) if ip is None else ip
     rc = max(float(mag[ip]), 2 * rw)
     fp = f[ip]
     c = 1 / ((2 * math.pi * fp) ** 2 * lm)
@@ -178,8 +188,15 @@ def fit(f, z):
     f, z = _clean(f, z)
     if len(f) < MIN_POINTS:
         raise ValueError(f"too few points ({len(f)}; at least {MIN_POINTS})")
-    p0 = initial(f, z)
-    x, r, _ = _lm(f, z, np.log([p0[k] for k in KEYS]))
+    # from the highest peak, and from the first one where that is another: with a second
+    # resonance higher than Lm with C the fit ended far off, with an Rc like that of a shorted
+    # turn (review OD22-1)
+    starts = [initial(f, z)]
+    ip = _first_peak(z)
+    if ip is not None and ip != int(np.argmax(np.abs(z))):
+        starts.append(initial(f, z, ip))
+    x, r, _ = min((_lm(f, z, np.log([p0[k] for k in KEYS])) for p0 in starts),
+                  key=lambda s: s[2])
     p = dict(zip(KEYS, (float(v) for v in np.exp(x))))
     n = len(f)
     fp, fs = resonances(p)
@@ -389,7 +406,8 @@ def model_warnings(res, rl):
         # a shorted turn or a load fits perfectly as a low Rc (review OT11-2)
         out.append(f"Core loss Rc is only {k:.2g} × the {rl:g} Ω load (a healthy "
                    f"transformer: well above {RC_MIN_LOAD:g} ×): a shorted turn, or a load "
-                   "left on the secondary.")
+                   "left on the secondary"
+                   + (". With a fit this poor that is no proof." if out else "."))
     return out
 
 

@@ -41,7 +41,7 @@ import settings_store
 import theme
 from levels import PowerSpin
 from dut_info import dut_rows
-from hs3_common import Aborted, driver_error
+from hs3_common import GENERATOR_STUCK, Aborted, driver_error, generator_stuck
 from power_tab import MIN_GAIN, fmt_w
 from thd_tab import CH_COLORS
 
@@ -499,6 +499,10 @@ class SequenceTab(QWidget):
         self._poll = QTimer(self)
         self._poll.setInterval(200)
         self._poll.timeout.connect(self._poll_tick)
+        self._restore_tab = None                # _restore_later
+        self._restore_poll = QTimer(self)
+        self._restore_poll.setInterval(200)
+        self._restore_poll.timeout.connect(self._poll_restore)
         self._intro()
         self.update_from_setup()
 
@@ -613,6 +617,8 @@ class SequenceTab(QWidget):
             else:
                 w.setValue(v)
         self._restore = []
+        self._restore_tab = None
+        self._restore_poll.stop()
         # the step is over: its Bode level no longer follows the Amplifier tab (AMP10-6)
         self._bode_gain = self._bode_note0 = self._bode_vin = self._bode_level = None
 
@@ -742,6 +748,7 @@ class SequenceTab(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Test sequence", f"Cannot create {self.folder}:\n{e}")
             return
+        self._restore_settings()                # still waiting for it (_restore_later)
         self._run += 1
         self._stamp = stamp
         self._queue, self._i, self._group = queue, 0, None
@@ -805,6 +812,10 @@ class SequenceTab(QWidget):
             key, title, group, attr, _ = self._queue[self._i]
             if group != self._group:
                 self.main.tabs.setCurrentWidget(self)
+                if generator_stuck():                    # no rewiring under signal (SH22-2)
+                    self._log(f"✗ <b>Sequence stopped</b>: {GENERATOR_STUCK}")
+                    self._stopping = True
+                    break
                 run = self._run
                 ans = self._ask_wiring(title, WIRING[group])
                 # the sequence may have been stopped (and even finished, by a _next queued
@@ -981,9 +992,20 @@ class SequenceTab(QWidget):
         self._log(f"✗ <b>Sequence stopped</b> after {html.escape(title)}: another measurement "
                   "was started by hand on that tab.")
         self._stopping = True
-        self._restore_settings()
+        # the settings of the step are the running measurement's: put back once it has ended
+        # (review SH22-1: the Bode tab's own amplitude went into the running sweep, 25 W for 1)
+        self._restore_later()
         self._i += 1
         self._later(0)
+
+    def _restore_later(self):
+        """_restore_settings, once the tab of the step no longer measures."""
+        self._restore_tab = self._tab(self._queue[self._i][3])
+        self._restore_poll.start()
+
+    def _poll_restore(self):
+        if self._restore_tab is None or not self._restore_tab.is_running():
+            self._restore_settings()
 
     def _poll_step(self):
         """Record the running step once its tab has stopped, and go on."""
@@ -1097,7 +1119,8 @@ class SequenceTab(QWidget):
 
     def _finish(self):
         self._poll.stop()
-        self._restore_settings()
+        if self._restore_tab is None:
+            self._restore_settings()
         was_stopped = self._stopping
         self._active, self._worker = False, None
         self._stopping = False

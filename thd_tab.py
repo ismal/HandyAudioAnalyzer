@@ -322,7 +322,7 @@ class Hs3Backend:
         return [np.asarray(data[ch], dtype=float) * self.k[ch] for ch in self.chs]
 
     def close(self):
-        close_instrument(self)
+        return close_instrument(self)
 
 
 class SimBackend:
@@ -1042,8 +1042,7 @@ class ThdTab(QWidget):
         scroll.setWidget(left_inner)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(300)
+        theme.fit_column(scroll)
 
         # ---- readout tiles ----
         tiles = QGridLayout()

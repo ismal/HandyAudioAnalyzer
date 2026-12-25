@@ -28,6 +28,7 @@ except ImportError:
     from scope import HwSettings, choose_rate  # type: ignore
 
 AUTO_RANGE_FILL = 0.6        # aim for a peak at most 60 % of full scale (see HARDWARE.md)
+NO_CAPTURE = "no usable capture yet"     # Runner.waiting_text() starts with it
 MAX_SETUP_RESTARTS = 8       # bound on restarts when settings keep changing during begin()
 
 
@@ -629,7 +630,7 @@ class Runner:
         if self.acc.n or self.rejected_run < after:
             return ""
         why = self.clip_msg if self.clip_msg and self.clipped else self.last_hint
-        return (f"no usable capture yet ({self.rejected_run} left out: {self.clipped} clipped, "
+        return (f"{NO_CAPTURE} ({self.rejected_run} left out: {self.clipped} clipped, "
                 f"{self.skipped} skipped)" + (f" — {why}" if why else ""))
 
     def _raise_range(self, ch, r):

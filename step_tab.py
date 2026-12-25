@@ -71,6 +71,8 @@ REC_FS = 97656.25         # scope (16 bit): 1.34 s record, always one whole burs
 REC_BITS = 16
 QUIET_DB = -20.0          # quiet tone re the power limit
 OVERDRIVES = (0, 6, 12, 20)
+RERANGE_MAX = 3            # a round whose captures clip is measured again on the next range, at
+                           # most this many times (review SQ22-2)
 CLIMB = 3.0              # _climb(): the drive goes up at most x this between two gain readings,
 CLIMB_LAST = 1.5         # and x this in the last step to the level;
 CLIMB_TRIM = (1.02, 1.3) # there a gain this much higher lowers the drive (more: a wrong gain)
@@ -517,6 +519,14 @@ class StepWorker(QThread):
         clip = [float(np.max(np.abs(x))) >= CLIP_FRACTION * rng[ch] for ch, x in enumerate(xs)]
         return float(fs_act), xs, clip
 
+    def _off_range(self, dev, xs, rng, clip=None):
+        """Whether a record asks for another HS3 range: with "Repeat until Stop" the output
+        changes from round to round (the ringing, while a compensation capacitor is tried),
+        and on the first round's range it clipped the input: an overshoot of 17 % and "no
+        ringing" for 68 % (review SQ22-2). clip: only for the channels that clipped."""
+        return any(bode_hs3.autorange(dev, ch, float(np.max(np.abs(x))), rng[ch]) is not None
+                   for ch, x in enumerate(xs) if clip is None or clip[ch])
+
     def _probe(self):
         """The probe level, never above the generator limit of the Amplifier tab."""
         self._adopt_limit()
@@ -585,6 +595,9 @@ class StepWorker(QThread):
             if a <= driven:                  # a limit was lowered meanwhile
                 break
             driven = a
+        if last:                             # a limit may have come down since (SQ22-5)
+            self._adopt_limit()
+            want = min(target() / gain, c.gen_limit)
         if last and want > driven:
             g, a = step(want)
             if CLIMB_TRIM[0] * gain < g <= CLIMB_TRIM[1] * gain:
@@ -802,20 +815,28 @@ class StepWorker(QThread):
         live = [ch for ch in c.channels if ch not in self._dead]
         first, last = gain, []
 
+        def set_share(x, pk):
+            """What ringing takes from the power (_level_cap), of this record: before the
+            climb and at each of its steps, whose last one drives the level itself (review
+            SQ22-1: up to 5 times Max. output power there)."""
+            rms = max([self._square_rms(x[ch], fs, f_act) for ch in live], default=0.0)
+            self._power_share = min(1.0, pk / rms) if rms > 0 else 1.0
+
         def read():
             (_, x, _), a = self._gain_capture(
                 dev, settle, lambda: self._capture(dev, fs, N_REC, rng))
             last[:] = [max((self._square_readings(x[ch], fs, f_act) for ch in live),
                            key=lambda v: v[1]), a]
+            set_share(x, last[0][1])
             return last[0][1], a
+
+        set_share(xs, max(amps[ch] for ch in live))
 
         gain = self._climb(dev, gain, probe, settle, self._level_cap, read)
         if last and gain > CLIMB_TRIM[0] * first:        # the probe's gain was too low
             (mid, _pk, midband), a = last
             self._gain_shown = mid / a if mid is not None else gain
             c.gain_midband = bool(midband and mid is not None)
-        rms = max([self._square_rms(xs[ch], fs, f_act) for ch in live], default=0.0)
-        self._power_share = min(1.0, max(amps[ch] for ch in live) / rms) if rms > 0 else 1.0
         amp = min(self._level_cap() / gain, c.gen_limit)
         self._set_amp(dev, amp)
         self._emit_level(amp, gain)
@@ -833,6 +854,9 @@ class StepWorker(QThread):
         rnd = 0
         while not self._stop:
             rnd += 1
+            reranged = 0
+            if rnd > 1 and self._off_range(dev, xs, rng):
+                amp_rng = None                         # set them again (review SQ22-2)
             self.status.emit(f"{bits} bit · {fs / 1e6:.4g} MSa/s · measuring"
                              + (f" (round {rnd})…" if rnd > 1 else "…"))
             # All captures of one average must be at one amplitude and one setup: if the
@@ -871,6 +895,10 @@ class StepWorker(QThread):
                     self._adopt_limit()
                     if amp != a0 or (c.level, c.gen_limit, c.load, c.max_power) != setup0:
                         restart = True                 # changed during the capture
+                        break
+                    if reranged < RERANGE_MAX and self._off_range(dev, xs, rng, clip):
+                        reranged += 1
+                        amp_rng, restart = None, True
                         break
                     self._check_square_power(xs, fs, c.max_power, f_act)      # HIS8-1
                     fit = None
@@ -2161,7 +2189,10 @@ class StepTab(QWidget):
 
     def _hline(self, plot, y, label=None):
         ln = pg.InfiniteLine(pos=y, angle=0, pen=pg.mkPen(REF_COLOR, width=1, style=Qt.DashLine),
-                             label=label, labelOpts={"position": 0.02, "color": REF_COLOR})
+                             label=label, labelOpts={"position": 0.02, "color": REF_COLOR,
+                                                     # from there on, not centred: cut at the
+                                                     # axis in a narrow window (SQ22-8)
+                                                     "anchors": [(0, 0), (0, 1)]})
         return self._add(plot, ln)
 
     def _vline(self, plot, x):
@@ -2243,7 +2274,7 @@ class StepTab(QWidget):
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;{fmt_v(pk) if m else '–'} pk"
                          + (f" <span style='color:#666666'>(midband {fmt_v(mid)} pk)</span>"
                             if show_mid else "")
-                         + (" <b style='color:#cc0000'>clipped</b>" if d["clip"] else ""))
+                         + (" <b style='color:#cc0000'>input clipped</b>" if d["clip"] else ""))
             if m is None:
                 lines.append("&nbsp;&nbsp;no square wave found")
                 continue
@@ -2294,6 +2325,11 @@ class StepTab(QWidget):
                 lines.append("&nbsp;&nbsp;<span style='color:#666666'>(how close the amplifier "
                              "is to oscillating, not its phase margin: the Feedback loop tab "
                              "measures that)</span>")
+            elif m.get("clip_ring"):                  # review SQ22-4
+                lines.append(f"&nbsp;&nbsp;⚠ ringing at about {fmt_freq(m['clip_ring'])}, "
+                             "clipped by the amplifier <span style='color:#666666'>(no "
+                             "damping can be told from it; overshoot, tilt and level are "
+                             "approximate: lower the level)</span>")
             elif not left:
                 lines.append("&nbsp;&nbsp;no ringing")
             if left:
@@ -2360,14 +2396,16 @@ class StepTab(QWidget):
             if o["level"] > 1.5 * o["line_v"]:
                 txt += " (with sidebands)"
             lk = o.get("locked")                   # review SQ21-5
+            if o.get("line_harm") and o["verdict"] in ("oscillation", "note"):
+                # a burst locked to the cycle, or clipping
+                txt += f", on harmonic {o['line_harm']} of the tone"
+                if not lk and r["f"] > 1.5e3:      # one piece of advice (review SQ22-6)
+                    txt += " (crossover distortion gives such lines too: repeat at 1 kHz)"
             if lk:
                 txt += (f"; <b>check</b>: harmonics of the tone, {fmt_v(lk['rms'])} around "
                         f"{fmt_freq(lk['f'])}, are left out, but they do not fall off as "
                         "distortion does: maybe a burst at the same point of every cycle. "
                         "Repeat with a 200 Hz tone")
-            if o.get("line_harm"):                 # a burst locked to the cycle, or clipping
-                txt += (f", on harmonic {o['line_harm']} of the tone (crossover distortion "
-                        "gives such lines too: repeat at 1 kHz)")
             if o["verdict"] == "oscillation":
                 return f"<b style='color:#cc0000'>⚠ oscillation</b>: {txt}"
             if o["verdict"] == "note":
@@ -2537,7 +2575,7 @@ class StepTab(QWidget):
                 if r["mode"] == 0:
                     keys = ("pp", "rise", "fall", "overshoot", "undershoot", "ring_hz", "zeta",
                             "tilt", "f_l", "f_h", "jump", "edge_pp",           # HIS10-1
-                            "unsettled", "slow")                               # TS19-3, SQ21-2
+                            "unsettled", "slow", "clip_ring")         # TS19-3, SQ21-2, SQ22-4
                     for ch in chs:
                         if r["chans"][ch].get("no_signal"):            # HIS9-1
                             w.writerow([f"# CH{ch + 1}", "no signal"])

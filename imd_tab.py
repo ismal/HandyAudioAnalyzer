@@ -580,13 +580,18 @@ class ImdWorker(QThread):
                     self._adopt_limit(dev)
                     # the remaining levels were clamped to a lowered Max. output power:
                     # stop once the limit has been measured (no duplicate points)
+                    # (also when the limit has been raised again since: the levels stay cut,
+                    # as "Sweep to" does, and the same power was measured again and again,
+                    # review DS22-2)
                     mx = self._max_power()
                     tp = self._target_power(base_power)
-                    if (prev_target is not None and mx < math.inf
-                            and abs(prev_target - mx) <= 1e-6 * max(abs(mx), 1e-12)
-                            and abs(tp - mx) <= 1e-6 * max(abs(mx), 1e-12)):
-                        self.status.emit(f"Done: power limit {fmt_w(mx)} reached."
-                                         + self._note())
+                    if prev_target is not None and abs(tp - prev_target) <= 1e-6 * max(
+                            abs(tp), 1e-12):
+                        self.status.emit(
+                            f"Done: power limit {fmt_w(tp)} reached"
+                            + ("." if mx <= tp * (1 + 1e-6) else
+                               " (Max. output power was lowered to it during the sweep; start "
+                               "again for the higher levels).") + self._note())
                         return
                 else:
                     base_power = None

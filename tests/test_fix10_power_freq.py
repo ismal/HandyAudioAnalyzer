@@ -1,5 +1,6 @@
 """Tenth review (2026-12), THD vs power / THD vs frequency findings FFT10-1 ... FFT10-4.
 Simulation only: nothing here opens the HS3."""
+import html
 import math
 import os
 import sys
@@ -392,7 +393,7 @@ def test_fft10_4_fixed_power_hover_shows_no_nan(app):
     texts = []
     for p in tab.points:
         tab._on_mouse(vb.mapViewToScene(QPointF(math.log10(p["freq"]), -2.0)))
-        texts.append(tab.key.text())
+        texts.append(html.unescape(tab.key.text()))
     tab.hide()
     assert not any("nan" in t for t in texts), texts
     assert "THD < 0.01 % THD+N 0.0155 % H2 – H3 –" in texts[0], texts[0]

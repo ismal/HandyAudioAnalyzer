@@ -213,7 +213,16 @@ def _reservoir(m, rectifier, notes):
     return levels
 
 
+GROUND_V = 1e-3            # V rms: ripple below this can come through the ground
+GROUND = ("or this little ripple comes through the ground: measure again with the probe's ground "
+          "clip at this capacitor's minus lead, and replace it if the ripple stays")
+
+
 def _stage(prev, m, n, k, f_r, r):
+    """The levels of one filter stage. A ripple below GROUND_V that should have been lower
+    still is no proof against the capacitor: behind a choke and an RC stage a healthy node
+    carries less than the 5 ... 500 µV between two points of the chassis (review HB22-2: 42 of
+    153 good capacitors were "replace it")."""
     levels = []
     kind = n.get("kind", OTHER)
     vp, pp, _ = line(prev, k)
@@ -230,10 +239,12 @@ def _stage(prev, m, n, k, f_r, r):
         return levels
     r["atten_db"] = 20 * math.log10(a)
     if r["atten_db"] < 0 and not r["lower"]:
-        levels.append("bad")
+        levels.append("warn" if vn < GROUND_V else "bad")
         r["notes"].append("more ripple than the node before: the probe order, an open "
                           "capacitor at this node, or ripple coupled in through a shared "
-                          "ground return")
+                          "ground return"
+                          + (" (measure again with the probe's ground clip at this capacitor's "
+                             "minus lead)" if vn < GROUND_V else ""))
         return levels
     c_eff = c_effective(kind, f_r, a, n.get("value"))
     c_uf = n.get("c_uf")
@@ -250,6 +261,10 @@ def _stage(prev, m, n, k, f_r, r):
             else:
                 r["notes"].append(f"ripple below the noise (at least {r['atten_db']:.0f} dB): "
                                   "too little left to judge the capacitor")
+        elif ratio < C_WARN and vn < GROUND_V:
+            levels.append("warn")
+            r["notes"].append(f"the capacitor works as {fmt_uf(c_eff)} of the {c_uf:g} µF "
+                              f"fitted: lost capacity (dried out) or open, {GROUND}")
         elif ratio < C_BAD:
             levels.append("bad")
             r["notes"].append(f"the capacitor works as {fmt_uf(c_eff)} of the {c_uf:g} µF "

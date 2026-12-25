@@ -127,6 +127,7 @@ PULSE_TOL_S = 0.0006        # pulses in step with the mains keep their place in 
 PULSE_SPAN_S = 10.0         # they are looked for in the last events of a channel within this
 PULSE_EVENTS = 400          # time, and at most so many
 PULSE_DF = 0.03             # Hz around the mains frequency measured from the hum
+MAINS_SURE = 40.0           # a hum line this far above the noise tells it that well
 PULSE_DF_FREE = 0.1         # ... without hum around 50 and 60 Hz
 POP_K = 3.0                 # an event is no pulse but a pop in both channels when one in the
 POP_MORE = 0.2              # other, no pulse, starts with it and it is higher or longer than
@@ -846,6 +847,7 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
     stats = dict(dc=dc, hum=float(res.hum_rms), noise=float(res.noise_rms), sigma=sigma,
                  level=more.risen, held=held, clipped=clipped, mains=float(res.mains),
                  mains_found=bool(getattr(res, "mains_found", False)),
+                 mains_sure=bool(getattr(res, "mains_snr", math.inf) >= MAINS_SURE),
                  tail=more.tail, carry=out)
     return stats, events
 
@@ -931,16 +933,23 @@ def mark_both(events, others=()):
 
 
 def _in_step(t, mains, df):
-    """Which of the events at the times t (s, sorted) are pulses in step with the mains, whose
+    """_steps' names alone."""
+    return _steps(t, mains, df)[0]
+
+
+def _steps(t, mains, df):
+    """(names, score). Names: which of the events at the times t (s, sorted) are pulses in step with the mains, whose
     frequency is within df of mains: their rate in Hz, 1 or 2 x that, or 0. A pulse has far
     more others at the same place in the mains' half cycle (within PULSE_TOL_S) than events
-    at random times do, by 5 sigmas and 3: at least 11, all in step; of 400 one in five."""
+    at random times do, by 5 sigmas and 3: at least 11, all in step; of 400 one in five.
+    Score: how many of the others each of them has there, in all: 60 pulses a second are in
+    step with 50 Hz too, at three places."""
     n = len(t)
     out = np.zeros(n, int)
     chance = (n - 1) * 4 * mains * PULSE_TOL_S
     need = chance + 5 * math.sqrt(chance) + 3
     if need > n - 1 or not t[-1] > t[0]:
-        return out
+        return out, 0
     t = t - (t[0] + t[-1]) / 2
     m = int(math.ceil(df * 2 * t[-1] / 0.04))   # steps of 0.04 cycles at the ends
 
@@ -961,7 +970,7 @@ def _in_step(t, mains, df):
     apart = np.round(np.diff(at[c >= need / 2])).astype(int)
     if apart.size and np.median(apart) > 2 and 2 * np.bincount(apart).max() > apart.size:
         out[:] = 0
-    return out
+    return out, int(c[out > 0].sum())
 
 
 class PulseFinder:
@@ -979,16 +988,19 @@ class PulseFinder:
         self.mains = []                         # as measured from the hum, either channel
 
     def _step(self, t):
-        """_in_step at the mains frequency found in the hum, else at 50 or 60 Hz."""
+        """_in_step at the mains frequency found in the hum and at 50 and 60 Hz: the one
+        that fits best. In one short record a weak line reads up to 1.5 Hz off, and with
+        that alone the pulses of a rectifier were crackle again (review HB22-1)."""
+        at = [(50.0, PULSE_DF_FREE), (60.0, PULSE_DF_FREE)]
         if self.mains:
-            return _in_step(t, float(np.median(self.mains)), PULSE_DF)
-        return max((_in_step(t, f, PULSE_DF_FREE) for f in (50.0, 60.0)),
-                   key=np.count_nonzero)
+            at.insert(0, (float(np.median(self.mains)), PULSE_DF))
+        return max((_steps(t, *a) for a in at), key=lambda s: s[1])[0]
 
     def add(self, stats, events):
         """stats: the record's {channel: stats}; events: those that came with it. Returns
         whether an event that came before has another name now."""
-        self.mains += [st["mains"] for st in stats.values() if st.get("mains_found")]
+        self.mains += [st["mains"] for st in stats.values()
+                       if st.get("mains_found") and st.get("mains_sure", True)]
         del self.mains[:-SIGMA_HISTORY]
         renamed = False
         for e in events:

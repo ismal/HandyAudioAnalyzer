@@ -1132,8 +1132,11 @@ class SagWorker(QThread):
     def _seen_gain(self, gain):
         self._gain = max(self._gain or 0.0, gain)
 
-    def _read_gain(self, dev, fs, f, r1, rl1):
-        """(gain, r1) at the drive applied; the range goes up where CH1 clips."""
+    def _read_gain(self, dev, fs, f, r1, rl1, steady=True):
+        """(gain, r1) at the drive applied; the range goes up where CH1 clips. steady False:
+        not refused for a level that changes within the record. The first look at 1 mV is only
+        for the size: a buzz has a line beside the tone there that beats with it, and nothing
+        is loose (review HB22-3)."""
         tries = 0
         while True:
             self._wait(0.3)
@@ -1143,7 +1146,7 @@ class SagWorker(QThread):
             if float(np.max(np.abs(x1))) >= CLIP * r1 and r1 < rl1[-1]:
                 r1 = dev.set_range(r1 * 1.01, 0)
                 continue
-            why = self._steady(x1, None, fs, f)
+            why = self._steady(x1, None, fs, f) if steady else None
             if why:
                 tries += 1
                 self._unsteady(why, tries)
@@ -1189,7 +1192,7 @@ class SagWorker(QThread):
             raise InterruptedError
         f = dev.start_gen("Sine", c.f, FIRST_LOOK * a)
         self._applied = FIRST_LOOK * a
-        gain, r1 = self._read_gain(dev, fs, f, r1, rl1)
+        gain, r1 = self._read_gain(dev, fs, f, r1, rl1, steady=False)
         # the whole of it only when it stays below the first level: a sensitive amplifier
         # goes on from here (its output is far above CH1's noise)
         if (gain * a) ** 2 / (2 * c.load) <= c.max_power / 100:

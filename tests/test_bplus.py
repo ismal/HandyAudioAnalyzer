@@ -117,7 +117,8 @@ def test_stage_formulas_and_their_inversion():
 
 def test_ripple_map_finds_a_dried_out_capacitor():
     """The chain: the choke stage reads its 47 µF, the RC stage whose 47 µF works as 12 µF
-    is a fault, the last node (ripple below the noise) gets a lower bound and no verdict,
+    is found (to check: 0.5 mV may come through the ground as well, review HB22-2), the last
+    node (ripple below the noise) gets a lower bound and no verdict,
     the reservoir's rectifier halves are balanced (mains 12.5 % of 2 × mains)."""
     nodes = _chain()
     res = ba.ripple_map(nodes, ba.FULL, 50.0)
@@ -125,9 +126,9 @@ def test_ripple_map_finds_a_dried_out_capacitor():
     assert res[1]["level"] == "ok"
     assert res[1]["c_eff"] == pytest.approx(47, rel=0.02)
     assert res[1]["atten_db"] == pytest.approx(res[1]["expected_db"], abs=0.2)
-    assert res[2]["level"] == "bad"
+    assert res[2]["level"] == "warn"
     assert res[2]["c_eff"] == pytest.approx(12, rel=0.03)
-    assert "dried out" in res[2]["notes"][0]
+    assert "dried out" in res[2]["notes"][0] and "ground" in res[2]["notes"][0]
     assert res[3]["lower"] and res[3]["level"] is None
     assert res[3]["atten_db"] < res[3]["expected_db"]
     # the capacitor replaced: the same stage passes
@@ -246,7 +247,7 @@ def test_ripple_mode_switch(app):
 
 def test_ripple_map_simulated(app, tmp_path, monkeypatch):
     """The four simulated nodes measured in turn (each selects the next): DC, ripple, the
-    choke stage OK, the dried RC stage a fault until its C is entered as the 12 µF it works
+    choke stage OK, the dried RC stage to check until its C is entered as the 12 µF it works
     as; the AC coupling settles and the ripple is read on a small range; CSV."""
     t = _hum(app)
     pg_ = t.ripple.page
@@ -260,7 +261,7 @@ def test_ripple_map_simulated(app, tmp_path, monkeypatch):
     assert pg_.meas[0]["dc"] == pytest.approx(432.0, abs=0.5)
     assert pg_.meas[1]["range"] <= 2.0 + 1e-9                      # settled, ranged down
     assert pg_.table.item(1, bplus.C_VERD).text() == "OK"
-    assert pg_.table.item(2, bplus.C_VERD).text() == "fault"
+    assert pg_.table.item(2, bplus.C_VERD).text() == "check"
     assert float(pg_.table.item(2, bplus.C_CEFF).text().split()[0]) == pytest.approx(12, rel=0.03)
     assert pg_.table.item(3, bplus.C_ATT).text().startswith("≥")
     assert "Input stage" in t.status.text() and "below" in t.status.text()

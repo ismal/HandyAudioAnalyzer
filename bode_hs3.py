@@ -344,7 +344,7 @@ class HS3:
         return fs, np.asarray(data[0]) * self.k[0], np.asarray(data[1]) * self.k[1]
 
     def close(self):
-        close_instrument(self)
+        return close_instrument(self)
 
 
 # --------------------------------------------------------------------------- #

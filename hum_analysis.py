@@ -92,6 +92,7 @@ class HumNoiseResult:
     mains_nominal: float
     mains: float                # measured (or nominal if no hum line was found)
     mains_found: bool
+    mains_snr: float                  # of the line that told it (0: none found)
     lines: list
     hum_rms: float
     noise_rms: float            # without hum lines, unweighted
@@ -266,6 +267,7 @@ def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="
     return HumNoiseResult(
         fs=fs, n_samples=n, n_averages=n_avg, df=df, f_low=k_lo * df, f_high=k_hi * df,
         mains_nominal=float(mains), mains=f_mains, mains_found=found, lines=lines,
+        mains_snr=float(best[0]) if found else 0.0,
         hum_rms=math.sqrt(hum_p), noise_rms=math.sqrt(noise_p), total_rms=math.sqrt(total_p),
         a_rms=math.sqrt(a_p), a_noise_rms=math.sqrt(a_noise_p), dc=dc, peak=peak,
         freqs=freqs, spectrum_vrms=tone)

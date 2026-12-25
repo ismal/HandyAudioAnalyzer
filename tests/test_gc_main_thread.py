@@ -26,6 +26,17 @@ class _Window:
     def menuBar(self):
         return None
 
+    def screen(self):                            # (fit_to_screen, review SH22-3)
+        return QApplication.primaryScreen()
+
+    def width(self):
+        return 1400
+
+    height = width
+
+    def resize(self, w, h):
+        pass
+
 
 class _Themes:
     def __init__(self, app):

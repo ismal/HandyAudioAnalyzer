@@ -90,7 +90,9 @@ from bode_balance import _crossing, wrap_deg
 from bode_hs3 import unwrap_deg
 from si_units import fmt_freq
 
-ZS_REACH = 10.0           # zs_known()
+ZS_REACH = 10.0           # zs_known(): the error of the runs may grow by this much, or
+ZS_DIFF = 0.03            # the two runs differ by at least this part
+REF_MAX = 10.0            # the polarity is not told from a point above this × f_ref
 F_REF = 1000.0              # Hz: mid-band reference (polarity, feedback amount, phase turn)
 PM_GOOD = 45.0              # deg: verdict "good" from here (with GM_GOOD) …
 PM_MARGINAL = 30.0          # … "marginal" from here, "poor" below
@@ -171,6 +173,17 @@ def known_range(f, v):
     if ok.all():
         return None
     return (float(f[ok].min()), float(f[ok].max())) if ok.any() else (math.nan, math.nan)
+
+
+def known_gap(f, v):
+    """(from, to): the known frequencies on either side of where v is NaN within its known
+    range (from before the first such place to after the last one), or None."""
+    f, ok = np.asarray(f, float), np.isfinite(np.asarray(v, complex))
+    order = np.argsort(f)
+    f, ok = f[order], ok[order]
+    i = np.flatnonzero(ok)
+    far = np.flatnonzero(np.diff(i) > 1)
+    return (float(f[i[far[0]]]), float(f[i[far[-1] + 1]])) if len(far) else None
 
 
 def interp_t(f, T, f_new, outside=np.nan):
@@ -405,7 +418,11 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     t_ref = 10 ** (m_ref / 20) * complex(math.cos(math.radians(p_ref)),
                                          math.sin(math.radians(p_ref)))
     p_wrap = wrap_deg(p_ref)
-    polarity = ("unknown" if m_ref < 0 else "positive" if abs(p_wrap) > 90 else "negative")
+    # a reference far above mid-band is near the crossover, where the phase of a right loop is
+    # beyond −90° as well: 'swap the leads' was wrong there (review FL22-4)
+    far = f_used > REF_MAX * f_ref * (1 + 1e-9)
+    polarity = ("unknown" if m_ref < 0 or far else
+                "positive" if abs(p_wrap) > 90 else "negative")
     out.update(f_ref=f_used, t_ref=t_ref, t_ref_db=m_ref, t_ref_deg=p_wrap,
                polarity=polarity, feedback_db=float(_db(1 + t_ref)))
 
@@ -502,8 +519,11 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
             reasons.append(f"After the swap ({sw['verdict']}):")
             reasons += ["  " + r for r in sw["reasons"]]
     elif polarity == "unknown":
-        warnings.append(f"|T| at {fmt_freq(f_used)} is below 1 ({_fmt_db(m_ref)}): the "
-                        "polarity and the amount of feedback cannot be told.")
+        warnings.append(
+            f"|T| at {fmt_freq(f_used)} is below 1 ({_fmt_db(m_ref)}): the polarity and the "
+            "amount of feedback cannot be told." if m_ref < 0 else
+            f"The sweep starts at {fmt_freq(f_used)}, too close to the crossover to tell the "
+            f"polarity and the amount of feedback: sweep from {fmt_freq(f_ref)} for these.")
     out.update(verdict=verdict, reasons=reasons, warnings=warnings)
     return out
 
@@ -853,7 +873,9 @@ def zs_known(zs, z_a, z_b, loads):
     at low frequencies: there zs is noise divided by noise (review FL21-2). T at a load Y,
     from the run at Yn, has the relative error of the two runs times
     |Y − Yn|/|Ya − Yb| · |1 + Zs·Yo|/|1 + Zs·Y| (Yo the other run's): at most ZS_REACH. At a
-    run's own load T needs no Zs, whatever the difference."""
+    run's own load T needs no Zs, whatever the difference. The last factor is largest where
+    the load resonates with Zs, at the peak of T that matters most: zs is known there too
+    when the runs themselves differ clearly (ZS_DIFF; review FL22-1)."""
     zs = np.asarray(zs, complex)
 
     def y(z):
@@ -861,6 +883,8 @@ def zs_known(zs, z_a, z_b, loads):
         return np.where(np.isinf(z), 0, 1 / np.where(np.isinf(z), 1, z))
     ya, yb = y(z_a), y(z_b)
     d = np.abs(ya - yb)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        apart = np.abs((1 + zs * yb) / (1 + zs * ya) - 1) >= ZS_DIFF        # |Ta/Tb − 1|
     ok = np.ones(d.shape, bool)
     for z in loads:
         yl = y(z)
@@ -868,7 +892,7 @@ def zs_known(zs, z_a, z_b, loads):
         yn, yo = np.where(near_a, ya, yb), np.where(near_a, yb, ya)
         ok &= (np.abs(yl - yn) * np.abs(1 + zs * yo)
                <= ZS_REACH * d * np.abs(1 + zs * yl) + 1e-12)
-    return ok
+    return ok | apart
 
 
 def zout_closed(zs, T_open):
@@ -1042,7 +1066,7 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
     zs T_open is the one measured T and the loads are only that one. rk may be a complex Zk.
     Where zs is NaN T is not known (review FL20-1): a value at which |T| at some load has not
     fallen to COVERAGE_DB at the highest frequency with a zs is not judged (worst: None, known
-    False).
+    False), and none is when zs is NaN somewhere in between on the HF side.
     Proposed: the lowest worst-case Ms of the HF side (Cfb does not change the LF side) among
     the values with PM_HF ≥ pm_min and a stable loop at the nominal load. Returns dict(values, loads (labels), rows, current, proposed (F or
     None), proposed_row, reason, warnings); a row is dict(cfb, per_load [summary], known, worst
@@ -1052,6 +1076,7 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
     if values is None:
         values = e12_values()
     zs_top = None                # Zs known only up to here, short of the sweep's top
+    gap = None                   # … or not known between these
     if zs is None:
         bases, labels = [T_open], ["as measured"]
     else:
@@ -1059,6 +1084,9 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
         rng = known_range(f, zs)
         if rng is not None and not rng[1] >= f.max():
             zs_top = rng[1]
+        gap = known_gap(f, zs)
+        if gap is not None and gap[1] <= f_ref:
+            gap = None
         loads = loads if loads else [OPEN]
         bases, labels = [], []
         for ld in loads:
@@ -1085,7 +1113,7 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
         worst = dict(pm_hf_deg=min(pms) if pms else None, gm_hf_db=min(gms) if gms else None,
                      ms_db=max(mss) if mss else None,
                      stable=all(p["stable"] is not False for p in per))
-        known = zs_top is None or all(p["covered_hf"] for p in per)
+        known = gap is None and (zs_top is None or all(p["covered_hf"] for p in per))
         if not known:
             worst.update(pm_hf_deg=None, gm_hf_db=None, ms_db=None)
         return dict(cfb=c, per_load=per, known=known, worst=worst, t_nominal=trs[0],
@@ -1112,7 +1140,10 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
     out = dict(values=list(values), loads=labels, rows=rows, current=current, proposed=None,
                proposed_row=None, reason="", warnings=[])
     blind = sum(not r["known"] for r in rows)
-    if blind:
+    if gap is not None:
+        why = (f"Zs is not known between {fmt_freq(gap[0])} and {fmt_freq(gap[1])} (the loads "
+               "of the two runs differ too little there): measure one run open and one at 8 Ω")
+    elif blind:
         top = (f"up to {fmt_freq(zs_top)} only" if math.isfinite(zs_top) else
                "nowhere in this sweep")
         why = (f"Zs is known {top}, and at some load |T| is still above {COVERAGE_DB:.0f} dB "

@@ -41,7 +41,8 @@ theme.install()                              # before any plot or widget is crea
 import bode_balance as bb
 import bode_cal
 import bode_hs3
-from hs3_common import HS3_FS_MAX, Aborted, driver_error, probe_factors, wait
+from hs3_common import (GENERATOR_STUCK, HS3_FS_MAX, Aborted, driver_error, generator_stuck,
+                        probe_factors, wait)
 from bode_refs import RefPanel
 from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
 from plot_cursors import (
@@ -175,8 +176,9 @@ class SweepWorker(QThread):
 
     def set_amplitude(self, amplitude):
         """Generator limit lowered while the sweep runs (Amplifier tab): lower the
-        generator at once, also during a settle wait or a capture (LIM6-11)."""
-        self._new_amp = float(amplitude)
+        generator at once, also during a settle wait or a capture (LIM6-11). Never raised in
+        a running sweep: nothing checks the output power here (review SH22-1)."""
+        self._new_amp = min(float(amplitude), self.cfg.amplitude)
 
     def _adopt_amp(self, dev):
         """Apply a pending amplitude from set_amplitude to the running generator right
@@ -1678,6 +1680,13 @@ class MainWindow(QMainWindow):
         self.state_label = QLabel()
         self.state_label.setTextFormat(Qt.RichText)
         self.state_label.setContentsMargins(0, 0, 8, 0)
+        self.stuck_label = QLabel("<b style='color:#cc0000'>⚠ The generator may still be on: turn "
+                                  "the amplifier down or off, then unplug the HS3</b>")
+        self.stuck_label.setTextFormat(Qt.RichText)
+        self.stuck_label.setToolTip(GENERATOR_STUCK)
+        self.stuck_label.setContentsMargins(0, 0, 8, 0)
+        self.stuck_label.setVisible(False)
+        self.statusBar().addPermanentWidget(self.stuck_label)
         self.statusBar().addPermanentWidget(self.state_label)
         self._state = None
         self._update_state()
@@ -1735,7 +1744,11 @@ class MainWindow(QMainWindow):
     def _update_state(self):
         """The status bar's right-hand side: Ready, or which tabs are measuring."""
         names = self._running_names()
-        state = tuple(names)
+        # the generator is still on after a failed switch-off: on every tab, whatever the tab
+        # that drove it says (review SH22-2)
+        stuck = generator_stuck()
+        state = (tuple(names), stuck)
+        self.stuck_label.setVisible(stuck)
         if state == self._state:
             return
         self._state = state
@@ -1743,7 +1756,8 @@ class MainWindow(QMainWindow):
             self.state_label.setText(f"<span style='color:{STATE_BUSY}'>● Measuring: "
                                      f"{', '.join(names)}</span> &nbsp;·&nbsp; F12 stops all")
         else:
-            self.state_label.setText(f"<span style='color:{STATE_READY}'>● Ready</span>")
+            self.state_label.setText("" if stuck else
+                                     f"<span style='color:{STATE_READY}'>● Ready</span>")
 
     def stop_all(self):
         """Stop every measurement; each worker ramps the generator down, switches it off and
@@ -1763,6 +1777,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             "Stop all: stopping " + ", ".join(self.tabs.tabText(self.tabs.indexOf(t))
                                               .replace("&&", "&") for t in running) if running else
+            "Stop all: nothing was running, but the generator may still be on."
+            if generator_stuck() else
             "Stop all: nothing was running (the generator is off).", 5000)
 
     def _apply_setup(self):
@@ -2039,6 +2055,9 @@ class MainWindow(QMainWindow):
             e.ignore()
             self._close_deadline = None         # a later close starts over
             return
+        if generator_stuck():                   # said before the window goes (SH22-2)
+            self.setEnabled(True)
+            QMessageBox.warning(self, "Close " + app_info.NAME, GENERATOR_STUCK)
         super().closeEvent(e)
 
     def _quit_anyway(self, still):
@@ -2078,6 +2097,14 @@ def _qt_messages(mode, context, message):
         pass
 
 
+def fit_to_screen(w):
+    """Before the window is shown: not larger than the screen has room for (its start size is
+    860 px high; a Full HD laptop at 125 % has 784), with its frame and title bar (review
+    SH22-3)."""
+    room = w.screen().availableGeometry()
+    w.resize(min(w.width(), room.width() - 16), min(w.height(), room.height() - 48))
+
+
 def main():
     qInstallMessageHandler(_qt_messages)
     pg.setConfigOptions(antialias=True)
@@ -2095,6 +2122,7 @@ def main():
     w.add_help_menu()
     w.restore_last_settings()
     w.show_start_tab()                      # the chosen start-up tab, not the file's last one
+    fit_to_screen(w)
     w.show()
     sys.exit(app.exec())
 

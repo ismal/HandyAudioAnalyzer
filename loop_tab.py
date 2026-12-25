@@ -99,6 +99,8 @@ FIRST_VX = 5e-3             # V pk at X for the first point (1 kHz)
 VX_MIN = 2e-3               # V pk at X: the lowest injected level of the levelling …
 VX_MIN_RELEVEL = 2e-4       # … and of a re-level (an output still too high)
 VY_HIGH = 2.0               # output above this × the target: measured again lower
+DIP_SPAN = 10 ** 0.35       # dip_t(): this far back, and
+DIP_SLOPE = 30.0            # dB per decade: |T| falling faster may be a dip
 VY_LOW = math.sqrt(2.0)     # output below target / this (−3 dB): measured once more, higher
 RELEVEL_TRIES = 3           # lowerings at one point before the run stops
 DEAD_IN_ROW = 3             # points in a row without a signal at CH1 (or CH2) stop the run
@@ -471,6 +473,20 @@ def t_near(f, T, fn):
     if not cmath.isfinite(t):
         t = T[int(np.argmin(np.abs(np.log(f / fn))))]
     return complex(t)
+
+
+def dip_t(points):
+    """The T that sets the next level going up after a dip of |T| (an output transformer's
+    notch): the largest |T| of the points within DIP_SPAN of the last one, when |T| fell faster
+    than DIP_SLOPE between two of them, else None. The level of the dip itself drove the
+    resonance beside it to 10 × the target (review FL22-8). points: the valid ones, in order."""
+    last = points[-1]["freq_hz"]
+    near = [p for p in points if p["freq_hz"] * DIP_SPAN >= last]
+    for a, b in zip(near, near[1:]):
+        step = math.log10(b["freq_hz"] / a["freq_hz"])
+        if step > 0 and a["gain_db"] - b["gain_db"] > DIP_SLOPE * step:
+            return max((_t_point(p) for p in near), key=abs)
+    return None
 
 
 def run_load(points):
@@ -1398,7 +1414,9 @@ class LoopWorker(QThread):
             raise LoopStop(
                 f"Stopped: the amplifier output reached {q.vy_seen / math.sqrt(2):.3g} V rms "
                 f"at {fmt_freq(q.f)} ({q.vx * 1e3:.3g} mV pk {self.at}), above {lim}. Check "
-                f"the wiring: {self._hint()}.")
+                f"the wiring: {self._hint()}."
+                + (" If it is right, |T| rises steeply there (a resonance): take more points "
+                   "per decade or a lower Vy target." if q.f > MID_BAND * F_REF else ""))
         if math.hypot(q.vy, math.sqrt(2) * q.v) > cap:
             p = q.parts()
             rest = math.sqrt(max(q.v ** 2 - p.mains ** 2, 0.0))
@@ -2061,6 +2079,7 @@ class LoopWorker(QThread):
             # the last valid points off the mains harmonics: one with hum on f does not set the
             # next level higher than ref would (T_GUESS before any; review FL16-1)
             ref, ref2 = None if p.get("hum_on_f") else p, None
+            clean = [] if ref is None else [ref]
             if seq:
                 self.status.emit(f"Sweeping {what} {fmt_freq(seq[-1])}…")
             for f in seq:
@@ -2072,6 +2091,9 @@ class LoopWorker(QThread):
                     dr = self._drive_for(tr, f)
                     if dr < d:
                         d, tp = dr, tr
+                td = dip_t(clean) if clean and seq is c.up else None
+                if td is not None:
+                    d = min(d, self._drive_for(td, f))
                 if ref is None:
                     # only readings on a mains harmonic so far, which do not show that CH2 is
                     # on: the first one off them is checked, at the first point's level
@@ -2091,6 +2113,8 @@ class LoopWorker(QThread):
                     prev = q
                     if not q.get("hum_on_f"):    # nor when its output followed (FL18-2)
                         ref, ref2 = q, ref
+                        if _finite(q["phase_deg"]):
+                            clean.append(q)
         for k in range(REFINE_PASSES):
             f, T = points_t(pts)
             # the grid's rules hold here too (review FL17-1): a point's level is no higher than
@@ -2126,7 +2150,9 @@ class LoopWorker(QThread):
         if self._stop:
             raise Aborted
         self._adopt(dev)
-        t0 = lg.interp_t(lf_, lT, [freqs[0]])[0]
+        # beyond the ends of the full sweep the level is that of its last point: with T not
+        # known it was Vx max, up to 9 × the target (review FL22-3)
+        t0 = t_near(lf_, lT, freqs[0])
         amp0 = self._gen_for(self._drive_for(t0, freqs[0]))
         dev.start_generator(freqs[0], amp0)
         self._amp = amp0
@@ -2137,7 +2163,7 @@ class LoopWorker(QThread):
             self._slow_v, self._noise_v = {True: 0.0, False: 0.0}, (0.0, False)
             for i, f in enumerate(freqs):
                 tn = lg.interp_t(lf_, lT, [f])[0]
-                d = self._drive_for(tn, f)
+                d = self._drive_for(t_near(lf_, lT, f), f)
                 # each point without CH2 in a row halves the next level (review FL17-1)
                 d = max(d * LOST_STEP ** self._dead2_row, min(d, VX_MIN))
                 pts.append(self._measure(dev, f, d, "trim", rng, t_exp=tn))
@@ -3314,6 +3340,28 @@ class LoopTab(QWidget):
             return ld
         return self.load_r.value(), self.load_c.value() * 1e-6
 
+    def _run_net(self):
+        """(Rk Ω, Rfb Ω, Cfb F) the shown sweep was measured with; as entered now when it has
+        none recorded (a file, T from the Bode tab)."""
+        for p in self.points:
+            net = p.get("rk"), p.get("rfb"), p.get("cfb")
+            if _finite(*net):
+                return tuple(float(v) for v in net)
+        return self.rk.value(), self.rfb.value(), self.cfb.value() * 1e-12
+
+    def _entered_t(self, f, T):
+        """(T, note): the shown T with Rk, Rfb and Cfb as entered now, which a what-if starts
+        from. A Cfb soldered in and entered since the sweep was taken for one that was there
+        during it (review FL22-2)."""
+        now = self.rk.value(), self.rfb.value(), self.cfb.value() * 1e-12
+        was = self._run_net()
+        if np.allclose(was, now, rtol=1e-6, atol=1e-15):
+            return T, ""
+        return T * lg.beta(f, *now) / lg.beta(f, *was), (
+            f"The sweep was measured with Rk {was[0]:g} Ω, Rfb {was[1]:g} Ω, Cfb "
+            f"{fmt_c(was[2])}: its T was converted to the values entered now. If those were "
+            "already fitted during the sweep (only typed later), sweep again")
+
     def _net_t(self, pts, name):
         """(f, T, note) of a load run with Rk, Rfb and Cfb as entered now: runs with another
         network would give a Zs of the network change (review FL21-1). Divider foot: Rk and
@@ -3437,7 +3485,7 @@ class LoopTab(QWidget):
                 note = f"Loading correction not applied: {why}."
             else:
                 Tc = lg.correct_loading(T[ok], zs, load_z(fv, self._run_load()), self._zk(),
-                                        self.rfb.value(), self.cfb.value() * 1e-12, fv)
+                                        *self._run_net()[1:], fv)
                 # as measured where Zs is not known: the correction is small, and a shorter
                 # reference must not cut the sweep's own margins (review FL20-1)
                 part = not np.isfinite(Tc).all()
@@ -3528,7 +3576,8 @@ class LoopTab(QWidget):
         pol = {"negative": "negative feedback (correct)",
                "positive": "<b style='color:#cc0000'>POSITIVE feedback: swap the feedback "
                            "leads?</b>",
-               "unknown": "unknown (|T| < 1 at the reference)",
+               "unknown": ("unknown (|T| < 1 at the reference)" if (m["t_ref_db"] or 0) < 0
+                           else "unknown (the sweep starts too near the crossover)"),
                "uncertain": "<b style='color:#b35900'>cannot be told reliably with the divider "
                             "foot</b>"}[m["polarity"]]
         lines = [f"<b style='color:{col}; font-size:13pt'>Verdict: {m['verdict']}</b>",
@@ -3804,7 +3853,7 @@ class LoopTab(QWidget):
             zs, why = self._zs(f, (z_from, z_to))
             if zs is None:
                 raise ValueError(f"A load change needs Zs: {why}.")
-            self._zs_note = why if "converted" in why else ""
+            self._zs_note = why                  # with its warnings (review FL22-5)
             kw.update(zs=zs, z_from=z_from, z_to=z_to)
             parts.append(f"load {load_text(self._run_load())} → {ld.label}")
         return kw, ", ".join(parts)
@@ -3892,6 +3941,7 @@ class LoopTab(QWidget):
             self._drop_prediction(REVERSED + "a what-if of the reversed loop says nothing.")
             return
         f, T = dense_t(*self._base)
+        T, net_note = self._entered_t(f, T)
         self._zs_note = ""
         try:
             kw, label = self._whatif_args(f)
@@ -3919,6 +3969,29 @@ class LoopTab(QWidget):
             a = cmp_["after"]
             sides = [s for s, gone in (("hf", cut[1] < f.max()), ("lf", cut[0] > f.min()))
                      if gone and not a[s]["coverage_ok"]]
+            gap = lg.known_gap(f, res["T"])
+            holes = [] if gap is None else [s for s, x in (
+                ("hf", gap[1] > lg.F_REF), ("lf", gap[0] < lg.F_REF)) if x]
+            for s in holes:
+                # never a margin drawn across a part that is not known (review FL22-1)
+                a[s].update(pm_deg=None, gm_db=None, fc_hz=None, f180_hz=None, ms_db=None,
+                            unstable=False)
+            for s in set(sides + holes):
+                if s in holes or a[s]["verdict"] != "poor":
+                    a[s]["verdict"] = "unknown"
+            if sides or holes:                   # (review FL22-7)
+                a["stable"] = False if any(a[s]["unstable"] for s in ("hf", "lf")) else None
+                a["verdict"] = ("poor" if "poor" in (a["hf"]["verdict"], a["lf"]["verdict"])
+                                else "unknown")
+                a["reasons"] = ([r for s in ("hf", "lf") for r in a[s]["reasons"]
+                                 if a[s]["verdict"] not in ("unknown", "none")]
+                                + ["The margins where Zs is not known cannot be told."])
+            if holes:
+                a["ms_db"] = None
+                cmp_["warnings"].append(
+                    f"Zs is not known between {fmt_freq(gap[0])} and {fmt_freq(gap[1])} (the "
+                    "loads of the two runs differ too little there): measure one run open and "
+                    "one at 8 Ω.")
             out = [f"{_fmt(a[s]['end_db'], '.1f', ' dB')} at {fmt_freq(a[s]['end_hz'])}"
                    for s in sides]
             if out:
@@ -3934,17 +4007,35 @@ class LoopTab(QWidget):
                 note = ""
         if self._zs_note:
             note = ". ".join(x for x in (note, self._zs_note) if x)
+        if net_note:
+            cmp_["warnings"].append(net_note + ".")
+        top = self._beyond_model(cmp_["after"]) if "z_to" in kw else ""
+        if top:
+            cmp_["warnings"].append(top)
         if "z_to" in kw and self.load_to.currentIndex() == LK_FILE:
             far = self._beyond_speaker(cmp_["after"])        # (review FL21-6)
             if far:
                 cmp_["warnings"].append(far)
         ratio = lg.closed_loop_ratio(T, res["T"], res["fwd"])
         self.pred = dict(f=f, T0=T, T=res["T"], fwd=res["fwd"], ratio=ratio, compare=cmp_,
-                         label=label, kw=kw, cut=cut, note=note)
+                         label=label, kw=kw, cut=cut, note=note, converted=bool(net_note))
         self._pred_basis = self._basis(use_zs="zs" in kw)
         self._redraw()                      # also the square-wave note for the text
         self._whatif_html()
         self.out_tabs.setCurrentIndex(1)
+
+    def _beyond_model(self, a):
+        """HF margins above the sweep that the transformer model was fitted to: said, or ''.
+        A real leakage has a capacitance and further resonances of its own (review FL22-6)."""
+        bt = self.balance_tab
+        top = getattr(bt, "opt_zs_top", lambda: None)() if (
+            bt is not None and self.zs_src.currentIndex() == ZS_MODEL) else None
+        if not top or not any(
+                _finite(a["hf"][k]) and a["hf"][k] > 1.01 * top for k in ("fc_hz", "f180_hz")):
+            return ""
+        return (f"The transformer model was measured up to {fmt_freq(top)}: beyond that Zs, and "
+                "with it the HF margins, is an estimate. Two sweeps at different loads are the "
+                "surer way.")
 
     def _beyond_speaker(self, a):
         """Margins that lie beyond the ends of the speaker file: said, or ''."""
@@ -3968,7 +4059,8 @@ class LoopTab(QWidget):
         b, a = p["compare"]["before"], p["compare"]["after"]
         col = VERDICT_COLORS.get(a["verdict"], "#666666")
         lines = [f"<b>What-if:</b> {p['label']}",
-                 "<b>Measured</b>", self._margins_table(b),
+                 ("<b>Now</b> (converted from the sweep)" if p.get("converted") else
+                  "<b>Measured</b>"), self._margins_table(b),
                  f"<b>Predicted</b> <span style='color:{col}'>({a['verdict']})</span>",
                  self._margins_table(a),
                  f"Ms {_fmt(b['ms_db'], '.1f', ' dB')} → {_fmt(a['ms_db'], '.1f', ' dB')}"]
@@ -4117,6 +4209,7 @@ class LoopTab(QWidget):
             self.out_tabs.setCurrentIndex(2)
             return
         f, T = dense_t(*self._base)
+        T, net_note = self._entered_t(f, T)
         z_run = load_z(f, self._run_load())
         r_nom = self._run_load()[0] or (self._limits()[0])
         loads = ([lg.Load(r=r_nom, name=f"{r_nom:g} Ω (nominal)")]
@@ -4134,6 +4227,13 @@ class LoopTab(QWidget):
         if zs is None:
             loads = None
         res = lg.search_cfb(f, T, zs, rk, rfb, cfb, loads=loads)
+        if net_note:
+            res["warnings"].append(net_note + ".")
+        f180 = res["current"]["per_load"][0]["f180_hf_hz"]
+        top = self._beyond_model(dict(hf=dict(fc_hz=None, f180_hz=f180))) if zs is not None \
+            else ""
+        if top:
+            res["warnings"].append(top)
         self.search = res
         self._search_basis = self._basis(search=True)
         self._fill_cfb_table(res, note)
@@ -4299,8 +4399,13 @@ class LoopTab(QWidget):
         ld = run_load(pts)
         if ld is not None:
             rows.append(["# Load", load_text(ld)])
-        rows.append(["# Feedback network", f"Rk {self.rk.value():g} ohm, Rfb "
-                     f"{self.rfb.value():g} ohm, Cfb {self.cfb.value():g} pF"])
+        # of the sweep, and as entered since when that is another (review FL22-2)
+        was = self._run_net()
+        now = self.rk.value(), self.rfb.value(), self.cfb.value() * 1e-12
+        text = [f"Rk {rk:g} ohm, Rfb {rfb:g} ohm, Cfb {cfb * 1e12:g} pF"
+                for rk, rfb, cfb in (was, now)]
+        rows.append(["# Feedback network", text[0] if text[0] == text[1] else
+                     f"{text[0]} during the sweep; entered since: {text[1]}"])
         w = self._points_wiring(None)
         if w is not None:
             rows.append(["# Wiring", WIRINGS[w]])

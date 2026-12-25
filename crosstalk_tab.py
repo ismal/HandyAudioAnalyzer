@@ -21,6 +21,7 @@ CH2 shorted), which is the limit of the measurement.
 
 import cmath
 import csv
+import html
 import math
 import os
 import threading
@@ -1064,7 +1065,7 @@ class CrosstalkTab(QWidget):
         text = "   ".join(parts) or " "
         self.cursor.setText(text)               # kept for compatibility, not shown
         self._hovering = True
-        self.key.setText(text)
+        self.key.setText(html.escape(text))     # rich text: "<" ate the rest (review DS22-1)
         self.key.setVisible(True)
 
     def changeEvent(self, e):

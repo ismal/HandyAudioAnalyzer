@@ -1210,8 +1210,7 @@ class PowerTab(QWidget):
         scroll.setWidget(inner)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(300)
+        theme.fit_column(scroll)
 
         # ---- plot ----
         self.plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_w),

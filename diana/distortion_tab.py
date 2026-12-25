@@ -20,12 +20,13 @@ from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+    QVBoxLayout, QWidget,
 )
 
 from . import config
 from . import engine as E
-from .runner import Aborted, AnaSettings, Runner, export_csv
+from .runner import NO_CAPTURE, Aborted, AnaSettings, Runner, export_csv
 
 try:
     from hs3_common import driver_error as _driver_error, probe_factors as _probe_factors
@@ -38,8 +39,12 @@ except ImportError:                     # diana used on its own
 from .scope import FakeScope, HS3Scope
 
 try:                                    # light / dark theme of the main program
-    from theme import saved_status as _saved_status, set_role as _set_role
+    from theme import fit_column as _fit_column, saved_status as _saved_status, \
+        set_role as _set_role
 except ImportError:                     # diana used on its own
+    def _fit_column(scroll, width=300):
+        scroll.setFixedWidth(width + 20)
+
     def _set_role(button, role):
         pass
 
@@ -378,9 +383,15 @@ class DistortionTab(QWidget):
         left.addWidget(self.save_btn)
         left.addWidget(self.status)
         left.addStretch()
-        left_w = QWidget()
-        left_w.setLayout(left)
-        left_w.setFixedWidth(300)
+        inner = QWidget()
+        inner.setLayout(left)
+        # scrolled as on the other tabs: alone it asked for a window 773 px high, and on a
+        # smaller screen its fields were squeezed until they could not be read (SH22-3)
+        left_w = QScrollArea()
+        left_w.setWidget(inner)
+        left_w.setWidgetResizable(True)
+        left_w.setFrameShape(QFrame.NoFrame)
+        _fit_column(left_w)
 
         # ---- plots ----
         self.hplot = pg.PlotWidget()
@@ -632,8 +643,14 @@ class DistortionTab(QWidget):
         return w is not None and w is not self.worker
 
     def _on_status(self, text):
-        if not self._stale_sender():
-            self.status.setText(text)
+        if self._stale_sender():
+            return
+        self.status.setText(text)
+        # after a changed setting no capture is usable: what is shown, and exported, is still
+        # of the old settings (review DS22-3)
+        if NO_CAPTURE in text and self.latest is not None and not self._stale:
+            if self._mark_stale():
+                self.save_btn.setEnabled(False)
 
     def _on_finished(self):
         if self._stale_sender():

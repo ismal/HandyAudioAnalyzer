@@ -55,9 +55,12 @@ def load(path):
     _refuse_other_exports(rows)
     names, start, own = _table(rows)
     n = max(map(len, rows[start:start + 50]), default=0)
-    if delim is None and len(names) != n:
+    joined = delim is None and len(names) != n
+    if joined:
         names = [" ".join(names)]                      # spaces in the names: only the unit
     fi, li = _columns(names, n)
+    if joined:                                         # and no column's place (review DS22-4)
+        fi, li = 0, 1
     body = [r for r in rows[start:] if len(r) > max(fi, li)]
     f, dbv = _numbers([r[fi] for r in body], [r[li] for r in body], delim)
     if fi < len(names):

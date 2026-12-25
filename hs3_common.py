@@ -189,6 +189,17 @@ GENERATOR_STUCK = ("The generator could not be switched off: it may still drive 
                    "cable.")
 
 
+_stuck = False              # the last switch-off failed (generator_stuck)
+
+
+def generator_stuck():
+    """Whether the generator could not be switched off the last time it was tried. Every
+    driver's close() goes through generator_off, whose result most of them drop: the main
+    window reads it here and says so on every tab, whatever the tab itself says (reviews
+    SQ22-3, SH22-2)."""
+    return _stuck
+
+
 def _generator_on(gen):
     """Whether the generator still puts out a signal, read back from the instrument: running
     with its output enabled. An error while reading counts as on; a generator without these
@@ -206,7 +217,8 @@ def generator_off(gen, ramp=True):
     offset ramp to 0 V (see ramp_down); each step on its own, so a failing stop() can't
     leave the output enabled. The state is read back and the steps tried again. Returns True,
     or False when the generator still runs: the caller must not say it is off (external
-    review, point 2). Never raises."""
+    review, point 2), which generator_stuck() tells from then on. Never raises."""
+    global _stuck
     if ramp:
         ramp_down(gen)
     for k in range(OFF_TRIES):
@@ -221,7 +233,9 @@ def generator_off(gen, ramp=True):
         except Exception:
             pass
         if not _generator_on(gen):
+            _stuck = False
             return True
+    _stuck = True
     return False
 
 

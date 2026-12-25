@@ -2,6 +2,7 @@
 Upper-limit THD kept and NaN-safe limits, THD above the level from the ramp start, levelling
 to the set power, and a ramp that starts at the start power. Simulators only."""
 import csv
+import html
 import math
 import os
 import sys
@@ -123,7 +124,7 @@ def test_dpf2_summary_marks_upper_limits(app):
     tab.points = [_fixed_point(20.0, 0.004, True), _fixed_point(1e3, 0.003, True),
                   _fixed_point(20e3, 0.02, False)]
     tab._redraw()                                         # hollow symbols: must not fail
-    text = tab.summary.text()
+    text = html.unescape(tab.summary.text())
     assert "no harmonic is in the band" not in text
     assert "THD at 1 kHz: < 0.003 %" in text and "upper limit" in text
     assert "THD at 20 kHz: 0.02 %" in text

@@ -35,7 +35,7 @@ import xy_analysis as xa
 from hs3_common import Aborted, driver_error
 from power_tab import fmt_w
 from si_units import fmt_freq, parse_freq
-from step_tab import SimStep, StepHS3, StepWorker, redraw_keeping_view
+from step_tab import RERANGE_MAX, SimStep, StepHS3, StepWorker, redraw_keeping_view
 from thd_tab import CH_COLORS
 
 OWNER = "XY transfer"
@@ -231,6 +231,9 @@ class XYWorker(StepWorker):
         rnd = 0
         while not self._stop:
             rnd += 1
+            reranged = 0
+            if rnd > 1 and self._off_range(dev, xs, rng):
+                amp_rng = None                         # set them again (review SQ22-2)
             self.status.emit(f"14 bit · {fs / 1e6:.4g} MSa/s · measuring"
                              + (f" (round {rnd})…" if rnd > 1 else "…"))
             # All captures of one average must be at one amplitude and one setup: if the
@@ -270,6 +273,10 @@ class XYWorker(StepWorker):
                     self._adopt_limit()
                     if amp != a0 or (c.power, c.load, c.max_power, c.gen_limit) != setup0:
                         restart = True                 # changed during the capture
+                        break
+                    if reranged < RERANGE_MAX and self._off_range(dev, xs, rng, clip):
+                        reranged += 1
+                        amp_rng, restart = None, True
                         break
                     folded = [xa.fold(x, fs, f, m) for x in xs]
                     self._check_xy_power(xs, folded, dead, c.max_power)    # HIS8-1
@@ -413,8 +420,7 @@ class XYTab(QWidget):
         scroll.setWidget(inner)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(300)
+        theme.fit_column(scroll)
 
         self.top = pg.PlotWidget()
         self.bot = pg.PlotWidget()

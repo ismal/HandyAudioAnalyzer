@@ -29,7 +29,7 @@ import weakref
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QPointF, QRect, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QBrush, QColor, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QWidget
 
@@ -650,6 +650,34 @@ def _pb_paint(bar, ev):
             p.setPen(col)
             p.drawText(r, Qt.AlignCenter, bar.text())
     p.end()
+
+
+class _FitColumn(QObject):
+    """Keeps a scrolled left column as wide as its content and, while it is shown, its scroll
+    bar, which covered up to 23 px of it (review SH22-3). It only grows, so that a changing
+    text does not move the plots."""
+
+    def __init__(self, scroll, width, most):
+        super().__init__(scroll)
+        self.scroll, self.most = scroll, most
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(width)
+        scroll.verticalScrollBar().installEventFilter(self)
+        scroll.widget().installEventFilter(self)
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.Show, QEvent.LayoutRequest, QEvent.Resize):
+            bar = self.scroll.verticalScrollBar()
+            need = self.scroll.widget().minimumSizeHint().width() + (
+                bar.sizeHint().width() if bar.isVisible() else 0)
+            if self.scroll.width() < need:
+                self.scroll.setFixedWidth(min(need, self.most))
+        return False
+
+
+def fit_column(scroll, width=300, most=360):
+    """The width of a tab's left column (a QScrollArea with its widget set): see _FitColumn."""
+    _FitColumn(scroll, width, most)
 
 
 def set_role(button, role):

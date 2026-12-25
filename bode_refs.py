@@ -53,8 +53,11 @@ class Points(list):
 
     @property
     def note(self):
-        return (f"{self.skipped} row{'s' if self.skipped > 1 else ''} of the file could not be "
-                "read as numbers and are missing") if self.skipped else ""
+        if not self.skipped:
+            return ""
+        return ("1 row of the file could not be read as numbers and is missing"
+                if self.skipped == 1 else f"{self.skipped} rows of the file could not be read "
+                "as numbers and are missing")
 
 
 def _clean(s):
@@ -135,23 +138,33 @@ def number_format(cells, comma_decimal, value_cells=None, freqs=()):
     file whose frequencies alone have a point ('20.5;-1,250;-12,500') (review SH10-2
     verification).
     freqs: the frequency cells in file order. Where every cell has the grouped shape
-    ('1,000' with '26.123') the marks tell nothing: frequencies that rise only when read as
-    grouped decide (review OD21-6)."""
+    ('1,000' with '26.123') the marks tell nothing: frequencies that only rise when read as
+    grouped decide (review OD21-6), or that only fall where they are in no order otherwise.
+    Where they are in the same order both ways (1,000 to 50,000 Hz alone), values of thousands
+    are the wrong way (review OD22-5)."""
     cells = list(cells)
     comma, point = _decimal_marks(cells)
     values = [_clean(c) for c in (value_cells or ())]
     if comma_decimal and not point:
-        def rising(dots, commas):
+        def order(dots, commas):
+            """2: the frequencies only rise, 1: they only fall, 0: neither"""
             try:
                 f = [_number(c, True, dots, commas) for c in freqs]
             except ValueError:
-                return False
-            return len(f) > 1 and all(b >= a for a, b in zip(f, f[1:]))
+                return 0
+            pairs = list(zip(f, f[1:]))
+            return 0 if not pairs else (2 if all(b >= a for a, b in pairs) else
+                                        int(all(b <= a for a, b in pairs)))
+
+        def thousands(dots):
+            v = sorted(abs(_number(c, True, dots, False)) for c in values if _looks_numeric(c))
+            return len(v) > 0 and v[len(v) // 2] >= 1000
         plain = [c for c in cells if not _COMMA_GROUPED.fullmatch(_clean(c))]
-        if not _decimal_marks(plain)[0] and not rising(comma, False):
-            if comma and rising(False, True):
+        if not _decimal_marks(plain)[0]:
+            now, grouped = order(comma, False), order(not comma, comma)
+            if comma and (grouped > now or grouped and thousands(True) and not thousands(False)):
                 return False, True, any("." in v for v in values)
-            if not comma and rising(True, False) and not any("." in v for v in values):
+            if not comma and grouped > now and not any("." in v for v in values):
                 return True, False, False
     decimal_comma = _decimal_marks(c for c in cells if not _COMMA_GROUPED.fullmatch(_clean(c)))[0]
     comma_groups = not decimal_comma and (point or not comma_decimal)
@@ -190,14 +203,16 @@ def _number(s, comma_decimal, dot_groups=None, comma_groups=False):
 
 
 def _delimiter(lines):
-    """';' or tab when most lines have one; ' ' (any white space) when most data lines split
+    """';' or tab when most lines, or most data lines (a short file under a long header:
+    review OD22-4), have one; ' ' (any white space) when most data lines split
     there into numbers (.txt and .frd of REW, ARTA …: '20 -0,5 -3,2' was read as 20-0.5 …;
     review OD21-3); else ','. (csv.Sniffer takes '10;-0,5;-2,1' for a comma-separated file.)"""
-    n = max(1, len(lines))
+    rows = [ln for ln in lines if re.match(r"\s*[-+]?[.,]?\d", ln)]
     for d in (";", "\t"):
-        if sum(1 for ln in lines if d in ln) >= 0.8 * n:
+        if any(part and sum(d in ln for ln in part) >= 0.8 * len(part)
+               for part in (lines, rows)):
             return d
-    data = [ln.split() for ln in lines if re.match(r"\s*[-+]?[.,]?\d", ln)]
+    data = [ln.split() for ln in rows]
     spaced = [c for c in data if len(c) > 1 and all(_looks_numeric(x) and x[-1] != ","
                                                     for x in c[:3])]
     if data and len(spaced) >= 0.8 * len(data):
@@ -378,6 +393,14 @@ def _bode_points(rows, delim):
     for key in ("phase_deg", "phase2_deg"):
         pts = [d for d in out if _finite(d.get(key))]
         if pts:
+            ph = [d[key] for d in pts]
+            if max(ph) - min(ph) <= 361.0:
+                # wrapped to ±180° (or 0 … 360°), as other programs export it: with the jumps
+                # taken out, as a sweep has them (review OD22-3)
+                turn = 0.0
+                for d, a, b in zip(pts, ph, ph[1:] + ph[-1:]):
+                    d[key] = a + turn
+                    turn -= 360.0 * round((b - a) / 360.0)
             ref = min(pts, key=lambda d: abs(math.log10(d["freq_hz"] / 1e3)))[key]
             turns = math.ceil((ref - 90.0) / 360.0)
             for d in pts if turns else ():
@@ -590,6 +613,7 @@ class RefPanel(QWidget):
         self.mode = None
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)           # the row sets the window's smallest width: 1366 (SH22-3)
         for s in self.slots:
             lay.addWidget(s, 1)
 

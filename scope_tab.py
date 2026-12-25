@@ -1311,8 +1311,8 @@ class ScopeTab(QWidget):
             self.ch_en[i].blockSignals(False)
             return
         self.curves[i].setVisible(on)
-        if not on:
-            self.curves[i].setData([], [])
+        # hidden, not emptied: on a stopped tab the capture is shown again when it is ticked
+        # again (review SH22-5)
         self._update_y_range(i)
         self._show_meas(self.last_frame)
         self._push()
@@ -1787,6 +1787,7 @@ class ScopeTab(QWidget):
         if self._stale_sender():
             return
         self._hw_ranges = list(info["ranges"])
+        was = [c.currentData() for c in self.ch_range]
         for i in range(2):
             self._fill_ranges(self.ch_range[i], [r * self._probe_k[i] for r in self._hw_ranges],
                               self.ch_range[i].currentData())
@@ -1803,7 +1804,9 @@ class ScopeTab(QWidget):
         self.gen_limits["freq_min"] = max(GEN_FMIN, self.gen_limits["freq_min"])
         self._apply_gen_limits()
         self._update_gen_fields()
-        self._update_y_range()
+        for i in range(2):                # Run and Single keep the zoom (review SH22-4)
+            if self.ch_range[i].currentData() != was[i]:
+                self._update_y_range(i)
         self._update_trigger_line()
         self._set_status(f"Opened {info['name']}")
         self._push()

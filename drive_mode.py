@@ -101,6 +101,10 @@ def targets(p_start, max_power, ppd):
     return out
 
 
+class LoadChanged(Aborted):
+    """Load changed on the Amplifier tab during the run."""
+
+
 class DriveWorker(StepWorker):
     idle = Signal(dict)
     point = Signal(dict)
@@ -108,6 +112,19 @@ class DriveWorker(StepWorker):
     def __init__(self, cfg):
         super().__init__(cfg)
         self._p_per_v2 = None        # the last step's power (limit) per generator V pk²
+
+    def _adopt_limit(self):
+        """As StepWorker, but a changed Load ends the run, as in the other power runs: the
+        steps before it keep the power into the old load, and the next was aimed with it, up
+        to twice Max. output power (review OD22-2)."""
+        with self._lock:
+            load = self._pending.pop("load", None)
+        changed = super()._adopt_limit()
+        old = self.cfg.load
+        if load is not None and old and abs(load - old) > 1e-9 * max(1.0, abs(old), abs(load)):
+            raise LoadChanged(f"load changed from {old:g} Ω to {load:g} Ω (Amplifier tab): "
+                              "measurement stopped, start again")
+        return changed
 
     def _drive_cap(self):
         """The highest drive allowed now: the generator limit, and the level for Max. output
@@ -161,6 +178,8 @@ class DriveWorker(StepWorker):
                 self._run_live(dev, c, f, fs, rng, idle)
             else:
                 self._run_steps(dev, c, f, fs, rng, idle)
+        except LoadChanged as e:
+            self.status.emit(f"Done — ⚠ {e}")
         except Aborted:
             self.status.emit("Stopped")
         except Exception as e:

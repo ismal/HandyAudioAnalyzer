@@ -244,6 +244,10 @@ SLOW_RISES = 6.0          # step for more than this many rise times
 SLOW_RINGS = 2.0          # (and ringing decay times): no overshoot, but a gain step at LF
 SLOW_SWING = 0.3          # nor is it one with a swing this large to the other side,
 SLOW_STILL = 0.6          # nor while it still swings by more than this × its mean (rms)
+SWING_SAME = 0.35         # _swings(): regular ones' lengths are within this part of each other
+SWING_FROM = 0.3          # _mean_plateau(): over a cycle, from this part of the half period,
+SWING_FIT = 0.08          # its length within this part of _swings()' figure
+SWING_REST = 0.6          # square_metrics(): a tilt below this × the ringing left is not told
 BENT_REST = 2.0           # a tilt below this × the ringing left at the end is not measured
 EDGE_SETTLE = 5.0         # _plateau(): after a slow edge the fit starts this many 10 … 90 % rise
 EDGE_END = 1.0            # times after it (at most RING_START_MAX), ends this many before the
@@ -447,6 +451,53 @@ def _plateau(y2, e0, e1, use_line, ring=None, curve=True, at=0.2, tau_min=PLATEA
                                     max(tau_min, RING_TAU_K / (alpha * ka * h) if alpha > 0
                                         else 25.0), stride)
     return level, at_bound, tau
+
+
+def _swings(y2, e_r, e_f, m):
+    """The length of the swings (bins, half a cycle) that both plateaus make about their late
+    part's line, or None: fewer than BENT_RING's, longer ones, or irregular ones (noise)."""
+    out = []
+    for a, b in ((e_r, e_f), (e_f, e_r + m)):
+        h = b - a
+        i0, i1, i2 = (int(a + q * h) for q in (BENT_RING[2], 0.5, 0.95))
+        v = y2[i0:i2]
+        c = np.polyfit(np.arange(i1 - i0, i2 - i0), v[i1 - i0:], 1)
+        d = v - np.polyval(c, np.arange(len(v)))
+        big = np.flatnonzero(np.abs(d) > max(0.0015 * abs(float(np.median(v[i1 - i0:]))),
+                                             3 * float(np.std(np.diff(d[len(d) // 2:])))))
+        turn = np.diff(big[1:][np.diff(np.sign(d[big])) != 0])
+        if len(turn) < BENT_RING[0] - 1:
+            return None
+        n = float(np.median(turn))
+        if n > BENT_RING[1] * h or np.median(np.abs(turn - n)) > SWING_SAME * n:
+            return None
+        out.append(n)
+    return float(np.mean(out)) if max(out) <= (1 + SWING_SAME) * min(out) else None
+
+
+def _mean_plateau(y2, e0, e1, mid, cycle, flat=False):
+    """A plateau's level (a function of the index) from its mean over one cycle of the
+    ringing at a time, taken twice: ringing that the amplifier clips is no damped sine to
+    fit, but it is gone from that mean. An LF corner's decay towards mid, or, flat, one
+    level."""
+    h = e1 - e0
+    i = np.arange(int(e0 + SWING_FROM * h), int(e0 + 0.95 * h))
+    y = y2[i] - mid
+    s = math.copysign(1.0, float(np.median(y)))
+    best = None
+    for n in np.unique(np.rint(cycle * np.linspace(1 - SWING_FIT, 1 + SWING_FIT, 9)).astype(int)):
+        n, v = max(1, int(n)), s * y
+        for _ in range(2):
+            c = np.cumsum(np.concatenate([[0.0], v]))
+            v = (c[n:] - c[:-n]) / n
+        k = (i[:len(v)] + (n - 1) - e0) / h
+        g = np.log(np.maximum(v, 1e-3 * abs(float(np.median(v)))))
+        p = np.array([0.0, float(np.mean(g))]) if flat else np.polyfit(k, g, 1)
+        left = float(np.std(g - np.polyval(p, k)))
+        if best is None or left < best[0]:
+            best = left, p
+    p = best[1]
+    return lambda j: mid + s * np.exp(np.polyval(p, (np.asarray(j, float) - e0) / h))
 
 
 def _bent(y2, e_r, e_f, m, claim, all_):
@@ -818,7 +869,9 @@ def square_metrics(y, period_s):
     peak, never too low a level (review TS19-3).
     slow: True where the plateau is no single LF roll-off but a gain step at LF (_slow): no
     tilt (None), overshoot (NaN) or rise time then, and jump and edge_pp are the waveform's
-    peak to peak after the edges, without noise and ringing."""
+    peak to peak after the edges, without noise and ringing.
+    clip_ring: the frequency of ringing that is no damped sine (the amplifier clips it), then
+    ring_hz and zeta are None; the plateaus are its mean over whole cycles."""
     y = np.asarray(y, float)
     m = len(y)
     dt = period_s / m
@@ -976,6 +1029,21 @@ def square_metrics(y, period_s):
                         r, f, _, _ = passes(False)
                     at_bound = False
     fast = at_bound and tau_min < PLATEAU_TAU_MIN
+    clip_ring = None
+    if tilt_ok and not (r["ring_hz"] and f["ring_hz"]) and not (r["slow"] and f["slow"]):
+        # it swings regularly, but no damped sine was found: ringing that the amplifier clips.
+        # The exponentials followed its rest (15 kHz ζ 0.08 at 1 kHz: tilt −75 %; 13 kHz ζ
+        # 0.18: the level 26 % high), and "no ringing" was said (review SQ22-4)
+        n = _swings(y2, e_r, e_f, m)
+        if n:
+            for flat in (False, True):
+                r, f = edges_with(_mean_plateau(y2, e_r, e_f, mid, 2 * n, flat),
+                                  _mean_plateau(y2, e_f, e_r + m, mid, 2 * n, flat))
+                if abs(r["tilt"] + f["tilt"]) >= SWING_REST * (r["ring_left"] + f["ring_left"]):
+                    break
+            clip_ring, fast = 1 / (2 * n * dt), False
+            for e in (r, f):
+                e.update(ring_hz=None, zeta=None, slow=False)
     hi = float(np.median(y2[int(e_r + 0.5 * (e_f - e_r)):int(e_r + 0.95 * (e_f - e_r))]))
     lo = float(np.median(y2[int(e_f + 0.5 * (m - e_f + e_r)):int(e_f + 0.95 * (m - e_f + e_r))]))
     tilt = 0.5 * (r["tilt"] + f["tilt"]) if tilt_ok else None
@@ -1133,7 +1201,7 @@ def square_metrics(y, period_s):
         tilt=tilt, f_l=f_l, f_h=0.35 / float(np.mean(rises)) if rises else None,
         e_r=e_r, e_f=e_f, dt=dt, duty=(e_f - e_r) / m,
         ring_left=max(r["ring_left"], f["ring_left"]), one_step=bool(fitted),
-        unsettled=unsettled, slow=slow)
+        unsettled=unsettled, slow=slow, clip_ring=clip_ring)
 
 
 # --------------------------------------------------------------------------- #

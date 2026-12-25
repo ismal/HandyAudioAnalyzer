@@ -534,18 +534,18 @@ up. Keep one hand away from the chassis while you move the probe.
    series resistor and the node's capacitor; LC: the choke and the capacitor), from the
    schematic or the parts.
 2. Probe the reservoir, **Measure node**; then the next node, and so on.
-3. Read **C works as** for each stage: a capacitor working as less than half its marking is
-   dried out or open; replace it and measure that node again. A stage with no values shows
-   only its attenuation; under 6 dB it hardly filters.
+3. Read **C works as**: below half its marking a capacitor is dried out or open; replace it
+   and measure again. At *check*, first repeat with the probe ground moved to its minus lead
+   (amplifier off, discharged). A stage without values shows only its attenuation (under 6 dB:
+   hardly any).
 4. At the reservoir, a mains component above 20 % of the 100 Hz ripple means the rectifier's
    halves differ: try another rectifier tube, check the diodes.
 
 **Sag under load**: **THD vs power → Mode → B+ sag** with CH2 on B+ through the 1:10 probe and
 CH1 on one output (both channels driven): B+ against output power. 5–15 % is normal with a
 tube rectifier; more points at a tired rectifier, a weak winding or a small reservoir. *No
-verdict* means that the run ended before full power (the generator limit, or distortion at a small
-output): it says nothing about the supply. Store it as a reference before a rectifier or
-capacitor change, and compare.
+verdict* means that the run ended before full power (generator limit, or distortion at a small
+output). Store a reference before you change a rectifier or capacitor.
 
 ---
 

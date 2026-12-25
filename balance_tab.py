@@ -3038,6 +3038,11 @@ class BalanceTab(QWidget):
                      f"model and Zs are {p2:g} × off")
         return opt_model.source_z(f, res["p"], n, ra), note
 
+    def opt_zs_top(self):
+        """The top frequency of the sweep the transformer model was fitted to, or None."""
+        res = self._opt_fit()
+        return res["f_hi"] if isinstance(res, dict) else None
+
     def _opt_probe_unchecked(self):
         """The CH2 probe setting of the shown model's sweep when above 1×, else None. A
         passive secondary through the series resistor reads |H| ≤ 1, so the probe check
