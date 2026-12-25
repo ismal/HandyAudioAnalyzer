@@ -434,7 +434,8 @@ def test_r23_10_levels_in_volts(tmp_path, head):
                                   "Freq (Hz) Level (dBV) Level (mV)"])
 def test_r23_10_guard_levels_in_db(tmp_path, head):
     d = spectrum_csv.load(_file(tmp_path, head + "\n" + ROWS))
-    assert list(d["dbv"]) == [50, 20, 30]
+    to_dbv = -60 if "dBmV" in head else 0               # converted since R24-14
+    assert list(d["dbv"]) == [50 + to_dbv, 20 + to_dbv, 30 + to_dbv]
 
 
 def test_r23_15_plain_file_with_our_column_names(tmp_path):

@@ -548,7 +548,7 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
             out.update(ms=None, ms_db=None, f_ms_hz=None, mt=None, mt_db=None, f_mt_hz=None)
 
     # encirclements: crossings left of −1, doubled by the mirror image; told only when the
-    # sweep reaches |T| < −10 dB at both ends and the phase there is unwrapped safely
+    # sweep reaches |T| < −10 dB at both ends, the phase there is unwrapped safely
     near1 = np.maximum(mag[:-1], mag[1:]) > -6.0
     risky = fragile & near1
     if risky.any():
@@ -559,7 +559,10 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
                             f"{fmt_freq(f[i + 1])} where |T| is near 1: add points there "
                             "(the unwrapping is uncertain).")
     n_cw = sum(p["cw"] for p in pcs if p["mag_db"] > 0)
-    if hf["coverage_ok"] and lf_side["coverage_ok"] and not risky.any():
+    # … and only when no hole hides a crossing: the line drawn across one gave "stable: yes"
+    # beside the verdict 'unknown' (review R24-08)
+    if (hf["coverage_ok"] and lf_side["coverage_ok"] and not risky.any()
+            and not hf["unseen"] and not lf_side["unseen"]):
         out["encirclements"] = 2 * n_cw
         if n_cw < 0:
             warnings.append("The curve encircles −1 counter-clockwise: T itself has unstable "
@@ -1111,7 +1114,8 @@ def summary(m):
                 ms_lf_db=m["lf"]["ms_db"], ms_db=m["ms_db"], stable=m["stable"],
                 conditional=m["conditional"], verdict=m["verdict"],
                 covered_hf=m["hf"]["coverage_ok"], covered_lf=m["lf"]["coverage_ok"],
-                unseen_hf=m["hf"]["unseen"], end_hf_hz=m["hf"]["end_hz"], feedback_db=m["feedback_db"])
+                unseen_hf=m["hf"]["unseen"], unseen_lf=m["lf"]["unseen"],
+                end_hf_hz=m["hf"]["end_hz"], feedback_db=m["feedback_db"])
 
 
 def _gm_warn(rise, g0, g1):
@@ -1200,7 +1204,8 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
                      ms_db=max(mss) if mss else None,
                      stable=all(p["stable"] is not False for p in per))
         known = all(p["covered_hf"] and not p["unseen_hf"]
-                    and (p["stable"] is not None or not p["covered_lf"]) for p in per)
+                    and (p["stable"] is not None or not p["covered_lf"] or p["unseen_lf"])
+                    for p in per)
         if not known:
             worst.update(pm_hf_deg=None, gm_hf_db=None, ms_db=None)
         return dict(cfb=c, per_load=per, known=known, worst=worst, t_nominal=trs[0],

@@ -1096,10 +1096,13 @@ class SagWorker(QThread):
                     pass
 
     def _capture(self, dev, r1, r2, rl1, rl2):
-        """CH1 and CH2, a range up where one clips (up to 4 tries)."""
-        for _ in range(4):
+        """CH1 and CH2, a range up where one clips, until none does: after the last of 4 tries
+        a clipped record was returned as one of the next range (review R24-07)."""
+        while True:
             x1, x2 = self._cap(dev)
             up = False
+            self._over_range(x1, r1, rl1, 0)
+            self._over_range(x2, r2, rl2, 1)
             if float(np.max(np.abs(x1))) >= CLIP * r1 and r1 < rl1[-1]:
                 r1 = dev.set_range(r1 * 1.01, 0)
                 up = True
@@ -1107,8 +1110,16 @@ class SagWorker(QThread):
                 r2 = dev.set_range(r2 * 1.01, 1)
                 up = True
             if not up:
-                break
-        return x1, x2, r1, r2
+                return x1, x2, r1, r2
+
+    @staticmethod
+    def _over_range(x, r, ranges, ch):
+        """Clipped on the largest range: power, THD and B+ of such a record are wrong, and the
+        gain read from it is too low, which drove the amplifier higher (review R24-07)."""
+        if r >= ranges[-1] and float(np.max(np.abs(x))) >= CLIP * r:
+            raise SettingsError(f"More than ±{r:g} V at CH{ch + 1} (its largest range): use a "
+                                f"1:10 probe there and set CH{ch + 1}'s probe factor. B+ sag "
+                                "stopped; the levels before are kept.")
 
     def _steady(self, x1, x2, fs, f):
         """None, or which lead comes and goes within this record (reviews HB21-1, HB21-2)."""
@@ -1147,6 +1158,7 @@ class SagWorker(QThread):
             if float(np.max(np.abs(x1))) >= CLIP * r1 and r1 < rl1[-1]:
                 r1 = dev.set_range(r1 * 1.01, 0)
                 continue
+            self._over_range(x1, r1, rl1, 0)
             why = self._steady(x1, None, fs, f) if steady else None
             if why:
                 tries += 1

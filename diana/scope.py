@@ -17,10 +17,17 @@ from dataclasses import dataclass, field
 import numpy as np
 
 try:
-    from hs3_common import (GENERATOR_STUCK, generator_off, hw_range, probe_factors,
-                            ramp_down)
+    from hs3_common import (GENERATOR_STUCK, generator_off, generator_stuck, hw_range,
+                            note_serial, probe_factors, ramp_down)
 except ImportError:                     # diana used on its own
     GENERATOR_STUCK = "The generator could not be switched off."
+    _stuck = False
+
+    def generator_stuck():
+        return _stuck
+
+    def note_serial(gen, serial):
+        pass
 
     def probe_factors():
         return (1.0, 1.0)
@@ -31,13 +38,21 @@ except ImportError:                     # diana used on its own
         except Exception:
             pass
 
-    def generator_off(gen):
-        for step in (gen.stop, lambda: setattr(gen, "output_enable", False)):
+    def generator_off(gen):             # read back, as hs3_common's (review R24-10)
+        global _stuck
+        ramp_down(gen)
+        for step in (lambda: gen.stop(), lambda: setattr(gen, "output_enable", False)):
             try:
                 step()
             except Exception:
                 pass
-        return True
+        try:
+            _stuck = bool(gen.is_running) and bool(gen.output_enable)
+        except AttributeError:
+            _stuck = False
+        except Exception:
+            _stuck = True
+        return not _stuck
 
     def hw_range(ranges, r, k):         # as hs3_common.hw_range (k is 1 here)
         x = r / k * (1 - 1e-9)
@@ -169,6 +184,7 @@ class HS3Scope(_Base):
                 try:
                     self.scp = item.open_oscilloscope()
                     self.gen = item.open_generator()
+                    note_serial(self.gen, self.serial)
                 except Exception:
                     self.close()
                     raise
@@ -343,8 +359,10 @@ class HS3Scope(_Base):
                      gen_freq=c["gf"], M=c["M"], key=c["key"])
 
     def close(self):
+        """Returns False when the generator could not be switched off (review R24-10)."""
+        off = True
         if self.gen is not None:
-            generator_off(self.gen)     # ramp down, stop, output off (each step on its own)
+            off = generator_off(self.gen)   # ramp down, stop, output off (each on its own)
             self._amp_on = None
         # a capture is usually still in flight: halt it before letting go (stop() right
         # after start() can fail on the HS3 while the measurement keeps running: retry)
@@ -366,6 +384,7 @@ class HS3Scope(_Base):
                 self.serial = None
         except Exception:
             pass
+        return off
 
 
 # --------------------------------------------------------------------------- #

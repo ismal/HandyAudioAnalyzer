@@ -524,7 +524,8 @@ def test_ds23_2_the_headroom_reference_names_its_settings():
 def test_ds23_3_the_reference_names_its_load(app):
     t = freq_tab.FreqTab() if hasattr(freq_tab, "FreqTab") else freq_tab.ThdFreqTab()
     t.cfg = f9._cfg(load=8.0)
-    t.reference = {}
+    t.reference = (0, [])                # as the tab stores it: {} failed at the next redraw,
+                                         # a theme change in another test (review R24-16)
     t.ref_settings = t._settings_snapshot()
     assert "into 8 Ω" in t._reference_text()
     t.cfg = f9._cfg(load=4.0)

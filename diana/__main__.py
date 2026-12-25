@@ -2,9 +2,10 @@
 import sys
 
 import pyqtgraph as pg
-from PySide6.QtWidgets import QApplication, QMainWindow
+from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
 
 from .distortion_tab import DistortionTab
+from .scope import GENERATOR_STUCK, generator_stuck
 
 
 class Window(QMainWindow):
@@ -18,6 +19,8 @@ class Window(QMainWindow):
 
     def closeEvent(self, e):
         if self.tab.shutdown():
+            if generator_stuck():               # said before the window goes (review R24-10)
+                QMessageBox.warning(self, "Close " + self.windowTitle(), GENERATOR_STUCK)
             e.accept()
         else:
             self.tab.status.setText("The measurement has not stopped yet: close the window "

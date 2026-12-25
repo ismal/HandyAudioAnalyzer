@@ -5,6 +5,8 @@ releasing the instrument safely (generator off, scope halted, device given back)
 
 import math
 import time
+import weakref
+from types import SimpleNamespace
 
 # Generator ramp-down time when switching off (s); set from the Amplifier tab. A sine
 # that stops abruptly gives a click, which a high-gain amplifier and speaker don't like.
@@ -190,10 +192,29 @@ GENERATOR_STUCK = ("The generator could not be switched off: it may still drive 
 
 
 STUCK_AFTER = ("Once the HS3 is plugged in again, the next measurement or test sequence on it "
-               "clears this warning.")
+               "clears this warning. Another HS3 does not: if this one stays unplugged, restart "
+               "the program.")
+
+CAPTURE_GRACE_S = 5.0      # a capture later than this after its record's end has failed
+
+_stuck = set()             # serial numbers of the instruments whose last switch-off failed
+_serials = weakref.WeakKeyDictionary()      # generator -> serial number of its instrument
 
 
-_stuck = False              # the last switch-off failed (generator_stuck)
+def note_serial(gen, serial):
+    """Every driver calls this once its generator is open: a switch-off that fails is kept for
+    this instrument, and another one switched off does not clear it (review R24-09)."""
+    try:
+        _serials[gen] = serial
+    except TypeError:                       # a mock that takes no weak reference
+        pass
+
+
+def _serial_of(gen):
+    try:
+        return _serials.get(gen)
+    except TypeError:
+        return None
 
 
 def generator_stuck():
@@ -201,7 +222,7 @@ def generator_stuck():
     driver's close() goes through generator_off, whose result most of them drop: the main
     window reads it here and says so on every tab, whatever the tab itself says (reviews
     SQ22-3, SH22-2)."""
-    return _stuck
+    return bool(_stuck)
 
 
 def _generator_on(gen):
@@ -222,7 +243,7 @@ def generator_off(gen, ramp=True):
     leave the output enabled. The state is read back and the steps tried again. Returns True,
     or False when the generator still runs: the caller must not say it is off (external
     review, point 2), which generator_stuck() tells from then on. Never raises."""
-    global _stuck
+    serial = _serial_of(gen)
     if ramp:
         ramp_down(gen)
     for k in range(OFF_TRIES):
@@ -237,10 +258,36 @@ def generator_off(gen, ramp=True):
         except Exception:
             pass
         if not _generator_on(gen):
-            _stuck = False
+            _stuck.discard(serial)
             return True
-    _stuck = True
+    _stuck.add(serial)
     return False
+
+
+class _StuckGenerators:
+    """The generators of the instruments that did not switch off, and nothing else of them."""
+
+    def __init__(self, devs):
+        self.devs = devs
+
+    def close(self):
+        return all([close_instrument(d) for d in self.devs])
+
+
+def open_stuck():
+    """The driver for try_off: opens only the instruments whose generator is still on, and
+    writes nothing to them before the switch-off. A measurement's own driver sets up the first
+    HS3 in the list, which may be another one (review R24-09)."""
+    import libtiepie as lt
+    lt.device_list.update()
+    devs = []
+    for item in lt.device_list:
+        serial = item.serial_number
+        if serial in _stuck and item.can_open(lt.DEVICETYPE_GENERATOR):
+            gen = item.open_generator()
+            note_serial(gen, serial)
+            devs.append(SimpleNamespace(gen=gen, scp=None, serial=serial))
+    return _StuckGenerators(devs)
 
 
 def try_off(open_dev):
@@ -252,13 +299,15 @@ def try_off(open_dev):
         open_dev().close()
     except Exception:
         pass                                    # not found or in use: still not known
-    return not _stuck
+    return not generator_stuck()
 
 
 def no_test_signal(obj):
-    """For a driver object that measures without a test signal (hum, taps, B+): generator
-    off, or the instrument is released and a RuntimeError says why."""
-    if not generator_off(obj.gen):
+    """For a driver object that measures without a test signal (hum, taps, B+, an external
+    source, idle readings): generator off, or the instrument is released and a RuntimeError
+    says why. A simulator has no generator."""
+    gen = getattr(obj, "gen", None)
+    if gen is not None and not generator_off(gen):
         close_instrument(obj)
         raise RuntimeError(GENERATOR_STUCK)
 

@@ -42,7 +42,7 @@ import theme
 from levels import PowerSpin
 from dut_info import dut_rows, info_rows, naming
 from hs3_common import (GENERATOR_STUCK, STUCK_AFTER, Aborted, driver_error, generator_stuck,
-                        try_off)
+                        no_test_signal, open_stuck, try_off)
 from power_tab import MIN_GAIN, fmt_w
 from thd_tab import CH_COLORS
 
@@ -80,6 +80,8 @@ STEPS = [
     ("zout_l", "Output impedance, left", "zout_l", "zout", ("summary",)),
     ("zout_r", "Output impedance, right", "zout_r", "zout", ("summary",)),
 ]
+# the steps levelled to the test power (the Bode step from the gain measured)
+POWER_STEPS = ("bode", "thd_f", "imd", "xy", "xt_lr", "xt_rl")
 MAX_TABLE_ROWS = 40
 THUMP_FS = 195312.5 / 16          # 16 bit, 12.2 kSa/s: 131 072 points = 10.7 s
 THUMP_N = 131072
@@ -107,9 +109,7 @@ _LIGHT_OF.update({
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])")
 
 
-def _open_hs3():
-    from bode_hs3 import HS3
-    return HS3()
+_open_hs3 = open_stuck              # the driver for try_off (replaced in the tests)
 
 
 def light_html(text):
@@ -313,6 +313,8 @@ class ThumpWorker(QThread):
             else:
                 from step_tab import StepHS3
                 dev = StepHS3()
+                # before "switch the amplifier on": nothing may drive its input (R24-03)
+                no_test_signal(dev)
             dev.should_stop = lambda: self._stop
             dev.set_resolution(16)
             rng = [dev.set_range(ch, c.range) for ch in (0, 1)]
@@ -354,6 +356,8 @@ class SequenceTab(QWidget):
         self._pending_next = 0           # the _next last scheduled: only that one runs
         self._worker = None              # the worker of the step running
         self._gain = None                # gain measured by this run's gain step, for Bode
+        self._power0 = None              # the test power the sequence was started with
+        self._step_power = None          # … and the one the running step was started with
         self._bode_gain = None           # the running Bode step's level came from this gain
         self._bode_note0 = None          # its note before a lowered limit changed the level
         self._bode_vin = None            # the level it was configured / last lowered for
@@ -654,8 +658,12 @@ class SequenceTab(QWidget):
         box = QMessageBox(self)
         box.setWindowTitle("Wiring")
         box.setTextFormat(Qt.RichText)
-        box.setText(f"<b>Next: {html.escape(title)}</b><br><br>{text}<br><br>"
-                    "Connect this, then click Continue.")
+        box.setText(f"<b>Next: {html.escape(title)}</b><br><br>" + (
+            # nothing is measured: an amplifier on the bench stays as it is (review R24-04)
+            "<b>Simulated: nothing to connect.</b> Click Continue.<br><br>"
+            f"<span style='color:#666666'>For a real run: {text}</span>"
+            if getattr(self, "_sim", False) else
+            f"{text}<br><br>Connect this, then click Continue."))
         cont = box.addButton("Continue", QMessageBox.AcceptRole)
         skip = box.addButton("Skip these steps", QMessageBox.ActionRole)
         box.addButton("Stop sequence", QMessageBox.RejectRole)
@@ -812,6 +820,7 @@ class SequenceTab(QWidget):
                 try_off(_open_hs3)
         self._test_power = min(self.power.value(),
                                self.setup.max_power_w() if self.setup else self.power.value())
+        self._power0, self._step_power = self._test_power, None
         self.report_path = None
         self.open_btn.setEnabled(False)
         self.folder_btn.setEnabled(True)
@@ -925,6 +934,7 @@ class SequenceTab(QWidget):
                 " (F12 stops it)")
             self._t_step = time.monotonic()
             self._note = note
+            self._step_power = self._test_power if key in POWER_STEPS else None
             pre_status = tab.status.text() if hasattr(tab, "status") else ""
             try:
                 if tab is self.main.bode:
@@ -1132,8 +1142,12 @@ class SequenceTab(QWidget):
         key, title, group, attr, widgets = step
         rec = dict(key=key, title=title, group=group, state=state, status=status, dt=dt,
                    note=getattr(self, "_note", "") if tab is not None else "", html="",
-                   image=None, csv=None, changed=self._setup_changed())
-        self._note = ""
+                   image=None, csv=None, changed=self._setup_changed(),
+                   # the test power this step ran at: a Max. output power lowered later put
+                   # its own value on every step of the report (review R24-13)
+                   power=None if self._step_power is None else
+                   (self._step_power, min(self._step_power, self._test_power)))
+        self._note, self._step_power = "", None
         no_result = tab is not None and (
             getattr(tab, "last", 0) is None or getattr(tab, "result", 0) is None)
         # a tab that keeps its result in `last` / `result` is judged by that alone: IMD also
@@ -1242,7 +1256,7 @@ class SequenceTab(QWidget):
         if s:
             h.append(f"<p>Load {s['load']} · rated {s['rated']} · mains {s['mains']} · max. "
                      f"output power {s['max. output power']} · generator limit "
-                     f"{s['generator limit']} · test power {self._test_power:g} W</p>")
+                     f"{s['generator limit']} · test power {self._power_text()}</p>")
         h.append("<table border='1' cellspacing='0' cellpadding='3'><tr><th>#</th><th>Step</th>"
                  "<th>Result</th><th>Time</th><th>CSV</th></tr>")
         for i, r in enumerate(self._records, 1):
@@ -1258,6 +1272,10 @@ class SequenceTab(QWidget):
             h.append(f"<p><i>Wiring</i>: {WIRING[r['group']]}</p>")
             h.append(f"<p><i>Status</i>: {e(r['state'])}" + (f" – {e(r['status'])}" if r["status"]
                                                                else "") + "</p>")
+            if r.get("power"):
+                p0, p1 = r["power"]
+                h.append(f"<p><i>Test power</i>: {p0:g} W" + (
+                    f", lowered to {p1:g} W during the step" if p1 < p0 else "") + "</p>")
             if r.get("changed"):
                 h.append("<p>⚠ Changed on the Amplifier tab before the end of this step: "
                          f"{e(r['changed'])}</p>")
@@ -1269,6 +1287,13 @@ class SequenceTab(QWidget):
                 h.append(f"<p><img src='{e(r['image'])}' width='{640 if for_pdf else 1100}'></p>")
         h.append("</body></html>")
         return "".join(h)
+
+    def _power_text(self):
+        """The test power for the report's first lines: as the sequence was started, and to
+        what a lowered Max. output power brought it (each step says its own)."""
+        p0 = self._test_power if self._power0 is None else self._power0
+        return f"{p0:g} W" + (f", lowered to {self._test_power:g} W during the sequence"
+                              if self._test_power < p0 else "")
 
     def _thump_for_report(self):
         """The thump recorded for the device now named on the Amplifier tab, else None."""
@@ -1307,10 +1332,12 @@ class SequenceTab(QWidget):
                   encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerows(self._rows())
-            w.writerow(["step", "title", "result", "status", "seconds", "csv", "image"])
+            # test_power_w: as the step started; …_end_w: after a limit lowered during it
+            w.writerow(["step", "title", "result", "status", "seconds", "csv", "image",
+                        "test_power_w", "test_power_end_w"])
             for r in self._records:
                 w.writerow([r["key"], r["title"], r["state"], r["status"], f"{r['dt']:.1f}",
-                            r["csv"] or "", r["image"] or ""])
+                            r["csv"] or "", r["image"] or "", *(r["power"] or ("", ""))])
         doc = QTextDocument()
         for r in self._records:
             if r["image"]:
@@ -1329,11 +1356,31 @@ class SequenceTab(QWidget):
         return base + ".html"
 
     # ------------------------------------------------------------------ thump
+    def _claim_for_thump(self):
+        """Whether the outputs may be connected for a thump record: before the message asks to
+        change the wiring, nothing else measures, the HS3 is this tab's (kept until the record
+        ends) and its generator is off (review R24-03)."""
+        others = [t for t in self.main._measuring_tabs() if t is not self and t.is_running()]
+        if others or (self.busy is not None and not self.busy.try_acquire(OWNER)):
+            who = getattr(self.busy, "owner", None)
+            QMessageBox.warning(self, "Instrument busy", (
+                f"The HS3 is in use by the {who}." if who and who != OWNER else
+                "Another measurement is running.") + " Stop it there first.")
+            return False
+        self._holding = True
+        if generator_stuck() and not try_off(_open_hs3):
+            self._release()
+            QMessageBox.warning(self, "Power-up thump", f"{GENERATOR_STUCK} {STUCK_AFTER}")
+            return False
+        return True
+
     def record_thump(self):
         if self.is_running():
             return
         sim = self.simulate.isChecked()
         if not sim:
+            if not self._claim_for_thump():
+                return
             box = QMessageBox(self)
             box.setWindowTitle("Power-up thump")
             box.setText("Amplifier <b>off</b>, input shorted, dummy loads on both outputs, the "
@@ -1342,12 +1389,8 @@ class SequenceTab(QWidget):
                         "opens), then switch it on within 2 s. The record lasts 10.7 s.")
             box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
             if box.exec() != QMessageBox.Ok:
+                self._release()
                 return
-            if self.busy is not None and not self.busy.try_acquire(OWNER):
-                QMessageBox.warning(self, "Instrument busy",
-                                    f"The HS3 is in use by the {self.busy.owner}. Stop it there first.")
-                return
-            self._holding = True
         self._run += 1
         cfg = SimpleNamespace(run=self._run, simulate=sim, range=float(self.thump_range.currentText()),
                               load=self.setup.load_ohm() if self.setup else 8.0,

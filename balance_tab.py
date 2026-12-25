@@ -48,7 +48,7 @@ import drive_mode as dm
 import opt_model
 import theme
 from dut_info import dut_rows
-from hs3_common import Aborted, driver_error, wait
+from hs3_common import Aborted, driver_error, no_test_signal, wait
 from impedance_tab import fmt_ohm, h_from_point, node_impedance
 from power_tab import LogAxis
 from si_units import fmt_freq, parse_freq
@@ -739,6 +739,7 @@ class BiasWorker(StepWorker):
         try:
             self.status.emit("Opening instrument…")
             dev = SimBias(c) if c.simulate else StepHS3(probe=False)   # own probe setting
+            no_test_signal(dev)                         # read with no signal (review R24-11)
             dev.should_stop = self._stopping
             dev.set_resolution(16)
             rng = [dev.set_range(ch, 8) for ch in (0, 1)]

@@ -25,8 +25,9 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
-from hs3_common import (GENERATOR_STUCK, HS3_FS_MAX, HS3_RECORD_MAX, OFFSET_MIN, driver_error,
-                        generator_off, hw_range, probe_factors, ramp_down, ramp_offset, real_limits)
+from hs3_common import (CAPTURE_GRACE_S, GENERATOR_STUCK, HS3_FS_MAX, HS3_RECORD_MAX, OFFSET_MIN,
+                        driver_error, generator_off, hw_range, note_serial, probe_factors,
+                        ramp_down, ramp_offset, real_limits)
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
 import theme
@@ -414,6 +415,7 @@ class HwScope:
                 self.serial = item.serial_number      # first: close() frees the device by it
                 self.scp = item.open_oscilloscope()
                 self.gen = item.open_generator()
+                note_serial(self.gen, self.serial)
                 name = f"{item.name} (serial {item.serial_number})"
                 break
         else:
@@ -578,11 +580,25 @@ class HwScope:
         scp = self.scp
         if scp.is_running:
             self._halt()
+        # free running and Auto: the record, the wait for a trigger and the driver's time; past
+        # that the HS3 has stopped answering, with the generator still on (review R24-12, as
+        # bode_hs3's acquire). In Normal mode the trigger may come at any time
+        deadline = math.inf
+        if not self.trig_on or self.s.trig_auto:
+            wait_s = float(scp.trigger.timeout) if self.trig_on else 0.0
+            deadline = (time.monotonic() + self.n_hw / max(scp.sample_rate, 1e-9)
+                        + max(wait_s, 0.0) + CAPTURE_GRACE_S)
         scp.start()
         while not scp.is_data_ready:
             if abort():
                 self._halt()
                 return None
+            if time.monotonic() > deadline:
+                self._halt()
+                raise RuntimeError(
+                    f"The HS3 delivered no data {CAPTURE_GRACE_S:g} s after the end of the "
+                    "record: stopped. Start again; if it persists, unplug and reconnect the "
+                    "HS3.")
             time.sleep(0.002)
         timeout = self.trig_on and scp.is_timeout_triggered
         d = scp.get_data_numpy()

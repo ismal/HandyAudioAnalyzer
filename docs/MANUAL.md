@@ -182,7 +182,10 @@ charger is unplugged, that is the measurement, not the amplifier.
   tab itself says: turn the amplifier down or off, then unplug the HS3. Stop all says so too, a
   sequence starts no further step, and closing the program shows the warning first. When the
   HS3 was unplugged and plugged in again its generator is off: the next measurement or test
-  sequence on it finds that out and clears the warning.
+  sequence on it finds that out and clears the warning. A measurement on another HS3 does not
+  clear it; if this one stays unplugged, restart the program. Measurements that use no test
+  signal (hum, taps, B+, bias, an external source) do not start while the generator cannot be
+  switched off.
 - **Leaving a tab stops it.** Switching away from the Oscilloscope tab, the Distortion tab, a
   *continuous* FFT or Hum & noise measurement (a single one, however many averages, finishes),
   a gain test, the THD vs power tab (a sweep, dynamic headroom or B+ sag), a THD vs frequency
@@ -338,8 +341,9 @@ Wiring **A**: generator through a T-piece to both inputs, each output on its dum
 generator disconnected. **C / D**: the generator to one input, the other input shorted.
 **E**: the channel's input shorted, the generator through the series resistor to its output
 (see [Output impedance tab](#13-output-impedance-tab)). Before every change of wiring the
-sequence stops and shows what to connect: **Continue**, **Skip these steps** or
-**Stop sequence**.
+sequence stops and shows what to connect: **Continue**, **Skip these steps** or **Stop
+sequence**. A simulated sequence says that there is nothing to connect and shows the wiring for
+information only.
 
 | Setting | Meaning |
 |---|---|
@@ -377,12 +381,15 @@ sequence's own; a step that gives no result has no table, CSV or screenshot in t
 (rather than the tab's previous one).
 
 **The report** goes to `Documents\HandyAudioAnalyzer\reports\<date>_<time>_<device>\`:
-`report.html`, `report.pdf`, `summary.csv` (step, result, status, time, file names) and per
-step `NN_<step>.csv` and `NN_<step>.png`. **Open report** and **Open folder** open them. The
-link at the end of the log shows the report in the log panel itself; its CSV links show each
-file as a table there. **◀ Back** goes one page back, **Back to log** returns to the log and
-**Open in another program** opens the page shown (the report in a web browser, a CSV in a
-spreadsheet). The report names the device, load and limits of the Amplifier tab as they were at
+`report.html`, `report.pdf`, `summary.csv` (step, result, status, time, file names, the test
+power as the step started and at its end) and per step `NN_<step>.csv` and `NN_<step>.png`.
+**Open report** and **Open folder** open them. The link at the end of the log shows the report
+in the log panel itself; its CSV links show each file as a table there. **◀ Back** goes one
+page back, **Back to log** returns to the log and **Open in another program** opens the page
+shown (the report in a web browser, a CSV in a spreadsheet). Each step at a fixed level gives
+the test power it ran at; when a lowered Max. output power brought it down, the first lines of
+the report give both values. It stays down for the rest of the sequence, also when the limit is
+raised again. The report names the device, load and limits of the Amplifier tab as they were at
 the start, and its CSV files the same device; what you change there meanwhile is listed under
 the step in which it changed. Notes typed during the sequence are included, unless the device
 name was changed as well. A new sequence, or new log text, brings the log back by itself. A
@@ -401,15 +408,16 @@ program is in the dark theme; the plot pictures in it are taken as shown on scre
 ### Power-up thump
 Records both outputs for 10.7 s while you switch the amplifier on: the turn-on thump that a
 loudspeaker would get. Wiring: amplifier **off**, input shorted, dummy loads on both outputs to
-CH1 / CH2. Click **Record power-up thump…** and confirm; when the status line says **switch
-the amplifier on now** (about a second later, once the HS3 is open), switch it on within a
-second or two. Per channel: the largest swing from the starting level and when it happened, the
-peak power into the load (named with it) and the DC left at the end. Choose the **Range** large
-enough: a clipped record says "≥". The picture is added to the next report, as long as the
-device name on the Amplifier tab is still that at the start of the recording and the report is
-of the same kind (a simulated thump only in a simulated sequence's report, a real one only in a
-real one). If the recording fails (an HS3 error), the status line says *Thump recording failed*
-with the reason.
+CH1 / CH2. Click **Record power-up thump…** and confirm (while another measurement runs, or the
+generator could not be switched off, a message says so instead); when the status line says
+**switch the amplifier on now** (about a second later, once the HS3 is open), switch it on
+within a second or two. Per channel: the largest swing from the starting level and when it
+happened, the peak power into the load (named with it) and the DC left at the end. Choose the
+**Range** large enough: a clipped record says "≥". The picture is added to the next report, as
+long as the device name on the Amplifier tab is still that at the start of the recording and
+the report is of the same kind (a simulated thump only in a simulated sequence's report, a real
+one only in a real one). If the recording fails (an HS3 error), the status line says *Thump
+recording failed* with the reason.
 
 The plot shows both outputs (key: CH1 / CH2), DC-coupled, in volts at the probe tip over the
 whole 10.7 s record. A normal thump is one short swing of a few hundred mV to a volt or two that
@@ -438,9 +446,10 @@ DC/AC coupling. At least one channel stays enabled.
   draggable as the dashed line in the plot), limited to ± the source channel's input range:
   changing the range or the source moves a level outside it to the edge.
 - **Mode**: *Auto* shows a capture even without a trigger (after a short timeout);
-  *Normal* waits for a trigger: when none has come for half a second (for a long time span:
-  about 1.5 times the time on screen), also after a setting has changed, the status line says
-  *Waiting for trigger…*.
+  in this mode and in *Free run* the scope stops with *The HS3 delivered no data …* when a
+  record does not come within 5 s of its end. *Normal* waits for a trigger: when none has come
+  for half a second (for a long time span: about 1.5 times the time on screen), also after a
+  setting has changed, the status line says *Waiting for trigger…*.
 - The trigger point is in the middle of the screen (t = 0, dotted line). The indicator at the
   top right shows *Trig'd*, *Auto (no trigger)* or *Free run* for the record on screen and, in
   Normal mode while the scope runs and no trigger comes, *Waiting for trigger*. When the scope
@@ -1029,10 +1038,11 @@ sweep; it stops a live trim.
   the polarity; fc, PM, f180, GM and Ms per side; Ms and Mt overall and whether the loop is
   stable by the Nyquist criterion. Warnings: a wide part of the sweep without valid points
   where |T| may pass 1 (that side then reads *unknown*, without a margin or Ms there, there is
-  no overall Ms and Mt, and the curves are broken at it; a part where |T| is clearly above or
-  below 1 on both sides does not count), a margin that may lie outside the sweep (|T| still
-  above −10 dB at a sweep end), conditional stability (a ±180° crossing while |T| > 1: a gain
-  drop, in overload or warm-up, makes it oscillate), a phase step too large to unwrap.
+  no overall Ms and Mt, *stable* reads *cannot be told* unless the points outside it show an
+  unstable loop, and the curves are broken at it; a part where |T| is clearly above or below
+  1 on both sides does not count), a margin that may lie outside the sweep (|T| still above
+  −10 dB at a sweep end), conditional stability (a ±180° crossing while |T| > 1: a gain drop,
+  in overload or warm-up, makes it oscillate), a phase step too large to unwrap.
 - **Positive feedback** (the phase at 1 kHz beyond ±90°): the verdict is *poor* and the result
   says to swap the feedback leads; the margins after the swap are listed. The polarity needs a
   sweep that starts well below the HF crossover (10 kHz or lower); one that starts near it
@@ -1270,7 +1280,7 @@ explanations; its tooltip has the whole of it.
 | Setting | Meaning |
 |---|---|
 | Frequency | Square wave: 40 or 90 Hz for the tilt (output transformer, coupling capacitors; not 50, 60, 100 or 120 Hz, where averaging cannot remove the hum), 1 kHz for the edges, overshoot and ringing, 10 kHz for fast amplifiers (at 10 kHz a half period is only 50 µs: an amplifier that rings below about 20 kHz has not settled in it). Any value from 10 Hz to 20 kHz can be typed |
-| Output level | Peak output voltage of the square wave or the sine (default 2 V pk). For the square wave this is the peak right after the edges, without overshoot or ringing (above 1 kHz, ringing that has not died away is taken out of it; where that is not possible the level is the waveform's peak, and the output is then lower than set, not higher. Ringing through the whole half period adds power of its own: at Max. output power the output is lowered until its rms value is within the limit, and the status line says so when that is more than 5 %). With LF tilt (an output transformer or coupling capacitors, at 40–100 Hz) the plateau is highest there and droops after it, so the level and the power check hold for the real peak. A square wave of V pk delivers V²/R, twice a sine's power: 2 V pk into 8 Ω is 0.5 W. The tab first measures the gain with 50 mV pk from the generator, then raises the generator in steps and reads the gain again at each, since the gain of an output stage biased too cold is much lower at 50 mV than at the working level (at most the generator limit; the gain is computed from the amplitude actually driven during that capture). If the limit cuts the level, the final status says so: *Done · ⚠ generator limit: output X V pk instead of Y V pk*. The run stops if the measured output (square wave: its peak right after the edges, or its rms value where ringing makes that larger or the plateau has not settled) is more than 10 % above Max. output power (the margin covers the error of the gain measurement) |
+| Output level | Peak output voltage of the square wave or the sine (default 2 V pk). For the square wave this is the peak right after the edges, without overshoot or ringing (above 1 kHz, ringing that has not died away is taken out of it; where that is not possible the level is the waveform's peak, and the output is then lower than set, not higher. Ringing through the whole half period adds power of its own: at Max. output power the output is lowered until its rms value is within the limit, and the status line says so when that is more than 5 %). With LF tilt (an output transformer or coupling capacitors, at 40–100 Hz) the plateau is highest there and droops after it, so the level and the power check hold for the real peak. A square wave of V pk delivers V²/R, twice a sine's power: 2 V pk into 8 Ω is 0.5 W. The tab first measures the gain with 50 mV pk from the generator (less when Max. output power is below about 3 W into 8 Ω, so that a gain of up to 100 cannot pass it; when the output still does, the level goes down at once and the gain is read again. The other modes, XY transfer, dynamic headroom and IMD do the same), then raises the generator in steps and reads the gain again at each, since the gain of an output stage biased too cold is much lower at 50 mV than at the working level (at most the generator limit; the gain is computed from the amplitude actually driven during that capture). If the limit cuts the level, the final status says so: *Done · ⚠ generator limit: output X V pk instead of Y V pk*. The run stops if the measured output (square wave: its peak right after the edges, or its rms value where ringing makes that larger or the plateau has not settled) is more than 10 % above Max. output power (the margin covers the error of the gain measurement) |
 | Test tone | Oscillation check: the sine for the driven capture (default 1 kHz) |
 | Tone, Burst, Overdrive | Overload recovery: the tone (1 kHz), the burst length (20, 50 or 100 ms) and its level above the generator level that gives the **power limit** of the Amplifier tab (0, +6, +12, +20 dB). +12 and +20 dB start with a burst at +6 dB (then +12 dB) and go on only when the amplifier clips there |
 | Channels | CH1 + CH2, CH1 or CH2 |
@@ -2238,25 +2248,25 @@ The phase tells the path: near +90° capacitive coupling, near 0° or 180° a sh
 
 ### Settings
 - **Signal source**: *Internal generator* (waveform sine/square/triangle, frequency, amplitude)
-  or *External signal* (generator off; fundamental found automatically, optional hint). Without
-  a hint the search starts at the fastest rate and takes a peak only when it holds at least a
-  quarter of the signal's AC power, so a low tone (30–90 Hz) hidden near DC at that rate is
-  found at a lower rate instead of a noise peak far up; with no tone at all it stops with
-  *Could not find a fundamental*. In *Continuous* a source whose frequency drifts is followed;
-  when it goes to another frequency, the tone is looked for again, with the rate and the range
-  for it (the status says *The source has another frequency*). When the source is off, the
-  status says *⚠ no clear fundamental near …: is the source on? These readings are noise*, and
-  the tone is found again when it comes back. A line that holds less than a quarter of the AC
-  power, such as a small tone in hum at the hint you typed, is measured with *⚠ … is that the
-  fundamental?*. A line that was already there beside the signal, such as hum, is not taken for
-  the signal when that is switched off or turned down below it: the message then names the line
-  (*… was there before (hum?)*). When the run starts on hum, or the only line left is a mains
-  harmonic, look at its frequency (*⚠ … is a mains harmonic: is the source on, or is this hum?*
-  where a signal was measured before). Other messages: *nothing near the hint … : measured at
-  …*, and *the source's frequency keeps changing* for a sweep or a dial being turned (the
-  readings are not of a steady tone). With *CH1 + CH2* the frequency comes from CH1, or from
-  CH2 when only CH2 has a clear tone (*no clear fundamental at CH1: measured at the … of CH2*),
-  also when CH1 has only hum.
+  or *External signal* (generator off, checked at the start; fundamental found automatically,
+  optional hint). Without a hint the search starts at the fastest rate and takes a peak only
+  when it holds at least a quarter of the signal's AC power, so a low tone (30–90 Hz) hidden
+  near DC at that rate is found at a lower rate instead of a noise peak far up; with no tone at
+  all it stops with *Could not find a fundamental*. In *Continuous* a source whose frequency
+  drifts is followed; when it goes to another frequency, the tone is looked for again, with the
+  rate and the range for it (the status says *The source has another frequency*). When the
+  source is off, the status says *⚠ no clear fundamental near …: is the source on? These
+  readings are noise*, and the tone is found again when it comes back. A line that holds less
+  than a quarter of the AC power, such as a small tone in hum at the hint you typed, is
+  measured with *⚠ … is that the fundamental?*. A line that was already there beside the
+  signal, such as hum, is not taken for the signal when that is switched off or turned down
+  below it: the message then names the line (*… was there before (hum?)*). When the run starts
+  on hum, or the only line left is a mains harmonic, look at its frequency (*⚠ … is a mains
+  harmonic: is the source on, or is this hum?* where a signal was measured before). Other
+  messages: *nothing near the hint … : measured at …*, and *the source's frequency keeps
+  changing* for a sweep or a dial being turned (the readings are not of a steady tone). With
+  *CH1 + CH2* the frequency comes from CH1, or from CH2 when only CH2 has a clear tone (*no
+  clear fundamental at CH1: measured at the … of CH2*), also when CH1 has only hum.
 - **Input**: channel — **CH1**, **CH2** or **CH1 + CH2** (both captured together and analysed
   separately) — range (*Auto* picks, per channel, the smallest range that does not clip, or a
   fixed value), coupling.
@@ -2401,12 +2411,14 @@ thousands. If its numbers can't be read for certain (a spreadsheet with a decima
 Files of other programs load too if they have a frequency (Hz, kHz or MHz) and a level column
 in dB, separated by commas, semicolons, tabs or spaces, with or without column names (also
 `frequency_hz` and `level_dbv`, as this program writes them, without its other lines). In a
-file separated by spaces whose names have several words, the first two columns are taken. Their
-levels are taken as dBV and their highest line as the fundamental. Their bin width is not
-known, so there is no *⚠ floor* warning; the tooltip says that the noise floor may not compare.
-With several level columns, one in dB is taken before one in another unit. This program's other
-CSV files (also the one from this tab's own *Export CSV…* button, which holds the harmonics)
-and levels in volts (also V peak and Vss), watts, percent or pascal are refused with a message.
+file separated by spaces whose names have several words, a unit in brackets after every name
+tells the columns apart; without those the first two columns are taken. Levels in dBu, dBmV and
+dBµV are converted to dBV; every other dB unit (dB, dBFS, dBc …) is taken as dBV as it is, and
+the highest line as the fundamental. Their bin width is not known, so there is no *⚠ floor*
+warning; the tooltip says that the noise floor may not compare. With several level columns, one
+in dB is taken before one in another unit. This program's other CSV files (also the one from
+this tab's own *Export CSV…* button, which holds the harmonics) and levels in volts (also V
+peak and Vss), watts, percent or pascal are refused with a message.
 
 ### Cursors
 The buttons at the right of the reference slots work as on the
@@ -2460,23 +2472,33 @@ to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier
 
 ### How it measures
 For each frequency it first measures the gain at 10 mV (or at the generator limit, if that is
-lower). A gain below 0.1 there means no working amplifier (off, on standby, still warming up,
-volume at zero): the sweep stops with *Hardly any signal* instead of driving the generator to
-its limit. Then it steps the **output power**: the generator level for each step is worked out
-from the gain at the previous one, so the steps stay even when the amplifier compresses; it
-never rises more than 4× (12 dB) from one step to the next. After every level change it waits 0.3 s plus 5 periods,
-ranges the inputs (taking one more capture at the final range after auto-ranging) and analyses
-both channels (as in the [FFT tab](#15-fft-tab)); clipping is judged against the range each
-capture was taken at. The x axis is
-each channel's own power, V<sub>rms</sub>² / R. Near the power limit, the next step is aimed at the limit itself, using the gain just measured. A compressing amplifier can land short, so the step is repeated until a point is within 5 % of the limit, at most three times. If it still falls short, the ramp ends with *power limit: reached only X W*. If the gain has been rising with the level, the step aims at 97 % of the limit instead, and near the limit the power rises at most 1.5× per step (after one step to about 65 % of the limit if the last point is lower). A point then lands no more than 5 % above the limit unless the gain rises by more than about 12 % for each doubling of the drive.
+lower). With a very low Max. output power (below 0.13 W into 8 Ω) this first level is lower, so
+that a gain of up to 100 cannot pass the limit with it. If it does give more than the limit, it
+goes down at once and the gain is read again. From the second frequency on the gain already
+known sets it. A gain below 0.1 there means no working amplifier (off, on standby, still
+warming up, volume at zero): the sweep stops with *Hardly any signal* instead of driving the
+generator to its limit. Then it steps the **output power**: the generator level for each step
+is worked out from the gain at the previous one, so the steps stay even when the amplifier
+compresses; it never rises more than 4× (12 dB) from one step to the next. After every level
+change it waits 0.3 s plus 5 periods, ranges the inputs (taking one more capture at the final
+range after auto-ranging) and analyses both channels (as in the [FFT tab](#15-fft-tab));
+clipping is judged against the range each capture was taken at. The x axis is each channel's
+own power, V<sub>rms</sub>² / R. Near the power limit, the next step is aimed at the limit
+itself, using the gain just measured. A compressing amplifier can land short, so the step is
+repeated until a point is within 5 % of the limit, at most three times. If it still falls
+short, the ramp ends with *power limit: reached only X W*. If the gain has been rising with the
+level, the step aims at 97 % of the limit instead, and near the limit the power rises at most
+1.5× per step (after one step to about 65 % of the limit if the last point is lower). A point
+then lands no more than 5 % above the limit unless the gain rises by more than about 12 % for
+each doubling of the drive.
 
 The sweep of a frequency ends at the first of:
 - THD of a channel above **Max. THD** (Amplifier tab, default 10 %);
 - output power at **Max. output power** (default 15 W; within 5 % of it, or *reached only X W*
   after three tries aimed at it). An output more than 5 % above it is no normal end: *⚠ output
   23 W above the max. output power*. The whole run ends there, without the other test
-  frequencies, and so does a test sequence, also when the same point is above Max. THD. The
-  same goes for THD vs frequency;
+  frequencies, and so does a test sequence, also when the same point is above Max. THD or the
+  other channel has no signal. The same goes for THD vs frequency;
 - the **generator limit** (the next step would need more);
 - an input clipping (output beyond ±80 V);
 - **no THD** on any channel: no harmonic lies in the THD+N band, so the THD limit could not
@@ -2507,8 +2529,11 @@ the tab stops the sweep too: it drives the amplifier hard, so it never runs unat
   Colour = channel, symbol = frequency (● ■ ▼ …), line style = quantity; the key is under *Show*.
 - **Power at 1 / 3 / 5 / 10 % THD** per frequency and channel, interpolated between the two
   points around the level ("> x" when not reached, "< start" when THD is above the level at
-  every point). When the output falls as THD passes the level (an amplifier that blocks when
-  overdriven), it is the power of the last point below the level.
+  every point, "noise" when the noise hid the harmonics at every point that could tell). A
+  point that clipped the HS3's input is left out here, and so is a THD that is only an upper
+  limit above the level: the THD itself may lie below it. When the output falls as THD passes
+  the level (an amplifier that blocks when overdriven), it is the power of the last point below
+  the level.
 - **Table** per point and channel: generator and output V rms, power, THD, THD+N, H2, H3, H2/H3
   in dB, and the input range (⚠ = clipped). '–' where there is no value (a harmonic under the
   noise, or none in the band), '<' before a THD that is only an upper limit (not above the
@@ -2555,7 +2580,8 @@ way music does. The longer bursts run at 10 % duty: 50 ms every 0.5 s, 100 ms ev
 200 ms every 2 s.
 
 **How it measures.**
-1. The gain, with a 50 mV pk tone.
+1. The gain, with a 50 mV pk tone (less with a Max. output power below 3 W into 8 Ω, see
+   [Square & stability](#10-square--stability-tab)).
 2. A **continuous sine**, stepped up in 2 dB steps from a twentieth of Max. output power until
    THD (H2 … H10, see below) reaches the threshold on every channel, with 2 s to settle at each
    level (the supply sags within about a second). The crossing is then narrowed by bisection to
@@ -2653,19 +2679,20 @@ mean of CH2, its ripple lines (hum analysis, below the tone). A record in which 
 CH1 or B+ at CH2 comes and goes (a loose clip, also one that opens only for moments) is not
 used: it is read again, and after three such readings the run stops and names the lead. It
 stops when the THD exceeds Max. THD (Amplifier tab), at Max. output power, or at the generator
-limit. When CH1 reads less than 1 % of what the drive and the gain give (a lead come off), it
-stops with *No signal on CH1 (check the wiring)*; that level is not stored, the ones before are
-kept. Likewise a B+ below 30 % of its value with no signal (the CH2 probe come off, or a supply
-that collapsed under load) stops it with *No B+ at CH2*. When both go at once (an HT fuse that
-blows or a rectifier that fails under load takes the output with it), it stops with *No output
-and no B+*, naming the supply rather than the CH1 wiring. A generator limit or Max. output
-power lowered on the Amplifier tab during the run lowers the drive at once, also during the
-hold; the level is then held and read again. A limit lowered on the way up or near clipping is
-kept too. When B+ reads more than 3 % higher under load than with no signal, which no supply
-does, there is *no verdict*: check the CH2 probe and run again. A changed Load stops the run.
-B+ on CH2 is read to about 25 mV (16 bit on ±800 V through the probe), enough for the sag and
-the reservoir's ripple; the ripple further down the chain is the *B+ ripple map*'s job (Hum &
-noise tab).
+limit. A record that clips the HS3's largest range is not used either: the run stops and asks
+for a 1:10 probe. When CH1 reads less than 1 % of what the drive and the gain give (a lead come
+off), it stops with *No signal on CH1 (check the wiring)*; that level is not stored, the ones
+before are kept. Likewise a B+ below 30 % of its value with no signal (the CH2 probe come off,
+or a supply that collapsed under load) stops it with *No B+ at CH2*. When both go at once (an
+HT fuse that blows or a rectifier that fails under load takes the output with it), it stops
+with *No output and no B+*, naming the supply rather than the CH1 wiring. A generator limit or
+Max. output power lowered on the Amplifier tab during the run lowers the drive at once, also
+during the hold; the level is then held and read again. A limit lowered on the way up or near
+clipping is kept too. When B+ reads more than 3 % higher under load than with no signal, which
+no supply does, there is *no verdict*: check the CH2 probe and run again. A changed Load stops
+the run. B+ on CH2 is read to about 25 mV (16 bit on ±800 V through the probe), enough for the
+sag and the reservoir's ripple; the ripple further down the chain is the *B+ ripple map*'s job
+(Hum & noise tab).
 
 **Reading the result**: the top plot shows B+ against the power (dotted: with no signal), the
 bottom one the ripple; the table each level. **Sag** = (B+ idle − B+) / B+ idle at the last
@@ -2759,19 +2786,22 @@ power or generator limit is reached). The power where THD crosses the level is i
 (log–log); when the output falls at that step, it is the power of the last point below the
 level. When THD is above the level at every point of the ramp, the Result box says so ("above
 1 % from the ramp start … < 76 mW: lower the ramp start power"), the cursor shows "< P" and the
-CSV column `level_below_w` gives that power. A frequency stopped by the user is not counted as
-"not reached". A ramp also stops when no channel has a THD (no harmonic in the band), when a
-channel has no signal or the output no longer follows the drive (as on the THD vs power tab;
-the Result box then says *no signal on CH1 at N frequencies … check the wiring* rather than
-*not reached*), and **Start** refuses this mode when a frequency's 3rd harmonic lies above
-THD+N band high (Stop frequency 40 kHz needs 120 kHz). When a channel does not reach the level,
-the Result box gives the reason the ramp ended: *power limit*, *generator limit*, *an input
-clipped*, *the output no longer followed the drive*, or *CH2 reached Max. THD first*. In the
-last case the other channel passed Max. THD and ended the ramp for both. This happens mostly
-when the THD level is close to or equal to Max. THD, or when one channel distorts much more
-than the other; measure the cleaner channel alone then. A ramp ended by a clipped input also
-puts ⚠ in the status line. An output transformer shows as the power falling away at low
-frequencies, and the high-frequency end as slewing or feedback running out.
+CSV column `level_below_w` gives that power. A THD that is only an upper limit (noise hides the
+harmonics) does not count as reaching the level: the ramp goes on, and when no point can tell,
+the Result box says *not known*. Above Max. THD it still ends the ramp, *by an upper limit*. A
+point that clipped the HS3's input gives no power at the level. A frequency stopped by the user
+is not counted as "not reached". A ramp also stops when no channel has a THD (no harmonic in
+the band), when a channel has no signal or the output no longer follows the drive (as on the
+THD vs power tab; the Result box then says *no signal on CH1 at N frequencies … check the
+wiring* rather than *not reached*), and **Start** refuses this mode when a frequency's 3rd
+harmonic lies above THD+N band high (Stop frequency 40 kHz needs 120 kHz). When a channel does
+not reach the level, the Result box gives the reason the ramp ended: *power limit*, *generator
+limit*, *an input clipped*, *the output no longer followed the drive*, or *CH2 reached Max. THD
+first*. In the last case the other channel passed Max. THD and ended the ramp for both. This
+happens mostly when the THD level is close to or equal to Max. THD, or when one channel
+distorts much more than the other; measure the cleaner channel alone then. A ramp ended by a
+clipped input also puts ⚠ in the status line. An output transformer shows as the power falling
+away at low frequencies, and the high-frequency end as slewing or feedback running out.
 
 **THD+N band at low frequencies**: as on the THD vs power tab, the sample rate is raised so
 that THD+N covers the band; with the default 80 kHz that is possible from about 98 Hz up. Below,
@@ -2930,8 +2960,8 @@ V(3f2 − 2f1), relative to the sum of both tones (IEC 60268 DFD); **d2 CCIF** r
 The plots show the spectrum around the products (top, ○ = measured product, △ = upper limit) and
 the whole spectrum (bottom, with the products outside the top plot marked too: CCIF's d2 at
 f2 − f1, SMPTE's 2·f1 and 3·f1), in dB relative to f2; the table gives every figure in % and dB and the
-tone levels. **Save CSV…** writes every component and result; a power-sweep header names the last level
-instead of `nan`.
+tone levels. **Save CSV…** writes every component and result, and whether the input clipped (in
+Reference mode also when CH1 did); a power-sweep header names the last level instead of `nan`.
 
 ### The HS3's own floor (loop-back, 1 V pk)
 | Method | Stereo | Reference |
@@ -3655,7 +3685,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-3756 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+3829 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3820,7 +3850,11 @@ levels in volts, the device name in the report, the recovery file of a failed sa
 `test_review23.py` covers the twenty-third review (gaps in a feedback loop sweep in the what-if
 and Suggest Cfb, a cathode lead that comes off, limits raised during a climb, more power than
 allowed at the point where another limit ends the sweep, references of other settings and in
-other units, a sequence after the HS3 was unplugged).
+other units, a sequence after the HS3 was unplugged). `test_fix24_external.py` covers a third
+external review (too much power beside a channel without signal, the first small level with a
+high gain and a low limit, clipped points and upper limits in the power at a THD, B+ sag on the
+right range, stability across a gap, a second HS3 while the first one's generator is on,
+measurements that need it off, the test power of each step, dBu and dBmV).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

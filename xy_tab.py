@@ -184,10 +184,11 @@ class XYWorker(StepWorker):
         self._settle(0.3 + 5 / f, dev)
         # the gain against the amplitude actually driven during the capture, not a
         # re-read probe level (review HIS8-1)
-        (fs, xs, _), probe = self._gain_capture(
-            dev, 0.3 + 5 / f, lambda: self._capture(dev, fs, N_REC, rng))
+        (fs, xs, _), amps, probe = self._probe_capture(
+            dev, 0.3 + 5 / f, lambda: self._capture(dev, fs, N_REC, rng),
+            lambda out: [abs(xa.fundamental(xa.fold(x, out[0], f, xa.bins_for(out[0], f))))
+                         for x in out[1]], channels=outs)
         m = xa.bins_for(fs, f)
-        amps = [abs(xa.fundamental(xa.fold(x, fs, f, m))) for x in xs]
         self.cfg.channels = outs
         gain = self._check_gain(amps, probe)
         if c.mode == 0 and amps[0] < 2e-3:

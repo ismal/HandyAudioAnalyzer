@@ -210,9 +210,9 @@ class HeadroomWorker(StepWorker):
         f_t = f_nom * fa / fa_nom
         self._f = f_t
         self._settle(1.0, dev)
-        (fs, xs, _), probe = self._gain_capture(
-            dev, 0.7, lambda: self._capture(dev, FS_GAIN, N_GAIN, rng))
-        amps = [ha.steady_point(x, fs, f_t, 3)["v1"] for x in xs]
+        (fs, xs, _), amps, probe = self._probe_capture(
+            dev, 0.7, lambda: self._capture(dev, FS_GAIN, N_GAIN, rng),
+            lambda out: [ha.steady_point(x, out[0], f_t, 3)["v1"] for x in out[1]])
         self._check_gain(amps, probe)
         self._dead = self._no_signal(amps, probe)
         self._live = [ch for ch in c.channels if ch not in self._dead]

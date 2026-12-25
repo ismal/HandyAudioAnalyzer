@@ -47,6 +47,9 @@ FS = 97656.25              # scope sample rate (16 bit): 50 MHz / 512
 N_REC = 131072             # scope record: 1.34 s, 16 buffers, 0.75 Hz bins
 N_PROBE = 32768            # shorter record for the gain measurement
 PROBE_VPK = 0.05           # generator peak for the gain measurement
+PROBE_GAIN = 100.0         # … lower where a gain up to this could pass Max. output power (R24-02);
+PROBE_SHARE = 0.25         # where it still gives more, down to this share of that power,
+PROBE_TRIES = 4            # this often at most
 RESOLUTION = 16
 SETTLE = 0.5               # seconds after a level change
 CLIP_FRACTION = 0.99
@@ -189,6 +192,7 @@ class ImdWorker(QThread):
         self._pending_load = None
         self._load_error = ""
         self._amp = None                 # generator V pk currently applied
+        self._probe_amp = PROBE_VPK      # the first level driven, lower at a low Max. power
         self._gain = None                # latest gain estimate (for retargeting)
         self._base_power = None          # None: follow cfg.power; sweep: level power
         self._level_index = 0
@@ -447,7 +451,7 @@ class ImdWorker(QThread):
             # the target at this gain, within the generator limit and below the drive at
             # which the output's peak passes Max. output power (review HIS10-2)
             want = self._drive_for(gain, base_power)
-            nxt = min(want, max(amp, PROBE_VPK) * MAX_STEP)
+            nxt = min(want, max(amp, self._probe_amp) * MAX_STEP)
             need = abs(nxt - amp) > amp * 0.0005
             if not need and force_left <= 0:   # there: the caller measures
                 return nxt, gain
@@ -472,7 +476,7 @@ class ImdWorker(QThread):
                 self._set_peak_gain(lv, driven)                     # HIS10-2
                 if force_left > 0:
                     new_nxt = min(self._drive_for(gain, base_power),
-                                  max(amp, PROBE_VPK) * MAX_STEP)
+                                  max(amp, self._probe_amp) * MAX_STEP)
                     if abs(new_nxt - amp) <= amp * 0.0005:
                         return amp, gain
         return amp, gain
@@ -516,15 +520,31 @@ class ImdWorker(QThread):
             self._adopt_limit(dev)                  # a limit lowered while opening applies to
             if self._stop:                          # the probe too; Stop during opening must
                 raise Aborted                       # not start the generator (review FHI6-3)
-            probe = min(PROBE_VPK, c.gen_limit)
+            probe = min(PROBE_VPK, c.gen_limit,
+                        math.sqrt(self._max_power() * c.load) / PROBE_GAIN)
+            self._probe_amp = min(PROBE_VPK, max(probe, 1e-9))
             dev.start(probe)
             self._amp = probe
             self._adopt_limit(dev)
             self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
             # the amplitude driven during the capture, not one re-read after a limit lowered
             # meanwhile (review HIS9-2)
-            fs, xs, probe = self._gain_capture(dev, rng, stop)
-            lv = self._levels(xs, fs)
+            for k in range(PROBE_TRIES):
+                fs, xs, probe = self._gain_capture(dev, rng, stop)
+                lv = self._levels(xs, fs)
+                top = max(lv[ch][1] for ch in self._outs()) ** 2 / 2 / c.load
+                if not top > POWER_MARGIN * self._max_power():
+                    break
+                # the small level itself gives too much: down at once, and the gain read
+                # again there (review R24-02)
+                if k == PROBE_TRIES - 1:
+                    raise RuntimeError(
+                        f"The output gives {fmt_w(top)}, above the max. output power "
+                        f"{fmt_w(self._max_power())} (Amplifier tab), with the generator down "
+                        f"to {probe * 1e3:.2g} mV pk: turn the volume down.")
+                self._set_amp(dev, probe * math.sqrt(PROBE_SHARE * self._max_power() / top))
+                self._probe_amp = self._amp
+                self._wait(dev, 0.05 if c.simulate else SETTLE, stop)
             v = [r for r, _ in lv]
             if c.reference:
                 # a CH1 lead off made the gain a ratio to noise (review HIS10-3)
@@ -1603,7 +1623,9 @@ class ImdTab(QWidget):
                                         fr, c["mags"][i], ia.db(c["mags"][i] / ref),
                                         "yes" if c["ok"][i] else "upper limit"])
                 w.writerow([])
-                w.writerow(["channel", "result", "percent", "db", "measured"])
+                # input_clipped: as in the sweep's rows below; in reference mode CH1 is part of
+                # the output's result (review R24-15)
+                w.writerow(["channel", "result", "percent", "db", "measured", "input_clipped"])
                 dead = r.get("dead") or ()
                 for ch in (0, 1):
                     for key, (v, ok) in r["chans"][ch]["res"].items():
@@ -1615,7 +1637,9 @@ class ImdTab(QWidget):
                         # a channel without signal: its noise, not IMD (review HIS10-3)
                         w.writerow([names[ch], key, ia.pct(v), ia.db(v),
                                     "no signal" if ch in dead else
-                                    "yes" if ok else "upper limit"])
+                                    "yes" if ok else "upper limit",
+                                    "yes" if r["chans"][ch].get("clip") or r["reference"]
+                                    and r["chans"][0].get("clip") else "no"])
                 pts = r.get("points") or []
                 if r.get("sweep") and pts:
                     key = ia.MAIN[r["method"]]

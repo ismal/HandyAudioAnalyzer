@@ -273,7 +273,8 @@ F, Y = [100.0, 1000.0, 2000.5], [-90.5, -3.0, -80.0]
     "Channel,Frequency (Hz),Level (dBV)\n1,100,-90.5\n1,1000,-3\n1,2000.5,-80\n",
     "No.;Frequenz;Pegel\n1;100;-90,5\n2;1.000;-3\n3;2.000,5;-80\n",
     "Frequency (kHz),Level (dBV)\n0.1,-90.5\n1,-3\n2.0005,-80\n",
-    "Frequency,Channel A\n(MHz),(dBu)\n\n0.0001,-90.5\n0.001,-3\n0.0020005,-80\n",       # PicoScope
+    "Frequency,Channel A\n(MHz),(dBu)\n\n0.0001,-88.2815125\n0.001,-0.7815125\n"           # PicoScope
+    "0.0020005,-77.7815125\n",                          # (dBu: 2.218 dB above dBV, R24-14)
     "* RTA\n* Freq(Hz) SPL(dB) Phase(degrees)\n100 -90.5 0\n1000 -3 0\n2000.5 -80 0\n",  # REW
     "Frequency (Hz) Level (dB)\n100,0 -90,5\n1000,0 -3,0\n2000,5 -80,0\n",
     "Range,20,20000\nFrequency;x,y\nFreq (Hz),Phase,Magnitude (dB)\n2000.5,0,-80\n1000,0,-3\n"

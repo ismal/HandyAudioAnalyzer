@@ -36,7 +36,7 @@ except ImportError:                     # diana used on its own
 
     def _probe_factors():
         return (1.0, 1.0)
-from .scope import FakeScope, HS3Scope
+from .scope import GENERATOR_STUCK, FakeScope, HS3Scope
 
 try:                                    # light / dark theme of the main program
     from theme import fit_column as _fit_column, saved_status as _saved_status, \
@@ -228,8 +228,8 @@ class DianaWorker(QThread):
         except Exception as e:
             self.failed.emit(_driver_error(e) or f"{type(e).__name__}: {e}")
         finally:
-            if scope is not None:
-                scope.close()
+            if scope is not None and scope.close() is False:
+                self.status.emit(f"⚠ {GENERATOR_STUCK}")            # (review R24-10)
 
 
 # --------------------------------------------------------------------------- #

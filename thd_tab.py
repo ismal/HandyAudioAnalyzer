@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 import thd_analysis as ta
 from dut_info import dut_rows
 from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, Aborted, close_instrument, driver_error,
-                        hw_range, probe_factors, real_limits, wait)
+                        hw_range, no_test_signal, note_serial, probe_factors, real_limits, wait)
 
 try:                                   # shared helpers (no Qt, no circular import)
     from si_units import fmt_freq, fmt_rate, parse_freq
@@ -223,6 +223,7 @@ class Hs3Backend:
                         self.serial = item.serial_number
                         self.scp = item.open_oscilloscope()
                         self.gen = item.open_generator()
+                        note_serial(self.gen, self.serial)
                         break
             except Exception as e:          # e.g. opened by another program
                 last = f"{type(e).__name__}: {e}"
@@ -478,6 +479,8 @@ class ThdWorker(QThread):
             if self._stop:                       # Stop pressed while opening (FFT6-1)
                 self.status.emit("Stopped")
                 return
+            if c.source != "gen":           # measured with an external source: a generator that
+                no_test_signal(dev)         # did not switch off before is still on (R24-11)
             rates = dev.rates()
             self.rates = rates
             self._adopt_amplitude(dev)

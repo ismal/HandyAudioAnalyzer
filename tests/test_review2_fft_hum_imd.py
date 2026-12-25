@@ -226,8 +226,8 @@ def test_imd_tab_shows_and_exports_the_total_as_upper_limit(app, monkeypatch, tm
     tab.save_csv()
     with open(path, encoding="utf-8") as fh:
         lines = list(csv.reader(fh))
-    total = [ln for ln in lines if len(ln) == 5 and ln[0] == "output CH2" and ln[1] == "total"]
-    assert total and total[0][4] == "upper limit"
+    total = [ln for ln in lines if len(ln) == 6 and ln[0] == "output CH2" and ln[1] == "total"]
+    assert total and total[0][4:] == ["upper limit", "no"]      # (the input did not clip)
 
 
 # --------------------------------------------------------------------------- IMD-2

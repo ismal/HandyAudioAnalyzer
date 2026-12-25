@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel, QVBo
                                QWidget)
 
 import drive_analysis as da
-from hs3_common import Aborted, driver_error
+from hs3_common import Aborted, driver_error, no_test_signal
 from power_tab import LogAxis
 from step_tab import SimStep, StepHS3, StepWorker
 from thd_tab import CH_COLORS
@@ -147,6 +147,7 @@ class DriveWorker(StepWorker):
         try:
             self.status.emit("Opening instrument…")
             dev = SimPushPull(c) if c.simulate else StepHS3(probe=False)   # own probe factors
+            no_test_signal(dev)                 # the idle currents are read first (R24-11)
             dev.should_stop = self._stopping
             fs_max = dev.set_resolution(16)
             fs = min(fs_max, FS_HIGH if c.f > 2000 else FS_LOW)

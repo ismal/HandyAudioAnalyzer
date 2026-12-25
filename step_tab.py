@@ -47,7 +47,8 @@ import grid_block as gb
 import step_analysis as sa
 import theme
 from dut_info import dut_rows
-from hs3_common import HS3_FS_MAX, Aborted, driver_error, probe_factors, ramp_down, wait
+from hs3_common import (HS3_FS_MAX, Aborted, driver_error, no_test_signal, probe_factors, ramp_down,
+                        wait)
 from power_tab import CHANNEL_CHOICES, LogAxis, fmt_w
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, HS3_RANGES
@@ -59,6 +60,9 @@ OWNER = "Square & stability"
 MODES = ["Square wave", "Oscillation check", "Overload recovery"]
 N_REC = 131072
 PROBE_VPK = 0.05          # generator peak for the gain measurement
+PROBE_GAIN = 100.0        # … lower where a gain up to this could pass Max. output power (R24-02);
+PROBE_SHARE = 0.25        # where it still gives more, down to this share of that power,
+PROBE_TRIES = 4           # this often at most
 CLIP_FRACTION = 0.99
 POWER_MARGIN = 1.1        # Square / XY: measured output power allowed over the limit (gain error)
 PEAK_MARGIN = 2.0         # Oscillation check: raw sample peak's power allowed over it (HIS10-7)
@@ -534,9 +538,13 @@ class StepWorker(QThread):
                    for ch, x in enumerate(xs) if clip is None or clip[ch])
 
     def _probe(self):
-        """The probe level, never above the generator limit of the Amplifier tab."""
+        """The probe level, never above the generator limit of the Amplifier tab; lower with a
+        low Max. output power, which 50 mV and a high gain alone would pass (review R24-02)."""
         self._adopt_limit()
-        return min(PROBE_VPK, getattr(self.cfg, "gen_limit", PROBE_VPK))
+        c = self.cfg
+        top = getattr(c, "max_power", None)
+        return min(PROBE_VPK, getattr(c, "gen_limit", PROBE_VPK),
+                   math.sqrt(top * c.load) / PROBE_GAIN if top else PROBE_VPK)
 
     def _gain_capture(self, dev, settle_s, capture):
         """Run the gain (probe) capture; return (its result, the amplitude actually driven
@@ -555,6 +563,28 @@ class StepWorker(QThread):
             self._settle(settle_s, dev)
         raise RuntimeError("The generator limit kept changing while the gain was measured. "
                            "Start again once it is set.")
+
+    def _probe_capture(self, dev, settle_s, capture, peaks, square=False, channels=None):
+        """_gain_capture of the first, small level: (its result, the output V pk per channel,
+        the drive). That level gave more than Max. output power with a high gain and a low
+        limit: it is lowered at once then and read again (review R24-02, as the crosstalk
+        sweep's BIC9-4). peaks(result): the output V pk per channel."""
+        c = self.cfg
+        for k in range(PROBE_TRIES):
+            out, driven = self._gain_capture(dev, settle_s, capture)
+            amps = peaks(out)
+            top = getattr(c, "max_power", None)
+            v = max(amps[ch] for ch in channels or c.channels)
+            p = v ** 2 / c.load / (1 if square else 2) if top else 0.0
+            if not top or not p > POWER_MARGIN * top:
+                return out, amps, driven
+            if k < PROBE_TRIES - 1:
+                self._set_amp(dev, driven * math.sqrt(PROBE_SHARE * top / p))
+                self._settle(settle_s, dev)
+                if self._stop:
+                    raise Aborted
+        self._check_output_power(v, top, square, advice="The generator is down to "
+                                 f"{driven * 1e3:.2g} mV pk already: turn the volume down.")
 
     def _check_gain(self, amps, probe=None):
         """Gain from the probe capture; probe: the amplitude actually driven (HIS8-1)."""
@@ -670,6 +700,7 @@ class StepWorker(QThread):
         try:
             self.status.emit("Opening instrument…")
             dev = SimStep(c) if c.simulate else StepHS3(probes=getattr(c, "probes", None))
+            no_test_signal(dev)      # motorboating and the idle spectrum come first (R24-11)
             dev.should_stop = self._stopping
             if self._stop:
                 raise Aborted
@@ -818,12 +849,16 @@ class StepWorker(QThread):
         f_act = dev.standard("Square", c.freq, probe)
         self._driven = probe
         self._settle(settle, dev)
-        (fs, xs, _), probe = self._gain_capture(
-            dev, settle, lambda: self._capture(dev, fs, N_REC, rng))
-        levels = [self._square_readings(x, fs, f_act) for x in xs]
-        # the drive from the output's peak at the edges: the Output level is the peak
-        # output voltage, also with LF tilt (review HIS10-1)
-        amps = [pk for _mid, pk, _ in levels]
+        levels = []
+
+        def peaks(out):
+            # the drive from the output's peak at the edges: the Output level is the peak
+            # output voltage, also with LF tilt (review HIS10-1)
+            levels[:] = [self._square_readings(x, out[0], f_act) for x in out[1]]
+            return [pk for _mid, pk, _ in levels]
+
+        (fs, xs, _), amps, probe = self._probe_capture(
+            dev, settle, lambda: self._capture(dev, fs, N_REC, rng), peaks, square=True)
         gain = self._check_gain(amps, probe)
         # the gain shown: midband, from the louder channel's step between the plateaus
         mid, _pk, midband = levels[max(c.channels, key=lambda ch: amps[ch])]
@@ -1021,9 +1056,9 @@ class StepWorker(QThread):
         # record at 10 MSa/s holds a quarter period of 20 Hz, whose std() reads 0.15 … 0.6 of
         # the amplitude - and the generator would be set up to 7 times too high
         fs_g = min(fs_max, N_REC * f_act / GAIN_PERIODS)
-        (fs_g, xs, _), probe = self._gain_capture(
-            dev, 0.3, lambda: self._capture(dev, fs_g, N_REC, rng))
-        amps = [abs(bode_hs3.sine_fit(x, fs_g, f_act)) for x in xs]
+        (fs_g, xs, _), amps, probe = self._probe_capture(
+            dev, 0.3, lambda: self._capture(dev, fs_g, N_REC, rng),
+            lambda out: [abs(bode_hs3.sine_fit(x, out[0], f_act)) for x in out[1]])
         gain = self._check_gain(amps, probe)
         self._dead = self._no_signal(amps, probe)                 # HIS9-1
         if mb:
@@ -1279,9 +1314,11 @@ class StepWorker(QThread):
         fa = dev.arbitrary(buf, REC_FA, probe)
         self._driven = probe
         self._settle(0.7, dev)
-        (fs, xs, _), probe = self._gain_capture(
-            dev, 0.7, lambda: self._capture(dev, REC_FS, 32768, rng))
-        amps = [float(np.median(sa.envelope(x, fs, f_t)[1])) for x in xs]
+        (fs, xs, _), amps, probe = self._probe_capture(
+            dev, 0.7, lambda: self._capture(dev, REC_FS, 32768, rng),
+            lambda out: [float(np.median(sa.envelope(x, out[0], f_t)[1])) for x in out[1]],
+            # CH1 at the grid is no output
+            channels=[1] if grid_on else None)
         gain = self._check_gain(amps, probe)
         # CH1 + CH2 with one lead off: the gain comes from the louder channel, and bursts
         # found in the other's noise read as severe grid blocking (dips of -14 … -19 dB at

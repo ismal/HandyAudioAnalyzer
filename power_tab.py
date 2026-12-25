@@ -44,6 +44,9 @@ OWNER = "THD vs power"
 THD_MARKS = (1.0, 3.0, 5.0, 10.0)                   # % : horizontal marks and power table
 CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 PROBE_VRMS = 0.01                                    # first generator level: gain estimate
+PROBE_GAIN = 100.0    # … lower where a gain up to this could pass Max. output power (R24-02);
+PROBE_SHARE = 0.25    # where it still gives more, down to this share of that power,
+PROBE_TRIES = 4       # this often at most
 MIN_GAIN = 0.1        # below this the probe found no amplifier (off, standby, volume at 0)
 MAX_STEP = 4.0        # the generator level rises at most 4× (12 dB) from one step to the next
 LIMIT_NEAR = 0.95     # the ramp ends on Max. output power once a point is this close to it
@@ -113,6 +116,17 @@ def gain_slope(gains, span=1.1):
 def no_signal_reason(dead):
     """Stop reason for the channels in `dead` (review FFT9-2)."""
     return f"No signal on {' and '.join(f'CH{ch + 1}' for ch in dead)} (check the wiring)"
+
+
+def over_power(p, chs, max_power):
+    """Why a measured point ends the run and a test sequence ('' = it does not): an output
+    more than 5 % above max_power on any channel, also beside one without signal, which ended
+    only its own frequency (reviews R23-03, R24-01)."""
+    pw = finite_max((p["power"][ch] for ch in chs), default=0.0)
+    if not pw > max_power * 1.05:
+        return ""
+    return (f"output {fmt_w(pw)} above the max. output power {fmt_w(max_power)} "
+            "(Amplifier tab)")
 
 
 def drop_channels(p, dead):
@@ -338,10 +352,29 @@ def parse_freqs(text):
     return out
 
 
-def thd_points(points, ch):
-    """(power, THD) of the points at which channel `ch` has both."""
-    return [(p["power"][ch], p["thd"][ch]) for p in points
-            if p["power"][ch] > 0 and p["thd"][ch] == p["thd"][ch]]
+def thd_points(points, ch, level_pct=None):
+    """(power, THD) of the points at which channel `ch` has both. level_pct: those that tell
+    on which side of that THD the output is. A record that clipped the HS3's input does not
+    (its power and THD are the clipped ones, as in dynamic headroom; review R24-05), nor does
+    an upper limit at or above the level: the THD may lie below it (review R24-06)."""
+    out = []
+    for p in points:
+        pw, thd = p["power"][ch], p["thd"][ch]
+        if not (pw > 0 and thd == thd):
+            continue
+        if level_pct is not None and (p.get("clip", (False, False))[ch]
+                                      or thd >= level_pct
+                                      and p.get("thd_limit", (False, False))[ch]):
+            continue
+        out.append((pw, thd))
+    return out
+
+
+def thd_unresolved(points, ch, level_pct):
+    """The noise hid the harmonics at every point that could tell whether channel `ch` is
+    above level_pct: neither 'not reached' nor 'below the start' is known (review R24-06)."""
+    return (not thd_points(points, ch, level_pct)
+            and any(p.get("thd_limit", (False, False))[ch] for p in points))
 
 
 def power_at_thd(points, ch, level_pct):
@@ -349,7 +382,7 @@ def power_at_thd(points, ch, level_pct):
     interpolation between the two points around it), or None. When the output fell at that
     step (blocking, foldback) there is nothing to interpolate: the power of the last point
     below the level (review DS19-3)."""
-    pts = thd_points(points, ch)
+    pts = thd_points(points, ch, level_pct)
     for (p0, t0), (p1, t1) in zip(pts, pts[1:]):
         if t0 < level_pct <= t1:
             if p1 <= p0 or t0 <= 0:
@@ -363,7 +396,7 @@ def power_below_start(points, ch, level_pct):
     """The first point's power when THD is at or above level_pct at every point: the power
     at that level lies below it. None otherwise, also when only the first points are above
     it (hum at a few mW) and THD is below the level at the end (review DS19-3)."""
-    pts = thd_points(points, ch)
+    pts = thd_points(points, ch, level_pct)
     return pts[0][0] if pts and min(t for _, t in pts) >= level_pct else None
 
 
@@ -667,8 +700,41 @@ class PowerSweepWorker(QThread):
         """Why the power ramp ends at this point ('' = it goes on): THD of a channel above
         the limit, or no channel with a THD at all."""
         if finite_max(p["thd"][ch] for ch in chs) > self.cfg.max_thd:
-            return f"THD limit {self.cfg.max_thd:g} % reached"
+            return f"THD limit {self.cfg.max_thd:g} % reached" + self._only_bound(p, chs)
         return no_thd_stop(p, chs)
+
+    def _only_bound(self, p, chs):
+        """' (…)' for a stop at Max. THD on an upper limit alone: it stays a stop, but the
+        distortion itself is not known (review R24-06)."""
+        lim = p.get("thd_limit", (False, False))
+        real = [ch for ch in chs if p["thd"][ch] > self.cfg.max_thd and not lim[ch]]
+        return "" if real else " by an upper limit (the noise hides the harmonics)"
+
+    def _probe_vin(self, lim):
+        """V rms of the first level: 10 mV, lower where the limit asks for it: Max. output power
+        may be so low that 10 mV and a high gain alone would pass it (review R24-02)."""
+        c = self.cfg
+        return min(PROBE_VRMS, lim / math.sqrt(2), math.sqrt(c.max_power * c.load) / PROBE_GAIN)
+
+    def _measure_probe(self, dev, f, fs, rng, vin, settle):
+        """The point at the first, small level: (point, "") or (None, why the run ends). Where
+        that level itself gives more than Max. output power it goes down at once, and the
+        gain is read again there (review R24-02)."""
+        c = self.cfg
+        for _ in range(PROBE_TRIES):
+            vin = self._drive_vin(dev, vin)
+            p = self._measure(dev, f, fs, rng, vin)
+            self._adopt_gen_limit(dev)
+            if self._load_error:
+                return None, self._load_error
+            over = over_power(p, c.channels, c.max_power)
+            if not over:
+                return p, ""
+            pw = finite_max(p["power"][ch] for ch in c.channels)
+            vin = self._set_drive(dev, p["vin"] * math.sqrt(PROBE_SHARE * c.max_power / pw))
+            self._settle(dev, settle)
+        self.safety_stop = over
+        return None, over
 
     def _on_step(self, p):
         """A measured point of the power ramp (subclasses collect them instead). A levelling
@@ -737,7 +803,9 @@ class PowerSweepWorker(QThread):
         lim = self._adopt_gen_limit(dev)
         if self._load_error:
             return self._load_error
-        vin = min(PROBE_VRMS, lim / math.sqrt(2))
+        vin = self._probe_vin(lim)
+        if self._gain:                       # the gain is known from the frequency before
+            vin = min(vin, math.sqrt(PROBE_SHARE * c.max_power * c.load) / self._gain)
         if fi == 0:
             f_act, vin = self._start_drive(dev, f, vin)
         else:                                # running: level down first, then frequency
@@ -749,21 +817,20 @@ class PowerSweepWorker(QThread):
         lim = self._adopt_gen_limit(dev)
         if vin * math.sqrt(2) > lim * (1 + 1e-9):
             return f"generator limit {lim:g} V pk reached"
-        vin = self._drive_vin(dev, vin)
-        p = self._measure(dev, f_act, fs_act, rng, vin)
-        lim = self._adopt_gen_limit(dev)
-        if self._load_error:
-            return self._load_error
-        vin = p["vin"]
+        p, why = self._measure_probe(dev, f_act, fs_act, rng, vin, settle)
+        if why:
+            return why
+        lim, vin = getattr(c, "gen_limit", math.inf), p["vin"]
+        gain = finite_max((p["v1"][ch] for ch in chs), default=0.0) / vin
+        if gain > 0:
+            self._gain = gain
         # one channel far below the other: no signal there (lead off, dead channel); the
         # ramp read its noise as THD 200 % and stopped "THD limit reached" (review FFT9-2)
         dead = dead_channels(p, chs)
         if dead:
             self.dead_chs = dead
             return no_signal_reason(dead)
-        gain = max(p["v1"][ch] for ch in chs) / vin
         check_probe_gain(gain)
-        self._gain = gain
         # drive and power of the point before: does the output still follow (FFT9-5)
         prev_vin, prev_power, stuck = vin, max(p["power"][ch] for ch in chs), 0
         gains = [(vin, gain)]                # (drive, gain) of the points so far (FFT9-3)
@@ -819,7 +886,7 @@ class PowerSweepWorker(QThread):
             aim = (want * gain) ** 2 / c.load      # the power this step is aimed at
             # never more than MAX_STEP above the level measured last: a wrong gain estimate
             # then costs a few steps, not an overdriven amplifier
-            vin = min(want, max(last_vin, PROBE_VRMS) * MAX_STEP)
+            vin = min(want, max(last_vin, min(PROBE_VRMS, prev_vin)) * MAX_STEP)
             levelling = vin < want * 0.999
             at_gen_limit = vin * math.sqrt(2) > lim * (1 + 1e-9)
             if at_gen_limit:
@@ -876,7 +943,11 @@ class PowerSweepWorker(QThread):
             dead = dead_channels(p, chs, gain * vin)
             if dead:
                 self.dead_chs = dead
-                end = p["ramp_end"] = no_signal_reason(dead)
+                # the other channel may give too much at the same time: that ends the run,
+                # not this frequency alone (review R24-01)
+                self.safety_stop = over_power(p, chs, max(max_p, c.max_power))
+                end = p["ramp_end"] = ("; ".join(filter(None, (self.safety_stop,
+                                                               no_signal_reason(dead)))))
                 if len(dead) < len(chs):
                     self._on_step(drop_channels(p, dead))
                 return end
@@ -895,13 +966,13 @@ class PowerSweepWorker(QThread):
             if asked >= FOLLOW_MIN and prev_power > 0:
                 stuck = 0 if last_power / prev_power >= asked ** FOLLOW_FRAC else stuck + 1
             prev_vin, prev_power = vin, last_power
-            if last_power > max(max_p, c.max_power) * 1.05:
+            over = over_power(p, chs, max(max_p, c.max_power))
+            if over:
                 # not the ramp's normal end: the amplifier gave more than was asked for
                 # (R23-03). A limit lowered meanwhile is no such case. Before the other
                 # reasons: an amplifier that gives too much mostly clips as well, and the run
                 # and the sequence went on then (review DS23-1)
-                end = self.safety_stop = (f"output {fmt_w(last_power)} above the max. output "
-                                          f"power {fmt_w(c.max_power)} (Amplifier tab)")
+                end = self.safety_stop = over
             elif any(p["clip"]):
                 end = "an input clipped (output above the HS3 range)"
             else:
@@ -1555,6 +1626,7 @@ class PowerTab(QWidget):
                     # finite_max: a point that lost this channel (no signal, FFT9-2) is NaN
                     vals.append(fmt_w(pw) if pw else "–" if not thd_points(pts, ch) else
                                 "< start" if power_below_start(pts, ch, lvl) else
+                                "noise" if thd_unresolved(pts, ch, lvl) else
                                 f"> {fmt_w(finite_max(p['power'][ch] for p in pts))}")
                 rows.append((fmt_freq(f), ch, vals))
         self.summary.setRowCount(len(rows))

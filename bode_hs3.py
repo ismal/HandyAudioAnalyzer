@@ -37,8 +37,8 @@ import time
 
 import numpy as np
 
-from hs3_common import (GENERATOR_STUCK, HS3_FS_MAX, Aborted, close_instrument,
-                        generator_stuck, halt, hw_range, probe_factors, real_limits)
+from hs3_common import (CAPTURE_GRACE_S, GENERATOR_STUCK, HS3_FS_MAX, Aborted, close_instrument,
+                        generator_stuck, halt, hw_range, note_serial, probe_factors, real_limits)
 from si_units import fmt_freq
 
 
@@ -212,7 +212,6 @@ def unwrap_deg(phases, freqs=None, ref_hz=1e3, top=90.0):
 # --------------------------------------------------------------------------- #
 # Hardware backend
 # --------------------------------------------------------------------------- #
-CAPTURE_GRACE_S = 5.0      # a capture later than this after its record's end has failed
 
 
 class HS3:
@@ -242,6 +241,7 @@ class HS3:
                 try:
                     self.scp = item.open_oscilloscope()
                     self.gen = item.open_generator()
+                    note_serial(self.gen, self.serial)
                 except Exception:
                     close_instrument(self)
                     raise

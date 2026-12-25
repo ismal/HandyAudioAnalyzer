@@ -28,6 +28,9 @@ _VOLTS = (r"(?<![a-z0-9])[nuµμmk]?v[ _]?(rms|pk|peak|pp|p-p|p|ss|s-s|eff|0-?p)
 _DB = r"(?<!fee)db"
 # other units a level can be in (review DS23-5)
 _LINEAR = re.compile(r"%|percent|prozent|(?<![a-z0-9])([mk]?w(atts?)?|pa|linear|lin)(?![a-z0-9])")
+# dB re another voltage: dBV = the value + this (0.7746 V, 1 mV, 1 µV; review R24-14)
+_TO_DBV = {"u": 20 * math.log10(math.sqrt(0.6)), "mv": -60.0, "uv": -120.0}
+_DB_VOLTAGE = re.compile(r"(?<!fee)db[ _]?(u|[muµμ]v)[ _]?(?:rms)?(?![a-z0-9])")
 _LEVEL = re.compile(r"level|pegel|niveau|ampl|magn|\bmag|db|spl|gain")
 
 
@@ -63,17 +66,24 @@ def load(path):
     names, start, own = _table(rows)
     n = max(map(len, rows[start:start + 50]), default=0)
     joined = delim is None and len(names) != n
+    if joined:                                         # a unit in brackets after each name
+        text = " ".join(names)                         # tells the columns apart (R24-14)
+        cols = re.findall(r"[^()\[\]]*[(\[][^()\[\]]*[)\]]", text)
+        if len(cols) == n and "".join(cols) == text:
+            names, joined = [c.strip() for c in cols], False
     if joined:
-        names = [" ".join(names)]                      # spaces in the names: only the unit
+        names = [text]                                 # spaces in the names: only the unit
         # … and the first unit is the level column's (R23-10): one in brackets before a name
         # such as 'Voltage' or 'V out', and dB anywhere when there is no other column (DS23-4)
         unit = re.search(rf"[(\[]\s*({_VOLTS}|{_DB})[^)\]]*[)\]]", names[0])
+        other = re.search(rf"[(\[]\s*({_LINEAR.pattern})\s*[)\]]", names[0])
+        if unit and other and other.start() < unit.start():
+            raise ValueError(NOT_DB.format(other[1]))
         unit = unit[0] if unit else (re.search(_DB, names[0]) if n <= 2 else None) and "db"
         unit = unit or (re.search(f"{_VOLTS}|{_DB}", names[0]) or [""])[0]
         if unit and "db" not in unit:
             raise ValueError(IN_VOLTS)
-        other = not unit and re.search(rf"[(\[]\s*({_LINEAR.pattern})\s*[)\]]", names[0])
-        if other:
+        if other and not unit or other and n > 2:      # 'Level (W) Level dB'
             raise ValueError(NOT_DB.format(other[1]))
     fi, li = _columns(names, n)
     if joined:                                         # and no column's place (review DS22-4)
@@ -82,6 +92,9 @@ def load(path):
     f, dbv = _numbers([r[fi] for r in body], [r[li] for r in body], delim)
     if fi < len(names):
         f *= 1e3 if "khz" in names[fi] else 1e6 if "mhz" in names[fi] else 1.0
+    re_v = _DB_VOLTAGE.search(names[0] if joined else names[li] if li < len(names) else "")
+    if re_v and not own:
+        dbv = dbv + _TO_DBV[re.sub("[µμ]", "u", re_v[1])]
     ok = np.isfinite(f) & np.isfinite(dbv) & (f > 0)
     d = _own_header(rows[:start - 1], delim, f[ok], dbv[ok]) if own else {}
     if own and (np.sum(~ok) > 0.01 * len(f) or f[ok].max(initial=0) > 0.501 * d.get("fs", np.inf)
