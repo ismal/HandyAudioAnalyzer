@@ -121,13 +121,11 @@ class HeadroomWorker(StepWorker):
     def set_limits(self, gen_limit=None, max_power=None, max_thd=None, load=None):
         self._push(gen_limit=gen_limit, max_power=max_power, load=load)
 
-    def _adopt_limit(self):
+    def _check_pending(self, pending):
         """As StepWorker, but a changed Load is refused and ends the run, as in the THD vs
         power sweep: the continuous power into the old load compared with bursts into the new
         one gave 4.1 dB of headroom for 1.1 dB (external review, point 5)."""
-        with self._lock:
-            load = self._pending.pop("load", None)
-        changed = super()._adopt_limit()
+        load = pending.pop("load", None)
         old = self.cfg.load
         if load is not None and not self._load_error \
                 and abs(load - old) > 1e-9 * max(1.0, abs(old), abs(load)):
@@ -135,7 +133,6 @@ class HeadroomWorker(StepWorker):
                                 "(Amplifier tab): measurement stopped, start again")
         if self._load_error:
             raise LoadChanged
-        return changed
 
     def _vin_cap(self, factor=None):
         """The highest generator level now: the generator limit, and the level that gives
@@ -311,7 +308,7 @@ class HeadroomWorker(StepWorker):
         self._adopt_limit()
         cap_p = (BURST_CAP if burst else 1.0) * max_p
         for ch, d in res.items():
-            if d["v1"] > 0:
+            if d["v1"] > 0 and not d["clip"]:        # clipped: it reads low
                 self._gains[ch] = d["v1"] / vin
                 self._top_gains[ch] = max(self._top_gains.get(ch, 0.0), self._gains[ch])
             if d["p"] > POWER_MARGIN * cap_p:
@@ -335,6 +332,12 @@ class HeadroomWorker(StepWorker):
                 raise Aborted
             self._point(dev, st, rng, vin)
             if all(ha.crossed(st["points"], ch, c.thr) for ch in self._live):
+                break
+            if any(d["clip"] for d in st["points"][-1]["ch"].values()):
+                # on the HS3's largest range: a higher level cannot be read either (R23-06)
+                for ch in self._live:
+                    if not ha.crossed(st["points"], ch, c.thr):
+                        st["capped"][ch] = "input"
                 break
             cap = self._vin_cap()
             if vin >= cap * 0.999 or len(st["points"]) >= MAX_POINTS:
@@ -406,7 +409,7 @@ def env_point(st, ch, thr):
     """The point of a stage shown in the envelope plot and giving the droop: the lowest drive
     that reaches the threshold (the burst just clipping, where the supply's sag shows in the
     output), else the highest drive."""
-    pts = [p for p in st["points"] if ch in p["ch"]]
+    pts = ha.valid(st["points"], ch)
     if not pts:
         return None
     above = [p for p in pts if p["ch"][ch]["thd"] >= thr]
@@ -418,6 +421,9 @@ def _capped_text(why, cont, snap):
     lim = snap["max_power"] * (1 if cont else BURST_CAP)
     if why == "generator":
         return "not reached: the generator limit came first"
+    if why == "input":
+        return ("not reached: an HS3 input clipped first (use a 1:10 probe, factor 10 on the "
+                "Amplifier tab)")
     return f"not reached up to {fmt_w(lim)}" + ("" if cont else " (2 × Max. output power)")
 
 
@@ -462,7 +468,7 @@ def summary_html(snap, ref=None):
         if any(d["clip"] for st in snap["stages"] for p in st["points"]
                for c2, d in p["ch"].items() if c2 == ch):
             lines.append("&nbsp;&nbsp;<b style='color:#cc0000'>⚠ the scope's range clipped "
-                         "on some captures</b>")
+                         "on some captures</b> (left out of the result)")
     for ch in snap.get("dead", []):
         lines.append(f"<b style='color:#cc0000'>CH{ch + 1}: no signal</b> (check the wiring)")
     lines.append("<span style='color:#666666'>Burst: 20 ms of the tone, 480 ms at −20 dB "

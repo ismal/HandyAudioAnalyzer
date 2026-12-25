@@ -113,18 +113,15 @@ class DriveWorker(StepWorker):
         super().__init__(cfg)
         self._p_per_v2 = None        # the last step's power (limit) per generator V pk²
 
-    def _adopt_limit(self):
+    def _check_pending(self, pending):
         """As StepWorker, but a changed Load ends the run, as in the other power runs: the
         steps before it keep the power into the old load, and the next was aimed with it, up
         to twice Max. output power (review OD22-2)."""
-        with self._lock:
-            load = self._pending.pop("load", None)
-        changed = super()._adopt_limit()
+        load = pending.pop("load", None)
         old = self.cfg.load
         if load is not None and old and abs(load - old) > 1e-9 * max(1.0, abs(old), abs(load)):
             raise LoadChanged(f"load changed from {old:g} Ω to {load:g} Ω (Amplifier tab): "
                               "measurement stopped, start again")
-        return changed
 
     def _drive_cap(self):
         """The highest drive allowed now: the generator limit, and the level for Max. output

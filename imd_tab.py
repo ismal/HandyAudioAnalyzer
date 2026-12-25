@@ -814,8 +814,12 @@ class ImdWorker(QThread):
                     # at a low level with 2 averages these pass 10 % on a clean amplifier, and
                     # the sweep ended there (external review, point 8)
                     v = max(chans[ch]["as_read"] for ch in live)
-                    if any(point["clip"][ch] for ch in outs):
-                        self.status.emit(f"Done: the HS3 input clipped at {fmt_w(p_act)}."
+                    # CH1 too in reference mode: it is taken out of CH2 (R23-08)
+                    if any(point["clip"]):
+                        where = " and ".join(f"CH{ch + 1}" for ch in (0, 1)
+                                             if point["clip"][ch])
+                        self.status.emit(f"Done: the HS3 input clipped at {fmt_w(p_act)} "
+                                         f"({where})."
                                          + self._note())
                         return
                     if v > SWEEP_STOP:
@@ -1625,7 +1629,8 @@ class ImdTab(QWidget):
                             w.writerow([names[ch], p["p"][ch], p["gen_vpk"], ia.pct(v),
                                         ia.db(v), "no signal" if ch in (p.get("dead") or ())
                                         else "yes" if ok else "upper limit",
-                                        "yes" if p["clip"][ch] else "no"])
+                                        "yes" if p["clip"][ch] or r["reference"]
+                                        and p["clip"][0] else "no"])
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return

@@ -240,11 +240,18 @@ def power_w(v1_pk, load):
     return v1_pk ** 2 / (2 * load)
 
 
+def valid(points, ch):
+    """The points that tell something about channel ch, in order of drive: not those that
+    clipped the HS3's input, whose THD is not the amplifier's (R23-06)."""
+    return sorted((p for p in points if ch in p["ch"] and not p["ch"][ch].get("clip")),
+                  key=lambda p: p["vin"])
+
+
 def power_at(points, ch, thr):
     """Power (W) of channel ch where THD first reaches thr (%): log-log interpolation between
     the last point below and the first at or above it, the points taken in order of drive.
     None when no point reaches thr, or the first one already does (no point below)."""
-    pts = sorted((p for p in points if ch in p["ch"]), key=lambda p: p["vin"])
+    pts = valid(points, ch)
     for k, p in enumerate(pts):
         d = p["ch"][ch]
         if d["thd"] >= thr:
@@ -263,7 +270,7 @@ def power_at(points, ch, thr):
 
 def bracket(points, ch, thr):
     """(vin below, vin at/above) around the first crossing of thr for channel ch, or None."""
-    pts = sorted((p for p in points if ch in p["ch"]), key=lambda p: p["vin"])
+    pts = valid(points, ch)
     for k, p in enumerate(pts):
         if p["ch"][ch]["thd"] >= thr:
             return (pts[k - 1]["vin"], p["vin"]) if k else None
@@ -271,7 +278,7 @@ def bracket(points, ch, thr):
 
 
 def crossed(points, ch, thr):
-    return any(ch in p["ch"] and p["ch"][ch]["thd"] >= thr for p in points)
+    return any(p["ch"][ch]["thd"] >= thr for p in valid(points, ch))
 
 
 def headroom_db(p_burst, p_cont):

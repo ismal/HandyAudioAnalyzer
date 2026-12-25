@@ -624,11 +624,14 @@ class DistortionTab(QWidget):
             self.worker.request_reset()
 
     def shutdown(self):
+        """Stop and release the HS3; False while the worker still runs (a window closed then
+        would take a running thread with it; R23-13)."""
         if self.worker is not None and self.worker.isRunning():
             self.worker.stop()
             if not self.worker.wait(10000):
-                return              # still holds the HS3: don't hand the guard out
+                return False        # still holds the HS3: don't hand the guard out
         self._release()
+        return True
 
     def _release(self):
         if self._holding and self.busy is not None:

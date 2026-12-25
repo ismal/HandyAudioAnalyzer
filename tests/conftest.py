@@ -1,7 +1,15 @@
 """Shared pytest set-up for all test files."""
 import gc
+import os
+import sys
 
 import pytest
+
+# Qt's offscreen platform has no fonts of its own: without them every text is measured wrong and
+# six layout tests failed (R23-17). Before any test file makes its QApplication
+if sys.platform == "win32":
+    os.environ.setdefault("QT_QPA_FONTDIR",
+                          os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"))
 
 
 @pytest.fixture(autouse=True)

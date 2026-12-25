@@ -381,10 +381,15 @@ class StepWorker(QThread):
     def set_power(self, power):
         self._push(power=power)
 
+    def _check_pending(self, pending):
+        """For the workers that refuse a change: sees every value before it is adopted, all
+        taken in one go (a load pushed between two reads slipped through; R23-07)."""
+
     def _adopt_limit(self):
         """Take over pending settings pushed mid-run; True when something changed."""
         with self._lock:
             pending, self._pending = self._pending, {}
+        self._check_pending(pending)
         changed = False
         for key, value in pending.items():
             if getattr(self.cfg, key, None) != value:

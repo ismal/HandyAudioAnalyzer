@@ -18,9 +18,11 @@ TITLE = "# FFT reference spectrum"
 # (name in the file, key in the slot's data) of the numbers
 _ACQ = (("Sample rate", "fs", "Sa/s"), ("Record length", "n", "samples"),
         ("Bin width", "df", "Hz"), ("Noise bandwidth of the window", "enbw", "bins"))
+IN_VOLTS = "The levels in this file are in volts; a reference needs them in dB."
 MAX_DB = 1000                       # no level is further from 0 dB (an empty bin: -300 dBV)
 # column names of other programs, in lower case
 _FREQ = re.compile(r"freq|fréq|^f\b|^[km]?hz\b")
+_VOLTS = r"(?<![a-z0-9])[nuµμmk]?v(rms|pk|pp|p-p|eff)?(\^2|²)?(?![a-z0-9])|volt"
 _LEVEL = re.compile(r"level|pegel|niveau|ampl|magn|\bmag|db|spl|gain")
 
 
@@ -58,6 +60,10 @@ def load(path):
     joined = delim is None and len(names) != n
     if joined:
         names = [" ".join(names)]                      # spaces in the names: only the unit
+        # … and the first unit is the level column's (R23-10)
+        unit = re.search(_VOLTS + "|db", names[0])
+        if unit and unit[0] != "db":
+            raise ValueError(IN_VOLTS)
     fi, li = _columns(names, n)
     if joined:                                         # and no column's place (review DS22-4)
         fi, li = 0, 1
@@ -131,8 +137,10 @@ def _table(rows):
     """(column names in lower case, index of the first row of numbers, this program's own)."""
     low = [[c.strip().lower() for c in r] for r in rows]
     own = next((i for i, r in enumerate(low) if "frequency_hz" in r and "level_dbv" in r), None)
-    if own is not None:
-        return low[own], own + 1, True
+    if own is not None:                 # another program may name its columns so too: this
+        # one always writes the fundamental above them (R23-15)
+        ours = any(r[0].startswith(("fundamental", TITLE.lower())) for r in low[:own])
+        return low[own], own + 1, ours
     starts = [i for i, r in enumerate(rows) if sum(map(_is_number, r)) > 1]
     if not starts:
         raise ValueError("No spectrum in this file: no rows with a frequency and a level.")
@@ -162,8 +170,8 @@ def _columns(names, n):
     if li is None:
         li = free[0]
     name = names[li] if li < len(names) else ""
-    if "db" not in name and re.search(r"\b[mµ]?v(rms)?\b|volt", name):
-        raise ValueError("The levels in this file are in volts; a reference needs them in dB.")
+    if "db" not in name and re.search(_VOLTS, name):
+        raise ValueError(IN_VOLTS)
     return fi, li
 
 

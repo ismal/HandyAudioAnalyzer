@@ -450,6 +450,7 @@ class PowerSweepWorker(QThread):
         self.cfg = cfg
         self._stop = False
         self.reasons = []
+        self.safety_stop = ""         # why the run had to end for safety; the sequence stops too
         self._lock = threading.Lock()
         self._gen_limit = None
         self._pending_max_power = None
@@ -646,6 +647,8 @@ class PowerSweepWorker(QThread):
                     break                # Load changed mid-run: refuse and stop
                 if self._limit_lowered and reason.startswith("generator limit"):
                     break                # lowered mid-run: the ramp cannot go on safely
+                if self.safety_stop:
+                    break                # more power than allowed: no further frequency
             self.status.emit("Stopped" if self._stop else "Done — " + "; ".join(
                 f"{fmt_freq(f)}: {'⚠ ' if r and not r.startswith('stopped') else ''}{r}"
                 for f, r in self.reasons))
@@ -771,6 +774,7 @@ class PowerSweepWorker(QThread):
         while not self._stop:
             was_pk = self._applied_pk
             lim = self._adopt_gen_limit(dev)
+            max_p = c.max_power                 # the limit this step is aimed under
             if self._load_error:
                 return self._load_error
             if self._applied_pk < was_pk:
@@ -895,6 +899,11 @@ class PowerSweepWorker(QThread):
                 end = "an input clipped (output above the HS3 range)"
             else:
                 end = self._thd_done(p, chs)
+            if not end and last_power > max(max_p, c.max_power) * 1.05:
+                # not the ramp's normal end: the amplifier gave more than was asked for
+                # (R23-03). A limit lowered meanwhile is no such case
+                end = self.safety_stop = (f"output {fmt_w(last_power)} above the max. output "
+                                          f"power {fmt_w(c.max_power)} (Amplifier tab)")
             if not end and last_power > c.max_power * 1.05:
                 end = f"power limit {fmt_w(c.max_power)} reached"
             if not end and power_clamped:

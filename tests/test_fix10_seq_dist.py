@@ -72,6 +72,9 @@ class _Setup:
     def dut_notes(self):
         return ""
 
+    def mains_hz(self):
+        return 50.0
+
     def gen_limit_vpk(self):
         return 12.0
 

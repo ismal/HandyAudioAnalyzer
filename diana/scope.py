@@ -17,8 +17,11 @@ from dataclasses import dataclass, field
 import numpy as np
 
 try:
-    from hs3_common import generator_off, hw_range, probe_factors, ramp_down
+    from hs3_common import (GENERATOR_STUCK, generator_off, hw_range, probe_factors,
+                            ramp_down)
 except ImportError:                     # diana used on its own
+    GENERATOR_STUCK = "The generator could not be switched off."
+
     def probe_factors():
         return (1.0, 1.0)
 
@@ -250,7 +253,8 @@ class HS3Scope(_Base):
         else:
             # ramp down first, as close() does: unticking the generator during a run must
             # not stop a full-power sine abruptly (click into the speaker, review DPF-8)
-            generator_off(gen)
+            if not generator_off(gen):          # never measured as 'off' (R23-04)
+                raise RuntimeError(GENERATOR_STUCK)
             self._amp_on = None
         self.cur = dict(fs=fs, N=N, ranges=ranges, res=s.resolution, gf=gf, M=M, key=s.key())
         self.drive_lowered = False                  # the generator plays what s says

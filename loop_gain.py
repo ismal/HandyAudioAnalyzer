@@ -110,6 +110,8 @@ E12 = (1.0, 1.2, 1.5, 1.8, 2.2, 2.7, 3.3, 3.9, 4.7, 5.6, 6.8, 8.2)
 RESONANCE_RISE_DB = 1.0     # what-if: |T| rising more than this at the HF resonance warns …
 GM_DROP_DB = 0.5            # … when the HF gain margin falls by more than this as well
 STEP_FIT_MIN = 0.05         # fit_step_r: points where the network changes T by at least this
+GAP_RATIO = 1.3             # wide_gaps: several points missing over more than this …
+GAP_RATIO_1 = 2.5           # … or a single one over more than this are not drawn across
 OPEN = math.inf             # the impedance of an open load (no load)
 
 _LEVELS = ("good", "unknown", "marginal", "poor")    # verdict severity, worst last
@@ -186,9 +188,23 @@ def known_gap(f, v):
     return (float(f[i[far[0]]]), float(f[i[far[-1] + 1]])) if len(far) else None
 
 
-def interp_t(f, T, f_new, outside=np.nan):
+def wide_gaps(f, T):
+    """[(from, to)]: the valid points on either side of each place where T was measured but
+    is not valid (NaN), too wide to be drawn across: more than one point is missing over
+    more than GAP_RATIO, or one over more than GAP_RATIO_1 (R23-09)."""
+    f = np.asarray(f, float).ravel()
+    ok = np.isfinite(np.asarray(T, complex).ravel()) & np.isfinite(f) & (f > 0)
+    good, bad = np.unique(f[ok]), np.unique(f[~ok & np.isfinite(f) & (f > 0)])
+    n = np.searchsorted(bad, good[1:]) - np.searchsorted(bad, good[:-1], side="right")
+    return [(float(a), float(b)) for a, b, k in zip(good[:-1], good[1:], n)
+            if k and b > a * (GAP_RATIO_1 if k == 1 else GAP_RATIO)]
+
+
+def interp_t(f, T, f_new, outside=np.nan, gaps=False):
     """T at f_new: |T| in dB and the unwrapped phase, each linear in log f between the valid
-    points; `outside` (NaN) beyond the sweep."""
+    points; `outside` (NaN) beyond the sweep. gaps: NaN inside wide_gaps, not a line across
+    them."""
+    holes = wide_gaps(f, T) if gaps else ()
     f, T = _clean(f, T)
     f_new = np.asarray(f_new, float)
     out = np.full(f_new.shape, outside, dtype=complex)
@@ -200,6 +216,8 @@ def interp_t(f, T, f_new, outside=np.nan):
     mag = np.interp(x, lf, _db(T))
     ph = np.interp(x, lf, np.unwrap(np.angle(T)))
     out[inside] = 10 ** (mag / 20) * np.exp(1j * ph)
+    for a, b in holes:
+        out[(f_new > a * (1 + 1e-9)) & (f_new < b * (1 - 1e-9))] = np.nan
     return out
 
 
@@ -394,6 +412,7 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     Values that do not exist are None. polarity_check=False (the divider foot, where the phase
     at f_ref can come from an Rk/Rfb error; review FL11-2): a positive polarity is reported
     but does not make the verdict 'poor' or ask to swap the leads."""
+    holes = wide_gaps(f, T)
     f, T = _clean(f, T)
     out = _empty_result(f_ref)
     if len(f) < 2:
@@ -429,6 +448,16 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     # crossovers |T| = 1 and phase crossings ±180° + k·360°
     dph = np.abs(np.diff(ph))
     fragile = dph > PHASE_STEP_MAX
+    # a wide part without valid points where |T| may pass 1: no verdict from a line drawn across
+    # it (R23-09)
+    unseen = {"hf": [], "lf": []}
+    for a, b in holes:
+        i = int(np.searchsorted(f, a * (1 - 1e-9)))
+        if min(mag[i], mag[i + 1]) < 6.0 and max(mag[i], mag[i + 1]) > COVERAGE_DB:
+            fragile[i] = True
+            for side, there in (("hf", b > f_ref), ("lf", a < f_ref)):
+                if there:
+                    unseen[side].append((a, b))
     xs = []
     for i in _level_segments(mag, 0.0):
         t = -mag[i] / (mag[i + 1] - mag[i])
@@ -471,6 +500,8 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     risky = fragile & near1
     if risky.any():
         for i in np.nonzero(risky)[0]:
+            if any(a <= f[i] * (1 + 1e-9) and f[i + 1] <= b * (1 + 1e-9) for a, b in holes):
+                continue                        # said below
             warnings.append(f"The phase changes by {dph[i]:.0f}° between {fmt_freq(f[i])} and "
                             f"{fmt_freq(f[i + 1])} where |T| is near 1: add points there "
                             "(the unwrapping is uncertain).")
@@ -503,6 +534,16 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     levels = []
     for name, s in (("hf", hf), ("lf", lf_side)):
         s["verdict"], s["reasons"] = _side_verdict(name, s)
+        for a, b in unseen[name]:
+            why = (f"{name.upper()}: no valid points between {fmt_freq(a)} and {fmt_freq(b)}, "
+                   "where |T| passes near 1: the margins there cannot be told. Measure again.")
+            warnings.append(why)
+            if s["verdict"] in ("good", "marginal", "none"):
+                s["verdict"], s["reasons"] = "unknown", [why]
+                s["ms_db"] = s["f_ms_hz"] = None        # its peak may lie there
+                for at, val in (("fc_hz", "pm_deg"), ("f180_hz", "gm_db")):
+                    if s[at] is not None and a <= s[at] <= b:
+                        s[at] = s[val] = None
         reasons += s["reasons"]
         if s["verdict"] != "none":
             levels.append(s["verdict"])
@@ -1142,7 +1183,8 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
     blind = sum(not r["known"] for r in rows)
     if gap is not None:
         why = (f"Zs is not known between {fmt_freq(gap[0])} and {fmt_freq(gap[1])} (the loads "
-               "of the two runs differ too little there): measure one run open and one at 8 Ω")
+               "of the two runs differ too little there, or points are missing): measure one run "
+               "open and one at 8 Ω")
     elif blind:
         top = (f"up to {fmt_freq(zs_top)} only" if math.isfinite(zs_top) else
                "nowhere in this sweep")

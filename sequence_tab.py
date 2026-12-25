@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 import settings_store
 import theme
 from levels import PowerSpin
-from dut_info import dut_rows
+from dut_info import dut_rows, info_rows, naming
 from hs3_common import GENERATOR_STUCK, Aborted, driver_error, generator_stuck
 from power_tab import MIN_GAIN, fmt_w
 from thd_tab import CH_COLORS
@@ -708,6 +708,41 @@ class SequenceTab(QWidget):
         if self._view is not None:
             self._show(None)
 
+    # ------------------------------------------------------------------ device and limits
+    _waiting = False                    # the wiring message waits for another measurement
+    _setup0 = _setup_last = None        # _setup_now() at the start / at the last step
+
+    def _setup_now(self):
+        """The Amplifier tab's settings that the report names: {words: text}."""
+        s = self.setup
+        if s is None:
+            return None
+        return {"device": s.dut_name(), "notes": s.dut_notes(),
+                "load": f"{s.load_ohm():g} Ω", "rated": f"{s.rated_w():g} W",
+                "mains": f"{s.mains_hz():g} Hz", "max. output power": f"{s.max_power_w():g} W",
+                "generator limit": f"{s.gen_limit_vpk():g} V pk"}
+
+    def _setup_report(self):
+        """The settings the sequence was started with: another name typed in meanwhile is
+        that of the next amplifier (R23-11). Notes added under the same name count."""
+        now, old = self._setup_now(), self._setup0
+        if old is None or now is None:
+            return now
+        return {**old, "notes": now["notes"]} if now["device"] == old["device"] else old
+
+    def _setup_changed(self):
+        """What was changed on the Amplifier tab since the last step, in words."""
+        old, now = self._setup_last, self._setup_now()
+        self._setup_last = now
+        if old is None or now is None:
+            return ""
+        return ", ".join(f"{k} {old[k] or '(none)'} → {now[k] or '(none)'}" for k in now
+                         if now[k] != old[k] and k != "notes")
+
+    def _rows(self):
+        s = self._setup_report()
+        return dut_rows(None) if s is None else info_rows(s["device"], s["notes"])
+
     # ------------------------------------------------------------------ sequence
     def is_running(self):
         return self._active or (self.thump_worker is not None and self.thump_worker.isRunning())
@@ -753,7 +788,9 @@ class SequenceTab(QWidget):
         self._stamp = stamp
         self._queue, self._i, self._group = queue, 0, None
         self._records = []
+        self._setup0 = self._setup_last = self._setup_now()
         self._gain = None
+        self._waiting = False
         self._active, self._stopping = True, False
         self._sim = self.simulate.isChecked()
         self._test_power = min(self.power.value(),
@@ -810,12 +847,24 @@ class SequenceTab(QWidget):
             return
         while not self._stopping and self._i < len(self._queue):
             key, title, group, attr, _ = self._queue[self._i]
+            if generator_stuck():       # no rewiring under signal, nor a step (SH22-2, R23-01)
+                self.main.tabs.setCurrentWidget(self)
+                self._log(f"✗ <b>Sequence stopped</b>: {GENERATOR_STUCK}")
+                self._stopping = True
+                break
             if group != self._group:
                 self.main.tabs.setCurrentWidget(self)
-                if generator_stuck():                    # no rewiring under signal (SH22-2)
-                    self._log(f"✗ <b>Sequence stopped</b>: {GENERATOR_STUCK}")
-                    self._stopping = True
-                    break
+                if any(t is not self and t.is_running() for t in self.main._measuring_tabs()):
+                    # started by hand beside the sequence: it may drive the amplifier, and
+                    # the message asks to change the wiring (R23-02)
+                    if not self._waiting:
+                        self._waiting = True
+                        self._log("Waiting before the change of wiring: another measurement is "
+                                  "still running. Stop it on its tab, or let it end.")
+                    self.status.setText("Waiting for another measurement to end…")
+                    self._later(300)
+                    return
+                self._waiting = False
                 run = self._run
                 ans = self._ask_wiring(title, WIRING[group])
                 # the sequence may have been stopped (and even finished, by a _next queued
@@ -1026,10 +1075,17 @@ class SequenceTab(QWidget):
             # a warning kept in the summary or note, with a bare 'Done' status: the step
             # must not count as done (review SEQ4-4)
             st = f"{st} · ⚠ see the summary" if st else "⚠ see the summary"
+        # the worker's own word that the run had to end for safety, whatever its status says
+        safety = getattr(getattr(tab, "worker", None), "safety_stop", "")
+        stuck = generator_stuck()
+        if stuck:                                # (R23-01)
+            st = f"{st} · ⚠ {GENERATOR_STUCK}" if st else f"⚠ {GENERATOR_STUCK}"
         if self._stopping:
             state = "stopped"
+        elif stuck:
+            state = "failed"
         else:
-            state = "done" if step_ok(st) else "check"
+            state = "done" if step_ok(st) and not safety else "check"
         # the measured gain is usable even when the step is marked 'check' (e.g. the benign
         # "Not measured at 1 W" note, or a polarity/balance warning, review XS6-3)
         if (key == "gain" and state not in ("failed", "stopped")
@@ -1041,9 +1097,11 @@ class SequenceTab(QWidget):
             self._log(f"✗ {html.escape(title)}: result not stored ({html.escape(str(e))})")
         # points clipped on the largest range: a state of the tab, as its status only counts
         # them (external review, point 3)
-        if not self._stopping and (step_halts(st) or getattr(tab, "clipped_points", 0)):
-            self._log(f"✗ <b>Sequence stopped</b> after {html.escape(title)}: check the "
-                      "amplifier and the message on that tab before going on.")
+        if not self._stopping and (stuck or safety or step_halts(st)
+                                   or getattr(tab, "clipped_points", 0)):
+            self._log(f"✗ <b>Sequence stopped</b> after {html.escape(title)}: "
+                      + (GENERATOR_STUCK if stuck else "check the amplifier and the message on "
+                         "that tab before going on."))
             self._stopping = True
         self._restore_settings()
         self._i += 1
@@ -1053,7 +1111,7 @@ class SequenceTab(QWidget):
         key, title, group, attr, widgets = step
         rec = dict(key=key, title=title, group=group, state=state, status=status, dt=dt,
                    note=getattr(self, "_note", "") if tab is not None else "", html="",
-                   image=None, csv=None)
+                   image=None, csv=None, changed=self._setup_changed())
         self._note = ""
         no_result = tab is not None and (
             getattr(tab, "last", 0) is None or getattr(tab, "result", 0) is None)
@@ -1085,8 +1143,12 @@ class SequenceTab(QWidget):
             img = f"{len(self._records) + 1:02d}_{key}.png"
             if tab.grab().save(os.path.join(self.folder, img)):
                 rec["image"] = img
-            rec["csv"] = self._export(tab, key, f"{len(self._records) + 1:02d}_{key}.csv")
+            with naming(self._rows()):
+                rec["csv"] = self._export(tab, key, f"{len(self._records) + 1:02d}_{key}.csv")
         self._records.append(rec)
+        if rec["changed"]:
+            self._log(f"Changed on the Amplifier tab before the end of this step: "
+                      f"{html.escape(rec['changed'])}")
         mark = {"done": "✓", "check": "⚠", "failed": "✗", "skipped": "–", "stopped": "■"}[state]
         self._log(f"{mark} <b>{html.escape(title)}</b> · {state}"
                   + (f" · {dt:.0f} s" if dt else "")
@@ -1144,9 +1206,9 @@ class SequenceTab(QWidget):
 
     # ------------------------------------------------------------------ report
     def _report_html(self, for_pdf=False):
-        s = self.setup
-        name = (s.dut_name() if s else "") or "(no name)"
-        notes = s.dut_notes() if s else ""
+        s = self._setup_report()
+        name = (s["device"] if s else "") or "(no name)"
+        notes = s["notes"] if s else ""
         e = html.escape
         h = [f"<html><head><meta charset='utf-8'><title>Test report – {e(name)}</title>"
              "<style>body{font-family:'Segoe UI',Arial,sans-serif;font-size:10pt;"
@@ -1157,9 +1219,9 @@ class SequenceTab(QWidget):
              f"<p>{self._stamp:%Y-%m-%d %H:%M}" + (" · <b>simulated</b>" if self._sim else "")
              + (f"<br>Notes: {e(notes)}" if notes else "") + "</p>"]
         if s:
-            h.append(f"<p>Load {s.load_ohm():g} Ω · rated {s.rated_w():g} W · mains "
-                     f"{s.mains_hz():g} Hz · max. output power {s.max_power_w():g} W · generator "
-                     f"limit {s.gen_limit_vpk():g} V pk · test power {self._test_power:g} W</p>")
+            h.append(f"<p>Load {s['load']} · rated {s['rated']} · mains {s['mains']} · max. "
+                     f"output power {s['max. output power']} · generator limit "
+                     f"{s['generator limit']} · test power {self._test_power:g} W</p>")
         h.append("<table border='1' cellspacing='0' cellpadding='3'><tr><th>#</th><th>Step</th>"
                  "<th>Result</th><th>Time</th><th>CSV</th></tr>")
         for i, r in enumerate(self._records, 1):
@@ -1175,6 +1237,9 @@ class SequenceTab(QWidget):
             h.append(f"<p><i>Wiring</i>: {WIRING[r['group']]}</p>")
             h.append(f"<p><i>Status</i>: {e(r['state'])}" + (f" – {e(r['status'])}" if r["status"]
                                                                else "") + "</p>")
+            if r.get("changed"):
+                h.append("<p>⚠ Changed on the Amplifier tab before the end of this step: "
+                         f"{e(r['changed'])}</p>")
             if r["note"]:
                 h.append(f"<p>{e(r['note'])}</p>")
             if r["html"]:
@@ -1187,7 +1252,8 @@ class SequenceTab(QWidget):
     def _thump_for_report(self):
         """The thump recorded for the device now named on the Amplifier tab, else None."""
         th = self.thump
-        name = self.setup.dut_name() if self.setup else ""
+        s = self._setup_report()
+        name = s["device"] if s else ""
         if th is None or th.get("device", "") != name:
             return None
         # a simulated thump never goes into the report of a real sequence (nor the reverse)
@@ -1219,7 +1285,7 @@ class SequenceTab(QWidget):
         with open(os.path.join(self.folder, "summary.csv"), "w", newline="",
                   encoding="utf-8") as fh:
             w = csv.writer(fh)
-            w.writerows(dut_rows(self.setup))
+            w.writerows(self._rows())
             w.writerow(["step", "title", "result", "status", "seconds", "csv", "image"])
             for r in self._records:
                 w.writerow([r["key"], r["title"], r["state"], r["status"], f"{r['dt']:.1f}",

@@ -260,7 +260,7 @@ def test_dpf7_hs3_fetch_gives_up_after_the_deadline(monkeypatch):
 # --------------------------------------------------------------------------- #
 def test_dpf8_generator_off_in_configure_ramps_down(monkeypatch):
     calls = []
-    monkeypatch.setattr(S, "generator_off", lambda gen: calls.append(gen))
+    monkeypatch.setattr(S, "generator_off", lambda gen: calls.append(gen) or True)
     sc = _hs3()
     sc.configure(HwSettings(N=4096, gen_on=True, coherent=False, gen_amp=2.0))
     assert sc.gen.is_running and sc._amp_on == 2.0

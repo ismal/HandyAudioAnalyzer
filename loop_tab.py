@@ -3432,7 +3432,7 @@ class LoopTab(QWidget):
         la, lb = run_load(pa), run_load(pb)
         fa, Ta, ca = self._net_t(pa, na)
         fb, Tb, cb = self._net_t(pb, nb)
-        Tb_a = lg.interp_t(fb, Tb, fa)
+        Tb_a = lg.interp_t(fb, Tb, fa, gaps=True)
         za, zb = load_z(fa, la), load_z(fa, lb)
         with np.errstate(divide="ignore", invalid="ignore"):
             same = np.nanmax(np.abs(np.where(np.isinf(za), 0, 1 / np.where(np.isinf(za), 1, za))
@@ -3443,7 +3443,7 @@ class LoopTab(QWidget):
                           f"({load_text(la)}): Zs needs two different loads")
         with np.errstate(divide="ignore", invalid="ignore"):
             zs, _ = lg.zs_from_loads(Ta, za, Tb_a, zb)
-        zs = lg.interp_t(fa, zs, f)
+        zs = lg.interp_t(fa, zs, f, gaps=True)
         # NaN where one of the runs has no valid point: Zs is not known there, not 0 (review
         # FL20-1)
         note = f"Zs from {na} ({load_text(la)}) and {nb} ({load_text(lb)}){ca}{cb}"
@@ -3456,7 +3456,9 @@ class LoopTab(QWidget):
             return None, (f"{na} and {nb} have no valid points at the same frequencies in the "
                           "sweep shown, or loads that differ too little: measure both with the "
                           "same Start and Stop, one open and one at 8 Ω")
-        return zs, note + f", known from {fmt_freq(rng[0])} to {fmt_freq(rng[1])} only"
+        gap = lg.known_gap(f, zs)
+        return zs, (note + f", known from {fmt_freq(rng[0])} to {fmt_freq(rng[1])} only"
+                    + (f", not between {fmt_freq(gap[0])} and {fmt_freq(gap[1])}" if gap else ""))
 
     def _analyse(self):
         """Margins of the shown sweep (corrected for the opened loop when asked), then the
@@ -3989,9 +3991,9 @@ class LoopTab(QWidget):
             if holes:
                 a["ms_db"] = None
                 cmp_["warnings"].append(
-                    f"Zs is not known between {fmt_freq(gap[0])} and {fmt_freq(gap[1])} (the "
-                    "loads of the two runs differ too little there): measure one run open and "
-                    "one at 8 Ω.")
+                    f"Zs is not known between {fmt_freq(gap[0])} and {fmt_freq(gap[1])} (points "
+                    "missing in a run, or the two loads differ too little there): measure one run "
+                    "open and one at 8 Ω.")
             out = [f"{_fmt(a[s]['end_db'], '.1f', ' dB')} at {fmt_freq(a[s]['end_hz'])}"
                    for s in sides]
             if out:

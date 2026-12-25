@@ -37,8 +37,8 @@ import time
 
 import numpy as np
 
-from hs3_common import (HS3_FS_MAX, Aborted, close_instrument, halt, hw_range, probe_factors,
-                        real_limits)
+from hs3_common import (GENERATOR_STUCK, HS3_FS_MAX, Aborted, close_instrument,
+                        generator_stuck, halt, hw_range, probe_factors, real_limits)
 from si_units import fmt_freq
 
 
@@ -212,6 +212,9 @@ def unwrap_deg(phases, freqs=None, ref_hz=1e3, top=90.0):
 # --------------------------------------------------------------------------- #
 # Hardware backend
 # --------------------------------------------------------------------------- #
+CAPTURE_GRACE_S = 5.0      # a capture later than this after its record's end has failed
+
+
 class HS3:
     rate_grid = True                  # the driver sets sample_rate_max / 2^k
 
@@ -330,11 +333,21 @@ class HS3:
         scp.sample_rate = fs
         scp.record_length = n
         fs = scp.sample_rate               # read back actual values
+        # the record, the wait for a trigger and the driver's time: past that the instrument
+        # has stopped answering, with the generator still on (second external review, R23-05)
+        trig = getattr(getattr(scp, "trigger", None), "timeout", 0) or 0
+        deadline = time.monotonic() + n / max(fs, 1e-9) + max(trig, 0) + CAPTURE_GRACE_S
         scp.start()
         while not scp.is_data_ready:
             if self.should_stop is not None and self.should_stop():
                 halt(scp)
                 raise Aborted
+            if time.monotonic() > deadline:
+                halt(scp)
+                raise RuntimeError(
+                    f"The HS3 delivered no data {CAPTURE_GRACE_S:g} s after the end of the "
+                    "record: measurement stopped. Start again; if it persists, unplug and "
+                    "reconnect the HS3.")
             time.sleep(0.005)
         # a trigger that timed out starts the record anywhere in the generator's period:
         # its phase is not valid in stereo mode (measure_point counts these)
@@ -797,7 +810,8 @@ def sweep(dev, args):
                   f"(Vin {r['vin_pk']:.3f} Vpk, ranges {r['range_ch1']}/{r['range_ch2']} V)"
                   + clip)
     finally:
-        dev.close()
+        if dev.close() is False:            # main() then exits with 1 (R23-12)
+            print(f"WARNING: {GENERATOR_STUCK}", file=sys.stderr)
 
     # unwrap phase across the sweep so it doesn't jump at +-180°
     ph = unwrap_deg([r["phase_deg"] for r in results], [r["freq_hz"] for r in results])
@@ -877,6 +891,8 @@ def main():
     save_csv(results, args.out + ".csv")
     print(f"Saved {args.out}.csv")
     plot(results, args.out + ".png", show=not args.no_show)
+    if generator_stuck():
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -211,7 +211,7 @@ def _below(p, ch):
 
 MISS_CAUSES = (("an input clipped", "an input clipped"),
                ("output no longer", "the output no longer followed the drive"),
-               ("power limit", "power limit"), ("generator limit", "generator limit"),
+               ("power limit", "power limit"), ("output ", "power limit"), ("generator limit", "generator limit"),
                ("no THD", "no harmonic in the band"), ("load changed", "load changed"))
 
 
@@ -539,8 +539,9 @@ class FreqSweepWorker(PowerSweepWorker):
                 return (f"⚠ {fmt_freq(f_act)}: generator limit {c.gen_limit:g} V pk "
                         "reached")
             if pw > c.max_power * 1.05:
-                return (f"{fmt_freq(f_act)}: output {fmt_w(pw)} above the max. output power "
-                        f"{fmt_w(c.max_power)} (Amplifier tab)")
+                self.safety_stop = (f"{fmt_freq(f_act)}: output {fmt_w(pw)} above the max. "
+                                    f"output power {fmt_w(c.max_power)} (Amplifier tab)")
+                return self.safety_stop
             if any(p["clip"]):
                 return f"{fmt_freq(f_act)}: an input clipped"
             if finite_max(p["thd"][ch] for ch in chs) > c.max_thd:
@@ -642,7 +643,8 @@ class FreqSweepWorker(PowerSweepWorker):
             reasons.append(reason)
             if reason.startswith("load changed"):
                 return f"⚠ {reason}"
-            if self._limit_lowered and reason.startswith("generator limit"):
+            if self.safety_stop or (self._limit_lowered
+                                    and reason.startswith("generator limit")):
                 return f"⚠ {fmt_freq(f)}: {reason}"
             # a ramp stopped by a limit warns in the final status too, also when the limit
             # was already in force at Start (review FFT7-3), and so does one stopped by a

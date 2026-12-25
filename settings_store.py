@@ -233,6 +233,11 @@ def snapshot(window):
     return snap
 
 
+# a file beside the old one is not allowed (rights), or its longer name is not
+_NO_NEW_FILE = (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOENT, errno.ENAMETOOLONG,
+                errno.EINVAL)
+
+
 def write_whole(path, write):
     """Write a file with write(file name) so that a write that fails half way (full disk,
     power loss) leaves the old file as it was, with the limits in it (review SH19-3): into a
@@ -241,15 +246,23 @@ def write_whole(path, write):
     the new one stays beside it and the message names it (external review, point 15)."""
     # a link stays a link: its target is the file replaced
     dest = os.path.realpath(path) if os.path.islink(path) else path
-    tmp = f"{dest}.{os.getpid()}.tmp"
-    try:
-        open(tmp, "wb").close()
-    except OSError as e:
-        if e.errno == errno.ENOSPC:
-            e.filename = path           # the user's file, not the one beside it
-            raise
-        write(path)                     # no new file allowed here: only the old way is left
-        return
+    # a name of its own for every save: one kept after a failed save is the only complete copy
+    # (R23-14)
+    for k in range(1000):
+        tmp = f"{dest}.{os.getpid()}{f'-{k}' if k else ''}.tmp"
+        try:
+            open(tmp, "xb").close()
+            break
+        except FileExistsError:
+            continue
+        except OSError as e:
+            if e.errno not in _NO_NEW_FILE:
+                e.filename = path       # the user's file, not the one beside it
+                raise
+            write(path)                 # no new file allowed here: only the old way is left
+            return
+    else:
+        raise OSError(errno.EEXIST, "Too many .tmp files beside it: delete them", path)
     keep = False
     try:
         write(tmp)

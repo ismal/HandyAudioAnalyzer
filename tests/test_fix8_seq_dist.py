@@ -160,6 +160,7 @@ def test_amp8_8_stop_while_wiring_dialog_open_starts_nothing(app, finished):
 
     seq.main = SimpleNamespace(
         statusBar=lambda: SimpleNamespace(showMessage=lambda *a: None),
+        _measuring_tabs=lambda: [],
         tabs=SimpleNamespace(setCurrentWidget=lambda w: None), square=FakeTab())
     seq._finish = lambda: finished_calls.append(1)
     seq._configure_step = lambda key, tab: ""
