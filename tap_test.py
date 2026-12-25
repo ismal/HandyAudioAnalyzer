@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+import hum_analysis as ha
 import tap_analysis as ta
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, halt, no_test_signal, wait
@@ -45,6 +46,7 @@ import theme
 FS = ta.FS
 N_REC = ta.N_REC
 PRE_S = ta.PRE_S
+MIN_LEVEL_STEPS = 4         # the trigger level is at least so many steps of the converter
 IDLE_RECORDS = 2            # idle noise: two records
 IDLE_RANGE = 0.8            # ... on ±0.8 V with Auto range
 TAP_RANGE_X = 40.0          # Auto: a range of at least 40 x the trigger level ...
@@ -367,6 +369,14 @@ class TapWorker(QThread):
         for i, ch in enumerate(chs):
             vals = [ta.idle_noise(r[i], fs) for r in recs]
             out[ch] = (math.sqrt(np.mean([v[0] ** 2 for v in vals])), max(v[1] for v in vals))
+            # a coarse range (a 1:10 probe) that holds the noise within a few converter steps:
+            # it read 0, the trigger level was 0 V, and the last step toggling passed for
+            # crackle at CH2 (review HB23-3)
+            finer = [r for r in self._ranges(dev, ch) if r < rng[ch] * 0.999]
+            if c.range is not None and finer and ha.few_steps([r[i] for r in recs]):
+                raise SettingsError(
+                    f"The idle noise of CH{ch + 1} is too small for the ±{rng[ch]:g} V range (a "
+                    "few steps of the converter): choose a smaller range or Auto.")
         return out, clip
 
     def _measure(self, dev):
@@ -380,7 +390,9 @@ class TapWorker(QThread):
         self.status.emit("Measuring the idle noise (hands off the amplifier)…")
         idle, idle_clip = self._idle(dev, rng, fs)
         rms0, peak0 = idle[chs[0]]
-        level = ta.trigger_level(rms0, peak0, c.factor)
+        # never within the converter's last steps (review HB23-3)
+        level = max(ta.trigger_level(rms0, peak0, c.factor),
+                    MIN_LEVEL_STEPS * 2 * rng[chs[0]] / 65536)
         if c.range is None:                     # Auto: room for the taps above the level
             for ch in chs:
                 want = max(TAP_RANGE_MIN, TAP_RANGE_X * level, 2 * idle[ch][1])
@@ -568,7 +580,7 @@ def summary_html(taps, armed=None, ref=None):
     parts.append(f"<b>{len(taps)} tap{'s' if len(taps) != 1 else ''}</b>"
                  + (" · <i>simulated</i>" if kind == "all"
                     and not (armed and armed.get("simulate")) else "")
-                 + (f" · <span style='color:#c07000'>⚠ {n_sim} simulated, marked (sim.): "
+                 + (f" · <span style='color:#a85400'>⚠ {n_sim} simulated, marked (sim.): "
                     "not measurements of the amplifier</span>" if kind == "some" else ""))
     if worst is not None:
         m = worst["metrics"][main_channel(worst)]
@@ -606,7 +618,7 @@ def summary_html(taps, armed=None, ref=None):
                          "in the reference (or tap in the same order) to compare.")
         if other:
             sim = bool(other[0].get("simulate"))
-            parts.append("<span style='color:#c07000'>⚠ The reference is from "
+            parts.append("<span style='color:#a85400'>⚠ The reference is from "
                          + ("real" if sim else "simulated") + " taps: "
                          + ("simulated" if sim else "real") + " taps are not compared with "
                          "it (" + str(len(other)) + " here). Clear the reference and store "

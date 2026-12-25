@@ -200,6 +200,15 @@ def wide_gaps(f, T):
             if k and b > a * (GAP_RATIO_1 if k == 1 else GAP_RATIO)]
 
 
+def break_at(f, holes, *ys):
+    """(f, *ys) with a NaN put into each y inside every hole (from, to), so that a curve is
+    not drawn across it (review FL23-7)."""
+    f = np.asarray(f, float)
+    at = [int(np.searchsorted(f, b * (1 - 1e-9))) for _, b in holes]
+    return (np.insert(f, at, [math.sqrt(a * b) for a, b in holes]),
+            *(np.insert(np.asarray(y, float), at, np.nan) for y in ys))
+
+
 def interp_t(f, T, f_new, outside=np.nan, gaps=False):
     """T at f_new: |T| in dB and the unwrapped phase, each linear in log f between the valid
     points; `outside` (NaN) beyond the sweep. gaps: NaN inside wide_gaps, not a line across
@@ -267,10 +276,20 @@ def _fmt_db(x):
 # --------------------------------------------------------------------------- #
 # Margins
 # --------------------------------------------------------------------------- #
+def _near_one(f, mag, holes):
+    """{i: hole} for the holes (from, to) = f[i], f[i + 1] inside which |T| may pass 1."""
+    out = {}
+    for a, b in holes:
+        i = int(np.searchsorted(f, a * (1 - 1e-9)))
+        if min(mag[i], mag[i + 1]) < 6.0 and max(mag[i], mag[i + 1]) > COVERAGE_DB:
+            out[i] = (a, b)
+    return out
+
+
 def _empty_side():
     return dict(fc_hz=None, pm_deg=None, f180_hz=None, gm_db=None, gm_low_db=None,
                 f180_low_hz=None, ms_db=None, f_ms_hz=None, unstable=False,
-                conditional=False, coverage_ok=False, end_db=None, end_hz=None,
+                conditional=False, coverage_ok=False, end_db=None, end_hz=None, unseen=[],
                 verdict="unknown", reasons=[], crossovers=[], phase_crossings=[])
 
 
@@ -281,7 +300,32 @@ def _empty_result(f_ref):
                 hf=_empty_side(), lf=_empty_side(), ms=None, ms_db=None, f_ms_hz=None,
                 mt=None, mt_db=None, f_mt_hz=None, encirclements=None, stable=None,
                 conditional=False, crossovers=[], phase_crossings=[], verdict="unknown",
-                reasons=[], warnings=[], swapped=None)
+                reasons=[], warnings=[], swapped=None, holes=[])
+
+
+def _judge_unseen(name, s):
+    """A side with a wide part without valid points where |T| may pass 1 (s["unseen"]): what a
+    line drawn across it gave is taken away, and the verdict is 'unknown' unless the points
+    outside it show a poor loop. Returns the warnings."""
+    def seen(x):
+        return x is not None and not any(a <= x <= b for a, b in s["unseen"])
+    whys = [f"{name.upper()}: no valid points between {fmt_freq(a)} and {fmt_freq(b)}, where "
+            "|T| passes near 1: the margins there cannot be told. Measure again."
+            for a, b in s["unseen"]]
+    if s["unstable"]:
+        poor = sum(p["cw"] for p in s["phase_crossings"]
+                   if p["mag_db"] > 0 and seen(p["f_hz"])) > 0
+    else:
+        poor = (seen(s["fc_hz"]) and s["pm_deg"] < PM_MARGINAL
+                or seen(s["f180_hz"]) and s["gm_db"] < GM_MARGINAL)
+    if not poor:
+        s.update(verdict="unknown", reasons=whys[:1], unstable=False)
+    s["ms_db"] = s["f_ms_hz"] = None                    # its peak may lie there
+    for at, val in (("fc_hz", "pm_deg"), ("f180_hz", "gm_db"), ("f180_low_hz", "gm_low_db")):
+        if not seen(s[at]):
+            s[at] = s[val] = None
+    s["conditional"] = s["conditional"] and s["f180_low_hz"] is not None
+    return whys
 
 
 def _side(name, f, mag, s_db, xs, pcs, f_ref):
@@ -396,7 +440,9 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
                                 unstable, conditional, coverage_ok, end_db / end_hz (|T| at the
                                 sweep end), max_db, verdict, reasons, crossovers (f_hz,
                                 phase_deg, rising, pm_deg, pm_unwrapped, fragile) and
-                                phase_crossings (f_hz, level_deg, mag_db, cw, fragile)
+                                phase_crossings (f_hz, level_deg, mag_db, cw, fragile);
+                                unseen: the holes [(from, to)] where |T| may pass 1
+      holes                     all wide parts without valid points (wide_gaps)
       ms, ms_db, f_ms_hz        max 1/|1+T| and where; mt, mt_db, f_mt_hz the same of |T/(1+T)|
       encirclements             clockwise encirclements of −1 over −∞ … +∞ (closed-loop poles
                                 in the right half-plane when T itself is stable), None when it
@@ -413,8 +459,10 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     at f_ref can come from an Rk/Rfb error; review FL11-2): a positive polarity is reported
     but does not make the verdict 'poor' or ask to swap the leads."""
     holes = wide_gaps(f, T)
+    f_raw, T_raw = np.asarray(f, float), np.asarray(T, complex)
     f, T = _clean(f, T)
     out = _empty_result(f_ref)
+    out["holes"] = holes
     if len(f) < 2:
         out["reasons"] = ["Fewer than two valid points: no margins."]
         return out
@@ -451,13 +499,11 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     # a wide part without valid points where |T| may pass 1: no verdict from a line drawn across
     # it (R23-09)
     unseen = {"hf": [], "lf": []}
-    for a, b in holes:
-        i = int(np.searchsorted(f, a * (1 - 1e-9)))
-        if min(mag[i], mag[i + 1]) < 6.0 and max(mag[i], mag[i + 1]) > COVERAGE_DB:
-            fragile[i] = True
-            for side, there in (("hf", b > f_ref), ("lf", a < f_ref)):
-                if there:
-                    unseen[side].append((a, b))
+    for i, (a, b) in _near_one(f, mag, holes).items():
+        fragile[i] = True
+        for side, there in (("hf", b > f_ref), ("lf", a < f_ref)):
+            if there:
+                unseen[side].append((a, b))
     xs = []
     for i in _level_segments(mag, 0.0):
         t = -mag[i] / (mag[i + 1] - mag[i])
@@ -493,6 +539,13 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     hf = _side("hf", f, mag, s_db, xs, pcs, f_ref)
     lf_side = _side("lf", f, mag, s_db, xs, pcs, f_ref)
     out.update(hf=hf, lf=lf_side)
+    for name, s in (("hf", hf), ("lf", lf_side)):
+        s["verdict"], s["reasons"] = _side_verdict(name, s)
+        s["unseen"] = unseen[name]
+        if s["unseen"]:
+            warnings += _judge_unseen(name, s)
+            # the overall peaks may lie there too (review FL23-7)
+            out.update(ms=None, ms_db=None, f_ms_hz=None, mt=None, mt_db=None, f_mt_hz=None)
 
     # encirclements: crossings left of −1, doubled by the mirror image; told only when the
     # sweep reaches |T| < −10 dB at both ends and the phase there is unwrapped safely
@@ -523,7 +576,7 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
 
     # verdict
     reasons = []
-    if float(np.max(mag)) < 0:
+    if float(np.max(mag)) < 0 and not (hf["unseen"] or lf_side["unseen"]):
         # inside the unit circle everywhere: it cannot encircle −1
         out.update(verdict="none", warnings=warnings, encirclements=0, stable=True,
                    reasons=["No feedback loop gain above 1 (|T| < 0 dB everywhere): check the "
@@ -533,17 +586,6 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
         return out
     levels = []
     for name, s in (("hf", hf), ("lf", lf_side)):
-        s["verdict"], s["reasons"] = _side_verdict(name, s)
-        for a, b in unseen[name]:
-            why = (f"{name.upper()}: no valid points between {fmt_freq(a)} and {fmt_freq(b)}, "
-                   "where |T| passes near 1: the margins there cannot be told. Measure again.")
-            warnings.append(why)
-            if s["verdict"] in ("good", "marginal", "none"):
-                s["verdict"], s["reasons"] = "unknown", [why]
-                s["ms_db"] = s["f_ms_hz"] = None        # its peak may lie there
-                for at, val in (("fc_hz", "pm_deg"), ("f180_hz", "gm_db")):
-                    if s[at] is not None and a <= s[at] <= b:
-                        s[at] = s[val] = None
         reasons += s["reasons"]
         if s["verdict"] != "none":
             levels.append(s["verdict"])
@@ -555,7 +597,7 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
                    f"with |T| = {_fmt_db(m_ref)}. Closed, the loop latches or oscillates: swap "
                    "the feedback leads (secondary or OPT primary) before closing it."]
         if _swap:
-            sw = margins(f, -T, f_ref, _swap=False)
+            sw = margins(f_raw, -T_raw, f_ref, _swap=False)     # with its holes (FL23-3)
             out["swapped"] = sw
             reasons.append(f"After the swap ({sw['verdict']}):")
             reasons += ["  " + r for r in sw["reasons"]]
@@ -569,12 +611,14 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
     return out
 
 
-def refine_points(f, T, n=3):
+def refine_points(f, T, n=3, gaps=False):
     """Extra frequencies (sorted, log-spaced, strictly inside the sweep) for the worker's
     bisection: n in each bracket of neighbouring valid points that holds a crossover
     (|T| = 1), a phase crossing (±180° + k·360°, where |T| > −20 dB) or a phase step too
     large to unwrap safely (where |T| > −20 dB). Brackets narrower than REFINE_MIN_RATIO are
-    left alone, so repeated passes converge."""
+    left alone, so repeated passes converge. gaps: two points also in each of the wide_gaps
+    where |T| may pass 1, so that a lost point of a coarse sweep is measured again (FL23-8)."""
+    holes = wide_gaps(f, T) if gaps else []
     f, T = _clean(f, T)
     if len(f) < 2 or n < 1:
         return np.array([])
@@ -590,6 +634,9 @@ def refine_points(f, T, n=3):
     for i in sorted(seg):
         if f[i + 1] / f[i] > REFINE_MIN_RATIO:
             pts.extend(f[i] * (f[i + 1] / f[i]) ** k)
+    for i in _near_one(f, mag, holes):
+        if i not in seg:
+            pts.extend(f[i] * (f[i + 1] / f[i]) ** np.array([1 / 3, 2 / 3]))
     return np.unique(np.array(pts, float))
 
 
@@ -1063,7 +1110,8 @@ def summary(m):
                 pm_lf_deg=m["lf"]["pm_deg"], gm_lf_db=m["lf"]["gm_db"],
                 ms_lf_db=m["lf"]["ms_db"], ms_db=m["ms_db"], stable=m["stable"],
                 conditional=m["conditional"], verdict=m["verdict"],
-                covered_hf=m["hf"]["coverage_ok"], feedback_db=m["feedback_db"])
+                covered_hf=m["hf"]["coverage_ok"], covered_lf=m["lf"]["coverage_ok"],
+                unseen_hf=m["hf"]["unseen"], end_hf_hz=m["hf"]["end_hz"], feedback_db=m["feedback_db"])
 
 
 def _gm_warn(rise, g0, g1):
@@ -1105,9 +1153,10 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
     worst case of each candidate. With zs (two load runs) T_open is T measured unloaded and
     loads a list of Load (or complex impedance arrays, or OPEN), the first one nominal; without
     zs T_open is the one measured T and the loads are only that one. rk may be a complex Zk.
-    Where zs is NaN T is not known (review FL20-1): a value at which |T| at some load has not
-    fallen to COVERAGE_DB at the highest frequency with a zs is not judged (worst: None, known
-    False), and none is when zs is NaN somewhere in between on the HF side.
+    Where zs is NaN T is not known (review FL20-1). A value is judged only when |T| at every
+    load has fallen to COVERAGE_DB at the highest known frequency (a large Cfb looks best in a
+    sweep that ends before the gain margin it spoils; review FL23-2) and no hole lies where |T|
+    may pass 1 on the HF side (known False, worst: None, otherwise).
     Proposed: the lowest worst-case Ms of the HF side (Cfb does not change the LF side) among
     the values with PM_HF ≥ pm_min and a stable loop at the nominal load. Returns dict(values, loads (labels), rows, current, proposed (F or
     None), proposed_row, reason, warnings); a row is dict(cfb, per_load [summary], known, worst
@@ -1117,7 +1166,6 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
     if values is None:
         values = e12_values()
     zs_top = None                # Zs known only up to here, short of the sweep's top
-    gap = None                   # … or not known between these
     if zs is None:
         bases, labels = [T_open], ["as measured"]
     else:
@@ -1125,9 +1173,6 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
         rng = known_range(f, zs)
         if rng is not None and not rng[1] >= f.max():
             zs_top = rng[1]
-        gap = known_gap(f, zs)
-        if gap is not None and gap[1] <= f_ref:
-            gap = None
         loads = loads if loads else [OPEN]
         bases, labels = [], []
         for ld in loads:
@@ -1154,7 +1199,8 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
         worst = dict(pm_hf_deg=min(pms) if pms else None, gm_hf_db=min(gms) if gms else None,
                      ms_db=max(mss) if mss else None,
                      stable=all(p["stable"] is not False for p in per))
-        known = gap is None and (zs_top is None or all(p["covered_hf"] for p in per))
+        known = all(p["covered_hf"] and not p["unseen_hf"]
+                    and (p["stable"] is not None or not p["covered_lf"]) for p in per)
         if not known:
             worst.update(pm_hf_deg=None, gm_hf_db=None, ms_db=None)
         return dict(cfb=c, per_load=per, known=known, worst=worst, t_nominal=trs[0],
@@ -1181,10 +1227,18 @@ def search_cfb(f, T_open, zs, rk, rfb, cfb_now, loads=None, values=None, f_ref=F
     out = dict(values=list(values), loads=labels, rows=rows, current=current, proposed=None,
                proposed_row=None, reason="", warnings=[])
     blind = sum(not r["known"] for r in rows)
+    gap = next((h for r in rows for p in r["per_load"] for h in p["unseen_hf"]), None)
     if gap is not None:
+        in_zs = zs is not None and not np.isfinite(zs[(f > gap[0]) & (f < gap[1])]).all()
         why = (f"Zs is not known between {fmt_freq(gap[0])} and {fmt_freq(gap[1])} (the loads "
                "of the two runs differ too little there, or points are missing): measure one run "
-               "open and one at 8 Ω")
+               "open and one at 8 Ω" if in_zs else
+               f"The sweep has no valid points between {fmt_freq(gap[0])} and "
+               f"{fmt_freq(gap[1])}, where |T| passes near 1: measure again")
+    elif blind and zs_top is None:
+        why = (f"|T| is still above {COVERAGE_DB:.0f} dB at the top of the sweep "
+               f"({fmt_freq(rows[0]['per_load'][0]['end_hf_hz'] or f.max())}), so the gain "
+               "margin may lie beyond it: sweep further up (Stop 2 MHz)")
     elif blind:
         top = (f"up to {fmt_freq(zs_top)} only" if math.isfinite(zs_top) else
                "nowhere in this sweep")

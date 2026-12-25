@@ -598,10 +598,13 @@ class CrosstalkWorker(QThread):
                         retargets += 1
                         continue
                     err = v1 / state["target"] if state["target"] > 0 else 1.0
+                    # what CH1 gives at the drive in use, not the target: with the generator
+                    # limit lowered to a tenth it read "No signal on CH1" (review OD23-5)
+                    expected = min(state["target"], (amp_avg or self._amp) * state["g_hi"])
                     if clip or c.direction == 2 or abs(err - 1) <= RELEVEL_TOL \
                             or attempt == RELEVEL_TRIES - 1:
                         break
-                    if err < NO_SIGNAL_ERR:
+                    if v1 < NO_SIGNAL_ERR * expected:
                         # CH1 reads a small fraction of the level it read at 1 kHz: a
                         # slipped probe, not a roll-off; never chase it (review BIC8-2)
                         raise RuntimeError(no_signal_message(f_act, v1))

@@ -160,7 +160,17 @@ def grid_metrics(grid, dc, pos, neg, burst_s, guard_s, bias, quiet_amp, quiet_ge
         out["tau_at_max"] = fit[2] >= 0.99 * TAU_MAX
     rel = da - level
     lim = max(BACK_FRAC * abs(shift), 0.5 * MIN_SHIFT)
-    bad = np.where((np.abs(rel) > lim) & (ga >= ga[i_min]))[0]
+    if out["tau"] is not None and 2 * resid > lim:
+        # hum on the grid larger than that band never comes "back" within it: 0.4 s or "more
+        # than" for 35 ms (review SQ23-5). From the fitted recovery then
+        lim = max(BACK_FRAC * abs(fit[0]), 0.5 * MIN_SHIFT)
+        t = out["shift_t"] + fit[2] * math.log(max(abs(fit[0]) / lim, 1.0))
+        out["t_back"] = t if t <= out["span"] else None
+        bad = np.arange(len(ga))
+    else:
+        bad = None
+    if bad is None:
+        bad = np.where((np.abs(rel) > lim) & (ga >= ga[i_min]))[0]
     if len(bad) and bad[-1] < len(ga) - 1:
         out["t_back"] = float(ga[bad[-1] + 1])
     elif not len(bad):

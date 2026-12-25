@@ -54,6 +54,9 @@ DARK_MAP = {
     "#d62728": "#56ccf2",   # CH2 / phase / harmonics: cyan
     "#2ca02c": "#6fcf97",   # green (ref 1, fundamental marker, generator ON, triggered)
     "#1e7a1e": "#2f9e5a",   # generator ON border
+    "#1d7a1d": "#6fcf97",   # green as text (ready, a verdict OK)
+    "#7a5a00": "#ff9f43",   # status bar: measuring
+    "#a85400": "#ff9f43",   # a verdict to check, notes
     "#ff7f0e": "#f2994a",   # ref 2
     "#9467bd": "#c792ea",   # ref 3
     "#8c564b": "#e0a47a",   # ref 4

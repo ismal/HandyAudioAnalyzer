@@ -35,7 +35,8 @@ import xy_analysis as xa
 from hs3_common import Aborted, driver_error
 from power_tab import fmt_w
 from si_units import fmt_freq, parse_freq
-from step_tab import RERANGE_MAX, SimStep, StepHS3, StepWorker, redraw_keeping_view
+from step_tab import (
+    CLIMB_LAST, RERANGE_MAX, SimStep, StepHS3, StepWorker, redraw_keeping_view)
 from thd_tab import CH_COLORS
 
 OWNER = "XY transfer"
@@ -209,16 +210,22 @@ class XYWorker(StepWorker):
                 dev, 0.3 + 5 / f, lambda: self._capture(dev, fs, N_REC, rng))
             return max(abs(xa.fundamental(xa.fold(x[ch], fs, f, m))) for ch in live), a
 
-        gain = self._climb(dev, gain, probe, 0.3 + 5 / f, lambda: math.sqrt(
-            2 * min(c.power, c.max_power) * c.load), read)
+        def target():
+            return math.sqrt(2 * min(c.power, c.max_power) * c.load)
+
+        def level(gain, amp):
+            """The drive for the level wanted now, a raised one climbed to (SQ23-2)."""
+            gain, amp = self._follow_up(dev, gain, amp, 0.3 + 5 / f, target, read)
+            return gain, self._sync_xy_amp(dev, gain, amp, force=True)
+
+        gain = self._climb(dev, gain, probe, 0.3 + 5 / f, target, read)
         self._adopt_limit()
-        target = math.sqrt(2 * min(c.power, c.max_power) * c.load)
-        amp = min(target / gain, c.gen_limit)
+        amp = min(target() / gain, c.gen_limit, CLIMB_LAST * self._driven)
         self._p_actual = (gain * amp) ** 2 / (2 * c.load)
         self._set_amp(dev, amp)
         self.level.emit(amp, gain)
         self._settle(0.3 + 5 / f, dev)
-        amp = self._sync_xy_amp(dev, gain, amp, force=True)
+        gain, amp = level(gain, amp)
         mp0, load0 = c.max_power, c.load
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
         # a limit lowered during the capture must not stop the run (HIS8-1), nor a changed
@@ -240,7 +247,7 @@ class XYWorker(StepWorker):
             # limit, power or load changes during or between captures, the partial average
             # is discarded and the round restarts at the new target (HIS7-1, HIS7-2).
             while not self._stop:
-                amp = self._sync_xy_amp(dev, gain, amp, force=True)
+                gain, amp = level(gain, amp)
                 setup0 = (c.power, c.load, c.max_power, c.gen_limit)
                 if amp != amp_rng:
                     # The level changed since the ranges were set: a raised limit (followed

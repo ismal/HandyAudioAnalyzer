@@ -189,6 +189,10 @@ GENERATOR_STUCK = ("The generator could not be switched off: it may still drive 
                    "cable.")
 
 
+STUCK_AFTER = ("Once the HS3 is plugged in again, the next measurement or test sequence on it "
+               "clears this warning.")
+
+
 _stuck = False              # the last switch-off failed (generator_stuck)
 
 
@@ -237,6 +241,18 @@ def generator_off(gen, ramp=True):
             return True
     _stuck = True
     return False
+
+
+def try_off(open_dev):
+    """After a switch-off that failed: open the instrument (open_dev() gives a driver with a
+    close()) and switch the generator off now. An HS3 that was unplugged has its generator off,
+    but only a switch-off read back clears generator_stuck(), and a test sequence refused to
+    start until a measurement was made by hand (review SH23-1). Returns whether it is off."""
+    try:
+        open_dev().close()
+    except Exception:
+        pass                                    # not found or in use: still not known
+    return not _stuck
 
 
 def no_test_signal(obj):

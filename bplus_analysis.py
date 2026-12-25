@@ -59,13 +59,15 @@ C_WARN, C_BAD = 0.75, 0.5               # effective C / marked C
 MIN_ATTEN_DB = 6.0                      # a stage without values: less is "hardly filters"
 STEADY_BLOCKS = 8       # B+ sag: a record is judged in this many blocks …
 STEADY = 0.1            # … and its level may change by this share between them
+BREAK_N = 3             # so many samples near 0 in it: a contact that opens for moments
 SAG_FULL = 0.7          # the sag is judged only at the THD limit or this × Max. output power
 SAG_THD = 0.25          # … at the THD limit without the output clipping from this × it up
 THD_HARMONICS, THD_TOP = 20, 20e3       # the THD of a sag level: harmonics, up to this (Hz)
 RES_RIPPLE_WARN = 0.05                  # ripple (V rms) / B+ at the reservoir
 SAG_OK, SAG_WARN, SAG_BAD = 5.0, 15.0, 25.0     # %
+SAG_RISE = -3.0         # %: below it B+ rose under load, a wrong reading
 
-LEVEL_COLORS = {"ok": "#2a8a2a", "warn": "#c07000", "bad": "#c62828"}
+LEVEL_COLORS = {"ok": "#1d7a1d", "warn": "#a85400", "bad": "#c62828"}
 
 
 def ripple_k(rectifier):
@@ -261,6 +263,12 @@ def _stage(prev, m, n, k, f_r, r):
             else:
                 r["notes"].append(f"ripple below the noise (at least {r['atten_db']:.0f} dB): "
                                   "too little left to judge the capacitor")
+        elif C_BAD <= ratio < C_WARN and vn < GROUND_V:
+            levels.append("warn")                       # (review HB23-4)
+            r["notes"].append(f"the capacitor works as {fmt_uf(c_eff)} of the {c_uf:g} µF "
+                              "fitted: ageing (tolerance is usually −20 %), or part of this "
+                              "little ripple comes through the ground (measure again with the "
+                              "probe's ground clip at this capacitor's minus lead)")
         elif ratio < C_WARN and vn < GROUND_V:
             levels.append("warn")
             r["notes"].append(f"the capacitor works as {fmt_uf(c_eff)} of the {c_uf:g} µF "
@@ -333,6 +341,30 @@ def spread(x, fs, f=None):
         slack = 6 * float(np.median([r for _, _, r in fits])) * math.sqrt(2 / m)
     top = float(np.max(np.abs(v)))
     return max(float(np.ptp(v)) - slack, 0.0) / top if top > 0 else 0.0
+
+
+def breaks(x, fs, f=None):
+    """Whether a contact opens for moments within a record: samples near 0 where the level is
+    high. Many short breaks spread over the record lower all the blocks of spread() alike, so
+    B+ read up to half, and the sag was wrong (review HB23-2). f None: a DC voltage, which no
+    ripple takes below half of its high level (the median is 0 with it open half the time); else
+    the sine at f, where it is above 0.7 of its peak, with noise and hum far below it."""
+    x = np.asarray(x, float)
+    if f is None:
+        high = float(np.percentile(np.abs(x), 95))
+        return high > 0 and int(np.sum(np.abs(x) < 0.5 * high)) >= BREAK_N
+    t = 2 * np.pi * f * np.arange(len(x)) / fs
+    a = np.column_stack([np.sin(t), np.cos(t), np.ones_like(t)])
+    c = np.linalg.lstsq(a, x, rcond=None)[0]
+    amp = float(math.hypot(c[0], c[1]))
+    if amp <= 0:
+        return False
+    unit = a[:, :2] @ c[:2] / amp                # the phase is right, the breaks lower amp
+    at = np.abs(unit) > 0.7
+    each = (x[at] - c[2]) / unit[at]             # the amplitude as each sample there tells it
+    on = each[each > 0.5 * np.percentile(each, 95)]
+    level = float(np.median(on))
+    return level > 10 * float(np.std(on)) and int(np.sum(np.abs(each) < 0.2 * level)) >= BREAK_N
 
 
 def harmonic_rms(x, fs, f, n=THD_HARMONICS, top=THD_TOP):
@@ -413,6 +445,10 @@ def sag_summary(points, idle, rectifier=FULL):
         out["text"] = ("the generator limit (Amplifier tab) ended the run below Max. output "
                        "power: no verdict" if last.get("capped") else
                        "the run ended below Max. output power and the THD limit: no verdict")
+    elif pct < SAG_RISE:
+        out["text"] = (f"B+ reads {-pct:.1f} % higher under load than with no signal, which no "
+                       "supply does: no verdict. A loose probe at CH2, or a B+ still coming up "
+                       "after switch-on? Measure again")
     elif pct < SAG_OK:
         out["level"] = "ok"
         out["text"] = ("stiff supply: a solid-state rectifier, a large reservoir, a regulated "

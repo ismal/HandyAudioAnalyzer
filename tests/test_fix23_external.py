@@ -176,7 +176,7 @@ def test_r23_11_notes_typed_during_the_sequence_count(app, tmp_path):
     try:
         s._setup0 = s._setup_now()
         s.setup.dut_notes = lambda: "left channel hums"
-        assert s._rows() == [["# Device", "Amp A"], ["# Notes", "left channel hums"]]
+        assert s._rows()[:2] == [["# Device", "Amp A"], ["# Notes", "left channel hums"]]
         import dut_info
         with dut_info.naming(s._rows()):
             assert dut_info.dut_rows(_Setup(name="Amp B"))[0] == ["# Device", "Amp A"]

@@ -861,6 +861,11 @@ def plot(results, path, show):
 
 
 def main():
+    # the help draws the wiring with characters that a redirected output (cp1252 on Windows)
+    # does not have: a traceback instead of the help (review SH23-3)
+    for out in (sys.stdout, sys.stderr):
+        if hasattr(out, "reconfigure"):
+            out.reconfigure(errors="replace")
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--fstart", type=float, default=10)

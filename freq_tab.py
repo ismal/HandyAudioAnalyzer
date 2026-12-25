@@ -37,7 +37,8 @@ import theme
 from levels import PowerSpin
 from dut_info import dut_rows
 from hs3_common import Aborted, driver_error, wait
-from power_tab import (CHANNEL_CHOICES, FOLLOW_FRAC, FOLLOW_MIN, MAINS_TOP, MAX_STEP,
+from power_tab import (CHANNEL_CHOICES, EXPANDING, FOLLOW_FRAC, FOLLOW_MIN, LIMIT_AIM,
+                       LIMIT_RISE, MAINS_TOP, MAX_STEP,
                        PROBE_VRMS, THD_STOP_ORDER, band_for,
                        check_probe_gain, QUANTITIES, LogAxis, PowerSweepWorker,
                        SimAmp, check_band, check_band_low, dead_channels, finite_max,
@@ -56,6 +57,7 @@ LEVEL_STEPS_MAX = 12      # all levelling steps of a frequency (10 mV to 12 V pk
 # after a step that gave under half the rise asked for (in dB), the next asks at most 2x the
 # power, not MAX_STEP**2: a stuck output then shows at a small drive (review FFT10-3)
 FOLLOW_STEP = 2.0
+LIMIT_FROM = LIMIT_AIM / LIMIT_RISE      # near Max. output power: from this share of it on
 REPORT_FREQS = (20.0, 1e3, 20e3)
 REF_COLOR = "#7f7f7f"
 # the nudge off the mains lines (review DS19-2): lines weighted 1 at 1 and 2 x mains, then
@@ -401,6 +403,7 @@ class FreqSweepWorker(PowerSweepWorker):
             slow = False                        # last step compressed: small next step
             limited = False
             tries = 0
+            expanding = False                   # the gain rose over the last step
             for _step in range(LEVEL_STEPS_MAX):
                 was_pk = self._applied_pk
                 lim = self._adopt_gen_limit(dev)
@@ -419,7 +422,8 @@ class FreqSweepWorker(PowerSweepWorker):
                 target_p = min(c.power, c.max_power)
                 if target_p <= 0:
                     return f"power limit {fmt_w(c.max_power)} reached"
-                want = math.sqrt(target_p * c.load) / gain
+                want = math.sqrt((min(target_p, LIMIT_AIM * c.max_power) if expanding
+                                  else target_p) * c.load) / gain
                 if _step == 0 and prelevel is not None:
                     vin = prelevel
                 else:
@@ -428,6 +432,12 @@ class FreqSweepWorker(PowerSweepWorker):
                     # 6 V pk and to the 12 V pk generator limit before two of them had shown
                     # it (review FFT10-3)
                     vin = min(want, vin * (math.sqrt(FOLLOW_STEP) if slow else MAX_STEP))
+                # near Max. output power at most LIMIT_RISE x the power a step, as the power
+                # ramp: a gain that rises with level (cold bias) went from a quarter of it to
+                # 5 to 20 % above it in one, a safety stop (review DS23-8)
+                if prev_power > 0 and math.isfinite(prev_power) and prev_vin > 0:
+                    top = max(LIMIT_FROM * c.max_power, LIMIT_RISE * prev_power)
+                    vin = min(vin, prev_vin * math.sqrt(top / prev_power))
                 held = vin < want * 0.999          # held back by MAX_STEP: a step on the way
                 limited = vin * math.sqrt(2) > lim * (1 + 1e-9)
                 if limited:
@@ -488,6 +498,7 @@ class FreqSweepWorker(PowerSweepWorker):
                         and math.isfinite(pw)):
                     stuck = 0 if pw / prev_power >= asked ** FOLLOW_FRAC else stuck + 1
                     slow = pw / prev_power < asked ** 0.5           # (review FFT10-3)
+                    expanding = pw / prev_power > asked ** (1 + EXPANDING)
                 if not stuck:
                     follow_vin = vin
                 prev_vin, prev_power = vin, pw
@@ -1068,7 +1079,7 @@ class FreqTab(QWidget):
             return None
         lo, hi = run_powers(c)
         s = dict(mode=c.mode, power=lo, level=c.level, n_harm=c.n_harm,
-                 n_avg=c.n_avg, bandwidth=c.bandwidth)
+                 n_avg=c.n_avg, bandwidth=c.bandwidth, load=getattr(c, "load", None))
         if not math.isclose(lo, hi, rel_tol=1e-9):
             s["power_hi"] = hi                  # Max. output power changed mid-run
         return s
@@ -1079,6 +1090,8 @@ class FreqTab(QWidget):
             return "reference"
         head = (fmt_run_powers(s["power"], s.get("power_hi", s["power"]))
                 if s["mode"] == 0 else f"THD {s['level']:g} %")
+        if s.get("load"):                       # named, not a mismatch: 4 Ω against 8 Ω at
+            head += f" into {s['load']:g} Ω"    # the same power is a comparison (DS23-3)
         return (f"reference ({head}, H2–H{s['n_harm']}, {s['n_avg']} avg, "
                 f"band {fmt_freq(s['bandwidth'])})")
 

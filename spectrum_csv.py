@@ -19,10 +19,15 @@ TITLE = "# FFT reference spectrum"
 _ACQ = (("Sample rate", "fs", "Sa/s"), ("Record length", "n", "samples"),
         ("Bin width", "df", "Hz"), ("Noise bandwidth of the window", "enbw", "bins"))
 IN_VOLTS = "The levels in this file are in volts; a reference needs them in dB."
+NOT_DB = "The levels in this file are in '{}'; a reference needs them in dB."
 MAX_DB = 1000                       # no level is further from 0 dB (an empty bin: -300 dBV)
 # column names of other programs, in lower case
 _FREQ = re.compile(r"freq|fréq|^f\b|^[km]?hz\b")
-_VOLTS = r"(?<![a-z0-9])[nuµμmk]?v(rms|pk|pp|p-p|eff)?(\^2|²)?(?![a-z0-9])|volt"
+_VOLTS = (r"(?<![a-z0-9])[nuµμmk]?v[ _]?(rms|pk|peak|pp|p-p|p|ss|s-s|eff|0-?p)?(\^2|²)?(?![a-z0-9])"
+          r"|volt|spannung|spanning")
+_DB = r"(?<!fee)db"
+# other units a level can be in (review DS23-5)
+_LINEAR = re.compile(r"%|percent|prozent|(?<![a-z0-9])([mk]?w(atts?)?|pa|linear|lin)(?![a-z0-9])")
 _LEVEL = re.compile(r"level|pegel|niveau|ampl|magn|\bmag|db|spl|gain")
 
 
@@ -60,10 +65,16 @@ def load(path):
     joined = delim is None and len(names) != n
     if joined:
         names = [" ".join(names)]                      # spaces in the names: only the unit
-        # … and the first unit is the level column's (R23-10)
-        unit = re.search(_VOLTS + "|db", names[0])
-        if unit and unit[0] != "db":
+        # … and the first unit is the level column's (R23-10): one in brackets before a name
+        # such as 'Voltage' or 'V out', and dB anywhere when there is no other column (DS23-4)
+        unit = re.search(rf"[(\[]\s*({_VOLTS}|{_DB})[^)\]]*[)\]]", names[0])
+        unit = unit[0] if unit else (re.search(_DB, names[0]) if n <= 2 else None) and "db"
+        unit = unit or (re.search(f"{_VOLTS}|{_DB}", names[0]) or [""])[0]
+        if unit and "db" not in unit:
             raise ValueError(IN_VOLTS)
+        other = not unit and re.search(rf"[(\[]\s*({_LINEAR.pattern})\s*[)\]]", names[0])
+        if other:
+            raise ValueError(NOT_DB.format(other[1]))
     fi, li = _columns(names, n)
     if joined:                                         # and no column's place (review DS22-4)
         fi, li = 0, 1
@@ -170,8 +181,14 @@ def _columns(names, n):
     if li is None:
         li = free[0]
     name = names[li] if li < len(names) else ""
-    if "db" not in name and re.search(_VOLTS, name):
-        raise ValueError(IN_VOLTS)
+    other = None if re.search(_DB, name) else _LINEAR.search(name)
+    if other or not re.search(_DB, name) and re.search(_VOLTS, name):
+        # 'Amplitude (V), Level (dBV)': the column in dB (review DS23-5)
+        li = next((i for i, c in enumerate(names) if i != fi and "phase" not in c
+                   and re.search(_DB, c)), None)
+        if li is None:
+            raise ValueError(IN_VOLTS if re.search(_VOLTS, name) else
+                             NOT_DB.format(other[0]))
     return fi, li
 
 

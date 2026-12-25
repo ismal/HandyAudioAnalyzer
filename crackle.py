@@ -680,7 +680,7 @@ def summary_html(records, events, channels, duration=None, series=None, more=Non
     if more is not None:
         lines.append(listed_text(events, s))
     for level, text in ca.verdict(s, channels):
-        col = {"ok": "#2a8a2a", "warn": "#c07000", "bad": "#c62828"}.get(level)
+        col = {"ok": "#1d7a1d", "warn": "#a85400", "bad": "#c62828"}.get(level)
         lines.append(f"<span style='color:{col}'>{text}</span>" if col else text)
     return "<br>".join(lines)
 

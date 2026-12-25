@@ -43,6 +43,7 @@ LIMIT_NEAR = 0.95          # stop once a step is this close to Max. output power
 LIMIT_AIM = 0.97           # the last step aims this far below it
 FOLLOW_FRAC = 0.1          # the difference current rising less than 10 % of the drive (dB) …
 FOLLOW_COUNT = 2           # … twice in a row: clipping, or a bypassed cathode resistor
+IDLE_MIN_A = 1e-3           # a cathode with a mean current below this: lead off, or amplifier off
 MIN_AC_A = 0.2e-3          # below 0.2 mA of AC per tube the phase is not judged
 NO_AC_VPK = 0.05           # from 50 mV pk drive on, a difference current below MIN_AC_A is
                            # no AC current at all (bypassed cathode resistors)
@@ -163,7 +164,7 @@ class DriveWorker(StepWorker):
                         f"resistor (a cathode-bias resistor, or the wrong node). This mode "
                         f"needs fixed bias with an unbypassed sense resistor in each output "
                         f"tube's cathode.")
-                if dc / c.r_ohm[ch] < 1e-3:
+                if dc / c.r_ohm[ch] < IDLE_MIN_A:
                     raise RuntimeError(
                         f"CH{ch + 1}: hardly any idle current ({dc * 1e3:.2f} mV across "
                         f"{c.r_ohm[ch]:g} Ω). Is the amplifier on and CH{ch + 1} across the "
@@ -226,6 +227,15 @@ class DriveWorker(StepWorker):
         if any(clip):
             raise RuntimeError("An input clipped on its largest range: the sense resistors "
                                "carry more than the HS3 can read. Check the wiring.")
+        for ch, key, at_idle in ((0, "mean_a", "i_a"), (1, "mean_b", "i_b")):
+            # as the idle reading: with one lead off the difference current halves, the power
+            # known from it alone reads a quarter, and the drive went on to 3.3 times Max.
+            # output power (review OD23-1). A tube's mean current does not fall to 0 under drive
+            if m[key] < IDLE_MIN_A:
+                raise RuntimeError(
+                    f"CH{ch + 1}: no cathode current any more ({da.fmt_ma(m[key])}, "
+                    f"{da.fmt_ma(idle[at_idle])} at idle). Is its lead off? The output power is not "
+                    "known without it, so the run stopped.")
         if min(m["ac_a"], m["ac_b"]) > MIN_AC_A and da.in_phase(m):
             raise RuntimeError(
                 f"The two AC currents are in phase ({m['rel_phase_deg']:.0f}° apart), not in "

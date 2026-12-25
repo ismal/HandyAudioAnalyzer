@@ -24,6 +24,7 @@ import headroom_analysis as ha
 import step_analysis as sa
 from hs3_common import Aborted, driver_error
 from power_tab import LogAxis, fmt_w
+from si_units import fmt_freq
 from step_tab import POWER_MARGIN, SimStep, StepHS3, StepWorker
 from thd_tab import CH_COLORS
 
@@ -427,6 +428,13 @@ def _capped_text(why, cont, snap):
     return f"not reached up to {fmt_w(lim)}" + ("" if cont else " (2 × Max. output power)")
 
 
+def ref_settings(snap, ref):
+    """(the reference's threshold, load and tone; whether the shown run has others): 10 % THD
+    against 1 % read as a loss of power after a rectifier swap (review DS23-2)."""
+    other = any(not math.isclose(snap[k], ref[k], rel_tol=0.02) for k in ("thr", "load", "f"))
+    return f"{ref['thr']:g} % THD, {ref['load']:g} Ω, {fmt_freq(ref['f'])}", other
+
+
 def summary_html(snap, ref=None):
     thr = snap["thr"]
     res = summarize(snap)
@@ -461,7 +469,10 @@ def summary_html(snap, ref=None):
             lines.append("&nbsp;&nbsp;" + " · ".join(parts) + tau)
         rr = rres.get(ch)
         if rr is not None:
-            lines.append("&nbsp;&nbsp;<span style='color:#666666'>reference: continuous "
+            at, other = ref_settings(snap, ref)
+            if other:
+                at = f"<b style='color:#b35900'>⚠ other settings: {at}</b>"
+            lines.append(f"&nbsp;&nbsp;<span style='color:#666666'>reference ({at}): continuous "
                          f"{fmt_w(rr['p_cont']) if rr['p_cont'] else '–'}, IHF "
                          f"{fmt_w(rr['p_burst'].get(ha.IHF_MS)) if rr['p_burst'].get(ha.IHF_MS) else '–'}"
                          f", headroom {ha.fmt_db(rr['headroom_db'])}</span>")
@@ -635,6 +646,8 @@ class HeadroomPage(QWidget):
                        "the threshold; bottom: ● burst, ····· continuous, −·− fitted supply "
                        "time constant")
         if self.ref is not None:
-            key_txt.append("<span style='color:#666666'>- - reference</span>")
+            at, other = ref_settings(snap, self.ref)
+            key_txt.append(f"<span style='color:#666666'>- - reference ({at})"
+                           + (", <b>from other settings</b>" if other else "") + "</span>")
         self.key.setText(" &nbsp; ".join(key_txt))
         self.result.setText(summary_html(snap, self.ref))

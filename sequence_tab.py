@@ -41,7 +41,8 @@ import settings_store
 import theme
 from levels import PowerSpin
 from dut_info import dut_rows, info_rows, naming
-from hs3_common import GENERATOR_STUCK, Aborted, driver_error, generator_stuck
+from hs3_common import (GENERATOR_STUCK, STUCK_AFTER, Aborted, driver_error, generator_stuck,
+                        try_off)
 from power_tab import MIN_GAIN, fmt_w
 from thd_tab import CH_COLORS
 
@@ -100,9 +101,15 @@ _LIGHT_OF.update({
     "#d8dee6": "#333333",   # #000000 also maps here: body text grey rather than black
     "#6b7684": "#888888",   # #999999 also maps here
     "#4f5966": "#aaaaaa",   # #aab4c0 also maps here
+    "#6fcf97": "#2ca02c",   # #1d7a1d also maps here
     "#ff9f43": "#b35900",   # #b8860b also maps here: warning brown, readable on white
 })
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])")
+
+
+def _open_hs3():
+    from bode_hs3 import HS3
+    return HS3()
 
 
 def light_html(text):
@@ -710,6 +717,7 @@ class SequenceTab(QWidget):
 
     # ------------------------------------------------------------------ device and limits
     _waiting = False                    # the wiring message waits for another measurement
+    _sim = _stuck0 = False              # this sequence is simulated; a switch-off failed before it
     _setup0 = _setup_last = None        # _setup_now() at the start / at the last step
 
     def _setup_now(self):
@@ -741,7 +749,9 @@ class SequenceTab(QWidget):
 
     def _rows(self):
         s = self._setup_report()
-        return dut_rows(None) if s is None else info_rows(s["device"], s["notes"])
+        rows = dut_rows(None) if s is None else info_rows(s["device"], s["notes"])
+        # in every CSV of the folder: only the report said so (review SH23-2)
+        return rows + [["# Simulated", "yes"]] if self._sim else rows
 
     # ------------------------------------------------------------------ sequence
     def is_running(self):
@@ -793,6 +803,13 @@ class SequenceTab(QWidget):
         self._waiting = False
         self._active, self._stopping = True, False
         self._sim = self.simulate.isChecked()
+        # a switch-off that failed earlier: tried once more now. A simulated sequence drives
+        # nothing and is not refused for it (review SH23-1)
+        self._stuck0 = False
+        if generator_stuck():
+            self._stuck0 = self._sim
+            if not self._sim:
+                try_off(_open_hs3)
         self._test_power = min(self.power.value(),
                                self.setup.max_power_w() if self.setup else self.power.value())
         self.report_path = None
@@ -842,14 +859,18 @@ class SequenceTab(QWidget):
         for w in (*self.steps, self.power, self.simulate, self.thump_range):
             w.setEnabled(not running)
 
+    def _is_stuck(self):
+        """The generator could not be switched off, in this sequence or before a real one."""
+        return generator_stuck() and not self._stuck0
+
     def _next(self):
         if not self._active:
             return
         while not self._stopping and self._i < len(self._queue):
             key, title, group, attr, _ = self._queue[self._i]
-            if generator_stuck():       # no rewiring under signal, nor a step (SH22-2, R23-01)
+            if self._is_stuck():        # no rewiring under signal, nor a step (SH22-2, R23-01)
                 self.main.tabs.setCurrentWidget(self)
-                self._log(f"✗ <b>Sequence stopped</b>: {GENERATOR_STUCK}")
+                self._log(f"✗ <b>Sequence stopped</b>: {GENERATOR_STUCK} {STUCK_AFTER}")
                 self._stopping = True
                 break
             if group != self._group:
@@ -1077,7 +1098,7 @@ class SequenceTab(QWidget):
             st = f"{st} · ⚠ see the summary" if st else "⚠ see the summary"
         # the worker's own word that the run had to end for safety, whatever its status says
         safety = getattr(getattr(tab, "worker", None), "safety_stop", "")
-        stuck = generator_stuck()
+        stuck = self._is_stuck()
         if stuck:                                # (R23-01)
             st = f"{st} · ⚠ {GENERATOR_STUCK}" if st else f"⚠ {GENERATOR_STUCK}"
         if self._stopping:

@@ -1112,14 +1112,15 @@ class SagWorker(QThread):
 
     def _steady(self, x1, x2, fs, f):
         """None, or which lead comes and goes within this record (reviews HB21-1, HB21-2)."""
-        if x1 is not None and ba.spread(x1, fs, f) > ba.STEADY:
+        if x1 is not None and (ba.spread(x1, fs, f) > ba.STEADY or ba.breaks(x1, fs, f)):
             return ("CH1's signal comes and goes: a loose lead or connector, or an amplifier "
                     "whose output level itself changes (motorboating)")
         # B+ gone for the whole record is "No B+ at CH2", told by the level
         lost = (x2 is not None and self._b_idle is not None
                 and abs(float(np.mean(x2))) < B_LOST * abs(self._b_idle)
                 and float(np.max(np.abs(x2))) < B_LOST * abs(self._b_idle))
-        if x2 is not None and not lost and ba.spread(x2, fs) > ba.STEADY:
+        if x2 is not None and not lost and (ba.spread(x2, fs) > ba.STEADY
+                                            or ba.breaks(x2, fs)):
             return "B+ at CH2 comes and goes: a loose probe, or a supply that breaks down"
         return None
 
@@ -1172,6 +1173,11 @@ class SagWorker(QThread):
         r2 = dev.set_range(abs(b) * 1.2, 1)
         for tries in range(1, STEADY_TRIES + 1):
             _, x2 = self._cap(dev)
+            while float(np.max(np.abs(x2))) >= CLIP * r2 and r2 < rl2[-1]:
+                # a probe that came and went in the record before gave too small a range, and
+                # B+ read as that range (review HB23-2)
+                r2 = dev.set_range(r2 * 1.01, 1)
+                _, x2 = self._cap(dev)
             why = self._steady(None, x2, fs, c.f)
             if not why:
                 break

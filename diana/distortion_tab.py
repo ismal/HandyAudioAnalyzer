@@ -555,6 +555,7 @@ class DistortionTab(QWidget):
         # channel it was, so they are not read as these settings'
         prev = f"CH{s.channel + 1}" + (" · reference mode" if s.reference else "")
         self._stale = True
+        self.save_btn.setEnabled(False)         # not of these settings (DS22-3, DS23-6)
         self._clear_display(self.reference.isChecked())
         self.details.setText(f"previous run: {prev} (settings changed)")
         return True
@@ -652,8 +653,7 @@ class DistortionTab(QWidget):
         # after a changed setting no capture is usable: what is shown, and exported, is still
         # of the old settings (review DS22-3)
         if NO_CAPTURE in text and self.latest is not None and not self._stale:
-            if self._mark_stale():
-                self.save_btn.setEnabled(False)
+            self._mark_stale()
 
     def _on_finished(self):
         if self._stale_sender():
@@ -678,7 +678,7 @@ class DistortionTab(QWidget):
         self.stop_btn.setEnabled(running)
         self.reset_btn.setEnabled(running)
         self.simulate.setEnabled(not running)
-        self.save_btn.setEnabled(self.latest is not None)
+        self.save_btn.setEnabled(self.latest is not None and not self._stale)
 
     def _on_update(self, r):
         if self._stale_sender():

@@ -74,6 +74,7 @@ OVERDRIVES = (0, 6, 12, 20)
 RERANGE_MAX = 3            # a round whose captures clip is measured again on the next range, at
                            # most this many times (review SQ22-2)
 CLIMB = 3.0              # _climb(): the drive goes up at most x this between two gain readings,
+CLIMB_AGAIN = 10         # (a limit raised during the climb is followed so many times)
 CLIMB_LAST = 1.5         # and x this in the last step to the level;
 CLIMB_TRIM = (1.02, 1.3) # there a gain this much higher lowers the drive (more: a wrong gain)
 BURSTS_MS = (20, 50, 100)
@@ -587,27 +588,43 @@ class StepWorker(QThread):
             out, a = read()
             return (out / a if a else 0.0), a
 
-        while True:
-            self._adopt_limit()
-            if self._stop:
-                raise Aborted
-            want = min(target() / gain, c.gen_limit)
-            if want <= CLIMB_LAST * driven * (1 + 1e-6):
+        for _ in range(CLIMB_AGAIN):
+            while True:
+                self._adopt_limit()
+                if self._stop:
+                    raise Aborted
+                want = min(target() / gain, c.gen_limit)
+                if want <= CLIMB_LAST * driven * (1 + 1e-6):
+                    break
+                self.status.emit("Measuring the gain: raising the level…")
+                g, a = step(min(CLIMB * driven, want / CLIMB_LAST))
+                gain = max(gain, g)
+                if a <= driven:              # a limit was lowered meanwhile
+                    break
+                driven = a
+            if not last:
                 break
-            self.status.emit("Measuring the gain: raising the level…")
-            g, a = step(min(CLIMB * driven, want / CLIMB_LAST))
-            gain = max(gain, g)
-            if a <= driven:                  # a limit was lowered meanwhile
-                break
-            driven = a
-        if last:                             # a limit may have come down since (SQ22-5)
-            self._adopt_limit()
+            self._adopt_limit()              # a limit may have come down since (SQ22-5)
             want = min(target() / gain, c.gen_limit)
-        if last and want > driven:
-            g, a = step(want)
-            if CLIMB_TRIM[0] * gain < g <= CLIMB_TRIM[1] * gain:
-                gain = g
+            if driven < want <= CLIMB_LAST * driven * (1 + 1e-6):
+                g, driven = step(want)
+                if CLIMB_TRIM[0] * gain < g <= CLIMB_TRIM[1] * gain:
+                    gain = g
+            # … or have been raised during that step: climbed to as well (review SQ23-2)
+            self._adopt_limit()
+            if min(target() / gain, c.gen_limit) <= CLIMB_LAST * driven * (1 + 1e-6):
+                break
         return gain
+
+    def _follow_up(self, dev, gain, amp, settle_s, target, read):
+        """A limit, power or load raised after the climb: followed by climbing on from the
+        present drive amp, not in one jump with the gain read at that lower level, which gave
+        up to 4 times Max. output power with a crossover notch (review SQ23-2). Returns (gain,
+        the drive now); as given when the new level is no more than CLIMB_LAST higher."""
+        self._adopt_limit()
+        if min(target() / gain, self.cfg.gen_limit) <= CLIMB_LAST * amp * (1 + 1e-6):
+            return gain, amp
+        return self._climb(dev, gain, amp, settle_s, target, read), self._driven
 
     def _no_signal(self, amps, probe):
         """Channels with hardly any signal at the gain capture (a lead off, a dead channel):
@@ -819,13 +836,17 @@ class StepWorker(QThread):
         self._dead = self._no_signal(amps, probe)
         live = [ch for ch in c.channels if ch not in self._dead]
         first, last = gain, []
+        self._power_share = 1.0
 
         def set_share(x, pk):
             """What ringing takes from the power (_level_cap), of this record: before the
             climb and at each of its steps, whose last one drives the level itself (review
-            SQ22-1: up to 5 times Max. output power there)."""
+            SQ22-1: up to 5 times Max. output power there). It only goes down: where the
+            amplifier clips the overshoot the plateau reads as the waveform's peak, and the
+            share jumped back to 1 (review SQ23-1)."""
             rms = max([self._square_rms(x[ch], fs, f_act) for ch in live], default=0.0)
-            self._power_share = min(1.0, pk / rms) if rms > 0 else 1.0
+            if rms > 0:
+                self._power_share = min(self._power_share, pk / rms)
 
         def read():
             (_, x, _), a = self._gain_capture(
@@ -837,16 +858,26 @@ class StepWorker(QThread):
 
         set_share(xs, max(amps[ch] for ch in live))
 
+        def shown(gain):
+            if last and gain > CLIMB_TRIM[0] * first:    # the probe's gain was too low
+                (mid, _pk, midband), a = last
+                self._gain_shown = mid / a if mid is not None else gain
+                c.gain_midband = bool(midband and mid is not None)
+
+        def level(gain, amp):
+            """The drive for the level wanted now, a raised one climbed to (SQ23-2)."""
+            g, amp = self._follow_up(dev, gain, amp, settle, self._level_cap, read)
+            if g != gain:
+                shown(g)
+            return g, self._target_amp(g, amp, dev, force=True)
+
         gain = self._climb(dev, gain, probe, settle, self._level_cap, read)
-        if last and gain > CLIMB_TRIM[0] * first:        # the probe's gain was too low
-            (mid, _pk, midband), a = last
-            self._gain_shown = mid / a if mid is not None else gain
-            c.gain_midband = bool(midband and mid is not None)
-        amp = min(self._level_cap() / gain, c.gen_limit)
+        shown(gain)
+        amp = min(self._level_cap() / gain, c.gen_limit, CLIMB_LAST * self._driven)
         self._set_amp(dev, amp)
         self._emit_level(amp, gain)
         self._settle(settle, dev)
-        amp = self._target_amp(gain, amp, dev, force=True)
+        gain, amp = level(gain, amp)
         mp0, load0 = c.max_power, c.load
         fs, xs, _ = self._capture(dev, fs, N_REC, rng)
         # a limit lowered during the capture must not stop the run (HIS8-1), nor a changed
@@ -868,7 +899,7 @@ class StepWorker(QThread):
             # limit or setup changes during a capture or between captures, the partial
             # average is discarded and the round starts again at the new target (HIS7-1).
             while not self._stop:
-                amp = self._target_amp(gain, amp, dev, force=True)
+                gain, amp = level(gain, amp)
                 setup0 = (c.level, c.gen_limit, c.load, c.max_power)
                 if amp != amp_rng:
                     # The level changed since the ranges were set: a raised limit (followed
@@ -1012,7 +1043,7 @@ class StepWorker(QThread):
             return max(amps[ch] for ch in c.channels), a
 
         gain = self._climb(dev, gain, probe, 0.3, self._level_cap, read)
-        amp = min(self._level_cap() / gain, c.gen_limit)
+        amp = min(self._level_cap() / gain, c.gen_limit, CLIMB_LAST * self._driven)
         self.level.emit(amp, gain)
         # the driven range and the power check from the gain capture (≥ 10 periods): below
         # 76 Hz one driven record holds less than a period, whose peak can be 0.73 of the
@@ -1032,6 +1063,7 @@ class StepWorker(QThread):
         rnd = 0
         while not self._stop:
             rnd += 1
+            reranged = 0
             sfx = f" (round {rnd})…" if rnd > 1 else "…"
             amp = self._target_amp(gain, amp, dev)       # adopt a lowered limit
             self.status.emit("Idle: generator at 0 V" + sfx)
@@ -1073,7 +1105,7 @@ class StepWorker(QThread):
                         restart = True
                         break
                     fs, xs, cl = self._capture(dev, fs_max, N_REC, rng,
-                                               autorange=(k == 0 and whole))
+                                               autorange=(k == 0 and whole and not reranged))
                     amp = self._sync_after_capture(dev, amp, gain)
                     self._adopt_limit()
                     if amp != a0 or (c.level, c.gen_limit, c.load, c.max_power) != setup0:
@@ -1086,6 +1118,18 @@ class StepWorker(QThread):
                     # (review HIS9-3). Judged on the tone, not on the raw peak an
                     # oscillation rides on (review HIS10-7)
                     self._check_power(xs, max_power=setup0[3], fs=fs, f=f_act)
+                    # the range is for the tone's own peak, and only records that hold a whole
+                    # period are autoranged: a strong oscillation on a low tone clipped the
+                    # input and got no verdict. The next range, and the set again (SQ23-4)
+                    if reranged < RERANGE_MAX:
+                        for ch in c.channels:
+                            up = [v for v in dev.ranges(ch) if v > rng[ch] * 1.001]
+                            if cl[ch] and up:
+                                rng[ch] = dev.set_range(ch, up[0])
+                                restart = True
+                    if restart:
+                        reranged += 1
+                        break
                     for ch in c.channels:
                         recs[ch].append(xs[ch].astype(np.float32))    # 12 bit: plenty
                         clip[ch] = clip[ch] or cl[ch]
@@ -2597,12 +2641,17 @@ class StepTab(QWidget):
                                                        for ch in chs])
                 elif r["mode"] == 1:
                     w.writerow(["channel", "state", "verdict", "largest_line_v_rms",
-                                "line_freq_hz", "band_rms_v"])
+                                "line_freq_hz", "band_rms_v", "level_v_rms",
+                                "harmonic_of_tone", "locked_v_rms", "locked_freq_hz"])
                     for ch in chs:
                         for st in ("idle", "driven"):
+                            # the verdict is on the level with its sidebands, and the box
+                            # asks to check what is locked to the cycle (review SQ23-3)
                             o = r["chans"][ch][st]
+                            lk = o.get("locked") or {}
                             w.writerow([f"CH{ch + 1}", st, o["verdict"], o["line_v"],
-                                        o["line_f"], o["band_rms"]])
+                                        o["line_f"], o["band_rms"], o.get("level"),
+                                        o.get("line_harm"), lk.get("rms"), lk.get("f")])
                     mbs = r.get("motorboat") or {}
                     if mbs:
                         w.writerow(["channel", "motorboating_verdict", "line_0p2_20hz_v_rms",

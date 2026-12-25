@@ -988,12 +988,15 @@ class PulseFinder:
         self.mains = []                         # as measured from the hum, either channel
 
     def _step(self, t):
-        """_in_step at the mains frequency found in the hum and at 50 and 60 Hz: the one
-        that fits best. In one short record a weak line reads up to 1.5 Hz off, and with
-        that alone the pulses of a rectifier were crackle again (review HB22-1)."""
+        """_in_step at the mains frequency found in the hum and at the nominal one near it:
+        the one that fits best. In one short record a weak line reads up to 1.5 Hz off, and
+        with that alone the pulses of a rectifier were crackle again (review HB22-1). Without
+        a clear hum at 50 and 60 Hz; with one the other of the two is not the mains, and what
+        ticks by itself 120 times a second is no pulse of a 50 Hz rectifier (HB23-1)."""
         at = [(50.0, PULSE_DF_FREE), (60.0, PULSE_DF_FREE)]
         if self.mains:
-            at.insert(0, (float(np.median(self.mains)), PULSE_DF))
+            m = float(np.median(self.mains))
+            at = [(m, PULSE_DF), min(at, key=lambda a: abs(a[0] - m))]
         return max((_steps(t, *a) for a in at), key=lambda s: s[1])[0]
 
     def add(self, stats, events):

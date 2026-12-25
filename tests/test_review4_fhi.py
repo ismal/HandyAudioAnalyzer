@@ -313,7 +313,7 @@ def test_fhi4_7_reference_records_its_settings(app):
         _fixed_point(997.0, 0.1, False), _fixed_point(2e3, 0.2, False)]
     tab._toggle_reference()
     assert tab.ref_settings == dict(mode=0, power=1.0, level=1.0, n_harm=10, n_avg=2,
-                                    bandwidth=80e3)
+                                    bandwidth=80e3, load=8.0)       # (load: DS23-3)
     tab._redraw()
     key = tab.key.text()
     assert "reference (" in key and "1 W" in key and "H2–H10" in key

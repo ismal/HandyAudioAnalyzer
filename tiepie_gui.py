@@ -41,7 +41,7 @@ theme.install()                              # before any plot or widget is crea
 import bode_balance as bb
 import bode_cal
 import bode_hs3
-from hs3_common import (GENERATOR_STUCK, HS3_FS_MAX, Aborted, driver_error, generator_stuck,
+from hs3_common import (GENERATOR_STUCK, HS3_FS_MAX, STUCK_AFTER, Aborted, driver_error, generator_stuck,
                         probe_factors, wait)
 from bode_refs import RefPanel
 from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
@@ -1603,8 +1603,8 @@ def _continuous(tab):
 
 
 STATE_MS = 250              # the status bar's Ready / Measuring indicator is updated this often
-STATE_READY = "#2ca02c"
-STATE_BUSY = "#b8860b"
+STATE_READY = "#1d7a1d"       # texts: a contrast of 4.5 and more in both themes (SH23-4)
+STATE_BUSY = "#7a5a00"
 
 
 class MainWindow(QMainWindow):
@@ -1683,7 +1683,7 @@ class MainWindow(QMainWindow):
         self.stuck_label = QLabel("<b style='color:#cc0000'>⚠ The generator may still be on: turn "
                                   "the amplifier down or off, then unplug the HS3</b>")
         self.stuck_label.setTextFormat(Qt.RichText)
-        self.stuck_label.setToolTip(GENERATOR_STUCK)
+        self.stuck_label.setToolTip(f"{GENERATOR_STUCK} {STUCK_AFTER}")
         self.stuck_label.setContentsMargins(0, 0, 8, 0)
         self.stuck_label.setVisible(False)
         self.statusBar().addPermanentWidget(self.stuck_label)

@@ -895,15 +895,17 @@ class PowerSweepWorker(QThread):
             if asked >= FOLLOW_MIN and prev_power > 0:
                 stuck = 0 if last_power / prev_power >= asked ** FOLLOW_FRAC else stuck + 1
             prev_vin, prev_power = vin, last_power
-            if any(p["clip"]):
+            if last_power > max(max_p, c.max_power) * 1.05:
+                # not the ramp's normal end: the amplifier gave more than was asked for
+                # (R23-03). A limit lowered meanwhile is no such case. Before the other
+                # reasons: an amplifier that gives too much mostly clips as well, and the run
+                # and the sequence went on then (review DS23-1)
+                end = self.safety_stop = (f"output {fmt_w(last_power)} above the max. output "
+                                          f"power {fmt_w(c.max_power)} (Amplifier tab)")
+            elif any(p["clip"]):
                 end = "an input clipped (output above the HS3 range)"
             else:
                 end = self._thd_done(p, chs)
-            if not end and last_power > max(max_p, c.max_power) * 1.05:
-                # not the ramp's normal end: the amplifier gave more than was asked for
-                # (R23-03). A limit lowered meanwhile is no such case
-                end = self.safety_stop = (f"output {fmt_w(last_power)} above the max. output "
-                                          f"power {fmt_w(c.max_power)} (Amplifier tab)")
             if not end and last_power > c.max_power * 1.05:
                 end = f"power limit {fmt_w(c.max_power)} reached"
             if not end and power_clamped:

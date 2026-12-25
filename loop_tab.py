@@ -537,15 +537,17 @@ def _fmt(v, spec, unit="", none="–"):
 
 def dense_t(f, T, ppd=WHATIF_PPD):
     """(f, T) on a denser grid for the what-if: the valid measured points plus ppd points
-    per decade between them, T interpolated (|T| dB and phase linear in log f)."""
-    ok = np.isfinite(T) & np.isfinite(f) & (f > 0)
-    f, T = np.asarray(f, float)[ok], np.asarray(T, complex)[ok]
+    per decade between them, T interpolated (|T| dB and phase linear in log f); NaN inside a
+    wide hole of the sweep (loop_gain.wide_gaps), so that margins() sees it (FL23-1)."""
+    f0, T0 = np.asarray(f, float), np.asarray(T, complex)
+    ok = np.isfinite(T0) & np.isfinite(f0) & (f0 > 0)
+    f, T = f0[ok], T0[ok]
     if len(f) < 2:
         return f, T
     lo, hi = f.min(), f.max()
     n = max(2, int(math.ceil(math.log10(hi / lo) * ppd)) + 1)
     fd = np.unique(np.concatenate([f, np.geomspace(lo, hi, n)]))
-    return fd, lg.interp_t(f, T, fd)
+    return fd, lg.interp_t(f0, T0, fd, gaps=True)
 
 
 def vy_cap_pk(cfg):
@@ -2121,7 +2123,7 @@ class LoopWorker(QThread):
             # the valid points off the mains harmonics would give (review FL18-2), and each
             # point without CH2 in a row halves it
             fo, To = points_t([p for p in pts if not p.get("hum_on_f")])
-            new = lg.refine_points(f, T, 3)
+            new = lg.refine_points(f, T, 3, gaps=k == 0)
             if not len(new):
                 break
             if len(new) > REFINE_MAX:            # the brackets nearest the crossings first
@@ -3617,17 +3619,20 @@ class LoopTab(QWidget):
             self.mag_marks.setData([], [])
             self.ph_marks.setData([], [])
         else:
-            f, mag, ph, T = m["f"], m["mag_db"], m["phase_deg"], m["T"]
-            self.t_mag.setData(f, mag)
+            T = m["T"]
             with np.errstate(divide="ignore", invalid="ignore"):
-                self.s_mag.setData(f, -20 * np.log10(np.maximum(np.abs(1 + T), 1e-12)))
+                s_db = -20 * np.log10(np.maximum(np.abs(1 + T), 1e-12))
+            ny = lg.nyquist_compressed(T, m["ms"])
+            # no line across a wide part without valid points (review FL23-7)
+            f, mag, ph, s_db, nx, ny_y = lg.break_at(m["f"], m["holes"], m["mag_db"],
+                                                     m["phase_deg"], s_db, ny["x"], ny["y"])
+            self.t_mag.setData(f, mag)
+            self.s_mag.setData(f, s_db)
             self.t_ph.setData(f, ph)
             self._marks(m)
-            ny = lg.nyquist_compressed(T, m["ms"])
-            self.ny_t.setData(ny["x"], ny["y"])
+            self.ny_t.setData(nx, ny_y)
             self.ny_unit.setData(*ny["unit"])
-            if ny["ms_circle"] is not None:
-                self.ny_ms.setData(*ny["ms_circle"])
+            self.ny_ms.setData(*(ny["ms_circle"] or empty))
             th = np.linspace(0, 2 * np.pi, 181)
             for c, (_, rad) in zip(self.ny_rings, ny["rings"]):
                 c.setData(rad * np.cos(th), rad * np.sin(th))
@@ -3637,10 +3642,12 @@ class LoopTab(QWidget):
         if p is not None:
             ok = np.isfinite(p["T"])            # (not where Zs is not known: FL20-1)
             pph, pdb = lg.nichols(p["T"][ok], p["f"][ok])
-            self.pred_mag.setData(p["f"][ok], pdb)
-            self.pred_ph.setData(p["f"][ok], pph)
             c = lg.compress(p["T"][ok])
-            self.ny_pred.setData(c.real, c.imag)
+            pf, pph, pdb, cx, cy = lg.break_at(p["f"][ok], lg.wide_gaps(p["f"], p["T"]),
+                                               pph, pdb, c.real, c.imag)
+            self.pred_mag.setData(pf, pdb)
+            self.pred_ph.setData(pf, pph)
+            self.ny_pred.setData(cx, cy)
             self.ni_pred.setData(pph, pdb)
         else:
             for c in (self.pred_mag, self.pred_ph, self.ny_pred, self.ni_pred):
@@ -3956,6 +3963,8 @@ class LoopTab(QWidget):
             return
         res = lg.whatif(f, T, **kw)
         cut = lg.known_range(f, res["T"])        # Zs not known on all of the sweep
+        if cut is not None and cut[0] <= f.min() and cut[1] >= f.max():
+            cut = None                           # holes only: margins() judges them (FL23-4)
         if cut is not None and np.isfinite(res["T"]).sum() < 2:
             self._drop_prediction("Nothing can be predicted: Zs is not known in this sweep. "
                                   "Measure both load runs with the same Start and Stop, one open and one "
@@ -3971,29 +3980,16 @@ class LoopTab(QWidget):
             a = cmp_["after"]
             sides = [s for s, gone in (("hf", cut[1] < f.max()), ("lf", cut[0] > f.min()))
                      if gone and not a[s]["coverage_ok"]]
-            gap = lg.known_gap(f, res["T"])
-            holes = [] if gap is None else [s for s, x in (
-                ("hf", gap[1] > lg.F_REF), ("lf", gap[0] < lg.F_REF)) if x]
-            for s in holes:
-                # never a margin drawn across a part that is not known (review FL22-1)
-                a[s].update(pm_deg=None, gm_db=None, fc_hz=None, f180_hz=None, ms_db=None,
-                            unstable=False)
-            for s in set(sides + holes):
-                if s in holes or a[s]["verdict"] != "poor":
+            for s in sides:
+                if a[s]["verdict"] != "poor":
                     a[s]["verdict"] = "unknown"
-            if sides or holes:                   # (review FL22-7)
+            if sides:                            # (review FL22-7)
                 a["stable"] = False if any(a[s]["unstable"] for s in ("hf", "lf")) else None
                 a["verdict"] = ("poor" if "poor" in (a["hf"]["verdict"], a["lf"]["verdict"])
                                 else "unknown")
                 a["reasons"] = ([r for s in ("hf", "lf") for r in a[s]["reasons"]
                                  if a[s]["verdict"] not in ("unknown", "none")]
                                 + ["The margins where Zs is not known cannot be told."])
-            if holes:
-                a["ms_db"] = None
-                cmp_["warnings"].append(
-                    f"Zs is not known between {fmt_freq(gap[0])} and {fmt_freq(gap[1])} (points "
-                    "missing in a run, or the two loads differ too little there): measure one run "
-                    "open and one at 8 Ω.")
             out = [f"{_fmt(a[s]['end_db'], '.1f', ' dB')} at {fmt_freq(a[s]['end_hz'])}"
                    for s in sides]
             if out:
@@ -4001,12 +3997,23 @@ class LoopTab(QWidget):
                 # (review FL20-1)
                 for m in [a[s] for s in sides] + [a]:
                     m["ms_db"] = None
+                a["mt_db"] = None
                 cmp_["warnings"].append(
                     f"{note}. |T| is still {' and '.join(out)} there, so the margins beyond are "
                     "not known: measure both load runs with the same Start and Stop, one open and "
                     "one at 8 Ω (loads that differ by a capacitor only are the same at low "
                     "frequencies).")
                 note = ""
+        # one rule for the holes of the sweep and those of Zs: only where |T| may pass 1, each on
+        # its own (reviews FL22-1, FL23-1, FL23-4)
+        for x, y in dict.fromkeys(cmp_["after"]["lf"]["unseen"] + cmp_["after"]["hf"]["unseen"]):
+            seen = np.isfinite(T[(f > x) & (f < y)]).all()
+            cmp_["warnings"].append(
+                f"Zs is not known between {fmt_freq(x)} and {fmt_freq(y)} (points missing in a "
+                "run, or the two loads differ too little there): measure one run open and one at "
+                "8 Ω." if seen else
+                f"The sweep has no valid points between {fmt_freq(x)} and {fmt_freq(y)}, where "
+                "|T| passes near 1: the margins there cannot be told. Measure again.")
         if self._zs_note:
             note = ". ".join(x for x in (note, self._zs_note) if x)
         if net_note:
@@ -4078,17 +4085,16 @@ class LoopTab(QWidget):
                      "must be measured.</span>")
         self.whatif_text.setText("<br>".join(lines))
 
-    def _bode_closed(self):
-        """(f, complex H) of the Bode tab's current transfer sweep, or None."""
+    def _bode_closed(self, lost=False):
+        """(f, complex H) of the Bode tab's current transfer sweep, or None. lost: also the
+        points without a value, as NaN."""
         bt = self.bode_tab
-        res = [r for r in (getattr(bt, "results", None) or [])
-               if "gain2_db" not in r and _finite(r.get("gain_db"), r.get("phase_deg"))]
-        if len(res) < 2:
+        f, H = points_t([r for r in (getattr(bt, "results", None) or [])
+                         if "gain2_db" not in r])
+        ok = np.isfinite(H)
+        if ok.sum() < 2:
             return None
-        f = np.array([r["freq_hz"] for r in res], float)
-        H = np.array([10 ** (r["gain_db"] / 20) * cmath.exp(1j * math.radians(r["phase_deg"]))
-                      for r in res], complex)
-        return f, H
+        return (f, H) if lost else (f[ok], H[ok])
 
     def _draw_closed_loop(self):
         p = self.pred
@@ -4098,8 +4104,9 @@ class LoopTab(QWidget):
                 c.setData(*empty)
             return
         ok = np.isfinite(p["ratio"])
-        self.cl_ratio.setData(p["f"][ok], 20 * np.log10(np.maximum(np.abs(p["ratio"][ok]),
-                                                                  1e-12)))
+        self.cl_ratio.setData(*lg.break_at(
+            p["f"][ok], lg.wide_gaps(p["f"], p["ratio"]),
+            20 * np.log10(np.maximum(np.abs(p["ratio"][ok]), 1e-12))))
         bode = self._bode_closed()
         if bode is None:
             self.cl_meas.setData(*empty)
@@ -4107,17 +4114,17 @@ class LoopTab(QWidget):
             return
         fb, H = bode
         # beyond the sweep taken as unchanged; where only Zs is missing the change is not known
-        # and nothing is drawn (review FL20-1)
-        r = lg.interp_t(p["f"], p["ratio"], fb, outside=1.0)
-        r = np.where(np.isfinite(r), r, 1.0)
+        # and nothing is drawn (review FL20-1), nor in a hole (FL23-5)
+        r = lg.interp_t(p["f"], p["ratio"], fb, outside=1.0, gaps=True)
         if p.get("cut") is not None:
             r[(fb < p["cut"][0]) | (fb > p["cut"][1])] = np.nan
         ref = lg.interp_t(fb, H, [F_REF])[0]
         norm = abs(ref) if np.isfinite(ref) and abs(ref) > 0 else 1.0
         self.cl_meas.setData(fb, 20 * np.log10(np.maximum(np.abs(H) / norm, 1e-12)))
         ok = np.isfinite(r)
-        self.cl_new.setData(fb[ok], 20 * np.log10(np.maximum(np.abs((H * r)[ok]) / norm,
-                                                             1e-12)))
+        self.cl_new.setData(*lg.break_at(
+            fb[ok], lg.wide_gaps(p["f"], p["ratio"]) if ok.sum() > 1 else [],
+            20 * np.log10(np.maximum(np.abs((H * r)[ok]) / norm, 1e-12))))
 
     def _square_record(self):
         """(y, period s, label) of the Square & stability tab's last square wave, or None."""
@@ -4144,6 +4151,12 @@ class LoopTab(QWidget):
             return
         rec = self._square_record()
         ratio, cut = p["ratio"], p.get("cut")
+        if any(p["compare"]["after"][s]["unseen"] for s in ("hf", "lf")):    # (FL23-5)
+            self.sq_meas.setData([], [])
+            self.sq_new.setData([], [])
+            self._sq_note = ("Square wave: not predicted, T is not known over the band it "
+                             "needs.")
+            return
         if cut is not None:
             a = p["compare"]["after"]
             if (cut[0] > (1 / rec[1] if rec is not None else F_REF)
@@ -4157,7 +4170,7 @@ class LoopTab(QWidget):
             ratio = np.where(p["f"] > cut[1], ratio[p["f"] == cut[1]][0], ratio)
         if rec is not None:
             y, period, label = rec
-            out = lg.predict_square(y, period, p["f"], np.where(np.isfinite(ratio), ratio, 1.0))
+            out = lg.predict_square(y, period, p["f"], ratio)
             t = (np.arange(len(y)) / len(y) - sa.EDGE_AT) * period
             self.sq_meas.setData(t, y)
             self.sq_new.setData(t, out["y"])
@@ -4253,9 +4266,10 @@ class LoopTab(QWidget):
             w = r["worst"]
             cells = [name, _fmt(w["pm_hf_deg"], ".1f", "°"), _fmt(w["gm_hf_db"], ".1f", " dB"),
                      _fmt(w["ms_db"], ".1f", " dB"),
-                     "no" if not w["stable"] else "yes" if r["known"] else "not known"]
+                     "no" if not w["stable"] else "not known" if not r["known"] else
+                     "yes" if all(s["stable"] for s in r["per_load"]) else "HF yes"]
             tip = "\n".join(
-                f"{lab}: not known" if not (r["known"] or s["covered_hf"]) else
+                f"{lab}: not known" if s["unseen_hf"] or not s["covered_hf"] else
                 f"{lab}: PM_HF {_fmt(s['pm_hf_deg'], '.1f', '°')}, GM_HF "
                 f"{_fmt(s['gm_hf_db'], '.1f', ' dB')}, Ms {_fmt(s['ms_db'], '.1f', ' dB')}"
                 for lab, s in zip(res["loads"], r["per_load"]))
@@ -4299,18 +4313,15 @@ class LoopTab(QWidget):
         if bt is None:
             raise ValueError("The Bode tab is not available.")
         if idx == len(BODE_SOURCES) - 1:
-            d = self._bode_closed()
+            d = self._bode_closed(lost=True)
             if d is None:
                 raise ValueError("The Bode tab has no transfer sweep.")
             return d[0], d[1], "the Bode tab's current sweep"
         slot = bt.refs.slots[idx]
-        pts = [p for p in slot.points if p.get("mode", "transfer") != "stereo"
-               and _finite(p.get("gain_db"), p.get("phase_deg"))]
-        if len(pts) < 2:
+        # the points without a value stay, as NaN: a hole is no line across it (review FL23-6)
+        f, H = points_t([p for p in slot.points if p.get("mode", "transfer") != "stereo"])
+        if np.isfinite(H).sum() < 2:
             raise ValueError(f"Bode tab Ref {idx + 1} holds no transfer sweep with phase.")
-        f = np.array([p["freq_hz"] for p in pts], float)
-        H = np.array([10 ** (p["gain_db"] / 20) * cmath.exp(1j * math.radians(p["phase_deg"]))
-                      for p in pts], complex)
         return f, H, f"Bode Ref {idx + 1}"
 
     def bode_bounds(self):
@@ -4365,7 +4376,7 @@ class LoopTab(QWidget):
             self.bode_text.setText("Choose two different sweeps: the open loop (Rfb end "
                                    "grounded) and the closed loop.")
             return
-        Hc_o = lg.interp_t(fc_, Hc, fo)
+        Hc_o = lg.interp_t(fc_, Hc, fo, gaps=True)
         T = lg.loop_from_open_closed(Ho, Hc_o)
         # where it came from; the load, wiring and Simulate are not known here, so none is
         # recorded (the what-if takes Load (run) as the load) (review FL11-7)

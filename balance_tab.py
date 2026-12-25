@@ -353,6 +353,17 @@ def scope_admittance(f, c_in, open_cal=None, probe=1.0, cal_probe=1.0):
     return (1 / SCOPE_R + 2j * math.pi * f * c_in) / probe
 
 
+def cal_probe_note(cal_probe, probe):
+    """Why an open calibration made with another CH2 probe setting is only approximate: the
+    resistance scales with the factor, but the tip of a x10 probe has 10 to 20 pF, not a
+    tenth of a 1:1 lead's 100 to 150 pF: |Z| up to 25 % off near 100 kHz (review OD23-3)."""
+    if math.isclose(cal_probe, probe):
+        return ""
+    return (f"the open calibration was made with a ×{cal_probe:g} probe setting, this is "
+            f"×{probe:g}: the capacitance of CH2 is only approximate (|Z| can be up to about "
+            "25 % off at high frequencies). Do Measure open again with this probe")
+
+
 def open_cal_covers(f, open_cal):
     """f is within the frequencies of the open calibration (2 % margin, as interp_complex).
     Outside, scope_admittance() extends it with a model, and the point is marked."""
@@ -686,12 +697,13 @@ class SimBalance(bode_hs3.Simulated):
         if c.mode == 1:
             h = -1.04 * cmath.exp(-2j * math.pi * f * 0.25e-6) * (1 + 2 / s) / (1 + 2.4 / s)
         elif c.mode == 2:
-            y_scope = 1 / SCOPE_R + 2j * math.pi * f * 100e-12
+            # as scope_admittance(): a tenth of it at the tip of a x10 probe (review OD23-4)
+            y_scope = (1 / SCOPE_R + 2j * math.pi * f * 100e-12) / c.probe2
             y = y_scope if c.calibrating else y_scope + 1 / 100e3 + 2j * math.pi * f * 120e-12
             zn = 1 / y
             h = zn / (c.rs + zn)
         elif c.mode == OPTM:
-            y_scope = 1 / SCOPE_R + 2j * math.pi * f * 100e-12
+            y_scope = (1 / SCOPE_R + 2j * math.pi * f * 100e-12) / c.probe2
             zn = 1 / (1 / complex(opt_model.z_secondary(f, opt_model.SIM)) + y_scope)
             h = zn / (c.rs + zn)
         else:
@@ -2664,7 +2676,8 @@ class BalanceTab(QWidget):
                 f"{fmt_freq(pts[0][0])} … {fmt_freq(pts[-1][0])}, at 1 kHz "
                 f"{fmt_ohm(1 / y.real) if y.real > 0 else 'open'} ∥ "
                 f"{y.imag / (2 * math.pi * 1e3) * 1e12:.0f} pF")
-        note = self._open_cal_for(self.simulate.isChecked())[1]
+        note = (self._open_cal_for(self.simulate.isChecked())[1]
+                or cal_probe_note(self.open_cal_probe, self.probe2.currentData()))
         self.cal_label.setText(text + (f" ({note})" if note else ""))
 
     def _on_amplitude_changed(self, value):
@@ -3119,7 +3132,9 @@ class BalanceTab(QWidget):
                 [p["live"] if "live" in p else abs(p["H"]) >= OPT_DEAD_H for p in pts]):
             return ("no signal on CH2 (at its noise floor, or only close to mains hum, at "
                     "nearly every frequency): check the CH2 probe on the secondary")
-        key = (id(self.points[OPTM]), len(pts))
+        # the points themselves: a new sweep's list can take the id of the one before, and
+        # with as many points it showed that sweep's model (review OD23-2)
+        key = tuple((p["freq"], p["z"]) for p in pts)
         if self._opt_cache[0] == key:
             return self._opt_cache[1]
         try:
@@ -3167,7 +3182,7 @@ class BalanceTab(QWidget):
                 fr = fm                          # the same span as the plot above
                 for rl, pen, label in (
                         (load, pg.mkPen("#2ca02c", width=2), "loaded"),
-                        (None, pg.mkPen("#ff7f0e", width=1.5, style=Qt.DashLine), "no load")):
+                        (None, pg.mkPen("#a85400", width=1.5, style=Qt.DashLine), "no load")):
                     db = 20 * np.log10(np.abs(opt_model.response(fr, res["p"], n, ra, rl)))
                     self._add(self.bot, pg.PlotDataItem(fr, np.clip(db, -40, 40), pen=pen))
                 for v in (0.0, -3.0):
@@ -3175,7 +3190,7 @@ class BalanceTab(QWidget):
                         REF_COLOR, width=1, style=Qt.DotLine)))
                 key.append(f"<span style='color:#2ca02c'>— predicted, {opt_model.fmt_r(ra)} "
                            f"→ {load:g} Ω</span>")
-                key.append("<span style='color:#ff7f0e'>– – no load</span>")
+                key.append("<span style='color:#a85400'>– – no load</span>")
             self.summary.setText(opt_model.summary_html(res, n, n_note, ra, load)
                                  + self._opt_probe_note())
         elif isinstance(res, str):
@@ -3196,10 +3211,11 @@ class BalanceTab(QWidget):
         if c is not None:
             return SimpleNamespace(probe2=c.probe2, c_in_pf=c.c_in * 1e12,
                                    open_cal=bool(c.open_cal),
+                                   cal_probe=getattr(c, "open_cal_probe", c.probe2),
                                    note=getattr(c, "open_cal_note", ""))
         cal, note = self._open_cal_for(self.simulate.isChecked())
         return SimpleNamespace(probe2=self.probe2.currentData(), c_in_pf=self.c_in.value(),
-                               open_cal=bool(cal), note=note)
+                               open_cal=bool(cal), cal_probe=self.open_cal_probe, note=note)
 
     def _sweep_summary(self, mode):
         all_pts = [p for p in self.points[mode] if not p["calibrating"]]
@@ -3247,6 +3263,8 @@ class BalanceTab(QWidget):
                 lines.append("<span style='color:#666666'>no open calibration: the HS3 input is "
                              f"taken as 1 MΩ ∥ {hs3.c_in_pf:g} pF, scaled by the "
                              f"×{hs3.probe2:g} CH2 probe</span>")
+            elif cal_probe_note(hs3.cal_probe, hs3.probe2):           # (review OD23-3)
+                lines.append(f"<b>⚠</b> {cal_probe_note(hs3.cal_probe, hs3.probe2)}")
             out = [p["freq"] for p in pts if p.get("outside_cal")]
             if out:                                   # (review BAL-R1)
                 lines.append(f"<b>⚠ {len(out)} point(s) outside the open calibration</b> "
@@ -3297,6 +3315,10 @@ class BalanceTab(QWidget):
                     # the record of the sweep: its probe settings and the Result box's
                     # warnings, a model 10 × off among them (review OD14-4)
                     w.writerows(self._opt_csv_notes())
+                elif mode == 2:
+                    m = self._hs3_model(2)
+                    why = m.open_cal and cal_probe_note(m.cal_probe, m.probe2)
+                    w.writerows([["# warning", why]] if why else [])
                 if mode == DRIVE:
                     w.writerows(dm.csv_rows(self.drive_points, self.drive_idle,
                                             self.drive_cfg))

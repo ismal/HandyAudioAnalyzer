@@ -378,7 +378,7 @@ def test_tab_run_export_reference(app, tmp_path, monkeypatch):
         # reference
         tab.hr_ref_btn.click()
         assert tab.hr_clear_ref_btn.isEnabled()
-        assert "reference: continuous" in tab.hr_page.result.text()
+        assert "reference (1 % THD, 8 Ω, 9" in tab.hr_page.result.text()
         tab.hr_clear_ref_btn.click()
         assert "reference" not in tab.hr_page.result.text()
         # back to the sweep: its export has nothing yet
