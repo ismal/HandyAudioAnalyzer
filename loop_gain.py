@@ -90,6 +90,7 @@ from bode_balance import _crossing, wrap_deg
 from bode_hs3 import unwrap_deg
 from si_units import fmt_freq
 
+ZS_REACH = 10.0           # zs_known()
 F_REF = 1000.0              # Hz: mid-band reference (polarity, feedback amount, phase turn)
 PM_GOOD = 45.0              # deg: verdict "good" from here (with GM_GOOD) …
 PM_MARGINAL = 30.0          # … "marginal" from here, "poor" below
@@ -386,7 +387,7 @@ def margins(f, T, f_ref=F_REF, _swap=True, polarity_check=True):
         out["reasons"] = ["Fewer than two valid points: no margins."]
         return out
     mag = _db(T)
-    ph = unwrap_deg(np.degrees(np.angle(T)), f, f_ref)
+    ph = unwrap_deg(np.degrees(np.angle(T)), f, f_ref, 180.0)
     lf = np.log10(f)
     out.update(f=f, T=T, mag_db=mag, phase_deg=ph)
     warnings = []
@@ -562,7 +563,7 @@ def nichols(T, f=None, f_ref=F_REF):
     """(phase deg, |T| dB) for a Nichols chart, T in frequency order; the phase unwrapped
     from the point nearest f_ref when f is given (else from the first point). NaN kept."""
     T = np.asarray(T, complex)
-    ph = unwrap_deg(np.degrees(np.angle(T)), f, f_ref)
+    ph = unwrap_deg(np.degrees(np.angle(T)), f, f_ref, 180.0)
     with np.errstate(invalid="ignore"):
         mag = np.where(np.isfinite(T), _db(T), np.nan)
     return ph, mag
@@ -606,7 +607,7 @@ def nichols_contours(m_db=M_CONTOURS_DB, centres=(-180.0, 180.0), n=721,
 # Estimates from closed-loop data
 # --------------------------------------------------------------------------- #
 def margin_bounds_from_peak(peak_db):
-    """Guaranteed lower bounds of the margins from the closed-loop peak Mt (dB, the response
+    """Lower bounds of the margins from the closed-loop peak Mt (dB, the response
     normalised to its ideal 1/β, or to its mid-band value, which is more conservative):
     PM ≥ 2·arcsin(1/(2Mt)), GM ≥ 20·log(1 + 1/Mt). dict(mt, pm_min_deg, gm_min_db)."""
     mt = 10 ** (peak_db / 20)
@@ -626,7 +627,9 @@ def margin_bounds_from_ms(ms_db):
 def closed_loop_peak(f, gain_db, f_ref=F_REF):
     """Peak of a closed-loop Bode relative to its value at f_ref (the Mt of the margin
     bounds): dict(peak_db, f_peak_hz, ref_db), the peak parabolic in dB against log f.
-    None without valid points or when f_ref is outside the sweep."""
+        end_db: the higher of the two sweep ends, re f_ref: a peak may lie beyond an end where the
+    response has not fallen (review FL21-3). None without valid points or when f_ref is
+    outside the sweep."""
     f = np.asarray(f, float)
     g = np.asarray(gain_db, float)
     ok = np.isfinite(f) & np.isfinite(g) & (f > 0)
@@ -638,7 +641,9 @@ def closed_loop_peak(f, gain_db, f_ref=F_REF):
         return None
     ref = float(np.interp(math.log10(f_ref), np.log10(fs), gs))
     pk, fpk = peak_parabolic(fs, gs)
-    return dict(peak_db=pk - ref, f_peak_hz=fpk, ref_db=ref)
+    return dict(peak_db=pk - ref, f_peak_hz=fpk, ref_db=ref, f_lo=float(fs[0]),
+                f_hi=float(fs[-1]), lo_db=float(gs[0]) - ref, hi_db=float(gs[-1]) - ref,
+                end_db=float(max(gs[0], gs[-1])) - ref)
 
 
 def loop_from_open_closed(H_ol, H_cl):
@@ -840,6 +845,30 @@ def zs_from_loads(T_a, z_a, T_b, z_b):
     yb = np.where(np.isinf(np.asarray(z_b, complex)), 0, 1 / np.where(np.isinf(z_b), 1, z_b))
     zs = (T_b - T_a) / (T_a * ya - T_b * yb)
     return zs, T_a * (1 + zs * ya)
+
+
+def zs_known(zs, z_a, z_b, loads):
+    """Per frequency: whether zs, from runs at the loads z_a and z_b, tells T at each of the
+    loads (impedances, one per f). Two runs that differ only by a capacitor are the same load
+    at low frequencies: there zs is noise divided by noise (review FL21-2). T at a load Y,
+    from the run at Yn, has the relative error of the two runs times
+    |Y − Yn|/|Ya − Yb| · |1 + Zs·Yo|/|1 + Zs·Y| (Yo the other run's): at most ZS_REACH. At a
+    run's own load T needs no Zs, whatever the difference."""
+    zs = np.asarray(zs, complex)
+
+    def y(z):
+        z = np.asarray(z, complex)
+        return np.where(np.isinf(z), 0, 1 / np.where(np.isinf(z), 1, z))
+    ya, yb = y(z_a), y(z_b)
+    d = np.abs(ya - yb)
+    ok = np.ones(d.shape, bool)
+    for z in loads:
+        yl = y(z)
+        near_a = np.abs(yl - ya) <= np.abs(yl - yb)
+        yn, yo = np.where(near_a, ya, yb), np.where(near_a, yb, ya)
+        ok &= (np.abs(yl - yn) * np.abs(1 + zs * yo)
+               <= ZS_REACH * d * np.abs(1 + zs * yl) + 1e-12)
+    return ok
 
 
 def zout_closed(zs, T_open):

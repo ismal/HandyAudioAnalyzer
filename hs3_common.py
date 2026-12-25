@@ -183,30 +183,64 @@ def ramp_offset(gen, target, seconds=None, should_stop=None):
         return True                       # a failed write is not tried again
 
 
+OFF_TRIES = 3
+GENERATOR_STUCK = ("The generator could not be switched off: it may still drive the amplifier. "
+                   "Turn the amplifier's volume down or switch it off, then unplug the HS3's USB "
+                   "cable.")
+
+
+def _generator_on(gen):
+    """Whether the generator still puts out a signal, read back from the instrument: running
+    with its output enabled. An error while reading counts as on; a generator without these
+    properties (a mock) as off."""
+    try:
+        return bool(gen.is_running) and bool(gen.output_enable)
+    except AttributeError:
+        return False
+    except Exception:
+        return True
+
+
 def generator_off(gen, ramp=True):
     """Stop the generator and switch its output off, after a short amplitude ramp and an
     offset ramp to 0 V (see ramp_down); each step on its own, so a failing stop() can't
-    leave the output enabled."""
+    leave the output enabled. The state is read back and the steps tried again. Returns True,
+    or False when the generator still runs: the caller must not say it is off (external
+    review, point 2). Never raises."""
     if ramp:
         ramp_down(gen)
-    try:
-        gen.stop()
-    except Exception:
-        pass
-    try:
-        gen.output_enable = False
-    except Exception:
-        pass
+    for k in range(OFF_TRIES):
+        if k:
+            time.sleep(0.02)
+        try:
+            gen.stop()
+        except Exception:
+            pass
+        try:
+            gen.output_enable = False
+        except Exception:
+            pass
+        if not _generator_on(gen):
+            return True
+    return False
+
+
+def no_test_signal(obj):
+    """For a driver object that measures without a test signal (hum, taps, B+): generator
+    off, or the instrument is released and a RuntimeError says why."""
+    if not generator_off(obj.gen):
+        close_instrument(obj)
+        raise RuntimeError(GENERATOR_STUCK)
 
 
 def close_instrument(obj):
     """Release the instrument held by a driver object with attributes `scp`, `gen`
     and `serial`: generator off, scope halted, handles dropped, and the device removed
     from libtiepie's list (otherwise this process keeps the HS3 claimed and other
-    programs can't see it). Safe to call more than once, and after a failed open."""
+    programs can't see it). Safe to call more than once, and after a failed open. Returns
+    False when the generator could not be switched off, else True."""
     gen, scp = getattr(obj, "gen", None), getattr(obj, "scp", None)
-    if gen is not None:
-        generator_off(gen)
+    off = gen is None or generator_off(gen)
     if scp is not None:
         try:
             halt(scp)
@@ -222,6 +256,7 @@ def close_instrument(obj):
         except Exception:
             pass
         obj.serial = None
+    return off
 
 
 def driver_error(e):

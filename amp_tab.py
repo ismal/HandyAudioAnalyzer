@@ -1129,7 +1129,7 @@ class AmpTab(QWidget):
         v1, vr = math.sqrt(r), math.sqrt(self.rated_w() * r)
         bad = parse_load(self._load_text) is None
         top = 80 * min(self.probe_factors())            # largest range, V at the tip
-        self.load.setStyleSheet("QComboBox { color: #d62728; }" if bad else "")
+        self.load.setStyleSheet("QComboBox { color: #cc0000; }" if bad else "")
         self.summary.setText(
             (f"⚠ Load “{self._load_text}” is not a resistance: 8 Ω is used. "
              if bad else "") +
@@ -1310,7 +1310,7 @@ class AmpTab(QWidget):
                 cell = QTableWidgetItem(v)
                 cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if "inverted" in v or "⚠" in v:
-                    cell.setForeground(QColor("#d62728"))
+                    cell.setForeground(QColor(theme.map_color("#cc0000")))
                 self.table.setItem(i, j + 1, cell)
         self.table.resizeRowsToContents()       # rows fit the larger font
         pol = [polarity(p) for p in last["phase"]]

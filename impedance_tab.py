@@ -45,8 +45,8 @@ import bode_hs3
 import theme
 from wiring_sketch import ZoutSketch
 from dut_info import dut_rows
-from bode_refs import _looks_numeric, _number, number_format, read_text
-from hs3_common import Aborted, driver_error, generator_off, wait
+from bode_refs import Points, _looks_numeric, _number, number_format, read_text
+from hs3_common import GENERATOR_STUCK, Aborted, driver_error, generator_off, wait
 from power_tab import LogAxis
 from scope_tab import CH_COLORS
 from si_units import fmt_freq, parse_freq
@@ -188,20 +188,12 @@ def speaker_model(f):
             + 4.0 / (1 + 1j * 1.5 * x))
 
 
-def _ungroup(line):
-    """The line without no-break or thin spaces that group thousands ('15\u00a0886.6;10.5'):
-    str.split would cut there. Not where nothing else separates the columns."""
-    if re.search('[;\t "]', line) or "." in line and "," in line:
-        return re.sub("(?<=\\d)[\u00a0\u202f\u2009](?=\\d{3}(?!\\d))", "", line)
-    return line
-
-
 def load_speaker(path):
     """A speaker impedance file: frequency (Hz), |Z| (Ω) and, optionally, phase (°) per line
     (.zma / .txt / .csv as written by REW, ARTA, LIMP, DATS and others: spaces, tabs,
     commas or semicolons; lines that do not start with numbers are skipped). Returns
-    (sorted list of (f, complex Z), has_phase)."""
-    lines = [_ungroup(ln).strip() for ln in read_text(path).splitlines()]
+    (sorted list (bode_refs.Points) of (f, complex Z), has_phase)."""
+    lines = [ln.strip() for ln in read_text(path).splitlines()]
     # a line starting with '"' may be a quoted comma-separated row ("1,000",6.1,-3): kept,
     # it is skipped below when it does not start with numbers (review SH10-2)
     lines = [ln for ln in lines if ln and ln[0] not in "*#;!'"]
@@ -225,18 +217,22 @@ def load_speaker(path):
     # '20.000' is 20000 only in a file that really uses decimal commas, decided per file from
     # its data lines: a .zma written with '%.3f' ('20.000 45.125') read 20 kHz, 45 kΩ (SH9-1);
     # '1,000' is 1000 in a file that writes decimal points ('1,000 6.1 -3' read 1 Hz, SH10-2)
-    fmt = {kind: number_format(data_cells(kind), kind, data_cells(kind, 1))
+    fmt = {kind: number_format(data_cells(kind), kind, data_cells(kind, 1),
+                               [cells[0] for cells, cd in rows if cd == kind and len(cells) >= 2
+                                and _looks_numeric(cells[0]) and _looks_numeric(cells[1])])
            for kind in (True, False)}
     # |Z| and phase: '1,000' grouped only when the |Z| and phase cells write decimal points,
     # not in a comma-separated file of quoted decimal commas ("6,125" read 6125 ohm) nor when
     # only the frequencies have a point ('20.5;6,125;-12,500') (SH10-2 verification)
-    out, has_phase = [], True
+    out, has_phase = Points(), True
     for cells, comma_decimal in rows:
         dot_groups, comma_groups, value_groups = fmt[comma_decimal]
         try:
             f = _number(cells[0], comma_decimal, dot_groups, comma_groups)
             m = _number(cells[1], comma_decimal, dot_groups, value_groups)
         except (ValueError, IndexError):
+            if len(cells) >= 2 and re.match(r"[-+]?[.,]?\d", cells[0]):
+                out.skipped += 1                 # (review OD21-1)
             continue
         try:
             ph = _number(cells[2], comma_decimal, dot_groups, value_groups)
@@ -599,8 +595,8 @@ class ZoutWorker(QThread):
                     # open with signal); asked in the GUI, which calls proceed() or stop()
                     if c.simulate:
                         dev.amp = 0.0
-                    else:
-                        generator_off(dev.gen)
+                    elif not generator_off(dev.gen):
+                        raise RuntimeError(GENERATOR_STUCK)      # no swap under signal
                     self.status.emit(f"Generator off: change the load to R2 = "
                                      f"{c.r2:g} Ω" if c.r2 else "Generator off: remove the load")
                     self.swap.emit(c.r1, c.r2)
@@ -970,7 +966,7 @@ class ZoutTab(QWidget):
     def update_from_setup(self):
         if self.setup is not None:
             self._apply_amplitude_limits()
-        self._update_summary()
+        self._redraw()                          # the speaker curve too: Load (review OD21-5)
 
     def _on_amplitude_changed(self, value):
         """The Amplifier tab lowered the generator limit mid-run: lower the generator too."""
@@ -1158,6 +1154,7 @@ class ZoutTab(QWidget):
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
         pts = self.data[self.cfg.channel] if self.cfg else []
+        self.clipped_points = sum(1 for p in pts if p["clip"])   # the test sequence stops on it
         lost = [p for p in pts if p.get("no_ch2")]
         no1 = [p for p in pts if p.get("no_ch1")]
         if no1:
@@ -1272,6 +1269,8 @@ class ZoutTab(QWidget):
         self.speaker.setItemText(2, f"File: {name}")
         self.speaker.setCurrentIndex(2)
         self.speaker_file.setText(path)
+        if getattr(curve, "note", ""):              # (review OD21-1)
+            self.status.setText(f"⚠ {name}: {curve.note}.")
         if not has_phase:
             self.status.setText(f"{name}: no phase column, taken as 0°: the predicted "
                                 "response is only approximate.")
@@ -1295,7 +1294,7 @@ class ZoutTab(QWidget):
                    else f" · two loads {m['r1']:g} Ω / open" if m["method"] == TWO_LOADS
                    else f" · Rs {m['rs']:g} Ω")
             lines.append(f"<b style='color:{col}'>{CHANNELS[ch]}</b>"
-                         f"<span style='color:gray'>{how}</span>")
+                         f"<span style='color:#666666'>{how}</span>")
             no1 = [p for p in pts if p.get("no_ch1")]
             if no1:
                 lines.append(f"&nbsp;&nbsp;<b>⚠ no signal at CH1</b> at {len(no1)} point(s), "
@@ -1322,13 +1321,13 @@ class ZoutTab(QWidget):
         if z0 and z1:
             lines.append(f"Right / Left at 1 kHz: {z1 / z0:.2f}×")
         if lines:
-            lines.append(f"<span style='color:gray'>DF = {nom:g} Ω (Amplifier tab) ÷ |Zout|</span>")
+            lines.append(f"<span style='color:#666666'>DF = {nom:g} Ω (Amplifier tab) ÷ |Zout|</span>")
             if self._speaker is not None:
-                lines.append(f"<span style='color:gray'>Speaker: {self._speaker_name}; level "
+                lines.append(f"<span style='color:#666666'>Speaker: {self._speaker_name}; level "
                              f"re the {nom:g} Ω resistor</span>")
             note = bode_hs3.moved_note(self.data[0] + self.data[1])
             if note:
-                lines.append(f"<span style='color:gray'>{note}</span>")
+                lines.append(f"<span style='color:#666666'>{note}</span>")
         self.summary.setText("<br>".join(lines))
 
     def _on_mouse(self, plot, pos):

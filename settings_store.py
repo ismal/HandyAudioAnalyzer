@@ -21,7 +21,6 @@ import errno
 import math
 import os
 import re
-import shutil
 import xml.etree.ElementTree as ET
 
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox,
@@ -237,7 +236,9 @@ def snapshot(window):
 def write_whole(path, write):
     """Write a file with write(file name) so that a write that fails half way (full disk,
     power loss) leaves the old file as it was, with the limits in it (review SH19-3): into a
-    new file beside it, which then takes its place. Also for the Bode calibration."""
+    new file beside it, which then takes its place. Also for the Bode calibration and the
+    Distortion tab's CSV. When the old file can only be written over and that fails half way,
+    the new one stays beside it and the message names it (external review, point 15)."""
     # a link stays a link: its target is the file replaced
     dest = os.path.realpath(path) if os.path.islink(path) else path
     tmp = f"{dest}.{os.getpid()}.tmp"
@@ -249,6 +250,7 @@ def write_whole(path, write):
             raise
         write(path)                     # no new file allowed here: only the old way is left
         return
+    keep = False
     try:
         write(tmp)
         try:
@@ -261,16 +263,27 @@ def write_whole(path, write):
         except OSError:
             # refused, e.g. a sync program holds the old file open: written over it, now
             # that the new content is known to be complete
-            shutil.copyfile(tmp, dest)
+            with open(tmp, "rb") as fh:
+                data = fh.read()
+            with open(dest, "r+b" if os.path.exists(dest) else "wb") as fh:
+                try:                    # opened: from here on the old content goes
+                    fh.write(data)
+                    fh.truncate()
+                    fh.flush()
+                except OSError as e:
+                    keep = True
+                    raise OSError(e.errno, f"{e.strerror or e}. The file may be incomplete now; "
+                                  f"the new version is complete in {tmp}", path) from e
     except OSError as e:
         if e.filename is not None:
             e.filename = path           # the user's file, as above
         raise
     finally:
-        try:
-            os.remove(tmp)
-        except OSError:                 # it has taken the old file's place
-            pass
+        if not keep:
+            try:
+                os.remove(tmp)
+            except OSError:             # it has taken the old file's place
+                pass
 
 
 def save(window, path):

@@ -104,10 +104,11 @@ def test_sequence_step_status(status, ok, halts):
 
 
 # --------------------------------------------------------------------------- SEQ4-2
-def test_overload_burst_is_refused_before_driving_it(app):
+def test_overload_burst_starts_at_6_db(app):
     """SEQ4-2: +20 dB predicts 100x the power limit from the small-signal gain; a
     non-clipping amplifier was driven at that level for a 100 ms burst before the
-    post-capture abort."""
+    post-capture abort. SQ21-4: the first burst is +6 dB whatever the setting, and with an
+    amplifier that does not clip there it is the last."""
     import step_tab as st
     cfg = SimpleNamespace(run=1, mode=2, simulate=True, gen_limit=12.0, channels=[0],
                           level=2.0, burst_ms=100, rec_freq=1000.0, max_power=15.0, load=8.0,
@@ -121,9 +122,11 @@ def test_overload_burst_is_refused_before_driving_it(app):
     dev.arbitrary = lambda buf, fa, a: (drives.append(a), orig(buf, fa, a))[1]
     with pytest.raises(RuntimeError, match="more than twice the power limit"):
         w._recovery(dev)
-    # only the small gain probe was driven; the burst never was
-    assert drives == [st.PROBE_VPK]
+    # the gain probe, the steps up to the power limit and one burst of +6 dB
     vin_lim = math.sqrt(2 * cfg.max_power * cfg.load) / 20.0
+    assert drives[0] == st.PROBE_VPK
+    assert drives[-1] == pytest.approx(2 * vin_lim, rel=0.03)
+    assert all(a <= vin_lim * 1.03 for a in drives[:-1])
     assert cfg.gen_limit * 1.0 >= vin_lim * 10 ** (cfg.overdrive / 20)   # the generator allows it
 
 

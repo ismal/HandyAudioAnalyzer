@@ -315,7 +315,7 @@ class ThumpWorker(QThread):
             fs, x1, x2 = dev.acquire(THUMP_FS, THUMP_N)
             self.result.emit(dict(run=c.run, fs=fs, x=[np.asarray(x1), np.asarray(x2)],
                                   m=thump_metrics((x1, x2), fs, c.load, rng), load=c.load,
-                                  range=rng, sim=bool(c.simulate)))
+                                  range=rng, sim=bool(c.simulate), device=c.device))
             self.status.emit("Done")
         except Aborted:
             self.status.emit("Stopped")
@@ -344,6 +344,8 @@ class SequenceTab(QWidget):
         self._group = None
         self._restore = []
         self._records = []
+        self._pending_next = 0           # the _next last scheduled: only that one runs
+        self._worker = None              # the worker of the step running
         self._gain = None                # gain measured by this run's gain step, for Bode
         self._bode_gain = None           # the running Bode step's level came from this gain
         self._bode_note0 = None          # its note before a lowered limit changed the level
@@ -514,7 +516,7 @@ class SequenceTab(QWidget):
             self._lower_bode_level()
         # a name with '<' lost that part here (review SH19-7)
         name = html.escape(s.dut_name()) or "<i>no name</i>"
-        self.dut_label.setText(f"<b>Device</b>: {name}<br><span style='color:gray'>Load "
+        self.dut_label.setText(f"<b>Device</b>: {name}<br><span style='color:#666666'>Load "
                                f"{s.load_ohm():g} Ω, rated {s.rated_w():g} W, max. "
                                f"{s.max_power_w():g} W, generator ≤ {s.gen_limit_vpk():g} V pk "
                                "(Amplifier tab)</span>")
@@ -704,6 +706,21 @@ class SequenceTab(QWidget):
     def is_running(self):
         return self._active or (self.thump_worker is not None and self.thump_worker.isRunning())
 
+    def step_tab(self):
+        """The tab whose measurement is the sequence's step now running, else None."""
+        if not self._active or self._worker is None or self._i >= len(self._queue):
+            return None
+        tab = self._tab(self._queue[self._i][3])
+        return tab if getattr(tab, "worker", None) is self._worker else None
+
+    def _later(self, ms):
+        """Go on with _next in ms. Only the last one scheduled runs: one left from the pause
+        of a stopped sequence would go through the next sequence at once (two wiring
+        messages, two steps started; external review, point 12)."""
+        self._pending_next += 1
+        k = self._pending_next
+        QTimer.singleShot(ms, lambda: self._next() if k == self._pending_next else None)
+
     def start(self):
         if self.is_running():
             return
@@ -742,7 +759,8 @@ class SequenceTab(QWidget):
         self.log.clear()
         self._log(f"<b>Test sequence</b> {stamp:%Y-%m-%d %H:%M} · {len(queue)} steps · "
                   f"{fmt_w(self._test_power)}" + (" · <b>simulated</b>" if self._sim else ""))
-        QTimer.singleShot(0, self._next)
+        self._worker = None
+        self._later(0)
 
     def stop(self):
         if self._active:
@@ -754,7 +772,7 @@ class SequenceTab(QWidget):
                     if fn is not None:
                         fn()
             if not self._poll.isActive():
-                QTimer.singleShot(0, self._next)
+                self._later(0)
         if self.thump_worker is not None and self.thump_worker.isRunning():
             self.thump_worker.stop()
 
@@ -787,10 +805,11 @@ class SequenceTab(QWidget):
             key, title, group, attr, _ = self._queue[self._i]
             if group != self._group:
                 self.main.tabs.setCurrentWidget(self)
+                run = self._run
                 ans = self._ask_wiring(title, WIRING[group])
                 # the sequence may have been stopped (and even finished, by a _next queued
                 # from stop()) while the modal box was open: start nothing (review AMP8-8)
-                if not self._active:
+                if not self._active or run != self._run:
                     return
                 if self._stopping:
                     break
@@ -804,6 +823,13 @@ class SequenceTab(QWidget):
                     continue
                 self._group = group
             tab = self._tab(attr)
+            if tab.is_running():
+                # started by hand in the pause before this step: not the sequence's to
+                # record, nor to change the settings of
+                self._record(self._queue[self._i], "failed", "not started: a measurement "
+                             "started by hand is running on this tab", 0.0)
+                self._stopping = True
+                break
             try:
                 note = self._configure_step(key, tab)
             except Exception as e:                      # a step's settings are wrong
@@ -840,6 +866,7 @@ class SequenceTab(QWidget):
                 self._stopping = True                   # stop here (review XS6-2)
                 break
             self._ended = None
+            self._worker = getattr(tab, "worker", None)
             self._poll.start()
             return
         self._finish()
@@ -930,12 +957,33 @@ class SequenceTab(QWidget):
         handled its worker's last signals, and several tabs add their warnings (clipped, no
         signal, generator limit) only on `finished`. So the tick that first sees the tab
         stopped only notes it, and the next one records the step (review SH19-1)."""
-        if self._tab(self._queue[self._i][3]).is_running():
+        tab = self._tab(self._queue[self._i][3])
+        if self._worker is not None and getattr(tab, "worker", None) is not self._worker:
+            self._taken_over()
+        elif tab.is_running():
             self._ended = None
         elif self._ended is None:
             self._ended = time.monotonic()
         else:
             self._poll_step()
+
+    def _taken_over(self):
+        """The step ended (or was stopped on its tab) and another measurement was started
+        there by hand before it was recorded: what the tab shows now is not the step's, so
+        nothing of it goes into the report, and the sequence ends (external review, point
+        11)."""
+        self._poll.stop()
+        dt = time.monotonic() - self._t_step
+        self._ended = self._worker = None
+        title = self._queue[self._i][1]
+        self._record(self._queue[self._i], "failed", "not recorded: another measurement was "
+                     "started by hand on this tab", dt)
+        self._log(f"✗ <b>Sequence stopped</b> after {html.escape(title)}: another measurement "
+                  "was started by hand on that tab.")
+        self._stopping = True
+        self._restore_settings()
+        self._i += 1
+        self._later(0)
 
     def _poll_step(self):
         """Record the running step once its tab has stopped, and go on."""
@@ -944,6 +992,7 @@ class SequenceTab(QWidget):
         if tab.is_running():
             return
         self._poll.stop()
+        self._worker = None
         ended, self._ended = self._ended, None
         dt = (time.monotonic() if ended is None else ended) - self._t_step
         st = tab.status.text() if hasattr(tab, "status") else ""
@@ -968,13 +1017,15 @@ class SequenceTab(QWidget):
             self._record(self._queue[self._i], state, st, dt, tab)
         except Exception as e:                    # the report must never stall the sequence
             self._log(f"✗ {html.escape(title)}: result not stored ({html.escape(str(e))})")
-        if not self._stopping and step_halts(st):
+        # points clipped on the largest range: a state of the tab, as its status only counts
+        # them (external review, point 3)
+        if not self._stopping and (step_halts(st) or getattr(tab, "clipped_points", 0)):
             self._log(f"✗ <b>Sequence stopped</b> after {html.escape(title)}: check the "
                       "amplifier and the message on that tab before going on.")
             self._stopping = True
         self._restore_settings()
         self._i += 1
-        QTimer.singleShot(300, self._next)
+        self._later(300)
 
     def _record(self, step, state, status, dt, tab=None):
         key, title, group, attr, widgets = step
@@ -1017,7 +1068,7 @@ class SequenceTab(QWidget):
         mark = {"done": "✓", "check": "⚠", "failed": "✗", "skipped": "–", "stopped": "■"}[state]
         self._log(f"{mark} <b>{html.escape(title)}</b> · {state}"
                   + (f" · {dt:.0f} s" if dt else "")
-                  + (f" · <span style='color:gray'>{html.escape(status)}</span>"
+                  + (f" · {html.escape(status)}"
                      if status and state != "done" else ""))
 
     def _export(self, tab, key, name):
@@ -1048,7 +1099,7 @@ class SequenceTab(QWidget):
         self._poll.stop()
         self._restore_settings()
         was_stopped = self._stopping
-        self._active = False
+        self._active, self._worker = False, None
         self._stopping = False
         self._set_running(False)
         self.main.tabs.setCurrentWidget(self)
@@ -1122,13 +1173,14 @@ class SequenceTab(QWidget):
     def _thump_html(self):
         th = self.thump
         rows = []
+        into = f" into {th['load']:g} Ω" if th.get("load") else ""    # as the log has it
         for ch, m in enumerate(th["m"]):
             rows.append(f"<tr><td>CH{ch + 1}</td><td>{'≥ ' if m['clip'] else ''}{m['peak']:+.3g} V"
                         f"</td><td>{m['t']:.2f} s</td><td>{fmt_w(m['p_peak'])}</td>"
                         f"<td>{m['dc_end'] * 1e3:+.1f} mV</td></tr>")
         return ("<h2>Power-up thump" + (" · simulated" if th.get("sim") else "")
                 + "</h2><table border='1' cellspacing='0' cellpadding='3'>"
-                "<tr><th></th><th>Largest swing</th><th>at</th><th>Peak power</th>"
+                f"<tr><th></th><th>Largest swing</th><th>at</th><th>Peak power{into}</th>"
                 "<th>DC after 10 s</th></tr>" + "".join(rows) + "</table>"
                 + (f"<p><img src='{th['image']}' width='640'></p>" if th.get("image") else ""))
 
@@ -1188,7 +1240,9 @@ class SequenceTab(QWidget):
             self._holding = True
         self._run += 1
         cfg = SimpleNamespace(run=self._run, simulate=sim, range=float(self.thump_range.currentText()),
-                              load=self.setup.load_ohm() if self.setup else 8.0)
+                              load=self.setup.load_ohm() if self.setup else 8.0,
+                              # the amplifier recorded: its name may be changed meanwhile
+                              device=self.setup.dut_name() if self.setup else "")
         self.thump_worker = ThumpWorker(cfg)
         self.thump_worker.result.connect(self._on_thump)
         self.thump_worker.status.connect(self.status.setText)
@@ -1238,5 +1292,5 @@ class SequenceTab(QWidget):
         self._log("<b>Power-up thump</b>" + (" · <b>simulated</b>" if sim else "") + "<br>"
                   + "<br>".join(lines))
         r["image"] = None
-        r["device"] = self.setup.dut_name() if self.setup else ""
+        r.setdefault("device", self.setup.dut_name() if self.setup else "")
         self.thump = r

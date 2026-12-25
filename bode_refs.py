@@ -41,8 +41,41 @@ _COMMA_GROUPED = re.compile(r"[-+]?[1-9]\d{0,2}(?:,\d{3})+")
 _NUMERIC = re.compile(r"[-+]?(?=[\d.,]*\d)[\d.,]+(?:[eE][-+]?\d+)?")
 
 
+# what groups thousands besides '.' and ',': an apostrophe (Swiss), a no-break or narrow space
+# (French); '?' where a program wrote such a space to an ANSI file (review OD21-1)
+_GROUP_SIGN = re.compile("(?<=\\d)['\u2019?](?=\\d{3}(?!\\d))")
+_GROUP_SPACE = re.compile("(?<=\\d)[\u00a0\u202f\u2009](?=\\d{3}(?!\\d))")
+
+
+class Points(list):
+    """The rows read from a file; `skipped`: how many data rows could not be read."""
+    skipped = 0
+
+    @property
+    def note(self):
+        return (f"{self.skipped} row{'s' if self.skipped > 1 else ''} of the file could not be "
+                "read as numbers and are missing") if self.skipped else ""
+
+
 def _clean(s):
-    return s.strip().replace("\u2212", "-").replace(" ", "").replace("\u00a0", "")
+    """A cell without the spaces that group digits or follow a sign. A space elsewhere stays:
+    '20 -0,5' is no number (review OD21-3)."""
+    s = re.sub("[\u00a0\u202f\u2009]", " ", s.strip().replace("\u2212", "-"))
+    return re.sub(r"(?<=\d) (?=\d{3}(?!\d))|(?<=[-+]) +", "", s)
+
+
+def ungroup(text):
+    """text without the signs that group thousands ("15'886.6", '15\u202f886,6'), one rule for
+    every file read (review OD21-1). Spaces only where something else separates the
+    columns: a loader would cut the number there. Not in '#' lines (notes)."""
+    out = []
+    for ln in text.splitlines(keepends=True):
+        if not ln.lstrip().startswith("#"):
+            ln = _GROUP_SIGN.sub("", ln)
+            if re.search('[;\t "]', ln.strip()) or "." in ln and "," in ln:
+                ln = _GROUP_SPACE.sub("", ln)
+        out.append(ln)
+    return "".join(out)
 
 
 def _looks_numeric(s):
@@ -85,7 +118,7 @@ def uses_decimal_comma(cells):
     return comma and not point
 
 
-def number_format(cells, comma_decimal, value_cells=None):
+def number_format(cells, comma_decimal, value_cells=None, freqs=()):
     """(dot_groups, comma_groups, value_comma_groups) for _number, decided per file from the
     cells of the columns it reads in its data rows (`comma_decimal`: a ';', tab or space
     separated file; `value_cells`: the cells of the value columns among them, default all).
@@ -100,9 +133,26 @@ def number_format(cells, comma_decimal, value_cells=None):
     themselves write decimal points: a comma-separated file with quoted decimal-comma cells
     that all have the grouped shape ("-1,250", "-12,500") read -1250 dB, and so did a ';'
     file whose frequencies alone have a point ('20.5;-1,250;-12,500') (review SH10-2
-    verification)."""
+    verification).
+    freqs: the frequency cells in file order. Where every cell has the grouped shape
+    ('1,000' with '26.123') the marks tell nothing: frequencies that rise only when read as
+    grouped decide (review OD21-6)."""
     cells = list(cells)
     comma, point = _decimal_marks(cells)
+    values = [_clean(c) for c in (value_cells or ())]
+    if comma_decimal and not point:
+        def rising(dots, commas):
+            try:
+                f = [_number(c, True, dots, commas) for c in freqs]
+            except ValueError:
+                return False
+            return len(f) > 1 and all(b >= a for a, b in zip(f, f[1:]))
+        plain = [c for c in cells if not _COMMA_GROUPED.fullmatch(_clean(c))]
+        if not _decimal_marks(plain)[0] and not rising(comma, False):
+            if comma and rising(False, True):
+                return False, True, any("." in v for v in values)
+            if not comma and rising(True, False) and not any("." in v for v in values):
+                return True, False, False
     decimal_comma = _decimal_marks(c for c in cells if not _COMMA_GROUPED.fullmatch(_clean(c)))[0]
     comma_groups = not decimal_comma and (point or not comma_decimal)
     value_point = point if value_cells is None else _decimal_marks(value_cells)[1]
@@ -140,34 +190,42 @@ def _number(s, comma_decimal, dot_groups=None, comma_groups=False):
 
 
 def _delimiter(lines):
-    """';' or tab when most lines have one, else ','. (csv.Sniffer takes '10;-0,5;-2,1' for
-    a comma-separated file.)"""
+    """';' or tab when most lines have one; ' ' (any white space) when most data lines split
+    there into numbers (.txt and .frd of REW, ARTA …: '20 -0,5 -3,2' was read as 20-0.5 …;
+    review OD21-3); else ','. (csv.Sniffer takes '10;-0,5;-2,1' for a comma-separated file.)"""
     n = max(1, len(lines))
     for d in (";", "\t"):
         if sum(1 for ln in lines if d in ln) >= 0.8 * n:
             return d
+    data = [ln.split() for ln in lines if re.match(r"\s*[-+]?[.,]?\d", ln)]
+    spaced = [c for c in data if len(c) > 1 and all(_looks_numeric(x) and x[-1] != ","
+                                                    for x in c[:3])]
+    if data and len(spaced) >= 0.8 * len(data):
+        return " "
     return ","
 
 
 def read_text(path):
     """The text of a file of another program: UTF-16 (a spreadsheet's 'Unicode text'), UTF-8,
-    or else 'ANSI' (cp1252: an umlaut or a degree sign in a name; review OD20-2)."""
+    or else 'ANSI' (cp1252: an umlaut or a degree sign in a name; review OD20-2); without
+    the signs that group thousands (ungroup)."""
     with open(path, "rb") as fh:
         raw = fh.read()
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return raw.decode("utf-16", errors="replace")
+        return ungroup(raw.decode("utf-16", errors="replace"))
     try:
-        return raw.decode("utf-8-sig")
+        return ungroup(raw.decode("utf-8-sig"))
     except UnicodeDecodeError:
-        return raw.decode("cp1252", errors="replace")
+        return ungroup(raw.decode("cp1252", errors="replace"))
 
 
 def load_bode_csv(path):
     """Read a Bode CSV. Uses named columns (freq/gain/phase) when present, otherwise the
     first numeric columns. Lines starting with '#' are comments (this program writes the
-    device name and notes there). Accepts ',', ';' or tab separators and a decimal comma
-    (European spreadsheets: '1,5;-3,2'). A file with only frequency and gain gives a gain
-    curve without phase. Returns a list of dicts (phase_deg None when there is none)."""
+    device name and notes there). Accepts ',', ';', tab or space separators and a decimal
+    comma (European spreadsheets: '1,5;-3,2'). A file with only frequency and gain gives a
+    gain curve without phase. Returns a list (Points) of dicts (phase_deg None when there is
+    none); the phase nearest 1 kHz lies in (-270\u00b0, 90\u00b0], as in a sweep."""
     text = read_text(path)
     # physical lines split at CR / LF only (str.splitlines also splits at VT, FF, ...)
     lines = [ln for ln in re.split(r"\r\n|\r|\n", text) if ln.strip() and
@@ -181,6 +239,12 @@ def load_bode_csv(path):
     # reading as before is the fallback, kept when it finds more points (a '#' line with
     # an unclosed quote would otherwise swallow the rows after it).
     found, error = [], None
+    if delim == " ":
+        rows = [ln.lstrip("* \t").split() for ln in lines]
+        first = next(i for i, r in enumerate(rows) if len(r) > 1
+                     and all(_looks_numeric(c) for c in r[:2]))
+        head = rows[first - 1:first] if first and len(rows[first - 1]) == len(rows[first]) else []
+        return _bode_points(head + rows[first:], delim)
     for source in (io.StringIO(text, newline=""), lines):
         try:
             found.append(_bode_points(_csv_rows(source, delim), delim))
@@ -269,11 +333,12 @@ def _bode_points(rows, delim):
                  and _looks_numeric(r[gi])]
     dot_groups, comma_groups, value_groups = number_format(
         [r[i] for r in rows_read for i in cols if i < len(r)], comma_decimal,
-        [r[i] for r in rows_read for i in cols if i != fi and i < len(r)])
+        [r[i] for r in rows_read for i in cols if i != fi and i < len(r)],
+        [r[fi] for r in rows_read])
 
     def val(s):                                   # gain / phase: '1,000' grouped only in
         return _number(s, comma_decimal, dot_groups, value_groups)   # a dot-decimal file
-    out = []
+    out = Points()
     for r in data:
         try:
             d = {"freq_hz": num(r[fi]), "gain_db": val(r[gi]), "phase_deg": None}
@@ -301,10 +366,22 @@ def _bode_points(rows, delim):
             if d["freq_hz"] > 0:
                 out.append(d)
         except (ValueError, IndexError):
-            continue                                  # skip malformed lines
+            # skip malformed lines; one that starts with a figure was a data row (OD21-1)
+            if len(r) > max(fi, gi) and re.match(r"\s*[-+]?[.,]?\d", r[fi]) and r[gi].strip():
+                out.skipped += 1
+            continue
     if not out:
         raise ValueError("No numeric frequency / gain rows found.")
     out.sort(key=lambda d: d["freq_hz"])
+    # a file of an earlier version, or of another program, may have an inverting amplifier at
+    # +180\u00b0 where a sweep reads -180\u00b0 (review OD21-4)
+    for key in ("phase_deg", "phase2_deg"):
+        pts = [d for d in out if _finite(d.get(key))]
+        if pts:
+            ref = min(pts, key=lambda d: abs(math.log10(d["freq_hz"] / 1e3)))[key]
+            turns = math.ceil((ref - 90.0) / 360.0)
+            for d in pts if turns else ():
+                d[key] -= 360.0 * turns
     return out
 
 
@@ -438,6 +515,9 @@ class RefSlot(QFrame):
             QMessageBox.warning(self, "Can't load file", f"{os.path.basename(path)}:\n{e}")
             return
         self.set_points(pts, f"Ref {self.index + 1} · {os.path.splitext(os.path.basename(path))[0]}")
+        if pts.note:
+            QMessageBox.warning(self, "Reference loaded in part",
+                                f"{os.path.basename(path)}:\n{pts.note}.")
         for curve, _, _ in self.curves:
             if curve.getViewBox() is not None:
                 curve.getViewBox().enableAutoRange()

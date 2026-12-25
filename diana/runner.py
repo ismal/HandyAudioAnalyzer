@@ -772,7 +772,8 @@ def _f(v, fmt="{:.6g}"):
 
 def export_csv(r, path, comments=()):
     """Header block, one row per harmonic, then the residual per phase bin.
-    Decimal points; the file is written in one go (no half-written file on error).
+    Decimal points; written beside the file, whose place it then takes (no half-written file
+    on error, and an old one stays as it was).
     found: 1 / 0, or ? when not tested (one capture). Reference mode adds the gain used per
     harmonic (measured or flat model). `comments`: extra rows (lists of strings) written right
     after the first line, e.g. ['# Device', name]."""
@@ -846,6 +847,14 @@ def export_csv(r, path, comments=()):
     for b in range(FB):
         lines.append(f"{b},{(b + 0.5) * 360 / FB:.4f},{_f(float(res[b]), '{:.6e}')}")
     text = "\n".join(lines) + "\n"
-    with open(path, "w", newline="", encoding="utf-8") as fh:
-        fh.write(text)
+
+    def write(file):
+        with open(file, "w", newline="", encoding="utf-8") as fh:
+            fh.write(text)
+    try:                                        # here: it brings in Qt
+        from settings_store import write_whole
+    except ImportError:                         # diana used on its own
+        write(path)
+    else:
+        write_whole(str(path), write)
     return len(lines)

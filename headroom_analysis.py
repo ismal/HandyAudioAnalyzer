@@ -22,8 +22,10 @@ IHF_MS = 20                    # the IHF burst
 BURSTS_MS = (20, 50, 100, 200)
 QUIET_DB = -20.0               # the tone between the bursts, re the burst
 QUIET_REL = 10 ** (QUIET_DB / 20)
-N_HARM = 10                    # THD: H2 … H10
-LAST_CYCLES = 5                # burst: THD and power over the last 5 cycles …
+N_HARM = 10                    # THD: H2 … H10 …
+BAND = 0.45                    # … as far as they lie below this part of the sample rate
+LAST_CYCLES = 5                # burst: THD and power over the last 5 cycles, at least …
+LAST_S = 5e-3                  # … 5 ms (the same at 1 kHz) …
 END_GUARD = 2                  # … ending 2 cycles before the burst's end (its taper)
 FIRST_SKIP = 1                 # droop: the start level from cycles 1 … 3 of the burst
 FIRST_CYCLES = 3
@@ -56,15 +58,74 @@ def scope_rate(burst_s, n_rec, rates=(97656.25, 48828.125, 24414.0625)):
     return rates[-1]
 
 
-def fit_harmonics(x, fs, f, n_harm=N_HARM):
+def common_harmonics(f, rates, n_harm=N_HARM):
+    """The highest harmonic (at most n_harm) that fit_harmonics fits at every one of the
+    sample rates. The stages of a run judge THD on the same harmonics: with 200 ms bursts at
+    48.8 kSa/s and the rest at 97.7 kSa/s, a tone above 2.2 kHz would otherwise reach the
+    threshold later there, for want of its highest harmonics (external review, point 6)."""
+    top = BAND * min(rates) * 0.999          # the rate and the tone set are a little off
+    return max(1, min(n_harm, math.ceil(top / f) - 1))
+
+
+IMAGE_CLEAR = 0.4              # an image this far (in 1 / record time) from a harmonic can
+                               # be told from it …
+IMAGE_MAX = 5e-4               # … and one of this part of the tone does no harm on it
+
+
+def images(fs, fa, f):
+    """Where the scope at fs sees the images of a tone f from the generator, which steps at
+    fa: m·fa ± f, folded down. In the 200 ms bursts fa is only 131 kSa/s; the images are up to
+    3 % of the tone each, and between the harmonics of a 4 kHz tone they read as 4 % THD
+    of a perfect amplifier."""
+    g = np.array([m * fa + s * f for m in range(1, 5) for s in (-1, 1)]) % fs
+    return np.minimum(g, fs - g)
+
+
+def _last_cycles(f, n):
+    """Cycles judged at the end of a burst of n cycles."""
+    return max(3, min(max(LAST_CYCLES, round(LAST_S * f)), n // 3))
+
+
+def clear_tone(f, stages, n_harm=N_HARM, reach=0.03):
+    """f, or the nearest frequency within ±3 % none of whose images lies on H2 … Hn (only
+    beside one, where fit_harmonics takes it out) in any stage; without one, that where the
+    largest such image is smallest. stages: (burst seconds, scope rate, generator rate)."""
+    def worst(g):
+        n = common_harmonics(g, [fs for _, fs, _ in stages], n_harm)
+        w = 0.0
+        for burst_s, fs, fa in stages:
+            room = 1.1 * IMAGE_CLEAR * g / _last_cycles(g, int(burst_s * g))
+            gap = np.abs(images(fs, fa, g)[:, None] - g * np.arange(2, n + 1)).min(axis=1)
+            size = g / fa / np.repeat(np.arange(1, 5), 2)            # of m·fa ± f, re the tone
+            w = max(w, size[gap < room].max(initial=0.0))
+        return w
+    best = (math.inf, f)
+    for d in np.arange(0, reach + 1e-9, 0.002):
+        for g in (f * (1 + d), f * (1 - d)):
+            w = worst(g)
+            if w < IMAGE_MAX:
+                return float(g)
+            best = min(best, (w, float(g)), key=lambda b: b[0])
+    return best[1]
+
+
+def fit_harmonics(x, fs, f, n_harm=N_HARM, fa=None):
     """Least-squares fit of DC and harmonics 1 … n_harm of f to x: (peak amplitudes of
-    H1 … Hn as an array, DC). Harmonics at or above Nyquist are left out (amplitude 0)."""
+    H1 … Hn as an array, DC). Harmonics at or above Nyquist are left out (amplitude 0).
+    fa: the generator's sample rate; its images are fitted as well, and dropped."""
     x = np.asarray(x, float)
     t = np.arange(len(x)) / fs
     cols = [np.ones_like(t)]
-    ks = [k for k in range(1, n_harm + 1) if k * f < 0.45 * fs]
-    for k in ks:
-        w = 2 * np.pi * k * f * t
+    ks = [k for k in range(1, n_harm + 1) if k * f < BAND * fs]
+    fit = [k * f for k in ks]
+    if fa is not None:
+        room, taken = IMAGE_CLEAR * fs / max(1, len(x)), [0.0, *fit, fs / 2]
+        for g in images(fs, fa, f):
+            if min(abs(g - h) for h in taken) >= room:
+                fit.append(g)
+                taken.append(g)
+    for g in fit:
+        w = 2 * np.pi * g * t
         cols += [np.cos(w), np.sin(w)]
     a = np.column_stack(cols)
     coef, *_ = np.linalg.lstsq(a, x, rcond=None)
@@ -129,21 +190,21 @@ def _segment(x, fs, f, c0, c1):
     return np.asarray(x, float)[int(round(c0 * per)):int(round(c1 * per))]
 
 
-def burst_point(x, fs, f, burst_s, n_harm=N_HARM):
+def burst_point(x, fs, f, burst_s, n_harm=N_HARM, fa=None):
     """One burst of a record: dict with v1 (fundamental, V pk) and thd (%) over the last
     cycles before its end, h2 / h3 (%), the droop of the fundamental from the start of the
     burst to those cycles (fraction), the droops of the positive and negative peaks, and the
     envelope (t from the burst's start, positive and negative peak per cycle). None when no
-    complete burst is found."""
+    complete burst is found. fa: see fit_harmonics."""
     b = find_burst(x, fs, f, burst_s)
     if b is None:
         return None
     i, j = b
     n = j - i + 1
-    k = max(3, min(LAST_CYCLES, n // 3))
+    k = _last_cycles(f, n)
     c1 = j + 1 - END_GUARD
     c0 = c1 - k
-    a_end, _ = fit_harmonics(_segment(x, fs, f, c0, c1), fs, f, n_harm)
+    a_end, _ = fit_harmonics(_segment(x, fs, f, c0, c1), fs, f, n_harm, fa)
     s0 = i + FIRST_SKIP
     a_start, _ = fit_harmonics(_segment(x, fs, f, s0, s0 + FIRST_CYCLES), fs, f, 1)
     t, pos, neg = cycle_peaks(x, fs, f)

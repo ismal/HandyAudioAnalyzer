@@ -425,6 +425,7 @@ def test_his9_7_xy_wrong_gain_still_stops_on_the_fundamental():
                           _xy_cfg(mode=0, channels=[1], power=0.25, max_power=0.5))
     orig = w._check_gain
     w._check_gain = lambda amps, probe=None: orig(amps, probe) / 2
+    w._climb = lambda dev, gain, *a, **k: gain          # (which reads it again: SQ21-1)
     seen = []
     orig_out = w._check_output_power
     w._check_output_power = lambda v, mp, square, margin=st.POWER_MARGIN: (

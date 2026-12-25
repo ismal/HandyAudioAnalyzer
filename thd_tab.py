@@ -427,6 +427,7 @@ class ThdWorker(QThread):
         self._stop = False
         self._new_amp = None
         self._low_tried = False     # external source: a tone below the first bins was looked for
+        self._clear = None          # freqs and spectrum of the last result with a clear tone
         self._seen = None           # … f0 and spectrum of the last result with a clear tone
         self._hum_f = None          # … it was left for this frequency, a mains harmonic
         self._probed = None         # the line _probe found
@@ -685,7 +686,13 @@ class ThdWorker(QThread):
                 return res.f0, False, (f"{fmt_freq(res.f0)} is a mains harmonic: is the source "
                                        "on, or is this hum?")
             self._hum_f = None
-            self._seen = (res.f0, res.freqs, res.spectrum_vrms)
+            # what was there "before" (_background): the lower of the last two clear spectra,
+            # bin by bin. An average during which the source changed frequency holds both
+            # tones, and the new one was then taken for hum for good (review DS21-1)
+            v, was, self._clear = res.spectrum_vrms, self._clear, (res.freqs, res.spectrum_vrms)
+            if was is not None and len(was[0]) == len(res.freqs) and was[0][1] == res.freqs[1]:
+                v = np.minimum(was[1], v)
+            self._seen = (res.f0, res.freqs, v)
             if c.hint and abs(res.f0 / c.hint - 1) > 0.1:
                 return res.f0, False, (f"nothing near the hint ({fmt_freq(c.hint)}): measured at "
                                        f"{fmt_freq(res.f0)}")
@@ -737,8 +744,12 @@ class ThdWorker(QThread):
 
     def _is_hum(self, f):
         """f, where a run that had a clear tone went to, is 1 … 3 × the mains."""
-        k = round(f / getattr(self.cfg, "mains", 50.0)) if self._seen and f else 0
-        return 1 <= k <= 3 and abs(f / (k * getattr(self.cfg, "mains", 50.0)) - 1) < HUM_TOL
+        return bool(self._seen and f) and self._mains_line(f)
+
+    def _mains_line(self, f):
+        mains = getattr(self.cfg, "mains", 50.0)
+        k = round(f / mains)
+        return 1 <= k <= 3 and abs(f / (k * mains) - 1) < HUM_TOL
 
     def _other_channel(self, caps, chs, fs, f0):
         """CH1 has no clear tone at f0, but another channel measured has: CH1's lead is off, or
@@ -797,9 +808,14 @@ class ThdWorker(QThread):
             if self._stop:
                 raise InterruptedError
             self._adopt_amplitude(dev)
-            x = dev.capture(self._poll(dev))[0]       # first measured channel
-            try:
-                r = ta.analyze(x, fs_act, n_harmonics=2, window=self.cfg.window)
+            found = None
+            for x in dev.capture(self._poll(dev)):
+                # the first measured channel with a clear tone, one that is not the mains
+                # when there is one: CH1 may have no signal, or hum (review DS21-4)
+                try:
+                    r = ta.analyze(x, fs_act, n_harmonics=2, window=self.cfg.window)
+                except ValueError:
+                    continue
                 # A tone that sits inside the DC lobe at this rate (below ~95 Hz at
                 # 3.125 MSa/s) is not searched, so the largest bin left is just noise
                 # far from DC. Accept a peak only if it really is the signal: its lobe
@@ -807,11 +823,14 @@ class ThdWorker(QThread):
                 # next lower rate (review FFT-R3-1).
                 ac = float(np.var(x))
                 if ac > 0 and r.v1_rms ** 2 >= PROBE_TONE_SHARE * ac:
-                    f0, self._probed = r.f0, r
-                    if r.f0 / r.df > 200:
-                        return f0, rng
-            except ValueError:
-                pass
+                    if not self._mains_line(r.f0):
+                        found = r
+                        break
+                    found = found or r
+            if found is not None:
+                f0, self._probed = found.f0, found
+                if found.f0 / found.df > 200:
+                    return f0, rng
             if fs_act / 10 < 200 or n_act / fs_act >= 0.5 * t_max:
                 break
             fs = fs_act / 10
@@ -1590,7 +1609,7 @@ class ThdTab(QWidget):
                      [ta.Harmonic(1, res.f0, True, res.v1_rms, 0.0, 100.0)] + res.harmonics]
         rows.sort(key=lambda r: (r[1].order, r[0]))
         self.table.setRowCount(len(rows))
-        grey = QColor("#888")
+        grey = QColor(theme_color("#666666"))
         for i, (ch, h) in enumerate(rows):
             if h.available:
                 lt = "< " if h.upper_limit else ""
@@ -2189,7 +2208,7 @@ def mains_tile(res):
         sub = f"{_db(res.hum_vrms / res.v1_rms):.1f} dBc · " + ", ".join(
             f"{m.freq:.0f} Hz {_db(m.vrms):.1f} dBV" for m in top)
     else:
-        value, sub = '<span style="color:#888888">none</span>', "no hum line above the noise"
+        value, sub = '<span style="color:#666666">none</span>', "no hum line above the noise"
     if sb:
         best = max(sb, key=lambda m: m.vrms)
         sub += f" · f0±{abs(best.freq - res.f0):.0f} Hz {_db(best.vrms / res.v1_rms):.1f} dBc"
@@ -2223,7 +2242,7 @@ def mains_tip(res):
 def _limit(text, sign, on):
     """A tile value that is only a limit: grey, with '<' or '>'."""
     sign = {"<": "&lt;", ">": "&gt;"}.get(sign, sign)      # the tiles are rich text
-    return f'<span style="color:#888888">{sign} {text}</span>' if on else text
+    return f'<span style="color:#666666">{sign} {text}</span>' if on else text
 
 
 def theme_color(c):

@@ -143,8 +143,9 @@ def test_his10_5_xy_lowered_level_ranges_down():
 
 @pytest.mark.parametrize("mode, repeat", [(0, False), (1, False), (1, True)])
 def test_his10_5_xy_unchanged_level_takes_no_extra_capture(mode, repeat):
-    """Without a level change the run is as before: the probe and full-level captures
-    autorange, every averaged capture is at fixed ranges, no capture is added."""
+    """Without a level change the run is as before: the probe, the steps up to the level
+    (review SQ21-1) and the full-level capture autorange, every averaged capture is at fixed
+    ranges, no capture is added."""
     cfg = _xy_cfg(mode=mode, averages=3, repeat=repeat)
     w, dev, res = _xy_worker(cfg)
     flags = _count_captures(w)
@@ -153,7 +154,9 @@ def test_his10_5_xy_unchanged_level_takes_no_extra_capture(mode, repeat):
     w._measure(dev)
     rounds = len(res)
     assert rounds == (2 if repeat else 1)
-    assert flags == [True, True] + [False] * (3 * rounds)
+    ranging = flags.index(False)
+    assert 2 <= ranging <= 6
+    assert flags == [True] * ranging + [False] * (3 * rounds)
     for d in res[-1]["chans"].values():
         assert not d["clip"]
 

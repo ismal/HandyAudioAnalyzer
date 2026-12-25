@@ -100,8 +100,11 @@ def test_sh10_2_decimal_comma_files_are_unchanged(tmp_path):
     assert f == [1.5, 100.0, 1000.0] and g == [-0.5, -1.25, -2.125]
     f, g, _ = _bode(tmp_path, "eu_tab.txt", "100\t-0,5\n1.000\t-0,52\n10.000\t-1,2\n")
     assert f == [100.0, 1000.0, 10000.0] and g == [-0.5, -0.52, -1.2]
-    # no evidence either way (integers, one comma cell): as before, a decimal comma
+    # no evidence either way (integers, one comma cell): the order of the frequencies tells
+    # (review OD21-6), and without that a decimal comma
     f, _, _ = _bode(tmp_path, "amb.csv", "100;-3\n1,000;-6\n")
+    assert f == [100.0, 1000.0]
+    f, _, _ = _bode(tmp_path, "amb2.csv", "1,000;-6\n100;-3\n")
     assert f == [1.0, 100.0]
 
 

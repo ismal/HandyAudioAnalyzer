@@ -909,9 +909,10 @@ class CrosstalkTab(QWidget):
         self.save_btn.setEnabled(any(self.data.values()))
         if self.status.text() == "Stopping…":
             self.status.setText("Stopped")
+        pts = self.data[self.cfg.direction] if self.cfg else []
+        self.clipped_points = sum(1 for p in pts if p["clip"])   # the test sequence stops on it
         if "load changed" in self.status.text():
             return                         # the status already says why it stopped
-        pts = self.data[self.cfg.direction] if self.cfg else []
         if any(p["clip"] for p in pts):
             self.status.setText(self.status.text() + "  ⚠ some points clipped: lower the "
                                 "power.")
@@ -1018,7 +1019,7 @@ class CrosstalkTab(QWidget):
             head = f"<b style='color:{col}'>{DIRECTIONS[d]}</b>"
             if d in self.levels:
                 vpk, gain, pw = self.levels[d]
-                head += (f" <span style='color:gray'>({pw:.3g} W" +
+                head += (f" <span style='color:#666666'>({pw:.3g} W" +
                          (f", gain {db(gain):.1f} dB" if d != 2 else "") + ")</span>")
             lines.append(head)
             for f in REPORT_FREQS:
@@ -1038,10 +1039,10 @@ class CrosstalkTab(QWidget):
                 lines.append(f"⚠ {DIRECTIONS[d]} is within 10 dB of the HS3 floor at 1 kHz: "
                              "the real crosstalk may be lower.")
         if any(not p["measured"] for d in (0, 1, 2) for p in self.data[d]):
-            lines.append("<span style='color:gray'>▽ / &lt; : in the noise, an upper limit</span>")
+            lines.append("<span style='color:#666666'>▽ / &lt; : in the noise, an upper limit</span>")
         note = bode_hs3.moved_note([p for d in (0, 1, 2) for p in self.data[d]])
         if note:
-            lines.append(f"<span style='color:gray'>{note}</span>")
+            lines.append(f"<span style='color:#666666'>{note}</span>")
         self.summary.setText("<br>".join(lines))
 
     def _on_mouse(self, pos):

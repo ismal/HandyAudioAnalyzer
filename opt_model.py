@@ -410,7 +410,7 @@ def summary_html(res, n, n_note, ra, rl):
         why = f"{n_note}. " if n_note else ""
         lines.append("<b>At the secondary</b> (no turns ratio: " + why + "enter it, or run "
                      "<i>Output transformer (unpowered)</i> for the values at the primary):")
-    lines.append(f"<span style='color:gray'>at the secondary: Lm {fmt_h(p['lm'])}, leakage "
+    lines.append(f"<span style='color:#666666'>at the secondary: Lm {fmt_h(p['lm'])}, leakage "
                  f"{fmt_h(p['ll'])}, C {fmt_c(p['c'])}, Rc {fmt_r(p['rc'])}, "
                  f"Rw {fmt_r(p['rw'])}</span>")
     fs_txt = fmt_f(res["fs"]) + ("" if res["fs_inside"] else " (above the sweep: estimated)")
@@ -443,7 +443,7 @@ def summary_html(res, n, n_note, ra, rl):
                          f"({fmt_f(res['fs'])}): little room for feedback; the "
                          "amplifier's compensation must keep the loop gain small "
                          "there.</span>")
-    lines.append("<span style='color:gray'>Lp is at a low flux (a few volts): at a working "
+    lines.append("<span style='color:#666666'>Lp is at a low flux (a few volts): at a working "
                  "level it is usually 2–5 × higher, so the low end reads pessimistic.</span>")
     return "<br>".join(lines)
 

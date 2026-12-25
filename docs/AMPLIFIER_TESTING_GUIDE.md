@@ -274,7 +274,8 @@ amplifiers. See the [manual](MANUAL.md#6-test-sequence-tab) for the details.
    picture per step are in the same folder (`Documents\HandyAudioAnalyzer\reports\…`).
 
 The whole sequence takes 2–5 minutes plus the rewiring. Steps marked *check* in the summary
-stopped early or reached a limit (clipping, the THD limit at a low power): read that section.
+stopped early or reached a limit (clipping, the THD limit at a low power), or have a ⚠ in their
+result (a crossover kink, for example): read that section.
 
 **Power-up thump.** With the amplifier off, the input shorted and the dummy loads on CH1 / CH2,
 click **Record power-up thump…**, and switch the amplifier on when the status line says
@@ -1318,7 +1319,7 @@ does into a capacitive load).*
    the resistive load.
 4. **10k** shows the high-frequency response of a fast amplifier in more detail. If the Result
    box says *⚠ not settled within the half period*, use the figures at **1k**. **40** and
-   **100** show the tilt of the flat tops.
+   **90** show the tilt of the flat tops (at 50 or 100 Hz mains hum would be part of it).
 5. Adjusting a compensation capacitor or Zobel network: tick **Repeat until Stop**.
 
 Reading it:

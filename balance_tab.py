@@ -2818,7 +2818,7 @@ class BalanceTab(QWidget):
                 s += (f"<br>{p:.3g} W = {p / self.pmax.value() * 100:.0f} % of "
                       f"{self.pmax.value():g} W")
             if d["clip"]:
-                s += "<br><b style='color:#d62728'>input clipped</b>"
+                s += "<br><b style='color:#cc0000'>input clipped</b>"
             cells.append(s)
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> {fmt_a(d['i'])} ({fmt_v(d['dc'])})")
             has_i = d["i"] is not None and abs(d["i"]) >= MIN_I
@@ -2902,7 +2902,7 @@ class BalanceTab(QWidget):
         mode = self.mode.currentIndex()
         if mode == 0:
             big, text = self._bias_text()
-            self.big.setText(big or "<span style='color:gray'>Start to read the cathode "
+            self.big.setText(big or "<span style='color:#666666'>Start to read the cathode "
                                     "currents</span>")
             self.summary.setText(text)
             if self.history:
@@ -2946,7 +2946,7 @@ class BalanceTab(QWidget):
             self.summary.setText(dm.summary_html(self.drive_points, self.drive_idle,
                                                  self.drive_cfg, self.drive_notes)
                                  if self.drive_idle else
-                                 "<span style='color:gray'>Start steps (or Live trim): the "
+                                 "<span style='color:#666666'>Start steps (or Live trim): the "
                                  "idle currents first, then the drive steps</span>")
             return
         if mode == OPTM:
@@ -3176,7 +3176,7 @@ class BalanceTab(QWidget):
         elif isinstance(res, str):
             self.summary.setText(f"<b style='color:#cc0000'>No model: {res}</b>")
         else:
-            self.summary.setText("<span style='color:gray'>Start sweep: the model is fitted "
+            self.summary.setText("<span style='color:#666666'>Start sweep: the model is fitted "
                                  "when the sweep is done</span>" if not self.points[OPTM]
                                  else "")
         self.top.enableAutoRange()
@@ -3220,7 +3220,7 @@ class BalanceTab(QWidget):
                              "push-pull stage (or one probe is on the wrong point)")
             lines.append(f"levels at {fmt_freq(f[len(f) // 2])}: CH1 {fmt_v(pts[len(f) // 2]['v1'])} pk, "
                          f"CH2 {fmt_v(pts[len(f) // 2]['v2'])} pk")
-            lines.append("<span style='color:gray'>rule of thumb: within ±2 % and ±2° from "
+            lines.append("<span style='color:#666666'>rule of thumb: within ±2 % and ±2° from "
                          "100 Hz to 10 kHz is well balanced</span>")
         elif pts and mode == 2:
             for fr in (20.0, 1e3, 20e3):
@@ -3239,7 +3239,7 @@ class BalanceTab(QWidget):
                 lines.append(f"<b>⚠ {hs3.note}</b>: the HS3 input is taken as 1 MΩ ∥ "
                              f"{hs3.c_in_pf:g} pF, scaled by the ×{hs3.probe2:g} CH2 probe")
             elif not hs3.open_cal:
-                lines.append("<span style='color:gray'>no open calibration: the HS3 input is "
+                lines.append("<span style='color:#666666'>no open calibration: the HS3 input is "
                              f"taken as 1 MΩ ∥ {hs3.c_in_pf:g} pF, scaled by the "
                              f"×{hs3.probe2:g} CH2 probe</span>")
             out = [p["freq"] for p in pts if p.get("outside_cal")]
@@ -3264,7 +3264,7 @@ class BalanceTab(QWidget):
             if h20 is not None and h1 is not None:
                 lines.append(f"at 20 Hz {20 * math.log10(abs(h20) / abs(h1)):+.2f} dB re 1 kHz")
         if clip:
-            lines.append("<b style='color:#d62728'>an input clipped at some points</b>")
+            lines.append("<b style='color:#cc0000'>an input clipped at some points</b>")
         return "<br>".join(lines)
 
     def changeEvent(self, e):

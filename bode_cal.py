@@ -125,6 +125,7 @@ class Calibration:
         self.points = sorted((dict(p) for p in points), key=lambda p: p["freq_hz"])
         if len(self.points) < 2:
             raise ValueError("A calibration needs at least two frequencies.")
+        self._check_numbers()
         self.amplitude = float(amplitude)
         self.resolution = int(resolution)
         self.created = created or datetime.datetime.now()
@@ -144,6 +145,21 @@ class Calibration:
                 self._curves[g] = np.array([p[g] for p in self.points])
                 self._curves[ph] = phase - (a + b * f)       # what is left after the delay
                 self._line[ph] = (float(a), float(b))
+
+    def _check_numbers(self):
+        """One value that is no number would make the phase of the whole calibration none,
+        and with it every corrected sweep (external review, point 10)."""
+        one = "of CH1" if self.mode == "stereo" else "CH2 / CH1"
+        names = dict(gain_db=f"gain {one}", phase_deg=f"phase {one}",
+                     gain2_db="gain of CH2", phase2_deg="phase of CH2")
+        for p in self.points:
+            f = _value(p, "freq_hz")
+            if not (math.isfinite(f) and f > 0):
+                raise ValueError("A frequency in it is no number.")
+            for pair in CHANNEL_KEYS:
+                for k in pair:
+                    if k in p and not math.isfinite(_value(p, k)):
+                        raise ValueError(f"The {names[k]} at {fmt_freq(f)} is no number.")
 
     @property
     def fmin(self):

@@ -593,8 +593,9 @@ def test_unwrap_deg_leaves_nan_points_out():
     import numpy as np
     ph = bode_hs3.unwrap_deg([170.0, float("nan"), -170.0], [500.0, 1000.0, 2000.0],
                              ref_hz=500.0)
-    assert ph[0] == pytest.approx(170.0, abs=0.1) and math.isnan(ph[1])
-    assert ph[2] == pytest.approx(190.0, abs=0.1)       # unwrapped through the finite ones
+    # (up to 90° at the reference: review OD21-4)
+    assert ph[0] == pytest.approx(-190.0, abs=0.1) and math.isnan(ph[1])
+    assert ph[2] == pytest.approx(-170.0, abs=0.1)      # unwrapped through the finite ones
     allNan = bode_hs3.unwrap_deg([float("nan"), float("nan")], [1.0, 2.0])
     assert np.all(np.isnan(allNan))
 

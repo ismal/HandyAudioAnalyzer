@@ -87,7 +87,7 @@ def _rows(text):
     delim = _delimiter(tail)
     spaced = [ln.split() for ln in tail]
     spaced = [r for r in spaced if len(r) > 1 and all(_is_number(c) and c[-1] != "," for c in r)]
-    if delim == "," and len(spaced) > 0.5 * len(tail):
+    if delim == " " or delim == "," and len(spaced) > 0.5 * len(tail):
         return [ln.split() for ln in lines], None
     rows = list(csv.reader(io.StringIO("\n".join(lines), newline=""), delimiter=delim))
     if sum(len(r) == 1 and "," in r[0] for r in rows[-50:]) > 0.5 * len(tail):
@@ -220,7 +220,14 @@ def _own_header(rows, delim, f, dbv):
         raise ValueError("The fundamental's frequency and level above the table cannot be read.")
     acq = {key: num(name) for name, key, _ in _ACQ}
     if len(f):              # '48,000' and '1.500' alone may be 48000 and 1500: the table tells
-        d["f0"] = max(d["f0"], 1e3 * d["f0"], key=lambda v: dbv[np.argmin(np.abs(f - v))])
+        # (only these: a 20 Hz tone below a stronger 20 kHz one is 20 Hz; external review,
+        # point 14). The line at the fundamental has about its level
+        if re.fullmatch(r"\d{1,3}[.,]\d{3}", _clean(par["Fundamental frequency"])):
+            near = [(dbv[np.argmin(np.abs(f - v))], v) for v in (d["f0"], 1e3 * d["f0"])]
+            if abs(d["v1_dbv"]) > MAX_DB:                       # '-3.250' read as -3250
+                d["f0"] = max(near, key=lambda q: q[0])[1]
+            else:
+                d["f0"] = min(near, key=lambda q: abs(q[0] - d["v1_dbv"]))[1]
         # … the sample rate against record length × bin width, since the table's top row can
         # be changed as well: '48828.125' saved as 48828125 made the rate fit it, and the
         # check of the frequencies against the rate passed (review DS20-3)

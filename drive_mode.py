@@ -487,7 +487,7 @@ def live_html(m, idle, h2_min=None):
                   f"font-size:24pt; font-weight:bold'>{val}</span><br>{name}</td>"
                   for name, val, col in cells)
     return (f"<table width='100%'><tr>{tds}</tr></table>"
-            f"<span style='color:gray'>at {da.fmt_w(m['power'])} · means "
+            f"<span style='color:#666666'>at {da.fmt_w(m['power'])} · means "
             f"{da.fmt_ma(m['mean_a'])} / {da.fmt_ma(m['mean_b'])} (idle "
             f"{da.fmt_ma(idle['i_a'])} / {da.fmt_ma(idle['i_b'])})</span>")
 
@@ -506,7 +506,7 @@ def summary_html(points, idle, cfg, notes=()):
                      f"{da.fmt_ma(top['mean_b'])}, AC balance {top['ac_balance_pct']:+.1f} %, "
                      f"phase error {top['phase_err_deg']:.1f}°, H2(i_d) {top['h2_pct']:.2f} %, "
                      f"peaks {da.fmt_ma(top['peak_a'])} / {da.fmt_ma(top['peak_b'])}")
-        colour = {"warn": "#d62728", "ok": "#2ca02c", "info": None}
+        colour = {"warn": "#cc0000", "ok": "#2ca02c", "info": None}
         for level, text in da.verdict(pts, idle):
             col = colour[level]
             mark = "⚠ " if level == "warn" else ""
@@ -515,10 +515,10 @@ def summary_html(points, idle, cfg, notes=()):
         src = ("power from the difference current and the turns ratio "
                f"{cfg.turns:g} : 1" if cfg.turns else
                f"power from the gain ×{cfg.gain:.3g} (too high near clipping)")
-        lines.append(f"<span style='color:gray'>{src}; "
+        lines.append(f"<span style='color:#666666'>{src}; "
                      f"{cfg.f_shown}; the currents include the screen current</span>")
     for n in notes:
-        lines.append(f"<span style='color:gray'>{n}</span>")
+        lines.append(f"<span style='color:#666666'>{n}</span>")
     return "<br>".join(lines)
 
 

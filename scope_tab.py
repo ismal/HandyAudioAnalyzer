@@ -25,8 +25,8 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
-from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, OFFSET_MIN, driver_error, generator_off,
-                        hw_range, probe_factors, ramp_down, ramp_offset, real_limits)
+from hs3_common import (GENERATOR_STUCK, HS3_FS_MAX, HS3_RECORD_MAX, OFFSET_MIN, driver_error,
+                        generator_off, hw_range, probe_factors, ramp_down, ramp_offset, real_limits)
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
 import theme
@@ -54,6 +54,7 @@ READOUT_FORMS = ((13, " · "), (12, " · "), (11, " · "), (11, " "))
 PRE_SAMPLE_RATIO = 0.5                       # trigger point mid-screen
 AUTO_TIMEOUT_MIN = 0.1                       # s, Auto mode: free-run after this
 MAX_FPS = 30
+STUCK_RETRY = 1.0          # s between tries when the generator does not switch off
 
 # Generator signal types: name -> libtiepie ST_* constant name and its bit in
 # gen.signal_types (same values as libtiepie's ST_* constants, checked on the HS3).
@@ -503,8 +504,7 @@ class HwScope:
         lt, gen = self.lt, self.gen
         ramping, self.unfinished = self.unfinished, False
         if not s.gen_on:
-            generator_off(gen)
-            return dict(on=False)
+            return dict(on=False) if generator_off(gen) else dict(on=False, stuck=True)
         st = getattr(lt, dict((w, c) for w, c, _ in WAVEFORMS)[s.gen_wave])
         if gen.signal_type != st:
             if gen.is_running:
@@ -600,8 +600,8 @@ class HwScope:
                     ys=[d[i] if s.enabled[i] else None for i in range(2)])
 
     def close(self):
-        if self.gen is not None:
-            generator_off(self.gen)
+        """Returns False when the generator could not be switched off."""
+        off = self.gen is None or generator_off(self.gen)
         try:
             if self.scp is not None:
                 self._halt()
@@ -616,6 +616,7 @@ class HwScope:
                 self.lt.device_list.remove_device(self.serial)
         except Exception:
             pass
+        return off
 
 
 # --------------------------------------------------------------------------- #
@@ -671,12 +672,15 @@ class ScopeWorker(QThread):
             dev = SimScope() if s.simulate else HwScope()
             self.info.emit(dev.open())
             applied, scope_key, gen_key = 0, None, None
+            stuck = 0               # the generator did not go off: when to try again
             last_emit = last_frame = time.monotonic()
             waiting = False
             no_trig_after = 0.5
             while not self._stop.is_set():
                 with self._lock:
                     s, ver = self._settings, self._version
+                if stuck and time.monotonic() > stuck:
+                    applied = 0                     # try to switch the generator off again
                 if ver != applied:
                     if s.scope_key() != scope_key:
                         cfg = dev.configure(s)
@@ -697,7 +701,9 @@ class ScopeWorker(QThread):
                         dev.stop_requested = lambda s=s: (
                             self._stop.is_set() or self._settings.gen_key() != s.gen_key()
                             or self._settings.gen_limit < s.gen_limit)
-                        self.gen_state.emit(dev.set_generator(s))
+                        state = dev.set_generator(s)
+                        stuck = time.monotonic() + STUCK_RETRY if state.get("stuck") else 0
+                        self.gen_state.emit(state)
                         if getattr(dev, "unfinished", False):
                             # not at these settings: the next pass applies the newest ones,
                             # also when they are these again (review SH19-2). Before any
@@ -707,7 +713,8 @@ class ScopeWorker(QThread):
                             continue
                         if s.gen_on and gen_key is None:
                             time.sleep(0.05)            # let the generator start up
-                        gen_key = s.gen_key()
+                        # still on: the settings are not reached (external review, point 2)
+                        gen_key = () if stuck else s.gen_key()
                     applied = ver
                     # the no-trigger check starts again from here: otherwise "Waiting
                     # for trigger…" never came back after a change in Normal mode, though
@@ -721,7 +728,8 @@ class ScopeWorker(QThread):
                             and time.monotonic() - last_frame > no_trig_after:
                         waiting = True
                         self.status.emit("Waiting for trigger…")
-                    return self._stop.is_set() or self._version != ver
+                    return (self._stop.is_set() or self._version != ver
+                            or bool(stuck) and time.monotonic() > stuck)
 
                 fr = dev.capture(abort)
                 if fr is None:
@@ -753,7 +761,7 @@ class ScopeWorker(QThread):
             traceback.print_exc()       # full trace on the console, last: it may fail (SH20-1)
         finally:
             if dev is not None:
-                dev.close()
+                self.stuck = dev.close() is False
 
 
 # --------------------------------------------------------------------------- #
@@ -1720,7 +1728,10 @@ class ScopeTab(QWidget):
             # screen (or is cleared without one) (review BOD10-3)
             lf = self.last_frame
             self._show_trig_state(lf.get("mode") if isinstance(lf, dict) else None)
-        if not self._status_is_error():
+        if getattr(self._old_worker, "stuck", False):
+            self._show_stuck()                          # also over another error: act on this
+            self._set_status(GENERATOR_STUCK, error=True)
+        elif not self._status_is_error():
             self._set_status("Single capture done" if single and self.last_frame else "Stopped")
         self._update_rate_estimate()
 
@@ -1811,8 +1822,14 @@ class ScopeTab(QWidget):
         if span is None or not math.isclose(n / fs, span, rel_tol=1e-3):
             self._update_x_range(n / fs)
 
+    def _show_stuck(self):
+        self.gen_actual.setText(f"<b style='color:#cc0000'>⚠ {GENERATOR_STUCK}</b>")
+
     def _on_gen_state(self, g):
         if self._stale_sender():
+            return
+        if g.get("stuck"):
+            self._show_stuck()
             return
         if not g.get("on"):
             self.gen_actual.setText("")
@@ -1916,9 +1933,9 @@ class ScopeTab(QWidget):
                 # less than one period on screen: Vrms / mean over the whole trace, greyed
                 # + '*', and the (empty) frequency cell says why
                 if m.get("partial"):
-                    pa, pz = "<span style='color:#999'>", "*</span>"
+                    pa, pz = "<span style='color:#666666'>", "*</span>"
                     if not m["freq"]:
-                        f = "<span style='color:#999'>* too few periods</span>"
+                        f = "<span style='color:#666666'>* too few periods</span>"
                         nf = len("* too few periods")
                 else:
                     pa, pz = "", "&nbsp;"

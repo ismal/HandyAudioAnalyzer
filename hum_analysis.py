@@ -35,6 +35,9 @@ import numpy as np
 import thd_analysis as ta
 
 LINE_FACTOR = 4.0          # lobe power / expected noise power for a line to count
+# … and for one of the first three to tell the mains frequency. At 40 a hum with peaks 23 dB
+# above the floor was "no hum line found" (review HB21-3); below 8 steep noise could pass
+MAINS_FACTOR = 8.0
 FEW_CODES, FEW_SHARE = 4, 0.999     # see few_steps (review HB19-4)
 
 
@@ -189,7 +192,7 @@ def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="
             continue
         fk = float(np.dot(p, freqs[a:b + 1]) / p.sum())
         snr = p.sum() / noise
-        if math.isfinite(fk) and snr > 10 * LINE_FACTOR and (best is None or snr > best[0]):
+        if math.isfinite(fk) and snr > MAINS_FACTOR and (best is None or snr > best[0]):
             best = (snr, fk / k)
     found = best is not None
     if found:

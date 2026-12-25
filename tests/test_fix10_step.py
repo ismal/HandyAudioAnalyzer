@@ -175,10 +175,12 @@ def test_his10_1_power_check_judges_the_peak_at_the_edges():
 
 
 def test_his10_1_wrong_gain_still_stops():
-    """A halved gain drives twice the level: the check on the edge peak still stops."""
+    """A halved gain drives twice the level: the check on the edge peak still stops. (The
+    gain read on the way up is the wrong one too: review SQ21-1.)"""
     w, dev, res = _worker(_tilt_sim(10.0), _sq_cfg(level=2.0, max_power=0.6))
     orig = w._check_gain
     w._check_gain = lambda amps, probe=None: orig(amps, probe) / 2
+    w._climb = lambda dev, gain, *a, **k: gain
     with pytest.raises(RuntimeError, match="above the power limit"):
         w._square(dev)
     assert not res

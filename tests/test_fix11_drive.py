@@ -319,7 +319,7 @@ def test_OS11_5_result_box_and_csv(app, monkeypatch, tmp_path):
         app.processEvents()
         assert not tab.is_running()
         text = tab.summary.text()
-        assert "motorboating: <b style='color:#d62728'>no signal</b>" in text
+        assert "motorboating: <b style='color:#cc0000'>no signal</b>" in text
         assert "motorboating: none" in text                    # CH1 still judged
         path = str(tmp_path / "osc.csv")
         monkeypatch.setattr(QFileDialog, "getSaveFileName",

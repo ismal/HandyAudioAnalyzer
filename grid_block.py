@@ -30,6 +30,7 @@ STEP_S = 5e-4             # time grid of the curves (as step_analysis.recovery)
 MIN_SHIFT = 0.2           # V: a DC shift of the grid smaller than this is not blocking
 REL_SHIFT = 0.03          # … nor one below this fraction of the grid's swing in the burst
 NOISE_K = 4.0             # … nor one below this many rms residuals of the recovery fit
+MIN_WITHIN = 0.33         # the shift is largest within this part of the record after the burst
 BACK_FRAC = 0.1           # "back": the shift stays within this fraction of its largest value
 TAU_MIN = 2e-3            # s: shortest and longest recovery time constant fitted
 TAU_MAX = 3.0
@@ -132,7 +133,10 @@ def grid_metrics(grid, dc, pos, neg, burst_s, guard_s, bias, quiet_amp, quiet_ge
     if not np.any(after):
         return out
     ga, da = grid[after], dc[after]
-    i_min = int(np.argmin(da))
+    # where grid current flowed, the DC is lowest soon after the burst; a minimum in the last
+    # part is hum or noise, and an exponential fitted to its few points there ran up to
+    # hundreds of volts (review SQ21-6)
+    i_min = int(np.argmin(da[ga <= ga[0] + MIN_WITHIN * (ga[-1] - ga[0])]))
     fit = fit_recovery(grid, dc, float(ga[i_min]))
     level = fit[1] if fit is not None else float(np.median(da[ga > ga[-1] - 0.05]))
     out["settle"] = level

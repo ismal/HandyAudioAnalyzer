@@ -726,11 +726,15 @@ class BodeTab(QWidget):
     def _singular_frequency(cfg):
         """First sweep frequency that cannot be measured at the chosen resolution (review
         BOD6-2): every sample rate the HS3 sets there is a multiple of half the sample
-        rate (on the HS3's rate grid), where the sine fit is singular. None if all clear."""
+        rate (on the HS3's rate grid), where the sine fit is singular. In stereo mode also one
+        whose only clear rates are below twice the frequency, where the phase is lost
+        (external review, point 9). None if all clear."""
         fs_max = HS3_FS_MAX.get(cfg.resolution, HS3_FS_MAX[12])
+        stereo = getattr(cfg, "mode", "transfer") == "stereo"
         for f in cfg.freqs:
             fs = min(f * cfg.record_length / cfg.periods, fs_max)
-            if bode_hs3.clear_rate(f, fs, cfg.record_length, fs_max) is None:
+            rate = bode_hs3.clear_rate(f, fs, cfg.record_length, fs_max)
+            if rate is None or stereo and f > rate / 2:
                 return f
         return None
 
@@ -751,7 +755,8 @@ class BodeTab(QWidget):
         if bad_f is not None:
             msg = (f"{bad_f / 1e3:.7g} kHz cannot be measured at {cfg.resolution} bit: "
                    "every sample rate the instrument sets at this resolution lies on a "
-                   "multiple of half the sample rate, where the sine fit is singular. "
+                   "multiple of half the sample rate, where the sine fit is singular"
+                   + (", or is too low for the phase" if cfg.mode == "stereo" else "") + ". "
                    "Use 12 bit, or leave this frequency out of the sweep.")
             self.status.setText(msg)
             QMessageBox.warning(self, "Frequency cannot be measured", msg)
@@ -1202,6 +1207,7 @@ class BodeTab(QWidget):
         self._on_finished_cleanup()
         self._set_running(False)
         n_clip = sum(1 for r in self.results if r.get("clip_ch1") or r.get("clip_ch2"))
+        self.clipped_points = n_clip            # the test sequence stops on it
         if n_clip:
             self.status.setText(f"{self.status.text()}  ⚠ {n_clip} point(s) clipped "
                                 "(orange ×): not valid. Lower the amplitude or use a probe.")
@@ -1317,8 +1323,12 @@ class BodeTab(QWidget):
             return
         probes = ((1.0, 1.0) if cfg.simulate else
                   self._sweep_probes if self._sweep_probes is not None else probe_factors())
-        cal = bode_cal.Calibration(cfg.mode, self.raw_results, cfg.amplitude, cfg.resolution,
-                                   simulated=cfg.simulate, probes=probes)
+        try:
+            cal = bode_cal.Calibration(cfg.mode, self.raw_results, cfg.amplitude,
+                                       cfg.resolution, simulated=cfg.simulate, probes=probes)
+        except ValueError as e:
+            self.status.setText(f"Calibration not stored: {e} Calibrate again.")
+            return
         self.cal[self._cal_key(cfg.mode, cfg.simulate)] = cal
         note = ""
         if not cfg.simulate:
@@ -1580,7 +1590,7 @@ class PlaceholderTab(QWidget):
         super().__init__()
         lbl = QLabel(text)
         lbl.setAlignment(Qt.AlignCenter)
-        lbl.setStyleSheet("color: #888; font-size: 16px;")
+        lbl.setStyleSheet("color: #666666; font-size: 16px;")
         QVBoxLayout(self).addWidget(lbl)
 
 
@@ -1914,33 +1924,34 @@ class MainWindow(QMainWindow):
                 self.loop.refresh_zs_model()
             except Exception:
                 traceback.print_exc()
-        if self.seq.is_running():
-            return                      # the test sequence's step runs on (F12 stops it)
+        # the test sequence's own step runs on (F12 stops it). Only that one: a measurement
+        # started by hand on another tab stops as always (external review, point 4)
+        stay = (w, self.seq.step_tab())
         # FFT and Hum & noise: only a continuous measurement stops (a single one, however
         # many averages, finishes), and an armed tap test (it waits for taps until Stop);
         # a B+ node and a crackle / warm-up log (hours) go on. The Distortion tab always
         # runs until stopped
-        if w is not self.thd and self.thd.is_running() and _continuous(self.thd):
+        if self.thd not in stay and self.thd.is_running() and _continuous(self.thd):
             self.thd.stop()
-        if w is not self.dist and self.dist.is_running():
+        if self.dist not in stay and self.dist.is_running():
             self.dist.stop_measurement()
-        if w is not self.hum:
+        if self.hum not in stay:
             self.hum.stop_on_leave()
-        if w is not self.amp and self.amp.is_running():
+        if self.amp not in stay and self.amp.is_running():
             self.amp.stop()
-        if w is not self.power and self.power.is_running():
+        if self.power not in stay and self.power.is_running():
             self.power.stop()           # drives the amplifier hard: never unattended
-        if w is not self.imd and self.imd.is_running():
+        if self.imd not in stay and self.imd.is_running():
             self.imd.stop()             # "Repeat until Stop" would otherwise run on unseen
-        if w is not self.freq and self.freq.is_running():
+        if self.freq not in stay and self.freq.is_running():
             self.freq.stop()            # drives the amplifier hard: never unattended
-        if w is not self.loop and self.loop.live():
+        if self.loop not in stay and self.loop.live():
             self.loop.stop()            # live trim repeats until Stop: never unattended
-        if w is not self.step and self.step.is_running():
+        if self.step not in stay and self.step.is_running():
             self.step.stop()            # repeats, or overdrives the amplifier
-        if w is not self.xy and self.xy.is_running():
+        if self.xy not in stay and self.xy.is_running():
             self.xy.stop()              # "Repeat until Stop" would otherwise run on unseen
-        if (w is not self.balance and self.balance.is_running()
+        if (self.balance not in stay and self.balance.is_running()
                 and self.balance.cfg.mode in (0, 4)):
             self.balance.stop()         # the live bias readout, or the output stage driven
                                         # to power (never unattended); sweeps run on

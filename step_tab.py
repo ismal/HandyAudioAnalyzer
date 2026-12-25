@@ -71,6 +71,9 @@ REC_FS = 97656.25         # scope (16 bit): 1.34 s record, always one whole burs
 REC_BITS = 16
 QUIET_DB = -20.0          # quiet tone re the power limit
 OVERDRIVES = (0, 6, 12, 20)
+CLIMB = 3.0              # _climb(): the drive goes up at most x this between two gain readings,
+CLIMB_LAST = 1.5         # and x this in the last step to the level;
+CLIMB_TRIM = (1.02, 1.3) # there a gain this much higher lowers the drive (more: a wrong gain)
 BURSTS_MS = (20, 50, 100)
 GRID_PROBE_MIN = 10.0     # CH1 at the grid: probe factor needed (−40 V ± 50 V, 1 MΩ input)
 GRID_NOISE = 0.02         # simulated grid: V rms of noise (as tests/test_grid_block.py)
@@ -112,10 +115,10 @@ def unsettled_edge(m, half_s):
 def motorboat_text(mb):
     """One line of the motorboating check's result for the Result box."""
     if mb.get("clip"):
-        return ("<b style='color:#d62728'>⚠ motorboating</b>: the idle output exceeded the "
+        return ("<b style='color:#cc0000'>⚠ motorboating</b>: the idle output exceeded the "
                 "range (a large slow swing)")
     if mb["verdict"] == "no signal":                 # review OS11-5
-        return ("<b style='color:#d62728'>no signal</b> (hardly any at the gain "
+        return ("<b style='color:#cc0000'>no signal</b> (hardly any at the gain "
                 "measurement: no verdict; check the wiring)")
     line = (f"{fmt_v(mb['line_v'])} at {fmt_freq(mb['line_f'])}" if mb["line_f"] else "–")
     if mb["pump"] is None:
@@ -123,7 +126,7 @@ def motorboat_text(mb):
     else:
         pump = f"envelope pumping {mb['pump'] * 100:.1f} % at {fmt_freq(mb['pump_f'])}"
     if mb["verdict"] == "motorboating":
-        return f"<b style='color:#d62728'>⚠ motorboating</b>: line {line}, {pump}"
+        return f"<b style='color:#cc0000'>⚠ motorboating</b>: line {line}, {pump}"
     if mb["verdict"] == "note":
         return f"check: line {line}, {pump}"
     return f"none (largest line {line}, {pump})"
@@ -342,6 +345,7 @@ class StepWorker(QThread):
         self._burst_gain = None          # Overload recovery bursts: the gain (HIS9-3)
         self._gain_shown = None          # Square: the midband gain shown (HIS10-1)
         self._power_share = 1.0          # Square: _level_cap (TS19-3)
+        self._stage = None               # Overload recovery: _stage_od (SQ21-4)
 
     def stop(self):
         self._stop = True
@@ -547,6 +551,44 @@ class StepWorker(QThread):
             raise RuntimeError(
                 f"Hardly any signal at the output ({v * 1e3:.2f} mV pk for {probe * 1e3:.0f} "
                 "mV pk from the generator). Check the wiring, and that the amplifier is on.")
+        return gain
+
+    def _climb(self, dev, gain, driven, settle_s, target, read, last=True):
+        """The gain at the working level, from the probe's (gain, at the drive driven). Output
+        tubes almost cut off at idle amplify a small signal far less than a large one: with
+        the gain of the 50 mV probe, read inside the crossover notch, the output was 1.4 ... 7
+        times the power asked for (review SQ21-1, as HB20-9 in B+ sag). So up in small steps,
+        with the gain read again at each; target(): the output wanted now, read(): (the output
+        V pk at the present drive, the drive) as _gain_capture gives them. The largest gain
+        counts: one that falls again is the amplifier's clipping, which the level must not
+        make up for. last False: the level itself is not driven."""
+        c = self.cfg
+
+        def step(amp):
+            self._set_amp(dev, amp)
+            self._settle(settle_s, dev)
+            if self._stop:
+                raise Aborted
+            out, a = read()
+            return (out / a if a else 0.0), a
+
+        while True:
+            self._adopt_limit()
+            if self._stop:
+                raise Aborted
+            want = min(target() / gain, c.gen_limit)
+            if want <= CLIMB_LAST * driven * (1 + 1e-6):
+                break
+            self.status.emit("Measuring the gain: raising the level…")
+            g, a = step(min(CLIMB * driven, want / CLIMB_LAST))
+            gain = max(gain, g)
+            if a <= driven:                  # a limit was lowered meanwhile
+                break
+            driven = a
+        if last and want > driven:
+            g, a = step(want)
+            if CLIMB_TRIM[0] * gain < g <= CLIMB_TRIM[1] * gain:
+                gain = g
         return gain
 
     def _no_signal(self, amps, probe):
@@ -758,6 +800,20 @@ class StepWorker(QThread):
         # other's noise must not be reported as a step response (review HIS9-1, square part)
         self._dead = self._no_signal(amps, probe)
         live = [ch for ch in c.channels if ch not in self._dead]
+        first, last = gain, []
+
+        def read():
+            (_, x, _), a = self._gain_capture(
+                dev, settle, lambda: self._capture(dev, fs, N_REC, rng))
+            last[:] = [max((self._square_readings(x[ch], fs, f_act) for ch in live),
+                           key=lambda v: v[1]), a]
+            return last[0][1], a
+
+        gain = self._climb(dev, gain, probe, settle, self._level_cap, read)
+        if last and gain > CLIMB_TRIM[0] * first:        # the probe's gain was too low
+            (mid, _pk, midband), a = last
+            self._gain_shown = mid / a if mid is not None else gain
+            c.gain_midband = bool(midband and mid is not None)
         rms = max([self._square_rms(xs[ch], fs, f_act) for ch in live], default=0.0)
         self._power_share = min(1.0, max(amps[ch] for ch in live) / rms) if rms > 0 else 1.0
         amp = min(self._level_cap() / gain, c.gen_limit)
@@ -913,6 +969,16 @@ class StepWorker(QThread):
             for ch in self._dead:
                 if ch in mb and not mb[ch].get("clip"):
                     mb[ch]["verdict"] = "no signal"
+        # the level itself tells whether it is within the power limit, before it is driven
+        self._check_power(vpk=min(self._level_cap(), gain * c.gen_limit))
+
+        def read():
+            (_, x, _), a = self._gain_capture(
+                dev, 0.3, lambda: self._capture(dev, fs_g, N_REC, rng))
+            amps[:] = [abs(bode_hs3.sine_fit(v, fs_g, f_act)) for v in x]
+            return max(amps[ch] for ch in c.channels), a
+
+        gain = self._climb(dev, gain, probe, 0.3, self._level_cap, read)
         amp = min(self._level_cap() / gain, c.gen_limit)
         self.level.emit(amp, gain)
         # the driven range and the power check from the gain capture (≥ 10 periods): below
@@ -920,7 +986,8 @@ class StepWorker(QThread):
         # real one (20 Hz) - autoranged on it, every later record clipped, flattening the
         # very peaks an oscillation rides on, and the power was underestimated by up to
         # 47 %. Records that hold a whole period are still autoranged (review STEP-R3).
-        pk = [a * amp / probe for a in amps]
+        top = max(amps[ch] for ch in c.channels)
+        pk = [a / top * gain * amp for a in amps]
         self._check_power(vpk=max(pk[ch] for ch in c.channels))
         for ch in (0, 1):
             fit = [r for r in dev.ranges(ch) if r >= 1.25 * pk[ch]]
@@ -1071,22 +1138,36 @@ class StepWorker(QThread):
                 "level, or check the gain.")
 
     # ---- overload recovery
+    def _stage_od(self, c):
+        """The overdrive of the burst now. +12 and +20 dB are played only once the burst
+        before them has shown that the amplifier clips below twice the limit: +6 dB first,
+        +12, +20 (review SQ21-4: by the small-signal gain they are 16x and 100x the limit, and
+        were always refused). A changed limit or load starts at +6 dB again."""
+        key = (c.max_power, c.load)
+        if self._stage is None or self._stage[0] != key:
+            self._stage = [key, 6]
+        return min(c.overdrive, self._stage[1])
+
+    def _next_stage(self, c, gain, burst_in):
+        """After a burst within twice the limit: the next overdrive. True when it is a
+        higher burst (not where the generator limit holds it)."""
+        while self._stage_od(c) < c.overdrive:
+            self._stage[1] = next(v for v in OVERDRIVES if v > self._stage[1])
+            if self._recovery_levels(c, gain)[2] > burst_in * (1 + 1e-6):
+                return True
+        return False
+
     def _recovery_levels(self, c, gain):
         vin_lim = math.sqrt(2 * c.max_power * c.load) / gain      # input for the power limit
         quiet_in = vin_lim * 10 ** (QUIET_DB / 20)
-        burst_in = min(vin_lim * 10 ** (c.overdrive / 20), c.gen_limit)
+        burst_in = min(vin_lim * 10 ** (self._stage_od(c) / 20), c.gen_limit)
         quiet_rel = quiet_in / burst_in
         od_act = 20 * math.log10(burst_in / vin_lim)
         p_burst = (burst_in * gain) ** 2 / (2 * c.load)
         return vin_lim, quiet_in, burst_in, quiet_rel, od_act, p_burst
 
     @staticmethod
-    def _check_recovery(c, quiet_rel, p_burst):
-        if c.overdrive > 6 and p_burst > 2 * c.max_power:
-            raise RuntimeError(
-                f"The burst would reach {fmt_w(p_burst)}, more than twice the power limit "
-                f"({fmt_w(c.max_power)}): lower the overdrive, or raise the power limit on "
-                "the Amplifier tab to about the clipping power.")
+    def _check_recovery(c, quiet_rel):
         if quiet_rel > 0.5:
             raise RuntimeError(
                 f"The generator limit ({c.gen_limit:g} V pk, Amplifier tab) puts the burst at "
@@ -1130,14 +1211,20 @@ class StepWorker(QThread):
         # random times), "Done". It is named and left out (review HIS10-4, as HIS9-1)
         self._dead = self._no_signal(amps, probe)
         live = [ch for ch in c.channels if ch not in self._dead]
-        # +12/+20 dB put the small-signal burst level 16x/100x above the power limit; when
-        # the generator can supply it, a 100 ms burst is driven into a non-clipping amplifier
-        # before the post-capture abort. Refuse it up front, as the oscillation check does
-        # (review SEQ4-2). +6 dB (4x) keeps the post-capture check, which allows the 2x a
-        # clipping amplifier can reach.
+        self._stage = None
+
+        def read():
+            (_, x, _), a = self._gain_capture(
+                dev, 0.7, lambda: self._capture(dev, REC_FS, 32768, rng))
+            return max(float(np.median(sa.envelope(x[ch], fs, f_t)[1])) for ch in live), a
+
+        gain = self._climb(dev, gain, probe, 0.7,
+                           lambda: math.sqrt(2 * c.max_power * c.load), read, last=False)
+        # +12/+20 dB put the small-signal burst level 16x/100x above the power limit: they
+        # follow a +6 dB burst that has shown the clipping (review SEQ4-2, _stage_od)
         vin_lim, quiet_in, burst_in, quiet_rel, od_act, p_burst = \
             self._recovery_levels(c, gain)
-        self._check_recovery(c, quiet_rel, p_burst)
+        self._check_recovery(c, quiet_rel)
         self.level.emit(burst_in, gain)
 
         self.status.emit("Quiet tone: reference level…")
@@ -1145,7 +1232,7 @@ class StepWorker(QThread):
         self._adopt_limit()
         vin_lim, quiet_in, burst_in, quiet_rel, od_act, p_burst = \
             self._recovery_levels(c, gain)
-        self._check_recovery(c, quiet_rel, p_burst)
+        self._check_recovery(c, quiet_rel)
         buf, _ = sa.flat_buffer(REC_NBUF, REC_FA, c.rec_freq, 1.0)
         if self._stop:
             raise Aborted
@@ -1156,7 +1243,7 @@ class StepWorker(QThread):
         self._adopt_limit()
         vin_lim, quiet_in, burst_in, quiet_rel, od_act, p_burst = \
             self._recovery_levels(c, gain)
-        self._check_recovery(c, quiet_rel, p_burst)
+        self._check_recovery(c, quiet_rel)
         fs, xs, _ = self._capture(dev, REC_FS, 32768, rng)
         self._adopt_limit()
         ref = {ch: float(np.median(sa.envelope(xs[ch], fs, f_t)[1])) for ch in live}
@@ -1176,7 +1263,7 @@ class StepWorker(QThread):
             self._recovery_levels(c, gain)
         quiet_rel = ref_level / burst_in           # the tail stays at the reference level
         p_burst = (burst_in * gain) ** 2 / (2 * c.load)
-        self._check_recovery(c, quiet_rel, p_burst)
+        self._check_recovery(c, quiet_rel)
         buf, f_t, _ = sa.burst_buffer(REC_NBUF, REC_FA, c.rec_freq, burst_s, quiet_rel)
         if self._stop:
             raise Aborted
@@ -1213,8 +1300,7 @@ class StepWorker(QThread):
                 burst_in = target_burst
                 # the quiet tail of the buffer must stay at the reference level
                 quiet_rel = ref_level / burst_in
-                p_pred = (burst_in * gain) ** 2 / (2 * c.load)
-                self._check_recovery(c, quiet_rel, p_pred)
+                self._check_recovery(c, quiet_rel)
                 buf, f_t_new, _ = sa.burst_buffer(REC_NBUF, REC_FA, c.rec_freq, burst_s,
                                                   quiet_rel)
                 f_t = f_t_new
@@ -1229,7 +1315,10 @@ class StepWorker(QThread):
             else:
                 quiet_rel = ref_level / burst_in
             od_act = 20 * math.log10(burst_in / vin_lim)
-            self.status.emit(f"Bursts: capture {k + 1} of {c.averages}…")
+            od_now = self._stage_od(c)
+            self.status.emit(f"Burst at +{od_now} dB first: does the amplifier clip?"
+                             if od_now < c.overdrive else
+                             f"Bursts: capture {k + 1} of {c.averages}…")
             fs, xs, clip = self._capture(dev, REC_FS, N_REC, rng, autorange=(k == 0))
             self._adopt_limit()
             if (self._driven is not None and self._driven < burst_in) \
@@ -1273,6 +1362,14 @@ class StepWorker(QThread):
                     f"({fmt_w(mp)}): the amplifier does not clip near the limit. Raise "
                     "the power limit on the Amplifier tab to about the clipping power, or lower "
                     "the overdrive.")
+            if self._next_stage(c, gain, burst_in):
+                for ch in live:                    # that burst was only a step on the way
+                    curves[ch].clear()
+                    burst_pk[ch] = 0.0
+                clipped = [False, False]
+                grid_curves, grid_clip = [], False
+                k = 0
+                continue
             self.progress.emit(k + 1, c.averages)
             k += 1
         self._burst_gain = None
@@ -1514,9 +1611,10 @@ class StepTab(QWidget):
             "Overload recovery: grid blocking after a tone burst that overdrives the amplifier.")
         self.freq = QComboBox()
         self.freq.setEditable(True)
-        self.freq.addItems(["40", "100", "1k", "10k"])
+        self.freq.addItems(["40", "90", "1k", "10k"])    # not 100: hum (review SQ21-7)
         self.freq.setCurrentText("1k")
-        self.freq.setToolTip("40–100 Hz: LF tilt (output transformer, coupling capacitors).\n"
+        self.freq.setToolTip("40 or 90 Hz: LF tilt (output transformer, coupling capacitors).\n"
+                             "Not 50, 60, 100 or 120 Hz: averaging cannot remove hum there.\n"
                              "1 kHz: rise time, overshoot and ringing. 10 kHz: fast amplifiers\n"
                              "only (a half period is 50 µs; ringing below about 20 kHz has not\n"
                              "settled in it).")
@@ -1531,7 +1629,9 @@ class StepTab(QWidget):
             "Square wave: the peak right after the edges (without overshoot), where a\n"
             "tilted plateau is highest.")
         self.osc_freq = QLineEdit("1k")
-        self.osc_freq.setToolTip("Sine for the driven check (Hz).")
+        self.osc_freq.setToolTip(
+            "Sine for the driven check (Hz). The search ends at 4.9 MHz; a line can also be the\n"
+            "image of one above 5 MHz (at 10 MHz minus the frequency shown).")
         self.rec_freq = QLineEdit("1k")
         self.rec_freq.setToolTip("Tone of the burst and of the quiet part (Hz).")
         self.burst = QComboBox()
@@ -1547,9 +1647,9 @@ class StepTab(QWidget):
         self.overdrive.setToolTip(
             "Burst level above the generator level that gives the power limit of the Amplifier\n"
             "tab. Set that limit to about the clipping power: if the amplifier does not clip,\n"
-            "the burst delivers the limit times the overdrive (+6 dB: 4×). Above +6 dB a\n"
-            "burst that would exceed twice the limit is refused before it is driven; at\n"
-            "+6 dB the measurement stops if it does.")
+            "the burst delivers the limit times the overdrive (+6 dB: 4×). The measurement\n"
+            "stops when a burst gives more than twice the limit. +12 and +20 dB start with a\n"
+            "+6 dB burst (then +12 dB) and go on only when the amplifier clips below that.")
         self.grid_mode = QCheckBox("CH1 at the output-tube grid")
         self.grid_mode.setToolTip(
             "CH1 on a 1:10 probe at the grid of one output tube, DC coupled; CH2 on that\n"
@@ -1740,7 +1840,7 @@ class StepTab(QWidget):
         vmax = math.sqrt(max_p * load)                # square wave: V pk² / R
         before = self.level.value()
         self.level.setMaximum(max(0.05, vmax))
-        self.limits.setText(f"<span style='color:gray'>Amplifier tab: load {load:g} Ω · max. "
+        self.limits.setText(f"<span style='color:#666666'>Amplifier tab: load {load:g} Ω · max. "
                             f"{max_p:g} W (square ≤ {vmax:.3g} V pk) · generator ≤ {gen_lim:g} "
                             f"V pk · quiet tone {QUIET_DB:g} dB re {max_p:g} W</span>")
         w = self.worker
@@ -2124,7 +2224,7 @@ class StepTab(QWidget):
             col = CH_COLORS[ch]
             if d.get("no_signal"):                    # review HIS9-1, square part
                 lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;<b style='color:"
-                             "#d62728'>no signal</b>")
+                             "#cc0000'>no signal</b>")
                 lines.append("&nbsp;&nbsp;hardly any at the gain measurement: no result; "
                              "check the wiring")
                 continue
@@ -2141,9 +2241,9 @@ class StepTab(QWidget):
                         and (m["tilt"] >= 0 or not unsettled_edge(m, 0.5 / r["f"]))
                         and abs(pk - mid) > 0.03 * pk)
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;{fmt_v(pk) if m else '–'} pk"
-                         + (f" <span style='color:gray'>(midband {fmt_v(mid)} pk)</span>"
+                         + (f" <span style='color:#666666'>(midband {fmt_v(mid)} pk)</span>"
                             if show_mid else "")
-                         + (" <b style='color:#d62728'>clipped</b>" if d["clip"] else ""))
+                         + (" <b style='color:#cc0000'>clipped</b>" if d["clip"] else ""))
             if m is None:
                 lines.append("&nbsp;&nbsp;no square wave found")
                 continue
@@ -2151,7 +2251,7 @@ class StepTab(QWidget):
                 # no overshoot, rise time or ringing of one step, and no level: said instead
                 # of numbers that are wrong by up to 2x (review TS19-3)
                 lines.append("&nbsp;&nbsp;rise – · fall – · overshoot – · ringing –")
-                lines.append("&nbsp;&nbsp;<span style='color:#d62728'>⚠ not settled within "
+                lines.append("&nbsp;&nbsp;<span style='color:#cc0000'>⚠ not settled within "
                              "the half period (the level is the waveform's peak): measure at "
                              "1 kHz</span>")
                 continue
@@ -2164,13 +2264,19 @@ class StepTab(QWidget):
                 else:
                     note = ("at the HS3's limit (a sample every 0.1 µs): faster than it can "
                             "resolve")
-                lines.append(f"&nbsp;&nbsp;<span style='color:gray'>({note})</span>")
+                lines.append(f"&nbsp;&nbsp;<span style='color:#666666'>({note})</span>")
+            if m.get("slow"):                         # reviews SQ21-2, SQ21-8
+                lines.append("&nbsp;&nbsp;overshoot – · tilt – <span style='color:#666666'>(the "
+                             "plateau moves to another level after the edge: a gain step at "
+                             "LF, e.g. a small or dried-out cathode bypass capacitor, a tone "
+                             "control or a bass boost. The level is the real peak. See Bode "
+                             "plot)</span>")
             # NaN when the plateau decays too fast to extrapolate to the edge (review DSP9-2)
             ovs = [m[k] for k in ("overshoot", "undershoot")]
             if all(v is not None and math.isfinite(v) for v in ovs):
                 lines.append(f"&nbsp;&nbsp;overshoot {ovs[0]:.1f} % · {ovs[1]:.1f} %")
-            else:
-                lines.append("&nbsp;&nbsp;overshoot – <span style='color:gray'>(the plateau "
+            elif not m.get("slow"):
+                lines.append("&nbsp;&nbsp;overshoot – <span style='color:#666666'>(the plateau "
                              "decays too fast to measure it: use a higher square-wave "
                              "frequency)</span>")
             # ringing that has not died away by the next edge: the plateaus, the overshoot and
@@ -2185,17 +2291,17 @@ class StepTab(QWidget):
                 extra = f", Q {q:.2g}, decay τ {fmt_t(tau)}" if q is not None else ""
                 lines.append(f"&nbsp;&nbsp;ringing {fmt_freq(m['ring_hz'])}: least-damped "
                              f"closed-loop pole ζ {m['zeta']:.2f}{extra}{warn}")
-                lines.append("&nbsp;&nbsp;<span style='color:gray'>(how close the amplifier "
+                lines.append("&nbsp;&nbsp;<span style='color:#666666'>(how close the amplifier "
                              "is to oscillating, not its phase margin: the Feedback loop tab "
                              "measures that)</span>")
             elif not left:
                 lines.append("&nbsp;&nbsp;no ringing")
             if left:
-                lines.append(f"&nbsp;&nbsp;<span style='color:#d62728'>⚠ still ringing at the "
+                lines.append(f"&nbsp;&nbsp;<span style='color:#cc0000'>⚠ still ringing at the "
                              f"next edge ({m['ring_left']:.0f} % of the step): overshoot and ζ "
                              f"approximate - measure at a lower frequency</span>")
             elif apart:
-                lines.append("&nbsp;&nbsp;<span style='color:gray'>(still ringing at the next "
+                lines.append("&nbsp;&nbsp;<span style='color:#666666'>(still ringing at the next "
                              f"edge, {m['ring_left']:.0f} % of the step: taken out of these "
                              "figures)</span>")
             if m["tilt"] is not None:
@@ -2205,12 +2311,12 @@ class StepTab(QWidget):
                 # bandwidth is too low for this frequency (1 kHz through a 1.5 kHz roll-off:
                 # −44 %), said instead of a bare number (fix-verifier note on DSP10-1)
                 if m["tilt"] < SLOW_TILT and unsettled_edge(m, 0.5 / r["f"]):
-                    lines.append("&nbsp;&nbsp;<span style='color:#d62728'>⚠ the edge has not "
+                    lines.append("&nbsp;&nbsp;<span style='color:#cc0000'>⚠ the edge has not "
                                  "settled within the half period (bandwidth too low for this "
                                  "frequency): tilt not meaningful - use a lower square-wave "
                                  "frequency</span>")
         if r["round"] > 1:
-            lines.append(f"<span style='color:gray'>round {r['round']}</span>")
+            lines.append(f"<span style='color:#666666'>round {r['round']}</span>")
         self.summary.setText("<br>".join(lines))
 
     # ---- oscillation check
@@ -2243,7 +2349,7 @@ class StepTab(QWidget):
 
         def verdict(o):
             if o["verdict"] == "no signal":           # review HIS9-1
-                return ("<b style='color:#d62728'>no signal</b> (hardly any at the gain "
+                return ("<b style='color:#cc0000'>no signal</b> (hardly any at the gain "
                         "measurement: no verdict; check the wiring)")
             if o["verdict"] == "clipped":
                 return ("no verdict: the output clipped (a clipped tone's harmonics cannot "
@@ -2253,10 +2359,17 @@ class StepTab(QWidget):
             txt = f"{fmt_v(o['level'])} at {fmt_freq(o['line_f'])}"
             if o["level"] > 1.5 * o["line_v"]:
                 txt += " (with sidebands)"
+            lk = o.get("locked")                   # review SQ21-5
+            if lk:
+                txt += (f"; <b>check</b>: harmonics of the tone, {fmt_v(lk['rms'])} around "
+                        f"{fmt_freq(lk['f'])}, are left out, but they do not fall off as "
+                        "distortion does: maybe a burst at the same point of every cycle. "
+                        "Repeat with a 200 Hz tone")
             if o.get("line_harm"):                 # a burst locked to the cycle, or clipping
-                txt += f", on harmonic {o['line_harm']} of the tone"
+                txt += (f", on harmonic {o['line_harm']} of the tone (crossover distortion "
+                        "gives such lines too: repeat at 1 kHz)")
             if o["verdict"] == "oscillation":
-                return f"<b style='color:#d62728'>⚠ oscillation</b>: {txt}"
+                return f"<b style='color:#cc0000'>⚠ oscillation</b>: {txt}"
             if o["verdict"] == "note":
                 return f"line {txt} — check (RF pickup?)"
             return f"none (largest line {txt})"
@@ -2266,7 +2379,7 @@ class StepTab(QWidget):
             d = r["chans"][ch]
             col = CH_COLORS[ch]
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b>"
-                         + (" <b style='color:#d62728'>clipped</b>" if d["clip"] else ""))
+                         + (" <b style='color:#cc0000'>clipped</b>" if d["clip"] else ""))
             lines.append(f"&nbsp;&nbsp;idle: {verdict(d['idle'])}")
             lines.append(f"&nbsp;&nbsp;driven: {verdict(d['driven'])}")
             lines.append(f"&nbsp;&nbsp;band rms idle {fmt_v(d['idle']['band_rms'])}, driven "
@@ -2275,10 +2388,10 @@ class StepTab(QWidget):
             if mb is not None:
                 lines.append(f"&nbsp;&nbsp;motorboating: {motorboat_text(mb)}")
         if r.get("motorboat"):
-            lines.append("<span style='color:gray'>motorboating: 21.5 s at idle before the "
+            lines.append("<span style='color:#666666'>motorboating: 21.5 s at idle before the "
                          "check, 0.2–20 Hz line and envelope pumping 0.2–8 Hz</span>")
         if r["round"] > 1:
-            lines.append(f"<span style='color:gray'>round {r['round']}</span>")
+            lines.append(f"<span style='color:#666666'>round {r['round']}</span>")
         self.summary.setText("<br>".join(lines))
 
     # ---- overload recovery
@@ -2326,7 +2439,7 @@ class StepTab(QWidget):
         self.key_row.set_key(_channel_key(r), notes, ref_key)
         lines = []
         if r.get("overdrive") is not None:
-            lines.append(f"<span style='color:gray'>burst {r['overdrive']:+.1f} dB, quiet tone "
+            lines.append(f"<span style='color:#666666'>burst {r['overdrive']:+.1f} dB, quiet tone "
                          f"{r.get('quiet_db', QUIET_DB):g} dB re the power limit</span>")
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
@@ -2334,13 +2447,13 @@ class StepTab(QWidget):
             col = CH_COLORS[ch]
             if d.get("no_signal"):                    # review HIS10-4
                 lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;<b style='color:"
-                             "#d62728'>no signal</b>")
+                             "#cc0000'>no signal</b>")
                 lines.append("&nbsp;&nbsp;hardly any at the gain measurement: no result; "
                              "check the wiring")
                 continue
             comp = (f", gain {m['burst_db']:+.1f} dB" if m["burst_db"] is not None else "")
             lines.append(f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;burst {fmt_w(d['burst_w'])}"
-                         f"{comp}" + (" <b style='color:#d62728'>input clipped</b>"
+                         f"{comp}" + (" <b style='color:#cc0000'>input clipped</b>"
                                       if d["clip"] else ""))
             if m["dip_db"] > -0.1:
                 lines.append("&nbsp;&nbsp;no gain dip after the burst (&lt; 0.1 dB)")
@@ -2365,15 +2478,15 @@ class StepTab(QWidget):
         col = CH_COLORS[0]
         out = [f"<b style='color:{col}'>CH1 grid</b> &nbsp;bias {m['bias']:+.1f} V, quiet tone "
                f"{fmt_v(m['quiet_swing'])} pk"
-               + (" <b style='color:#d62728'>input clipped</b>" if gr["clip"] else "")]
+               + (" <b style='color:#cc0000'>input clipped</b>" if gr["clip"] else "")]
         if not m["blocked"]:
             pk = (f": the peaks reach {m['pos_pk']:+.1f} V" if m["pos_pk"] is not None
                   else "")
             out.append(f"&nbsp;&nbsp;no grid current{pk}, no shift after the burst")
             return out
-        out.append(f"&nbsp;&nbsp;<b style='color:#d62728'>grid current</b>: the peaks clamp at "
+        out.append(f"&nbsp;&nbsp;<b style='color:#cc0000'>grid current</b>: the peaks clamp at "
                    f"{m['clamp']:+.1f} V" if m["clamp"] is not None else
-                   "&nbsp;&nbsp;<b style='color:#d62728'>grid current</b>")
+                   "&nbsp;&nbsp;<b style='color:#cc0000'>grid current</b>")
         out.append(f"&nbsp;&nbsp;shift {m['shift']:+.2f} V at {fmt_t(m['shift_t'])}")
         if m["tau"] is not None:
             out.append("&nbsp;&nbsp;τ " + ("at least " if m["tau_at_max"] else "")
@@ -2424,7 +2537,7 @@ class StepTab(QWidget):
                 if r["mode"] == 0:
                     keys = ("pp", "rise", "fall", "overshoot", "undershoot", "ring_hz", "zeta",
                             "tilt", "f_l", "f_h", "jump", "edge_pp",           # HIS10-1
-                            "unsettled")                                       # TS19-3
+                            "unsettled", "slow")                               # TS19-3, SQ21-2
                     for ch in chs:
                         if r["chans"][ch].get("no_signal"):            # HIS9-1
                             w.writerow([f"# CH{ch + 1}", "no signal"])

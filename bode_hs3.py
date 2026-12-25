@@ -187,10 +187,11 @@ def gain_db(H):
     return 20 * math.log10(max(abs(H), 1e-12))
 
 
-def unwrap_deg(phases, freqs=None, ref_hz=1e3):
+def unwrap_deg(phases, freqs=None, ref_hz=1e3, top=90.0):
     """Unwrap a phase curve (degrees) and shift it by a whole number of turns so the
-    point nearest ref_hz lies in (-180°, 180°]. Without the shift an inverting device
-    reads +180° or -180° depending on noise in the first point.
+    point nearest ref_hz lies in (top - 360°, top]: up to 90°, where no amplifier has its
+    mid-band phase. With the cut at 180° an inverting one read +180° or -180° there
+    depending on its own small phase shift (review OD21-4).
     Points without a phase (NaN: a dead input or a failed trigger, DSP7-3/DSP7-10) are
     left as NaN and do not disturb the unwrapping or the turn of the other points."""
     raw = np.asarray(phases, dtype=float)
@@ -204,10 +205,7 @@ def unwrap_deg(phases, freqs=None, ref_hz=1e3):
     else:
         lf = np.log10(np.maximum(np.asarray(freqs, float)[ok], 1e-12))
         i = int(np.argmin(np.abs(lf - math.log10(ref_hz))))
-    turns = math.floor((ph[i] + 180.0) / 360.0)
-    if ph[i] - 360.0 * turns <= -180.0:
-        turns -= 1
-    out[ok] = ph - 360.0 * turns
+    out[ok] = ph - 360.0 * math.ceil((ph[i] - top) / 360.0)
     return out
 
 
@@ -527,6 +525,15 @@ def _acquire(dev, fs, n):
     return dev.acquire(fs, n)
 
 
+def stereo_rate(f, fs):
+    """Refuse a stereo point above half its sample rate fs."""
+    if f > fs / 2:
+        raise RuntimeError(
+            f"{f / 1e3:.6g} kHz is above half the sample rate used for it at this resolution "
+            f"({fs / 2e3:.6g} kHz): in stereo mode the phase cannot be measured "
+            "there. Use 12 bit for high frequencies, or a lower stop frequency.")
+
+
 def measure_point(dev, f, args, rng_state):
     """Transfer mode: H = CH2 / CH1. Stereo mode (args.mode == 'stereo'): CH1 and CH2
     each against an ideal sine of the set amplitude, starting at the generator period.
@@ -546,12 +553,10 @@ def measure_point(dev, f, args, rng_state):
             "frequency.")
     if stereo:
         # above half the sample rate the generator-period trigger's jitter of up to a
-        # sample is more than half a period: the phase is lost (review BODE-R1)
-        if f > fs_max / 2:
-            raise RuntimeError(
-                f"{f / 1e3:.6g} kHz is above half the sample rate at this resolution "
-                f"({fs_max / 2e3:.6g} kHz): in stereo mode the phase cannot be measured "
-                "there. Use 12 bit for high frequencies, or a lower stop frequency.")
+        # sample is more than half a period: the phase is lost (review BODE-R1). The rate of
+        # this point, not the highest one: just below half of that the sine fit is singular,
+        # and the next clear rate is up to 128 times lower (external review, point 9)
+        stereo_rate(f, fs)
         dev.set_trigger_timeout(max(0.2, 3.0 / f))     # wait at most ~3 periods
 
     for attempt in range(7):                         # autorange iterations
@@ -570,6 +575,8 @@ def measure_point(dev, f, args, rng_state):
                     "half the sample rate. Use 12 bit, or skip this frequency.")
             fs = nxt if nxt < 0.999 * fs else 0.98 * fs
             continue
+        if stereo:
+            stereo_rate(f, fs_act)
         if attempt == 6:                             # ranges changed every time: use this one
             break
         changed = False
@@ -770,14 +777,14 @@ def measure_point(dev, f, args, rng_state):
 
 def sweep(dev, args):
     freqs = np.geomspace(args.fstart, args.fstop, args.points)
-    if args.fstop > dev.sample_rate_max / 2:             # (review BODE-R1)
-        print(f"Warning: above {dev.sample_rate_max / 2:.6g} Hz (half the sample rate at "
-              f"{args.resolution} bit) the points are measured through aliasing; "
-              "use --resolution 12 for high frequencies.")
-    rng_state = [dev.set_range(0, 8), dev.set_range(1, 8)]
-    f_act = dev.start_generator(freqs[0], args.amplitude)
     results = []
-    try:
+    try:                    # from here on: a failing start must not leave the generator on
+        if args.fstop > dev.sample_rate_max / 2:             # (review BODE-R1)
+            print(f"Warning: above {dev.sample_rate_max / 2:.6g} Hz (half the sample rate at "
+                  f"{args.resolution} bit) the points are measured through aliasing; "
+                  "use --resolution 12 for high frequencies.")
+        rng_state = [dev.set_range(0, 8), dev.set_range(1, 8)]
+        f_act = dev.start_generator(freqs[0], args.amplitude)
         for i, f in enumerate(freqs):
             f_act = dev.set_frequency(f)
             # settle: fixed delay plus a few periods (matters at low f)
@@ -853,7 +860,7 @@ def main():
     p.add_argument("--settle", type=float, default=0.02, help="fixed settle time, s")
     p.add_argument("--settle-periods", type=float, default=5)
     p.add_argument("--mains", type=float, default=50, help="mains frequency (50 or 60 Hz)")
-    p.add_argument("--resolution", type=int, default=12, choices=[8, 12, 14, 16])
+    p.add_argument("--resolution", type=int, default=12, choices=[12, 14, 16])
     p.add_argument("--out", default="bode")
     p.add_argument("--no-show", action="store_true")
     p.add_argument("--simulate", action="store_true",

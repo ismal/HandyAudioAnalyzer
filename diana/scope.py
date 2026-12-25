@@ -34,6 +34,7 @@ except ImportError:                     # diana used on its own
                 step()
             except Exception:
                 pass
+        return True
 
     def hw_range(ranges, r, k):         # as hs3_common.hw_range (k is 1 here)
         x = r / k * (1 - 1e-9)

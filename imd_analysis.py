@@ -492,9 +492,10 @@ def multitone_results(power, fs, fa, n_buf, counts, n_avg, mains=50.0, f_lo=20.0
     # an upper limit on TD stays an upper limit when the noise is added (before, TD was
     # set to 0, so TD+N looked measured and the '<' marker was lost; review DSP4-6)
     td, td_ok = out["td"]
+    raw = math.sqrt(max(float(d.sum()), 0.0) / t_pow)       # as read, also in the noise
     out["tdn"] = (math.sqrt(td * td + n_pow / t_pow), td_ok)
     ref = float(np.mean(tone_amp)) if tone_amp else 1.0
-    return dict(res=out, tone_f=np.array(tone_f), tone_amp=np.array(tone_amp),
+    return dict(res=out, td_raw=raw, tone_f=np.array(tone_f), tone_amp=np.array(tone_amp),
                 prod_f=np.array(prod_f), prod_amp=np.sqrt(np.maximum(prod_p, 0)),
                 prod_sig=prod_sig, noise_amp=np.sqrt(prod_n), ref=ref,
                 tone_rms=math.sqrt(t_pow), excluded=excluded, n_prod=len(prod_p))

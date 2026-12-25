@@ -176,6 +176,7 @@ def test_his8_1_square_output_above_max_power_stops():
     w, dev, res = _worker(st.StepWorker, st.SimStep, _sq_cfg(max_power=1.0))
     orig = w._check_gain
     w._check_gain = lambda amps, probe=None: orig(amps, probe) / 2
+    w._climb = lambda dev, gain, *a, **k: gain          # (which reads it again: SQ21-1)
     with pytest.raises(RuntimeError, match="above the power limit"):
         w._square(dev)
     assert not res
@@ -200,6 +201,7 @@ def test_his8_1_xy_output_above_max_power_stops():
     w, dev, res = _worker(xy_tab.XYWorker, xy_tab.SimXY, _xy_cfg(mode=0, channels=[1]))
     orig = w._check_gain
     w._check_gain = lambda amps, probe=None: orig(amps, probe) / 2
+    w._climb = lambda dev, gain, *a, **k: gain          # (which reads it again: SQ21-1)
     with pytest.raises(RuntimeError, match="above the power limit"):
         w._measure(dev)
     assert not res

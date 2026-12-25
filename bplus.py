@@ -18,6 +18,7 @@ Probes and units): the HS3's input takes ±200 V at most.
 """
 
 import csv
+import html
 import json
 import math
 import os
@@ -37,7 +38,7 @@ from PySide6.QtWidgets import (
 
 import bplus_analysis as ba
 from dut_info import dut_rows
-from hs3_common import driver_error, generator_off, probe_factors
+from hs3_common import GENERATOR_STUCK, driver_error, generator_off, no_test_signal, probe_factors
 from power_tab import (MIN_GAIN, PROBE_VRMS, LogAxis, dead_channels, fmt_w,
                        no_signal_reason)
 from si_units import fmt_freq, parse_freq
@@ -68,6 +69,7 @@ GAIN_VIN = PROBE_VRMS * math.sqrt(2)    # V pk: the first, small level, as the T
                                         # amplifier with a sensitive input (review HB20-9)
 FIRST_LOOK = 0.1                        # … with a tenth of it first: an instrument amplifier
                                         # for 5 mV gave 18 W with Max. output power at 5 W
+STEADY_TRIES = 3                        # records taken where a lead comes and goes
 CLIMB = 3.0                             # the drive goes up at most × this between two readings
 COMPRESSED = 0.05                       # clipping: the gain is this share or more below that
                                         # of a smaller level (hard clipping: at 5.5 % THD)
@@ -158,7 +160,7 @@ class RippleHS3(Hs3Backend):
 
     def __init__(self, timeout=15.0, should_stop=None, status=None):
         super().__init__([0], False, timeout=timeout, should_stop=should_stop, status=status)
-        generator_off(self.gen)
+        no_test_signal(self)
 
     def range_max(self):
         return max(self.ranges)
@@ -606,7 +608,7 @@ class RipplePage(QWidget):
         if xt:
             self.plot.plot(xt, [nodes[i]["meas"]["total"] for i in xt],
                            pen=pg.mkPen("#999", width=1, style=Qt.DashLine))
-        keys.append("<span style='color:#999'>- - total</span>")
+        keys.append("<span style='color:#666666'>- - total</span>")
         keys.append("▽ below the noise: at most")
         self.key.setText(" &nbsp; ".join(keys))
         self.plot.setXRange(-0.3, max(len(nodes) - 1, 1) + 0.3, padding=0)
@@ -624,7 +626,7 @@ class RipplePage(QWidget):
             if m is None:
                 continue
             word = LEVEL_WORDS.get(res["level"], "")
-            head = f"<b>{n['name']}</b>: {fmt_dc(m['dc'])}"
+            head = f"<b>{html.escape(n['name'])}</b>: {fmt_dc(m['dc'])}"
             if m.get("simulated"):
                 head += " (simulated)"                 # review BP11-3
             if word:
@@ -988,7 +990,8 @@ class SagWorker(QThread):
         self._pending = {}
         self._dev = None
         self._applied = 0.0         # V pk on the generator now
-        self._gain = None           # output V pk per generator V pk, measured last
+        self._gain = None           # output V pk per generator V pk, the largest read
+        self._b_idle = None         # B+ at idle
         self._cut = False           # the drive was lowered to a new limit
 
     def stop(self):
@@ -1011,8 +1014,9 @@ class SagWorker(QThread):
 
     def _adopt(self, dev):
         """Take the pending limits into cfg. A drive above the new generator limit, or above
-        the level that gives the new Max. output power at the last gain, comes down at once;
-        it waited for the next level, through the hold and the captures (review BP11-2). A
+        the level that gives the new Max. output power at the largest gain read (the last one
+        may be that of a clipping amplifier: SH21-2), comes down at once; it waited for the
+        next level, through the hold and the captures (review BP11-2). A
         changed Load stops the run: the powers would be computed with the old one. Returns
         True when the drive was lowered."""
         with self._lock:
@@ -1063,7 +1067,8 @@ class SagWorker(QThread):
             else:
                 dev = Hs3Backend([0, 1], False, timeout=c.open_timeout,
                                  should_stop=self._stopping, status=self.status.emit)
-                generator_off(dev.gen)
+                if not generator_off(dev.gen):
+                    raise RuntimeError(GENERATOR_STUCK)
                 if dev.k[1] < MIN_PROBE:
                     raise SettingsError(f"CH2's probe factor is {dev.k[1]:g}: B+ needs a 1:10 "
                                         f"probe ({PROBE_BOX}: CH2 probe / divider 10).")
@@ -1105,8 +1110,31 @@ class SagWorker(QThread):
                 break
         return x1, x2, r1, r2
 
+    def _steady(self, x1, x2, fs, f):
+        """None, or which lead comes and goes within this record (reviews HB21-1, HB21-2)."""
+        if x1 is not None and ba.spread(x1, fs, f) > ba.STEADY:
+            return ("CH1's signal comes and goes: a loose lead or connector, or an amplifier "
+                    "whose output level itself changes (motorboating)")
+        # B+ gone for the whole record is "No B+ at CH2", told by the level
+        lost = (x2 is not None and self._b_idle is not None
+                and abs(float(np.mean(x2))) < B_LOST * abs(self._b_idle)
+                and float(np.max(np.abs(x2))) < B_LOST * abs(self._b_idle))
+        if x2 is not None and not lost and ba.spread(x2, fs) > ba.STEADY:
+            return "B+ at CH2 comes and goes: a loose probe, or a supply that breaks down"
+        return None
+
+    def _unsteady(self, why, tries):
+        """A record that is not steady is taken again, STEADY_TRIES times in all."""
+        if tries >= STEADY_TRIES:
+            raise SettingsError(f"{why}. B+ sag stopped; the levels before are kept.")
+        self.status.emit(f"{why.split(':')[0]}: reading again…")
+
+    def _seen_gain(self, gain):
+        self._gain = max(self._gain or 0.0, gain)
+
     def _read_gain(self, dev, fs, f, r1, rl1):
         """(gain, r1) at the drive applied; the range goes up where CH1 clips."""
+        tries = 0
         while True:
             self._wait(0.3)
             x1, _ = self._cap(dev)
@@ -1114,6 +1142,11 @@ class SagWorker(QThread):
                 continue                     # a lower limit came in: read again
             if float(np.max(np.abs(x1))) >= CLIP * r1 and r1 < rl1[-1]:
                 r1 = dev.set_range(r1 * 1.01, 0)
+                continue
+            why = self._steady(x1, None, fs, f)
+            if why:
+                tries += 1
+                self._unsteady(why, tries)
                 continue
             a = self._applied
             return (ba.sine_fit(x1, fs, f)[0] / a if a > 0 else 0.0), r1
@@ -1134,8 +1167,14 @@ class SagWorker(QThread):
             raise SettingsError("No DC voltage at CH2: is the amplifier on and CH2's probe on "
                                 "B+ (its ground on the chassis)?")
         r2 = dev.set_range(abs(b) * 1.2, 1)
-        _, x2 = self._cap(dev)
+        for tries in range(1, STEADY_TRIES + 1):
+            _, x2 = self._cap(dev)
+            why = self._steady(None, x2, fs, c.f)
+            if not why:
+                break
+            self._unsteady(why, tries)
         idle = ba.supply_point(x2, fs, c.mains, c.f)
+        self._b_idle = idle["b_plus"]
         idle.update(kind="idle", p_w=0.0, v_rms=0.0, vin=0.0, thdn_pct=None, clipped=False,
                     capped=False, max_power=c.max_power, **tags)
         self.point.emit(idle)
@@ -1162,7 +1201,7 @@ class SagWorker(QThread):
                 f"No signal at CH1 (gain {gain:.3g} at {fmt_v(a)} pk): is CH1 on the "
                 "amplifier's output and the generator on its input? Is the amplifier on, "
                 "warmed up, with the volume up?")
-        self._gain = gain
+        self._seen_gain(gain)
         gains = [(a, gain)]                 # drive and gain of the levels so far
 
         for p_target in np.geomspace(c.max_power / 100, c.max_power, c.steps):
@@ -1176,26 +1215,37 @@ class SagWorker(QThread):
             a_want = vpk / gain
             while a_want > CLIMB * self._applied * (1 + 1e-9) and 0 < self._applied < c.gen_limit:
                 self.status.emit(f"{fmt_w(p_target)}: setting the level…")
-                self._set_amp(dev, min(CLIMB * self._applied, c.gen_limit))
+                before = self._applied
+                self._set_amp(dev, min(CLIMB * before, c.gen_limit))
                 g, r1 = self._read_gain(dev, fs, f, r1, rl1)
                 if dead_channels(dict(v1=[g]), [0], expect=gain):
-                    a_want = self._applied      # a lead has come off: told below, and the
-                    break                       # drive goes no further
-                self._gain = gain = g
+                    a_want = min(before, self._applied)     # a lead has come off: told
+                    break                       # below, and the drive goes back
+                gain = g
+                self._seen_gain(gain)
                 gains.append((self._applied, gain))
+                # a Max. output power lowered meanwhile (review SH21-1: the climb went on to
+                # the level planned with the old one)
+                vpk = min(vpk, math.sqrt(2 * c.max_power * c.load))
                 a_want = vpk / gain
             r1 = dev.set_range(min(1.3 * vpk, rl1[-1]), 0)
             self._set_amp(dev, min(a_want, c.gen_limit))
+            tries = 0
             while True:
                 self._cut = False
                 self.status.emit(f"{fmt_w(p_target)}: holding {c.settle:g} s for B+ to "
                                  "settle…")
                 self._wait(c.settle)
                 x1, x2, r1, r2 = self._capture(dev, r1, r2, rl1, rl2)
-                if not (self._adopt(dev) or self._cut):
+                if self._adopt(dev) or self._cut:
+                    # a limit came down during the hold or the capture: the drive is lowered,
+                    # held and read again (review BP11-2)
+                    continue
+                why = self._steady(x1, x2, fs, f)
+                if not why:
                     break
-                # a limit came down during the hold or the capture: the drive is lowered,
-                # held and read again (review BP11-2)
+                tries += 1
+                self._unsteady(why, tries)
             a = self._applied
             capped = a_want > c.gen_limit * (1 + 1e-9)
             amp, _, res = ba.sine_fit(x1, fs, f)
@@ -1238,7 +1288,7 @@ class SagWorker(QThread):
             clipped = thd > c.max_thd
             if amp > 0 and a > 0:
                 gain = amp / a
-                self._gain = gain
+                self._seen_gain(gain)
             # less gain than at a smaller level is clipping; less than at a larger one is the
             # crossover notch (a first gain read in it sends the next level too high)
             compressed = gain <= max((g for v, g in gains if v < a), default=0) * (1 - COMPRESSED)
@@ -1363,7 +1413,7 @@ class SagPage(QWidget):
         keys = [f"<span style='color:{CH_COLORS[0]}'>● B+ and its ripple at "
                 f"{'2 × ' if k == 2 else ''}mains</span>", "····· with no signal"]
         if self.ref:
-            keys.append("<span style='color:#999'>- - reference</span>")
+            keys.append("<span style='color:#666666'>- - reference</span>")
         self.key.setText(" &nbsp; ".join(keys))
         self._fill_table()
         self.result.setText(sag_html(self.points, self.ref, self.rectifier))
@@ -1418,7 +1468,7 @@ def sag_html(points, ref=None, rectifier=ba.FULL):
         if r["sag_pct"] is not None:
             # a reference from Simulate compared with an HS3 run says so (review BP11-3)
             sim = " (simulated)" if ri is not None and ri.get("simulated") else ""
-            lines.append(f"<span style='color:#999'>reference{sim}: {fmt_dc(r['b_idle'])} → "
+            lines.append(f"<span style='color:#666666'>reference{sim}: {fmt_dc(r['b_idle'])} → "
                          f"{fmt_dc(r['b_last'])} at {fmt_w(r['p_last'])}, sag "
                          f"{r['sag_pct']:.1f} %</span>")
     return "<br>".join(lines)

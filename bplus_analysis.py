@@ -57,6 +57,8 @@ F_LOW, F_HIGH = 20.0, 2000.0
 IMBAL_WARN, IMBAL_BAD = 0.2, 0.5        # mains / 2 × mains at the reservoir (full-wave)
 C_WARN, C_BAD = 0.75, 0.5               # effective C / marked C
 MIN_ATTEN_DB = 6.0                      # a stage without values: less is "hardly filters"
+STEADY_BLOCKS = 8       # B+ sag: a record is judged in this many blocks …
+STEADY = 0.1            # … and its level may change by this share between them
 SAG_FULL = 0.7          # the sag is judged only at the THD limit or this × Max. output power
 SAG_THD = 0.25          # … at the THD limit without the output clipping from this × it up
 THD_HARMONICS, THD_TOP = 20, 20e3       # the THD of a sag level: harmonics, up to this (Hz)
@@ -299,6 +301,25 @@ def sine_fit(x, fs, f):
     return float(math.hypot(coef[0], coef[1])), float(coef[2]), float(np.sqrt(np.mean(resid ** 2)))
 
 
+def spread(x, fs, f=None):
+    """How far the level changes within a record, as a share of it: the sine at f (or the
+    mean, f None) in STEADY_BLOCKS blocks. A lead that loses contact for part of the record
+    leaves hardly any harmonics, only a sine that reads too low (review HB21-1), or a B+ that
+    reads as sag (HB21-2). What the noise and the hum of the record can do is taken off."""
+    x = np.asarray(x, float)
+    m = len(x) // STEADY_BLOCKS
+    blocks = [x[i * m:(i + 1) * m] for i in range(STEADY_BLOCKS)]
+    if f is None:
+        v = np.array([np.mean(b) for b in blocks])
+        slack = 0.0
+    else:
+        fits = [sine_fit(b, fs, f) for b in blocks]
+        v = np.array([a for a, _, _ in fits])
+        slack = 6 * float(np.median([r for _, _, r in fits])) * math.sqrt(2 / m)
+    top = float(np.max(np.abs(v)))
+    return max(float(np.ptp(v)) - slack, 0.0) / top if top > 0 else 0.0
+
+
 def harmonic_rms(x, fs, f, n=THD_HARMONICS, top=THD_TOP):
     """V rms of the harmonics 2 … n of f (below top) in x: the distortion alone. What
     sine_fit leaves holds the amplifier's hum and noise as well, which at a small output
@@ -330,6 +351,12 @@ def supply_point(x, fs, mains=50.0, f_signal=None):
     return dict(b_plus=dc, mains=float(res.mains),
                 lines={ln.k: float(ln.vrms) for ln in res.lines},
                 present={ln.k: bool(ln.present) for ln in res.lines})
+
+
+# review HB21-5
+CHOKE_INPUT = (". With a choke-input filter: when most of the fall is at the first, small levels, "
+               "the idle current is below the choke's critical current (bleeder, choke), and the "
+               "rectifier is not to blame")
 
 
 def sag_summary(points, idle, rectifier=FULL):
@@ -381,11 +408,11 @@ def sag_summary(points, idle, rectifier=FULL):
     elif pct < SAG_BAD:
         out["level"] = "warn"
         out["text"] = ("soft: a tired rectifier tube, a high-resistance HT winding or choke, "
-                       "or a small reservoir")
+                       "or a small reservoir" + CHOKE_INPUT)
     else:
         out["level"] = "bad"
         out["text"] = ("very soft: check the rectifier (tube emission, a diode), the HT "
-                       "winding and the reservoir capacitor")
+                       "winding and the reservoir capacitor" + CHOKE_INPUT)
     if out["full"] and mp is not None and last["p_w"] < SAG_THD * mp:
         # the gain has fallen, but maybe not by clipping: that of output tubes in class AB is
         # lower beyond their class-A region. The sag there is not that of full power

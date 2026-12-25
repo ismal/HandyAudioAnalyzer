@@ -1224,7 +1224,7 @@ class PowerTab(QWidget):
         for lvl in THD_MARKS:
             m = pg.InfiniteLine(pos=math.log10(lvl), angle=0,
                                 pen=pg.mkPen("#999", style=Qt.DashLine),
-                                label=f"{lvl:g} %", labelOpts=dict(position=0.98, color="#888"))
+                                label=f"{lvl:g} %", labelOpts=dict(position=0.98, color="#666666"))
             m.setZValue(-10)
             self.plot.addItem(m)
             self.marks.append(m)
@@ -1689,6 +1689,7 @@ class PowerTab(QWidget):
                 w.writerow(["# Dynamic headroom (IHF tone burst)",
                             time.strftime("%Y-%m-%d %H:%M:%S"), f"load {snap['load']:g} ohm",
                             f"tone {snap['f']:.6g} Hz", f"clipping at {snap['thr']:g} % THD",
+                            f"harmonics H2-H{snap.get('n_harm', 10)}",
                             "burst 20 ms / 480 ms at -20 dB; longer bursts at 10 % duty"])
                 w.writerow(hr.CSV_SUMMARY)
                 w.writerows(summ)

@@ -19,6 +19,7 @@ valid pre-samples, so the trigger sample is len(record) − post-samples.
 """
 
 import csv
+import html
 import math
 import os
 import time
@@ -29,14 +30,14 @@ import pyqtgraph as pg
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QMessageBox, QPushButton, QScrollArea, QSplitter, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 import tap_analysis as ta
 from dut_info import dut_rows
-from hs3_common import Aborted, driver_error, generator_off, halt, wait
+from hs3_common import Aborted, driver_error, halt, no_test_signal, wait
 from thd_tab import (CH_COLORS, CLIP_FRACTION, HS3_RANGES, Hs3Backend, HzAxis, fmt_volt,
                      theme_color)
 import theme
@@ -88,7 +89,7 @@ class TapHS3(Hs3Backend):
     def __init__(self, channels, timeout=15.0, should_stop=None, status=None):
         super().__init__(channels, True, timeout=timeout, should_stop=should_stop,
                          status=status)
-        generator_off(self.gen)                 # no test signal: output off
+        no_test_signal(self)                    # no test signal: output off
         self.trig_kind = None
         self._post = None
 
@@ -549,7 +550,7 @@ def summary_html(taps, armed=None, ref=None):
                      f"({armed['kind']}) · range {rng}"
                      + (" · <i>simulated</i>" if armed.get("simulate") else ""))
         for ch in armed.get("big", []):
-            parts.append(f"<span style='color:#d62728'>⚠ CH{ch + 1} carries "
+            parts.append(f"<span style='color:#cc0000'>⚠ CH{ch + 1} carries "
                          f"{fmt_volt(armed['noise'][ch])} rms at rest: is the input shorted "
                          "and the generator disconnected?</span>")
     if not taps:
@@ -562,7 +563,7 @@ def summary_html(taps, armed=None, ref=None):
     n_sim = sum(1 for t in taps if t.get("simulate"))
 
     def name(t):
-        return tap_name(t) + sim_tag(t, kind)
+        return html.escape(tap_name(t)) + sim_tag(t, kind)     # review HB21-6
 
     parts.append(f"<b>{len(taps)} tap{'s' if len(taps) != 1 else ''}</b>"
                  + (" · <i>simulated</i>" if kind == "all"
@@ -587,7 +588,7 @@ def summary_html(taps, armed=None, ref=None):
     parts.append(f"Loudest: {name(loud)}, {fmt_volt(m['peak_v'])} pk "
                  f"({m['peak_db']:+.0f} dB re the idle noise)")
     if any(any(t["clipped"]) for t in taps):
-        parts.append("<span style='color:#d62728'>⚠ Some taps clipped the input range "
+        parts.append("<span style='color:#cc0000'>⚠ Some taps clipped the input range "
                      "(⚠ in the table): their peak is too low and their decay too long; "
                      "choose a larger range.</span>")
     if ref:
@@ -610,7 +611,7 @@ def summary_html(taps, armed=None, ref=None):
                          + ("simulated" if sim else "real") + " taps are not compared with "
                          "it (" + str(len(other)) + " here). Clear the reference and store "
                          "one from " + ("simulated" if sim else "real") + " taps.</span>")
-    parts.append("<span style='color:#888'>Rings: the tap decays for 50 ms or more with a "
+    parts.append("<span style='color:#666666'>Rings: the tap decays for 50 ms or more with a "
                  "clear tone; crackle: three or more separate broadband bursts. Decay: how long "
                  "the tap stays within 20 dB of its maximum. Tap each tube the same way, and the chassis "
                  "between tubes for comparison.</span>")
@@ -744,7 +745,17 @@ class TapPage(QWidget):
         self._fill_table(select=self.selected())
 
     # ---- table
-    def _fill_table(self, select=None):
+    def _editing(self):
+        """The row whose name is being typed, or None."""
+        t = self.table
+        return t.currentRow() if t.state() == QAbstractItemView.EditingState else None
+
+    def _fill_table(self, select=None, committed=False):
+        # a tap that came in while a name was typed closed the field: its text was lost
+        # (review HB21-4). That cell and the selection are left alone
+        editing = None if committed else self._editing()
+        if editing is not None:
+            select = None
         self._filling = True
         try:
             worst, loud = worst_tap(self.taps)
@@ -770,7 +781,7 @@ class TapPage(QWidget):
                     if j == self.NAME_COL:
                         flags |= Qt.ItemIsEditable
                         if not t["name"].strip():
-                            it.setForeground(QColor("#888"))
+                            it.setForeground(QColor(theme_color("#666666")))
                     it.setFlags(flags)
                     if j in (0, 3, 4, 5):
                         it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -784,8 +795,9 @@ class TapPage(QWidget):
                         it.setToolTip("A simulated tap (armed in Simulate), not a "
                                       "measurement: Clear taps before tapping on the HS3.")
                     if j == 7 and r is not None:
-                        it.setForeground(QColor("#888"))
-                    self.table.setItem(row, j, it)
+                        it.setForeground(QColor(theme_color("#666666")))
+                    if not (row == editing and j == self.NAME_COL):
+                        self.table.setItem(row, j, it)
             if select is not None and 0 <= select < len(self.taps):
                 self.table.selectRow(select)
         finally:
@@ -802,7 +814,7 @@ class TapPage(QWidget):
         t = self.taps[row]
         name = it.text().strip()
         t["name"] = "" if name == f"Tap {t['num']}" else name
-        self._fill_table(select=row)
+        self._fill_table(select=row, committed=True)
 
     def rename(self, row, name):
         """Rename tap `row` (as editing its Name cell does)."""
@@ -864,11 +876,11 @@ class TapPage(QWidget):
         ch = t["chs"][i]
         m = t["metrics"][i]
         self.key.setText(
-            f"<b>{tap_name(t)}</b>{sim_tag(t, sim_kind(self.taps))} (tap {t['num']}): "
+            f"<b>{html.escape(tap_name(t))}</b>{sim_tag(t, sim_kind(self.taps))} (tap {t['num']}): "
             f"{ta.verdict(m)} · spectrogram of "
             f"<span style='color:{theme_color(CH_COLORS[ch])}'>CH{ch + 1}</span>, colour = "
             "dBV per 24 Hz bin · dotted: trigger level"
-            + (" · <span style='color:#999'>- - reference " + tap_name(r) + "</span>"
+            + (" · <span style='color:#666666'>- - reference " + html.escape(tap_name(r)) + "</span>"
                if r is not None else ""))
 
 

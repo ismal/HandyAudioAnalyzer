@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 import hum_analysis as ha
-from hs3_common import driver_error, generator_off, probe_factors
+from hs3_common import GENERATOR_STUCK, driver_error, generator_off, probe_factors
 from si_units import fmt_freq, parse_freq
 from thd_tab import (CLIP_FRACTION, CH_COLORS, HEADROOM, HS3_RANGES, NOMINAL_RATES,
                      Hs3Backend, HzAxis, fmt_volt, pick_range, range_list, theme_color)
@@ -175,7 +175,8 @@ class HumWorker(QThread):
             else:
                 dev = Hs3Backend(c.channels, c.coupling_ac, timeout=c.open_timeout,
                                  should_stop=self._stopping, status=self.status.emit)
-                generator_off(dev.gen)            # no test signal: output off
+                if generator_off(dev.gen) is False:       # no test signal: output off
+                    raise RuntimeError(GENERATOR_STUCK)
             # 16 bit, full record; the rate sets the resolution. The HS3 has no steep
             # anti-alias filter, so the fastest rate that gives the resolution is used.
             bits = 16
@@ -1004,7 +1005,7 @@ class HumTab(QWidget):
         by = {x["ch"]: x["res"] for x in chans}
         ref = chans[0]["res"]
         self.table.setRowCount(len(ref.lines))
-        grey = QColor("#888")
+        grey = QColor(theme_color("#666666"))
         for i, ln in enumerate(ref.lines):
             cells = [str(ln.k), fmt_freq(ln.freq)]
             present = []
@@ -1071,7 +1072,7 @@ class HumTab(QWidget):
             m = pg.InfiniteLine(pos=math.log10(ln.freq), angle=90,
                                 pen=pg.mkPen("#bbbbbb", style=Qt.DashLine),
                                 label=f"{ln.freq:.0f}" if ln.k <= 6 else None,
-                                labelOpts=dict(position=0.97, color="#888"))
+                                labelOpts=dict(position=0.97, color="#666666"))
             m.setZValue(-20)
             self.spec_plot.addItem(m)
             self.mains_lines.append(m)

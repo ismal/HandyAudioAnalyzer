@@ -356,7 +356,7 @@ class ElidedLabel(QLabel):
                              self.foregroundRole())
 
 
-CLICK_HINT = " <span style='color:gray'>(click to fix)</span>"    # after a pair not yet fixed
+CLICK_HINT = " <span style='color:#666666'>(click to fix)</span>"    # after a pair not yet fixed
 
 
 def info_label(lines=2, size=13, cls=QLabel):

@@ -732,6 +732,7 @@ class ImdWorker(QThread):
                                 chans[ch]["spectrum"] ** 2, fs, dev.fa, N_BUF, counts,
                                 c.averages, mains=c.mains)
                             chans[ch].update(mt=mt, res=mt["res"], ref_amp=mt["ref"],
+                                             as_read=mt["td_raw"],
                                              p_eq=(mt["ref"] / a_tone) ** 2 / 2 / c.load)
                     else:
                         # Reference mode subtracts the input (CH1) from the output, so both
@@ -754,6 +755,8 @@ class ImdWorker(QThread):
                             v2 = abs(cc["raw_mean"][1])
                             cc.update(mags=mags, ok=ok, ref_amp=v2,
                                       res=ia.results(c.method, comps, mags, ok),
+                                      as_read=ia.results(c.method, comps, np.abs(cc["mean"]),
+                                                         ok)[ia.MAIN[c.method]][0],
                                       p_eq=(v2 / a2) ** 2 / 2 / c.load)
                     recut(dev)
                     if self._need_relevel or (amp_avg is not None and amp != amp_avg):
@@ -802,7 +805,10 @@ class ImdWorker(QThread):
                     if not live:
                         self.status.emit("Done" + self._note())
                         return
-                    v = max(point["main"][ch][0] for ch in live)
+                    # the products as read, not the upper limits shown for those in the noise:
+                    # at a low level with 2 averages these pass 10 % on a clean amplifier, and
+                    # the sweep ended there (external review, point 8)
+                    v = max(chans[ch]["as_read"] for ch in live)
                     if any(point["clip"][ch] for ch in outs):
                         self.status.emit(f"Done: the HS3 input clipped at {fmt_w(p_act)}."
                                          + self._note())
@@ -1275,7 +1281,8 @@ class ImdTab(QWidget):
             base, sep, note = st.partition(" · ⚠")
             st = base.split("  (")[0].rstrip() + "  " + self._detail + sep + note
         pt = (r or {}).get("point") or {}
-        if r is not None and any(c["clip"] for c in r["chans"].values()):
+        self.clipped_points = int(r is not None and any(c["clip"] for c in r["chans"].values()))
+        if self.clipped_points:                 # the test sequence stops on it
             st += "  ⚠ clipped: lower the power."
         elif r is not None and self.cfg is not None:
             if not self.cfg.sweep and self.level is not None and pt.get("power_capped"):

@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 import crackle_analysis as ca
 import hum_analysis as ha
 from dut_info import dut_rows
-from hs3_common import driver_error, generator_off
+from hs3_common import driver_error, no_test_signal
 from power_tab import LogAxis
 from thd_tab import CH_COLORS, HS3_RANGES, Hs3Backend, theme_color
 import theme
@@ -164,7 +164,7 @@ class CrackleHS3(Hs3Backend):
     def __init__(self, channels, timeout=15.0, should_stop=None, status=None):
         super().__init__(channels, False, timeout=timeout, should_stop=should_stop,
                          status=status)
-        generator_off(self.gen)
+        no_test_signal(self)
         self._t0 = time.monotonic()
 
     def elapsed(self):
@@ -648,7 +648,7 @@ class CracklePage(QWidget):
         self.snip_label.setText(f"CH{e['ch'] + 1} at {fmt_clock(e['t'])}: {kind_text(e)}, "
                                 f"peak {fmt_v(e['peak'])}, {e['dur'] * 1e3:.1f} ms"
                                 + (" — also in the other channel" if e["both"] else "")
-                                + "<br><span style='color:#888'>grey: the output; colour: "
+                                + "<br><span style='color:#666666'>grey: the output; colour: "
                                 "above 1 kHz (what is detected)</span>")
 
 

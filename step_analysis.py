@@ -239,6 +239,11 @@ BENT_RING = (4, 0.1, 0.05)    # else ringing has bent the exponential: so many s
                           # longer than this part of the half period, after this part of it;
 BENT_AGAIN = 0.35         # but not when a fit from here on finds the same tilt within
 BENT_SAME = 0.25          # this part of it
+SLOW_MIN = 0.03           # _slow(): the waveform leaves the fitted plateau by this part of the
+SLOW_RISES = 6.0          # step for more than this many rise times
+SLOW_RINGS = 2.0          # (and ringing decay times): no overshoot, but a gain step at LF
+SLOW_SWING = 0.3          # nor is it one with a swing this large to the other side,
+SLOW_STILL = 0.6          # nor while it still swings by more than this × its mean (rms)
 BENT_REST = 2.0           # a tilt below this × the ringing left at the end is not measured
 EDGE_SETTLE = 5.0         # _plateau(): after a slow edge the fit starts this many 10 … 90 % rise
 EDGE_END = 1.0            # times after it (at most RING_START_MAX), ends this many before the
@@ -456,15 +461,19 @@ def _bent(y2, e_r, e_f, m, claim, all_):
     fall, level, parts = 0.0, 0.0, []
     for a, b, s in ((e_r, e_f, 1), (e_f, e_r + m, -1)):
         h = b - a
-        i0, i1, i2 = (int(a + q * h) for q in (BENT_RING[2], 0.5, 0.95))
+        # (ringing that the exponential took for a decay of all of it is over early)
+        i0, i1, i2 = (int(a + q * h) for q in (0 if all_ else BENT_RING[2], 0.5, 0.95))
         v = s * y2[i0:i2]
         c = np.polyfit(np.arange(i1 - i0, i2 - i0), v[i1 - i0:], 1)
         fall -= 0.45 * h * c[0]
         level += float(np.median(v[i1 - i0:]))
         parts.append((h, v - np.polyval(c, np.arange(len(v)))))
     if all_:
-        return level > BENT_LEFT * float(np.ptp(y2))
-    if 100 * fall / claim >= BENT_FALL * level:
+        # and a gain shelf's decay ends at a lower level, not at nothing: it is the swings
+        # that tell clipped ringing here as well (review SQ21-3)
+        if level <= BENT_LEFT * float(np.ptp(y2)):
+            return False
+    elif 100 * fall / claim >= BENT_FALL * level:
         return False
     for h, d in parts:
         big = np.flatnonzero(np.abs(d) > max(0.0015 * level,
@@ -473,6 +482,46 @@ def _bent(y2, e_r, e_f, m, claim, all_):
         if len(turn) >= BENT_RING[0] and np.median(np.diff(turn)) <= BENT_RING[1] * h:
             return True
     return False
+
+
+def _slow(res, a, hr, rise, ring):
+    """Whether the waveform comes back to the plateau fitted to its later part only long after
+    the edge (res: what the plateau leaves, from the edge on; a: the step; hr: the half
+    period; rise, in bins, and ring, (cycles per bin, ζ), or None). A gain step at LF (a
+    small or dried-out cathode bypass capacitor, a bass boost) has settled where the plateau
+    is fitted, and read as overshoot: the level was up to 3.8x below the real peak, and the
+    tilt anything (reviews SQ21-2, SQ21-8). HF overshoot is over within a few rise times."""
+    rise = max(rise or 0.01 * hr, 2.0)
+    n = int(max(3, rise / 2))
+    wait = SLOW_RISES * rise
+    if ring and ring[0]:
+        n = max(n, int(round(1 / ring[0])))              # over one cycle it is gone
+        wait = max(wait, SLOW_RINGS / (2 * math.pi * ring[0] * max(ring[1], 0.01)))
+    if len(res) < 2 * n + wait:
+        return False
+    c = np.cumsum(np.concatenate([[0.0], res]))
+    d = (c[n:] - c[:-n]) / n / a                         # d[i]: the mean from i on
+    i0 = int(2 * rise)
+    d = d[i0:max(i0 + 1, int(0.5 * hr))]
+    k = int(np.argmax(np.abs(d)))
+    top = d[k]
+    if abs(top) < SLOW_MIN or float(np.max(-d / math.copysign(1, top))) > SLOW_SWING * abs(top):
+        return False                                     # swings to both sides: ringing
+    back = np.flatnonzero(d[k:] / top < 0.5)
+    end = i0 + k + (int(back[0]) if len(back) else len(d))
+    if end <= wait:
+        return False
+    # ringing that the amplifier clips on one side has a mean of its own for as long as it
+    # lasts, but swings by more than that mean (rms 1.2 × it when half is cut off); after a
+    # gain step the ringing dies out and the step is left
+    w = int(max(n, SLOW_RISES * rise))
+    q = np.arange(int(max(wait, i0 + k)), min(end, len(res) - w), max(1, w // 4))
+    if len(q) == 0:
+        return True
+    c2 = np.cumsum(np.concatenate([[0.0], res * res]))
+    mean = (c[q + w] - c[q]) / w
+    rms = np.sqrt(np.maximum((c2[q + w] - c2[q]) / w - mean * mean, 0.0))
+    return bool(np.any(rms < SLOW_STILL * np.abs(mean)))
 
 
 def _edge(y2, e0, e1, before, after, dt):
@@ -520,7 +569,7 @@ def _edge(y2, e0, e1, before, after, dt):
         # no step, or no window after it (edges found in a dead channel's noise: the
         # mid crossing at the end of the half period left nothing, and argmax failed)
         return dict(rise=None, overshoot=0.0, ring_hz=None, zeta=None, tilt=0.0, step=a,
-                    ring_left=0.0, top=hi)
+                    ring_left=0.0, top=hi, slow=False)
     k_pk = int(np.argmax(res[:max(2, int(0.5 * hr))]))
     over = float(res[k_pk]) / a * 100
     # noise from the sample-to-sample differences of the tail: its std() also held whatever
@@ -536,7 +585,9 @@ def _edge(y2, e0, e1, before, after, dt):
     # overshoot (it holds the previous edge's ringing) and ζ are not those of one step
     left = float(np.max(np.abs(tail))) / abs(a) * 100 if len(tail) else 0.0
     return dict(rise=rise, overshoot=over, ring_hz=f_bins / dt if f_bins else None, zeta=zeta,
-                tilt=tilt, step=a, ring_left=left, top=hi)
+                tilt=tilt, step=a, ring_left=left, top=hi,
+                slow=_slow(res, a, hr, rise / dt if rise else None,
+                           (f_bins, zeta) if f_bins else None))
 
 
 def _ring_batch(v, k, h, w, a, tilt=None):
@@ -735,6 +786,19 @@ def _single_edges(y2, e_r, e_f, m, fitted, dt):
     return out
 
 
+def _peaks(y2, e_r, e_f, m, r, f, dt):
+    """Peak to peak of the waveform after its edges, without the noise and the ringing."""
+    out = 0.0
+    for a, b, s, e in ((e_r, e_f, 1, r), (e_f, e_r + m, -1, f)):
+        n = max(3, int((e["rise"] or 0.01 * (b - a) * dt) / dt / 2))
+        if e["ring_hz"]:
+            n = max(n, int(round(1 / (e["ring_hz"] * dt))))
+        i0 = int(a + min(4 * n, 0.05 * (b - a)))
+        c = np.cumsum(np.concatenate([[0.0], s * y2[i0:int(b - 0.02 * (b - a))]]))
+        out += float(np.max(c[n:] - c[:-n])) / n
+    return out
+
+
 def square_metrics(y, period_s):
     """Metrics of one folded period y (rising edge at EDGE_AT). None if it is no square wave.
     overshoot / undershoot are NaN (and rise / fall None) when the plateau decays faster than
@@ -751,7 +815,10 @@ def square_metrics(y, period_s):
     is fitted together with it (_ring_plateau), and all of the above is that of one step.
     one_step: True then. unsettled: True where that is not possible either. Then there is no
     overshoot (NaN), rise time or ringing, and jump and edge_pp are the waveform's peak to
-    peak, never too low a level (review TS19-3)."""
+    peak, never too low a level (review TS19-3).
+    slow: True where the plateau is no single LF roll-off but a gain step at LF (_slow): no
+    tilt (None), overshoot (NaN) or rise time then, and jump and edge_pp are the waveform's
+    peak to peak after the edges, without noise and ringing."""
     y = np.asarray(y, float)
     m = len(y)
     dt = period_s / m
@@ -920,6 +987,11 @@ def square_metrics(y, period_s):
         tilt = TILT_CAP
         for e in (r, f):
             e.update(overshoot=math.nan, rise=None)
+    # a gain step at LF: no one plateau, so no tilt, overshoot or rise time, and the level is
+    # the waveform's own peak after the edge (reviews SQ21-2, SQ21-8)
+    slow = tilt_ok and not fast and r["slow"] and f["slow"]      # both edges show it
+    if slow:
+        tilt = None
     if tilt is not None:
         # above 99.9 % f_L = 2 f atanh(tilt) / π cannot be told apart (it was capped at
         # 2.4 f), and a tilt above 100 % is an extrapolation error (review DSP9-2)
@@ -932,7 +1004,9 @@ def square_metrics(y, period_s):
     # the step and the output's peak at the edges, for the level and the power check: with LF
     # tilt the late-plateau median pp is below both (40 Hz with f_L 10 Hz: pp 0.78 of the
     # step, the peak 1.37 of it) (contract C2 with step_tab, review HIS10-1)
-    if tilt_ok and tilt < TILT_CAP:
+    if slow:
+        jump = edge_pp = _peaks(y2, e_r, e_f, m, r, f, dt)
+    elif tilt_ok and tilt < TILT_CAP:
         jump = 0.5 * (r["step"] + f["step"])
         edge_pp = r["top"] + f["top"]
     else:
@@ -1043,6 +1117,9 @@ def square_metrics(y, period_s):
     edge_pp = min(edge_pp, top)
     if not edge_pp >= pp:
         edge_pp = pp
+    if slow:
+        for e in (r, f):
+            e.update(overshoot=math.nan, rise=None)
     if unsettled:
         for e in (r, f):
             e.update(overshoot=math.nan, rise=None, ring_hz=None, zeta=None)
@@ -1056,7 +1133,7 @@ def square_metrics(y, period_s):
         tilt=tilt, f_l=f_l, f_h=0.35 / float(np.mean(rises)) if rises else None,
         e_r=e_r, e_f=e_f, dt=dt, duty=(e_f - e_r) / m,
         ring_left=max(r["ring_left"], f["ring_left"]), one_step=bool(fitted),
-        unsettled=unsettled)
+        unsettled=unsettled, slow=slow)
 
 
 # --------------------------------------------------------------------------- #
@@ -1073,6 +1150,8 @@ HARM_SNR = 4.0            # a harmonic is masked when it stands this far above t
 HARM_TOL = 0.5            # bins: a peak this close to k·f0 (plus CLOCK_PPM) is a harmonic
 CLOCK_PPM = 100e-6        # generator against scope clock
 HARM_MAX_F = 100e3        # harmonics are masked up to here (see harmonic_mask)
+LOCKED_RISE = 1.5         # _locked(): a masked harmonic this much above all those between a
+LOCKED_FROM = 0.4         # and this part of its frequency is no distortion
 
 
 def _peak_pos(spec, m):
@@ -1124,6 +1203,28 @@ def harmonic_mask(spec, df, f0, sel, floor, f_max=HARM_MAX_F):
     np.add.at(cnt, hi, -1)
     mask = np.cumsum(cnt[:-1]) > 0
     return mask & sel
+
+
+def _locked(spec, df, f0, harm, enbw):
+    """What harmonic_mask() left out, where it does not look like distortion: dict(rms, f), or
+    None. Distortion falls off with the order; a burst of oscillation at the same point of
+    every cycle is periodic with the tone, and its harmonics rise again around the frequency
+    it oscillates at (review SQ21-5: 23 mV rms at 25 ... 60 kHz read "none")."""
+    idx = np.flatnonzero(harm)
+    if len(idx) == 0:
+        return None
+    rms = float(np.sqrt(np.sum(spec[idx] ** 2) / enbw))
+    i = int(idx[np.argmax(spec[idx])])
+    k = int(round(i * df / f0))
+    low = [n for n in range(2, k) if LOCKED_FROM * k <= n <= 0.9 * k]
+    if rms < OSC_NOTE or not low:
+        return None
+    near = [float(np.max(spec[max(0, int(n * f0 / df) - 1):int(n * f0 / df) + 3])) for n in low]
+    if spec[i] <= LOCKED_RISE * max(near):
+        # rising nowhere: distortion. The burst's lowest harmonics can be its largest ones
+        # only when it oscillates below the band
+        return None
+    return dict(rms=rms, f=k * f0)
 
 
 def _tukey(n, frac=0.05):
@@ -1288,6 +1389,9 @@ def oscillation(x, fs, f0=None, band=OSC_BAND, clipped=False):
         verdict = "oscillation" if level >= OSC_WARN else "note" if level >= OSC_NOTE else "ok"
     else:                                             # all of the band is the tone's harmonics
         line_v, line_f, level, verdict = 0.0, None, 0.0, "masked"
+    locked = _locked(spec, df, f0, harm, enbw) if f0 and not clipped else None
+    if locked and verdict == "ok":
+        verdict = "note"
     if clipped and f0:
         verdict = "clipped"
     # band-passed residual in time: the tone fitted at its known frequency and removed (so it
@@ -1306,7 +1410,7 @@ def oscillation(x, fs, f0=None, band=OSC_BAND, clipped=False):
     resid = np.fft.irfft(rf, n)
     return dict(f0=f0, freqs=fr, spectrum=spec, band=(band[0], hi), line_v=line_v, level=level,
                 line_f=line_f, line_harm=line_harm, band_rms=band_rms, residual=resid,
-                verdict=verdict,
+                verdict=verdict, locked=locked,
                 masked=float(np.sum(harm)) / max(1, int(np.sum(sel))),
                 floor=float(np.median(spec[sel_nh])) if np.any(sel_nh) else 0.0)
 

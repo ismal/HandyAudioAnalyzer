@@ -202,6 +202,15 @@ class XYWorker(StepWorker):
         # channel's (review HIS10-6, as HIS9-1)
         dead = self._no_signal(amps, probe) if c.mode == 1 else []
         self._dead = dead
+        live = [ch for ch in outs if ch not in dead]
+
+        def read():
+            (_, x, _), a = self._gain_capture(
+                dev, 0.3 + 5 / f, lambda: self._capture(dev, fs, N_REC, rng))
+            return max(abs(xa.fundamental(xa.fold(x[ch], fs, f, m))) for ch in live), a
+
+        gain = self._climb(dev, gain, probe, 0.3 + 5 / f, lambda: math.sqrt(
+            2 * min(c.power, c.max_power) * c.load), read)
         self._adopt_limit()
         target = math.sqrt(2 * min(c.power, c.max_power) * c.load)
         amp = min(target / gain, c.gen_limit)
@@ -278,6 +287,7 @@ class XYWorker(StepWorker):
             self._p_actual = (gain * amp) ** 2 / (2 * c.load)
             folded = [s / c.averages for s in sums]
             chans = {}
+            p_out = max(abs(xa.fundamental(folded[ch])) for ch in live) ** 2 / (2 * c.load)
             for ch in outs:
                 if ch in dead:
                     continue
@@ -287,7 +297,8 @@ class XYWorker(StepWorker):
                                  (c.mode == 0 and clipped[0]), range=rng[ch])
             self.result.emit(dict(run=c.run, f=f, fs=fs, chans=chans, amp=amp, gain=gain,
                                   round=rnd, mode=c.mode, power=c.power,
-                                  power_achieved=self._p_actual, load=c.load,
+                                  power_achieved=self._p_actual,
+                                  power_out=p_out, load=c.load,
                                   dead=dead, amps=[float(a) for a in amps]))
             if not c.repeat:
                 break
@@ -435,7 +446,7 @@ class XYTab(QWidget):
     def update_from_setup(self):
         load, max_p, gen_lim = self._limits()
         self.power.setMaximum(max(0.001, max_p))
-        self.limits.setText(f"<span style='color:gray'>Amplifier tab: load {load:g} Ω · max. "
+        self.limits.setText(f"<span style='color:#666666'>Amplifier tab: load {load:g} Ω · max. "
                             f"{max_p:g} W · generator ≤ {gen_lim:g} V pk</span>")
         w = self.worker
         if w is not None and getattr(w, "isRunning", lambda: False)():
@@ -662,11 +673,16 @@ class XYTab(QWidget):
 
     @staticmethod
     def _power_text(r):
-        """The power run: the requested one, or both when the generator limit cut it."""
+        """The power run: the requested one, or both when the generator limit cut it; and
+        what the output gave where it clips or compresses (review SQ21-1)."""
         got = r.get("power_achieved")
-        if got is None or abs(got - r["power"]) <= 0.005 * r["power"]:
-            return fmt_w(r["power"])
-        return f"{fmt_w(got)} of {fmt_w(r['power'])}"
+        cut = got is not None and abs(got - r["power"]) > 0.005 * r["power"]
+        text = f"{fmt_w(got)} of {fmt_w(r['power'])}" if cut else fmt_w(r["power"])
+        out = r.get("power_out")
+        want = got if cut else r["power"]
+        if out is not None and abs(out - want) > 0.05 * want:
+            text += f" ({fmt_w(out)} at the output)"
+        return text
 
     def _summary(self, r):
         lines = []
@@ -674,7 +690,7 @@ class XYTab(QWidget):
         if got is not None and got < 0.999 * r["power"]:
             # the generator limit cut the level: the run is not the one asked for
             # (review SEQ4-5)
-            lines.append(f"<span style='color:#d62728'>⚠ generator limit: {fmt_w(got)} "
+            lines.append(f"<span style='color:#cc0000'>⚠ generator limit: {fmt_w(got)} "
                          f"instead of {fmt_w(r['power'])}</span>")
 
         def g(v):
@@ -682,7 +698,7 @@ class XYTab(QWidget):
 
         for ch in r.get("dead", []):
             amp_mv = r.get("amps", [float("nan")] * 2)[ch] * 1e3
-            lines.append(f"<span style='color:#d62728'>⚠ CH{ch + 1}: hardly any signal "
+            lines.append(f"<span style='color:#cc0000'>⚠ CH{ch + 1}: hardly any signal "
                          f"({amp_mv:.2f} mV pk) — check the wiring; not measured</span>")
         for ch in sorted(r["chans"]):
             d = r["chans"][ch]
@@ -690,7 +706,7 @@ class XYTab(QWidget):
             col = CH_COLORS[ch]
             head = f"<b style='color:{col}'>CH{ch + 1}</b> &nbsp;{m['peak_pos']:.3g} / {m['peak_neg']:.3g} V pk"
             if d["clip"]:
-                head += " <b style='color:#d62728'>input clipped</b>"
+                head += " <b style='color:#cc0000'>input clipped</b>"
             lines.append(head)
             if r["mode"] == 0:
                 lines.append(f"&nbsp;&nbsp;gain {abs(m['gain']):.3g}"
@@ -704,18 +720,18 @@ class XYTab(QWidget):
             lines.append(z)
             lines.append(f"&nbsp;&nbsp;deviation at the peaks {m['dev_pos']:+.2f} / "
                          f"{m['dev_neg']:+.2f} %, rms {m['dev_rms']:.2f} %")
-        lines.append("<span style='color:gray'>gain at a point relative to the fitted gain: "
+        lines.append("<span style='color:#666666'>gain at a point relative to the fitted gain: "
                      "100 % = linear</span>")
         if r["f"] < 0.999 * KINK_MIN_F:
             # the harmonics' other phase shift smears a kink out there (review TS19-4), and hum
             # of 1 … 2 % of the peak looked like one up to 80 Hz (review SQ20-2). Both are said
             # whatever was found: the two channels can differ
-            lines.append("<span style='color:gray'>crossover kink: uncertain below about "
+            lines.append("<span style='color:#666666'>crossover kink: uncertain below about "
                          f"{KINK_MIN_F:g} Hz. The output transformer's phase shift can hide "
                          "one; hum, noise or clipping can look like one. Check at 400 Hz or "
                          "1 kHz</span>")
         if r["round"] > 1:
-            lines.append(f"<span style='color:gray'>round {r['round']}</span>")
+            lines.append(f"<span style='color:#666666'>round {r['round']}</span>")
         self.summary.setText("<br>".join(lines))
 
     def changeEvent(self, e):
@@ -745,6 +761,8 @@ class XYTab(QWidget):
                         f"{r['power']:g} W requested"]
                 head.append(f"{got:.6g} W achieved ({fmt_w(got)})" if got is not None
                             else "achieved power not recorded")
+                if r.get("power_out") is not None:
+                    head.append(f"{r['power_out']:.6g} W at the output")
                 head.append(f"load {r['load']:g} ohm")
                 w.writerow(head)
                 for ch in r.get("dead", []):

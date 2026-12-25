@@ -858,7 +858,7 @@ class FreqTab(QWidget):
     def update_from_setup(self):
         load, max_p, max_thd, gen_lim, _ = self._limits()
         self.power.setMaximum(max(0.001, max_p))
-        self.limits.setText(f"<span style='color:gray'>Amplifier tab: load {load:g} Ω · max. "
+        self.limits.setText(f"<span style='color:#666666'>Amplifier tab: load {load:g} Ω · max. "
                             f"{max_p:g} W · max. THD {max_thd:g} % · generator ≤ {gen_lim:g} V pk"
                             "</span>")
         if self.setup is not None:

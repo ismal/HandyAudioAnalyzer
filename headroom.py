@@ -45,7 +45,7 @@ SETTLE_PERIODS = 3         # bursts: settle 3 periods (at least 1.5 s)
 MAX_POINTS = 30            # per stage
 FIND_TRIES = 3             # captures to find a complete burst
 THRESHOLDS = (1.0, 3.0, 10.0)
-F_RANGE = (500.0, 5000.0)  # at least 10 cycles in 20 ms; 5 kHz keeps H10 below 50 kHz
+F_RANGE = (500.0, 5000.0)  # at least 10 cycles in 20 ms; H4 fits at 48.8 kSa/s
 
 # the simulated amplifier: soft-hard clipping at a voltage that sags with the supply. The
 # two channels share it: the sag follows their combined demand with time constant tau.
@@ -90,6 +90,10 @@ class SimHeadroom(SimStep):
         return y[n_pre:]
 
 
+class LoadChanged(Aborted):
+    """Load changed on the Amplifier tab during the run."""
+
+
 class HeadroomWorker(StepWorker):
     """cfg: run, f, channels, thr (%), lengths (all burst lengths or only the IHF one),
     load, max_power, gen_limit, simulate, probes."""
@@ -98,13 +102,40 @@ class HeadroomWorker(StepWorker):
         super().__init__(cfg)
         self._cap_factor = None          # the power cap of the stage running (1 or 2)
         self._gains = {}
+        self._top_gains, self._gain_max_p = {}, 0.0
         self._stages = []
         self._live = []
         self._f = cfg.f
+        self._load_error = ""
+        # the tone may move a little, clear of the generator's images; THD on the same
+        # harmonics in every stage
+        stages = [(ms / 1000, ha.scope_rate(ms / 1000, N_REC), ha.awg_rate(ms / 1000, N_BUF))
+                  for ms in self._lengths()]
+        self._tone = ha.clear_tone(cfg.f, stages)
+        self._n_harm = ha.common_harmonics(self._tone, [FS_GAIN] + [s[1] for s in stages])
+
+    def _lengths(self):
+        return ha.BURSTS_MS if self.cfg.lengths else (ha.IHF_MS,)
 
     # ---- limits pushed by the tab
     def set_limits(self, gen_limit=None, max_power=None, max_thd=None, load=None):
         self._push(gen_limit=gen_limit, max_power=max_power, load=load)
+
+    def _adopt_limit(self):
+        """As StepWorker, but a changed Load is refused and ends the run, as in the THD vs
+        power sweep: the continuous power into the old load compared with bursts into the new
+        one gave 4.1 dB of headroom for 1.1 dB (external review, point 5)."""
+        with self._lock:
+            load = self._pending.pop("load", None)
+        changed = super()._adopt_limit()
+        old = self.cfg.load
+        if load is not None and not self._load_error \
+                and abs(load - old) > 1e-9 * max(1.0, abs(old), abs(load)):
+            self._load_error = (f"load changed from {old:g} Ω to {load:g} Ω "
+                                "(Amplifier tab): measurement stopped, start again")
+        if self._load_error:
+            raise LoadChanged
+        return changed
 
     def _vin_cap(self, factor=None):
         """The highest generator level now: the generator limit, and the level that gives
@@ -113,7 +144,10 @@ class HeadroomWorker(StepWorker):
         cap = c.gen_limit
         factor = self._cap_factor if factor is None else factor
         if factor is not None and self._gains:
-            g = max(self._gains[ch] for ch in self._live) if self._live else None
+            # below a Max. output power that has just been lowered the amplifier does not
+            # compress any more: the largest gain read then, not the last (as SH21-2)
+            gains = self._top_gains if c.max_power < self._gain_max_p else self._gains
+            g = max(gains[ch] for ch in self._live) if self._live else None
             if g:
                 cap = min(cap, math.sqrt(2 * c.load * factor * c.max_power) / g)
         return cap
@@ -138,6 +172,8 @@ class HeadroomWorker(StepWorker):
                              + ", ".join(f"CH{ch + 1}" for ch in self._dead)
                              + " (check the wiring)")
             self.status.emit("Done" + (" · ⚠ " + "; ".join(notes) if notes else ""))
+        except LoadChanged:
+            self.status.emit("Done — ⚠ " + self._load_error)
         except Aborted:
             self.status.emit("Stopped")
         except Exception as e:
@@ -155,7 +191,7 @@ class HeadroomWorker(StepWorker):
         c = self.cfg
         return dict(run=c.run, f=self._f, load=c.load, thr=c.thr, max_power=c.max_power,
                     channels=list(self._live), dead=list(self._dead),
-                    gains=dict(self._gains),
+                    gains=dict(self._gains), n_harm=self._n_harm,
                     stages=[dict(s, points=list(s["points"]), p_thr=dict(s["p_thr"]),
                                  capped=dict(s["capped"])) for s in self._stages])
 
@@ -168,7 +204,7 @@ class HeadroomWorker(StepWorker):
         rng = [dev.set_range(ch, 8) for ch in (0, 1)]
         self.status.emit("Measuring the gain…")
         fa_nom = ha.awg_rate(0.0, N_BUF)
-        buf, f_nom = sa.flat_buffer(N_BUF, fa_nom, c.f, 1.0)
+        buf, f_nom = sa.flat_buffer(N_BUF, fa_nom, self._tone, 1.0)
         self._adopt_limit()
         probe = self._probe()
         fa = dev.arbitrary(buf, fa_nom, probe) or fa_nom
@@ -183,6 +219,7 @@ class HeadroomWorker(StepWorker):
         self._dead = self._no_signal(amps, probe)
         self._live = [ch for ch in c.channels if ch not in self._dead]
         self._gains = {ch: amps[ch] / probe for ch in self._live}
+        self._top_gains, self._gain_max_p = dict(self._gains), c.max_power
 
         # ---- continuous
         st = self._new_stage("cont", None)
@@ -196,7 +233,7 @@ class HeadroomWorker(StepWorker):
         lows = [b[0] for b in start if b is not None]
         vin_b = (min(lows) if lows else max(p["vin"] for p in st["points"])) \
             * 10 ** (BURST_START_DB / 20)
-        for ms in (ha.BURSTS_MS if c.lengths else (ha.IHF_MS,)):
+        for ms in self._lengths():
             if self._stop:
                 raise Aborted
             st = self._new_stage(ms, ms / 1000)
@@ -212,12 +249,12 @@ class HeadroomWorker(StepWorker):
 
     def _load(self, dev, st, fa_nom, vin):
         """Load the stage's buffer (a continuous tone, or the burst pattern) at vin."""
-        c = self.cfg
         if st["burst_s"] is None:
-            buf, f_nom = sa.flat_buffer(N_BUF, fa_nom, c.f, 1.0)
+            buf, f_nom = sa.flat_buffer(N_BUF, fa_nom, self._tone, 1.0)
             nb = None
         else:
-            buf, f_nom, nb = sa.burst_buffer(N_BUF, fa_nom, c.f, st["burst_s"], ha.QUIET_REL)
+            buf, f_nom, nb = sa.burst_buffer(N_BUF, fa_nom, self._tone, st["burst_s"],
+                                             ha.QUIET_REL)
         if self._stop:
             raise Aborted
         fa = dev.arbitrary(buf, fa_nom, vin) or fa_nom
@@ -243,14 +280,21 @@ class HeadroomWorker(StepWorker):
         for attempt in range(FIND_TRIES):
             self.status.emit(f"{label}: {vin * 1e3:.0f} mV pk from the generator…")
             self._settle(settle, dev)
+            # a limit lowered while the record is taken belongs to the next one: the record
+            # keeps its own drive and the power limit it was driven under (reviews OD21-2,
+            # DS21-2, DS21-3)
+            max_p = c.max_power
             fs, xs, clip = self._capture(dev, st["fs"], N_REC, rng)
-            vin = self._sync_after_capture(dev, vin)
+            self._sync_after_capture(dev, vin)
+            if self._captured is not None:
+                vin = self._captured
             res, missing = {}, []
             for ch in self._live:
                 if burst:
-                    d = ha.burst_point(xs[ch], fs, st["f"], st.get("burst_act", st["burst_s"]))
+                    d = ha.burst_point(xs[ch], fs, st["f"], st.get("burst_act", st["burst_s"]),
+                                       self._n_harm, st["fa"])
                 else:
-                    d = ha.steady_point(xs[ch], fs, st["f"])
+                    d = ha.steady_point(xs[ch], fs, st["f"], self._n_harm)
                 if d is None:
                     missing.append(ch)
                     continue
@@ -265,16 +309,18 @@ class HeadroomWorker(StepWorker):
                 + ", ".join(f"CH{ch + 1}" for ch in missing)
                 + ". Is the amplifier's output following the generator (volume, standby)?")
         self._adopt_limit()
-        cap_p = (BURST_CAP if burst else 1.0) * c.max_power
+        cap_p = (BURST_CAP if burst else 1.0) * max_p
         for ch, d in res.items():
             if d["v1"] > 0:
                 self._gains[ch] = d["v1"] / vin
+                self._top_gains[ch] = max(self._top_gains.get(ch, 0.0), self._gains[ch])
             if d["p"] > POWER_MARGIN * cap_p:
                 raise RuntimeError(
                     f"CH{ch + 1} reached {fmt_w(d['p'])} into {c.load:g} Ω, above "
                     + ("twice " if burst else "")
-                    + f"the power limit of the Amplifier tab ({fmt_w(c.max_power)}). "
+                    + f"the power limit of the Amplifier tab ({fmt_w(max_p)}). "
                     "Check the gain, or raise Max. output power.")
+        self._gain_max_p = max_p
         p = dict(vin=vin, ch=res)
         st["points"].append(p)
         st["p_thr"] = {ch: ha.power_at(st["points"], ch, c.thr) for ch in self._live}
@@ -409,17 +455,17 @@ def summary_html(snap, ref=None):
             lines.append("&nbsp;&nbsp;" + " · ".join(parts) + tau)
         rr = rres.get(ch)
         if rr is not None:
-            lines.append("&nbsp;&nbsp;<span style='color:gray'>reference: continuous "
+            lines.append("&nbsp;&nbsp;<span style='color:#666666'>reference: continuous "
                          f"{fmt_w(rr['p_cont']) if rr['p_cont'] else '–'}, IHF "
                          f"{fmt_w(rr['p_burst'].get(ha.IHF_MS)) if rr['p_burst'].get(ha.IHF_MS) else '–'}"
                          f", headroom {ha.fmt_db(rr['headroom_db'])}</span>")
         if any(d["clip"] for st in snap["stages"] for p in st["points"]
                for c2, d in p["ch"].items() if c2 == ch):
-            lines.append("&nbsp;&nbsp;<b style='color:#d62728'>⚠ the scope's range clipped "
+            lines.append("&nbsp;&nbsp;<b style='color:#cc0000'>⚠ the scope's range clipped "
                          "on some captures</b>")
     for ch in snap.get("dead", []):
-        lines.append(f"<b style='color:#d62728'>CH{ch + 1}: no signal</b> (check the wiring)")
-    lines.append("<span style='color:gray'>Burst: 20 ms of the tone, 480 ms at −20 dB "
+        lines.append(f"<b style='color:#cc0000'>CH{ch + 1}: no signal</b> (check the wiring)")
+    lines.append("<span style='color:#666666'>Burst: 20 ms of the tone, 480 ms at −20 dB "
                  "(IHF); longer bursts at 10 % duty. Clipping: THD of the last cycles of the "
                  "burst. A stiff supply (solid-state rectifier, large reservoir) gives little "
                  "headroom and a high continuous power; a soft one (valve rectifier) more "
@@ -583,6 +629,6 @@ class HeadroomPage(QWidget):
                        "the threshold; bottom: ● burst, ····· continuous, −·− fitted supply "
                        "time constant")
         if self.ref is not None:
-            key_txt.append("<span style='color:#999'>- - reference</span>")
+            key_txt.append("<span style='color:#666666'>- - reference</span>")
         self.key.setText(" &nbsp; ".join(key_txt))
         self.result.setText(summary_html(snap, self.ref))
