@@ -12,6 +12,8 @@ Per point and channel: output voltage and power (Vrms² / R), THD, THD+N, H2…H
 Curves THD / THD+N / H2 / H3 against power (log-log) with marks at 1, 3, 5 and 10 %,
 and the power at those THD levels (interpolated). Low test frequencies (20, 40 Hz) show
 output-transformer saturation as a curve that rises earlier.
+Below it, on the same power axis, how far the gain has moved from its small-signal value, with
+marks at 0.1, 0.5, 1 and 3 dB of compression (compression.py).
 """
 
 import csv
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
     QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+import compression
 import thd_analysis as ta
 from hs3_common import driver_error, probe_factors, wait, Aborted
 from si_units import fmt_freq, parse_freq
@@ -42,6 +45,7 @@ from levels import PowerSpin
 
 OWNER = "THD vs power"
 THD_MARKS = (1.0, 3.0, 5.0, 10.0)                   # % : horizontal marks and power table
+COMP_COLUMNS = (0.5, 1.0)                           # dB of compression in the power table
 CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 PROBE_VRMS = 0.01                                    # first generator level: gain estimate
 PROBE_GAIN = 100.0    # … lower where a gain up to this could pass Max. output power (R24-02);
@@ -838,6 +842,8 @@ class PowerSweepWorker(QThread):
             self.dead_chs = dead
             return no_signal_reason(dead)
         check_probe_gain(gain)
+        # goes with every point: the reference for the gain compression
+        probe = {key: p[key] for key in ("vin", "v1", "power", "clip")}
         # drive and power of the point before: does the output still follow (FFT9-5)
         prev_vin, prev_power, stuck = vin, max(p["power"][ch] for ch in chs), 0
         gains = [(vin, gain)]                # (drive, gain) of the points so far (FFT9-3)
@@ -943,6 +949,7 @@ class PowerSweepWorker(QThread):
             vin = p["vin"]
             last_vin = vin
             p["target"] = min(aim, c.max_power)
+            p["probe"] = probe
             p["levelling"] = levelling and not at_gen_limit
             # a channel far below the other one, or below what this drive gives at the gain
             # measured last: no signal there (lead off, dead channel). Its point is left out
@@ -1257,6 +1264,13 @@ class PowerTab(QWidget):
             self.show_q[key] = cb
             row.addWidget(cb)
         disp.addLayout(row)
+        self.show_gain = QCheckBox("Gain compression")
+        self.show_gain.setChecked(True)
+        self.show_gain.setToolTip(
+            "Lower plot: how far the gain has moved from its value at small signal. The input\n"
+            "voltage is the generator's setting, not a measurement. Dashed curve: the gain\n"
+            "already changes at the lowest levels, so no compression points are given.")
+        disp.addWidget(self.show_gain)
         disp_box = QGroupBox("Show")
         disp_box.setLayout(disp)
         self.key_label = QLabel()
@@ -1318,10 +1332,34 @@ class PowerTab(QWidget):
             self.marks.append(m)
         self.curves = {}
 
+        self.gain_plot = pg.PlotWidget(axisItems={"bottom": LogAxis("bottom", fmt_w)})
+        self.gain_plot.setLogMode(x=True, y=False)
+        self.gain_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.gain_plot.setLabel("bottom", "Output power per channel")
+        self.gain_plot.setLabel("left", "Gain change (dB)")
+        self.gain_plot.setXLink(self.plot)
+        for plot in (self.plot, self.gain_plot):          # the same left edge: one power axis
+            plot.getAxis("left").setWidth(65)
+        for mark, x in zip(compression.MARKS, (0.03, 0.1, 0.03, 0.03)):   # 0.1 and 0.5 side by side
+            m = pg.InfiniteLine(pos=-mark, angle=0, pen=pg.mkPen("#999", style=Qt.DashLine),
+                                label=f"−{mark:g} dB",
+                                labelOpts=dict(position=x, color="#666666"))
+            m.setZValue(-10)
+            self.gain_plot.addItem(m)
+        # keeps 0 to −1 dB in view: autoscaled, a flat gain filled the plot with its noise
+        self.gain_span = self.gain_plot.plot(pen=None)
+        self.gain_curves = {}
+        self.show_gain.toggled.connect(self.gain_plot.setVisible)
+
         # ---- tables ----
-        self.summary = QTableWidget(0, 6)
-        self.summary.setHorizontalHeaderLabels(["Frequency", "Channel", "P at 1 %", "P at 3 %",
-                                                "P at 5 %", "P at 10 %"])
+        self.summary = QTableWidget(0, 2 + len(THD_MARKS) + len(COMP_COLUMNS))
+        self.summary.setHorizontalHeaderLabels(
+            ["Frequency", "Ch"] + [f"P at {lvl:g} %" for lvl in THD_MARKS]
+            + [f"P −{mark:g} dB" for mark in COMP_COLUMNS])
+        for j, mark in enumerate(COMP_COLUMNS, 2 + len(THD_MARKS)):
+            self.summary.horizontalHeaderItem(j).setToolTip(
+                f"Output power where the gain is {mark:g} dB below its small-signal value\n"
+                "(gain compression; input voltage from the generator setting)")
         self.table = QTableWidget(0, 11)
         self.table.setHorizontalHeaderLabels(["Frequency", "Ch", "Gen. V rms", "Out V rms", "Power",
                                               "THD %", "THD+N %", "H2 %", "H3 %", "H2/H3 dB",
@@ -1330,14 +1368,20 @@ class PowerTab(QWidget):
             t.verticalHeader().setVisible(False)
             t.setEditTriggers(QTableWidget.NoEditTriggers)
             t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for j in (0, 1):
+            self.summary.horizontalHeader().setSectionResizeMode(j, QHeaderView.ResizeToContents)
+        # 11 columns beside the wider power table: as wide as their text, not cut off
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(10, QHeaderView.Stretch)
         tables = QSplitter(Qt.Horizontal)
         tables.addWidget(self.summary)
         tables.addWidget(self.table)
-        tables.setSizes([380, 700])
+        tables.setSizes([450, 630])
         vs = QSplitter(Qt.Vertical)
         vs.addWidget(self.plot)
+        vs.addWidget(self.gain_plot)
         vs.addWidget(tables)
-        vs.setSizes([520, 260])
+        vs.setSizes([370, 200, 210])
 
         self.pages = QStackedWidget()
         self.pages.addWidget(vs)
@@ -1583,6 +1627,7 @@ class PowerTab(QWidget):
         for c in self.curves.values():
             self.plot.removeItem(c)
         self.curves = {}
+        self._redraw_gain()
         self.table.setRowCount(0)
         self.summary.setRowCount(0)
         self.export_btn.setEnabled(False)
@@ -1635,6 +1680,8 @@ class PowerTab(QWidget):
                                 "< start" if power_below_start(pts, ch, lvl) else
                                 "noise" if thd_unresolved(pts, ch, lvl) else
                                 f"> {fmt_w(top)}" if top else "clipped")
+                comp = compression.Compression(pts, ch)
+                vals += [comp.text(mark, fmt_w) for mark in COMP_COLUMNS]
                 rows.append((fmt_freq(f), ch, vals))
         self.summary.setRowCount(len(rows))
         for i, (f, ch, vals) in enumerate(rows):
@@ -1643,6 +1690,12 @@ class PowerTab(QWidget):
                 it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if j == 1:
                     it.setForeground(QColor(theme_color(CH_COLORS[ch])))
+                if text == compression.NOT_FLAT:
+                    it.setToolTip(
+                        "The gain already changes by more than "
+                        f"{compression.REF_FLAT_DB:g} dB at the lowest levels, so there is no\n"
+                        "small-signal gain to compare with. Lower the start power. If that does\n"
+                        "not help, look for hum at the test frequency or a cold bias.")
                 self.summary.setItem(i, j, it)
 
     def _redraw(self, *_):
@@ -1680,7 +1733,32 @@ class PowerTab(QWidget):
         for k in [k for k in self.curves if k not in wanted]:
             self.plot.removeItem(self.curves[k])
             del self.curves[k]
+        self._redraw_gain()
         self._update_key(freqs)
+
+    def _redraw_gain(self):
+        """The gain against its small-signal value: one curve per frequency and channel."""
+        wanted, x0 = set(), None
+        for fi, f in enumerate(sorted({p["freq"] for p in self.points}, reverse=True)):
+            pts = [p for p in self.points if p["freq"] == f]
+            for ch in pts[0]["chs"]:
+                comp = compression.Compression(pts, ch)
+                if comp.state == compression.FEW:
+                    continue
+                k, col = (f, ch), CH_COLORS[ch]
+                wanted.add(k)
+                if k not in self.gain_curves:
+                    self.gain_curves[k] = self.gain_plot.plot(symbolSize=6, symbolBrush=col,
+                                                              symbolPen=None)
+                c = self.gain_curves[k]
+                c.setSymbol(SYMBOLS[fi % len(SYMBOLS)])          # as in the plot above
+                c.setPen(pg.mkPen(col, width=2, style=Qt.SolidLine
+                                  if comp.state == compression.OK else Qt.DashLine))
+                c.setData([r[2] for r in comp.rows], [r[4] for r in comp.rows])
+                x0 = comp.rows[0][2]
+        for k in [k for k in self.gain_curves if k not in wanted]:
+            self.gain_plot.removeItem(self.gain_curves.pop(k))
+        self.gain_span.setData(*(([x0, x0], [0.2, -1.2]) if x0 else ([], [])))
 
     def _update_key(self, freqs=None):
         """Text key instead of a legend: colour = channel, symbol = frequency, line = quantity."""
@@ -1731,10 +1809,17 @@ class PowerTab(QWidget):
                 w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# THD vs power", time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"load {c.load:g} ohm", f"harmonics H2-H{c.n_harm}",
-                            f"THD+N band high {c.bandwidth:g} Hz"])
+                            f"THD+N band high {c.bandwidth:g} Hz",
+                            "gain from the generator setting"])
                 w.writerow(["freq_hz", "channel", "gen_vrms", "out_vrms", "power_w", "thd_pct",
                             "thdn_pct"] + [f"h{k}_pct" for k in range(2, 6)]
-                           + ["clipped", "thd_upper_limit", "thdn_band_hz"])
+                           + ["clipped", "thd_upper_limit", "thdn_band_hz", "gain_db",
+                              "gain_change_db"])
+                freqs = sorted({p["freq"] for p in self.points}, reverse=True)
+                comp = {(f, ch): compression.Compression(
+                            [p for p in self.points if p["freq"] == f], ch)
+                        for f in freqs for ch in (0, 1)}
+                gains = {(id(r[0]), ch): r[3:] for (_, ch), cm in comp.items() for r in cm.rows}
                 for p in self.points:
                     for ch in p["chs"]:
                         # thdn_band_hz: the band THD+N was measured over; below the header's
@@ -1745,14 +1830,25 @@ class PowerTab(QWidget):
                                    + [p["h"][ch].get(k, "") for k in range(2, 6)]
                                    + ["yes" if p["clip"][ch] else "no",
                                       "yes" if p.get("thd_limit", [0, 0])[ch] else "no",
-                                      "" if band is None or band != band else f"{band:.0f}"])
+                                      "" if band is None or band != band else f"{band:.0f}"]
+                                   + ["" if g != g else f"{g:.4f}"
+                                      for g in gains.get((id(p), ch), (NAN, NAN))])
                 w.writerow([])
-                w.writerow(["freq_hz", "channel"] + [f"power_at_{lvl:g}pct_w" for lvl in THD_MARKS])
-                for f in sorted({p["freq"] for p in self.points}, reverse=True):
+                w.writerow(["freq_hz", "channel"] + [f"power_at_{lvl:g}pct_w" for lvl in THD_MARKS]
+                           + ["small_signal_gain_db", "gain_reference"]
+                           + [f"power_at_{mark:g}db_compression_w" for mark in compression.MARKS]
+                           + ["gen_vrms_at_1db_compression", "thd_pct_at_1db_compression"])
+                for f in freqs:
                     pts = [p for p in self.points if p["freq"] == f]
                     for ch in pts[0]["chs"]:
-                        w.writerow([f, ch + 1] + [power_at_thd(pts, ch, lvl) or ""
-                                                  for lvl in THD_MARKS])
+                        cm = comp[f, ch]
+                        hits = [cm.at(mark) or {} for mark in compression.MARKS]
+                        p1 = cm.at(1.0) or {}
+                        w.writerow([f, ch + 1]
+                                   + [power_at_thd(pts, ch, lvl) or "" for lvl in THD_MARKS]
+                                   + ["" if cm.gain_db is None else f"{cm.gain_db:.4f}", cm.state]
+                                   + [h.get("power", "") for h in hits]
+                                   + [p1.get("vin", ""), p1.get("thd") or ""])
         except OSError as e:
             QMessageBox.warning(self, "Export failed", f"Could not write {path}:\n{e}")
             return

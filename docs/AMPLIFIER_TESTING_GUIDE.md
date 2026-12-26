@@ -927,6 +927,10 @@ Reading the result:
   soft compression of a tube stage; a sharp knee where H3 shoots up is clipping. A curve that
   *falls* from the start power before rising is noise and hum at low level (compare THD with
   THD+N there).
+- **Gain compression** (lower plot; P −0.5 dB and P −1 dB in the table): the power where the gain
+  has fallen by that much. Clipping alone gives about 2 % THD or more at 0.5 dB. A gain that is
+  down while THD is still well below that points to B+ sagging or the bias shifting. *not flat*:
+  lower the start power.
 - **H2 against H3** (dotted and dash-dot): in push-pull H3 should dominate up to clipping. H2
   that grows faster than H3 with power points to unbalanced output tubes or bias; single-ended
   amplifiers show H2 above H3.

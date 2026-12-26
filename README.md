@@ -55,8 +55,8 @@ light and dark themes.
   residual waveform; **two-channel reference mode** that cancels the generator's own distortion.
 - **THD vs power** — THD, THD+N, H2 and H3 of both channels against their output power, stepped
   logarithmically and re-levelled per step (tube amplifiers compress) up to the THD or power
-  limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies to show output-transformer
-  saturation. A second mode measures the **dynamic headroom** with the IHF tone burst: the
+  limit; power at 1 / 3 / 5 / 10 % THD; **gain compression** with the power at −0.5 and −1 dB
+  (P1dB); several test frequencies to show output-transformer saturation. A second mode measures the **dynamic headroom** with the IHF tone burst: the
   power at clipping in a 20 ms burst against a continuous sine, and with longer bursts the
   supply's time constant (for rectifier and supply changes). A third mode reads the **B+ sag**:
   B+ (through a 1:10 probe) and its ripple against the output power, with a verdict on how
@@ -190,6 +190,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
 | `spectrum_csv.py` | CSV files of the FFT tab's reference spectra |
 | `power_tab.py` | THD vs power tab |
+| `compression.py` | Gain compression of a THD vs power sweep |
 | `headroom.py`, `headroom_analysis.py` | Dynamic headroom (THD vs power) and its analysis |
 | `freq_tab.py` | THD vs frequency tab |
 | `step_tab.py`, `step_analysis.py` | Square & stability tab and analysis |

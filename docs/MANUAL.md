@@ -12,7 +12,7 @@ arbitrary waveform generator (AWG) into a small audio and analog measurement lab
 | **Output impedance** | Output impedance and damping factor of each channel against frequency (20 Hz – 100 kHz by default), by current injection (no load switching) or with two loads |
 | **Crosstalk** | How much of one channel leaks into the other against frequency, both directions, down to about −100 dB, with the HS3's own floor for comparison |
 | **FFT** | Single-shot / continuous harmonic distortion: THD, THD+N, SINAD, SNR, spectrum, harmonics table |
-| **THD vs power** | THD, THD+N, H2 and H3 of both channels against output power, stepped up to the THD or power limit; power at 1 / 3 / 5 / 10 % THD; several test frequencies (output-transformer saturation). Other modes: **dynamic headroom** with the IHF tone burst (burst power against continuous power, supply time constant) and **B+ sag** (the supply voltage against output power) |
+| **THD vs power** | THD, THD+N, H2 and H3 of both channels against output power, stepped up to the THD or power limit; power at 1 / 3 / 5 / 10 % THD; **gain compression** (power where the gain has fallen by 0.5 and 1 dB); several test frequencies (output-transformer saturation). Other modes: **dynamic headroom** with the IHF tone burst (burst power against continuous power, supply time constant) and **B+ sag** (the supply voltage against output power) |
 | **IMD** | Two-tone intermodulation distortion: SMPTE (60 Hz + 7 kHz), DIN (250 Hz + 8 kHz) and CCIF / DFD (19 + 20 kHz), both channels, per order and total; reference mode cancels the generator's own IMD |
 | **Distortion** | DiAna-style averaging distortion analyzer: measures far below one capture's noise floor, cancels the generator's own distortion in two-channel mode |
 | **Hum & noise** | Residual hum and noise of an amplifier at rest: hum lines at 50/100/150 Hz … with likely causes, noise unweighted and A-weighted, S/N re a power into the load, live hum bars. Other modes: **microphonics tap test** (a triggered record of every tap on a tube: waveform, spectrogram, ring frequency and decay time, crackle, a reference to compare), **B+ ripple map** (ripple at each supply node, stage by stage, with the filter's attenuation) and **crackle hunter / warm-up log** (every click and pop over minutes or hours, per channel, with the noise and hum as the amplifier warms up) |
@@ -2483,7 +2483,7 @@ to CH1 / CH2. The load and the limits come from the [Amplifier tab](#5-amplifier
 | Harmonics | Highest harmonic in THD (default H10) |
 | Averages | Captures per point (power average) |
 | THD+N band high | Upper band edge for THD and THD+N (default 20 kHz; the low edge is 20 Hz, or half the test frequency below 40 Hz). At least three times the highest test frequency: 10 kHz needs 30 kHz |
-| Show | Curves of THD (thick), THD+N (dashed), H2 (dotted), H3 (dash-dot) |
+| Show | Curves of THD (thick), THD+N (dashed), H2 (dotted), H3 (dash-dot); **Gain compression** shows or hides the [lower plot](#gain-compression) |
 
 ### How it measures
 For each frequency it first measures the gain at 10 mV (or at the generator limit, if that is
@@ -2554,12 +2554,50 @@ the tab stops the sweep too: it drives the amplifier hard, so it never runs unat
   in dB, and the input range (⚠ = clipped). '–' where there is no value (a harmonic under the
   noise, or none in the band), '<' before a THD that is only an upper limit (not above the
   noise).
-- **Export CSV…**: all points and the power-at-THD table.
+- **Lower plot** and the columns **P −0.5 dB** and **P −1 dB**: see
+  [Gain compression](#gain-compression).
+- **Export CSV…**: all points (with the gain and its change in dB) and the table of powers at the
+  THD levels and at 0.1, 0.5, 1 and 3 dB of compression, with the small-signal gain, and the
+  generator level and THD at 1 dB.
 
 On the HS3 in loop-back (generator straight to CH1 / CH2, 8 Ω set) the steps land within 2 % of
 their target and THD reads 0.02–0.05 % from 10 mW to the generator's 12 V pk (≈ 9 W): the
 generator's own H2, the floor of this measurement. A sweep at 997 Hz with 6 steps per decade
 takes about half a minute.
+
+### Gain compression
+
+An amplifier loses gain as it runs out of swing. The lower plot shows how far the gain of each
+channel has moved from its small-signal value, on the power axis of the distortion plot, with
+marks at 0.1, 0.5, 1 and 3 dB below it. The table gives the output power at 0.5 and at 1 dB; the
+latter is the usual *1 dB compression point* (P1dB). It needs no extra measurement.
+
+- **Gain** is the output's fundamental divided by the **generator setting**. The input voltage is
+  not measured: both inputs of the HS3 are on the outputs. A steady loading of the generator
+  shifts the gain in dB (in the CSV) but cancels in the compression. A small error where the
+  generator or an input changes its range does not cancel, so take the 0.1 dB mark (1 % in
+  voltage) as a hint. A sweep in loop-back shows how flat the HS3 itself is.
+- **Small-signal gain**: the median of the lowest points, at least three over at least 3 dB of
+  drive, starting with the 10 mV measurement before the start power. If they differ by more than
+  0.15 dB there is nothing to compare with: the table says *not flat* and the curve is dashed.
+  Lower the start power. If that does not help, look for hum at the test frequency or a bias that
+  is too cold.
+- The power at a mark is interpolated between the two points around it, where the gain first
+  passes it. "> x" means not reached: the sweep stops at Max. THD or Max. output power and is not
+  driven further for this. Plain clipping gives roughly 11 to 19 % THD at 3 dB, so the default
+  limit of 10 % THD usually ends the sweep before it. "–" means too few points, "< start" that the
+  gain is already that low at the first point. Nothing is interpolated across a point that
+  clipped the HS3's input.
+- A gain that rises before it falls (positive values) stays in the plot.
+
+**Compression and THD together** hint at the cause. When the waveform is clipped evenly on both
+sides, 0.5 dB of compression comes with about 2 % THD (soft) to 6 % (hard), and 1 dB with about 4
+to 9 %. If the gain is 0.5 dB down while THD is still well below 2 %, the gain itself has dropped:
+the supply sags or the bias shifts. [B+ sag](#b-sag-supply-under-load) shows the supply. A 1 dB
+point at much lower power at 20 to 40 Hz than at 1 kHz points to the output transformer.
+
+In simulation the 0.5 and 1 dB powers lie within 3 % of the simulated amplifier's own at 6 or more
+steps per decade, and within 6 % at 2.
 
 ### Dynamic headroom (IHF tone burst)
 
@@ -3583,8 +3621,8 @@ that look real.
   Feedback loop and FFT tabs export them from the slot's ⋯ menu), and the theme and the
   start-up tab, which the Settings menu remembers on its own. A settings file reopened at
   start-up does not change the start-up tab; opening one later shows its saved tab. The
-  **Show** checkboxes of THD vs power and THD vs frequency (THD, THD+N, H2, H3) are stored;
-  older files simply lack them.
+  **Show** checkboxes of THD vs power (also *Gain compression*) and THD vs frequency (THD, THD+N,
+  H2, H3) are stored; older files simply lack them.
 
 ## 22. Light and dark theme
 
@@ -3680,6 +3718,7 @@ here, because this unit has no 8-bit mode. The instrument also rounds requested 
 | `levels.py` | Output-level fields (power in W, shown and typed as W, V rms, dBV or dBu) |
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and its pure-numpy analysis |
 | `power_tab.py` | THD vs power tab (level-stepping sweep, simulated tube amplifier) |
+| `compression.py` | Gain compression of a THD vs power sweep: small-signal gain, power at 0.1 / 0.5 / 1 / 3 dB |
 | `headroom.py`, `headroom_analysis.py` | THD vs power, Dynamic headroom: the IHF burst worker, the simulated amplifier with a sagging supply, the page, and the analysis (burst finding, harmonic fit, droop, power at the threshold, supply time constant) |
 | `freq_tab.py` | THD vs frequency tab (fixed power or power bandwidth, mains-avoiding frequency grid) |
 | `grid_block.py` | Grid blocking at the output-tube grid (Overload recovery, CH1 at the grid): bias, peak envelopes, recovery fit (shift, τ), grid-current onset, node check, simulated grid |
@@ -3713,10 +3752,11 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-3936 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+3964 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
-THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
+THD-vs-power helpers (power at a THD level, frequency list, gain compression); the
+output-impedance maths
 (round trip with and without a load, complex Zout, "open" detection); the crosstalk helpers
 (complex averaging, upper limit in the noise, generator level); the IMD analysis (frequency
 plan on the scope grid, products of a known non-linearity against theory, upper limits,
