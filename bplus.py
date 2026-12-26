@@ -1190,6 +1190,9 @@ class SagWorker(QThread):
                 # B+ read as that range (review HB23-2)
                 r2 = dev.set_range(r2 * 1.01, 1)
                 _, x2 = self._cap(dev)
+            # B+ rose past the largest range since the first look: every sag of the run was
+            # told from this clipped reading (review R27-05)
+            self._over_range(x2, r2, rl2, 1)
             why = self._steady(None, x2, fs, c.f)
             if not why:
                 break

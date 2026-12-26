@@ -433,7 +433,9 @@ def _bode_points(rows, delim, unit=1.0):
     # a file of an earlier version, or of another program, may have an inverting amplifier at
     # +180\u00b0 where a sweep reads -180\u00b0 (review OD21-4)
     for key in ("phase_deg", "phase2_deg"):
-        pts = [d for d in out if _finite(d.get(key))]
+        every = [d for d in out if _finite(d.get(key))]
+        # a clipped point is not drawn: it must not turn the others (review R27-09)
+        pts = [d for d in every if not point_invalid(d, key == "phase2_deg")] or every
         if pts:
             ph = [d[key] for d in pts]
             if max(ph) - min(ph) <= 361.0:
@@ -447,6 +449,11 @@ def _bode_points(rows, delim, unit=1.0):
             turns = math.ceil((ref - 90.0) / 360.0)
             for d in pts if turns else ():
                 d[key] -= 360.0 * turns
+            near, use = pts[0][key], set(map(id, pts))
+            for d in every:
+                if id(d) not in use:
+                    d[key] += 360.0 * round((near - d[key]) / 360.0)
+                near = d[key]
     return out
 
 

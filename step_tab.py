@@ -47,8 +47,8 @@ import grid_block as gb
 import step_analysis as sa
 import theme
 from dut_info import dut_rows
-from hs3_common import (HS3_FS_MAX, Aborted, driver_error, no_test_signal, probe_factors, ramp_down,
-                        wait)
+from hs3_common import (HS3_FS_MAX, OFF_TRIES, Aborted, driver_error, no_test_signal,
+                        probe_factors, ramp_down, wait)
 from power_tab import CHANNEL_CHOICES, LogAxis, fmt_w
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, HS3_RANGES
@@ -163,6 +163,7 @@ def burst_too_short(burst_ms, f):
 class StepHS3(bode_hs3.HS3):
     """bode_hs3.HS3 (both channels, DC, block mode) with the generator in sine, square or
     arbitrary mode."""
+    amp_cap = None              # set by the worker: callable, the highest drive allowed now
 
     def __init__(self, probe=True, probes=None):
         # probes: the run's snapshot of the probe factors, as the grid check saw them
@@ -173,12 +174,28 @@ class StepHS3(bode_hs3.HS3):
         return float(self.sample_rate_max)
 
     def _stop_gen(self):
-        try:
-            if self.gen.is_running:
-                ramp_down(self.gen)               # no click when the tone stops
+        """The tone before is stopped, read back. One that does not stop ends the measurement
+        (closing the instrument tries the switch-off again): it was set up and started anew
+        while it still played (review R27-02)."""
+        def running():
+            try:
+                return bool(self.gen.is_running)
+            except Exception:
+                return True
+        if not running():
+            return
+        ramp_down(self.gen)                       # no click when the tone stops
+        for k in range(OFF_TRIES):
+            if k:
+                time.sleep(0.02)
+            try:
                 self.gen.stop()
-        except Exception:
-            pass
+            except Exception:
+                pass
+            if not running():
+                return
+        raise RuntimeError("The generator did not stop before the next tone: measurement "
+                           "ended.")
 
     def standard(self, kind, f, amplitude):
         lt, g = self.lt, self.gen
@@ -193,12 +210,15 @@ class StepHS3(bode_hs3.HS3):
     def _go(self, amplitude):
         """Start the generator set up above, unless Stop came meanwhile: the tone before is
         ramped down first and a waveform is uploaded, and the check before the call did not
-        see a Stop during that (review R25-01)."""
+        see a Stop during that (review R25-01), nor a limit lowered during it: the start is
+        at most at amp_cap(), and the settle after it finds the drive above the limit and
+        lowers what the worker takes for it as well (review R27-02)."""
         g = self.gen
+        cap = self.amp_cap() if self.amp_cap is not None else None
+        g.amplitude = amplitude if cap is None else min(amplitude, cap)
+        g.offset = 0
         if self.should_stop is not None and self.should_stop():
             raise Aborted
-        g.amplitude = amplitude
-        g.offset = 0
         g.output_enable = True
         g.start()
         return float(g.frequency)
@@ -485,6 +505,11 @@ class StepWorker(QThread):
             return self._recovery_levels(self.cfg, gain)[2]
         return getattr(self.cfg, "gen_limit", None)
 
+    def _cap_now(self):
+        """_drive_cap with the limits that came in just now (StepHS3.amp_cap)."""
+        self._adopt_limit()
+        return self._drive_cap()
+
     def _settle(self, s, dev=None):
         """Wait for settling / the ramp-down; poll the stop flag and, when a device is
         given, adopt a changed generator limit and lower the drive above it at once."""
@@ -706,7 +731,7 @@ class StepWorker(QThread):
             self.status.emit("Opening instrument…")
             dev = SimStep(c) if c.simulate else StepHS3(probes=getattr(c, "probes", None))
             no_test_signal(dev)      # motorboating and the idle spectrum come first (R24-11)
-            dev.should_stop = self._stopping
+            dev.should_stop, dev.amp_cap = self._stopping, self._cap_now
             if self._stop:
                 raise Aborted
             self._limited = None
@@ -1386,12 +1411,12 @@ class StepWorker(QThread):
         buf, f_t, _ = sa.burst_buffer(REC_NBUF, REC_FA, c.rec_freq, burst_s, quiet_rel)
         if self._stop:
             raise Aborted
+        # from here on the start, settles and captures cap the drive at the burst level of the
+        # current power limit and load, not only at the generator limit (review HIS9-3)
+        self._burst_gain = gain
         dev.arbitrary(buf, fa, burst_in)
         self._driven = burst_in
         span = REC_NBUF / fa - burst_s - 0.025
-        # from here on settles and captures cap the drive at the burst level of the current
-        # power limit and load, not only at the generator limit (review HIS9-3)
-        self._burst_gain = gain
         self._settle(0.7, dev)
         curves = {ch: [] for ch in live}
         burst_pk = {ch: 0.0 for ch in live}

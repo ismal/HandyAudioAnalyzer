@@ -185,6 +185,9 @@ def step_ok(status):
                                     "reads open", "above the"))
 
 
+POWER_TOL = 1.05            # above Max. output power by more than this is too much, as the sweeps
+
+
 def step_halts(status):
     """True when the step ended on an error or a safety limit: the sequence stops there
     (the tab may also show a message box) instead of driving the amplifier on. A user stop
@@ -400,6 +403,8 @@ class SequenceTab(QWidget):
         self._bode_note0 = None          # its note before a lowered limit changed the level
         self._bode_vin = None            # the level it was configured / last lowered for
         self._bode_level = None          # the level its note names; None: no Bode step runs
+        self._bode_load = None           # the load while it measured (review R27-10)
+        self._step_end = None            # the power a step ended at, seen before it is recorded
         self._bode_lowered = []          # the levels it was lowered to, in order
         self._t_step = 0.0
         self._ended = None               # when the running step's tab was first seen stopped
@@ -564,7 +569,13 @@ class SequenceTab(QWidget):
         self.power.setMaximum(max(0.01, maxp))
         if hasattr(self, "_test_power"):
             # a Max. output power lowered during a sequence caps its test power (the
-            # fixed-level steps, the Bode step and the report; review AMP7-9)
+            # fixed-level steps, the Bode step and the report; review AMP7-9). A step that has
+            # ended, but is not recorded yet, did not run at it (review R27-10)
+            if (self._active and self._worker is not None and self._step_power is not None
+                    and self._step_end is None and self._i < len(self._queue)):
+                key, _, _, attr, _ = self._queue[self._i]
+                if not self._tab(attr).is_running():
+                    self._step_end = self._end_power(key)
             self._test_power = min(self._test_power, maxp)
             self._lower_bode_level()
         # a name with '<' lost that part here (review SH19-7)
@@ -581,9 +592,27 @@ class SequenceTab(QWidget):
         gave the test power in both cases (review R25-07)."""
         if self._bode_gain is None or self._bode_level is None:
             return None
-        p = (self._bode_level * self._bode_gain) ** 2 / (2 * self.setup.load_ohm())
+        load = self._bode_load or self.setup.load_ohm()
+        p = (self._bode_level * self._bode_gain) ** 2 / (2 * load)
         # (the box rounds the level: that is the test power still)
         return self._test_power if abs(p / self._test_power - 1) < 0.05 else p
+
+    def _end_power(self, key):
+        """The test power the step ended at: a Max. output power lowered later put its own
+        value on every step of the report (review R24-13)."""
+        return min(self._step_power, self._bode_power() if key == "bode" else self._test_power)
+
+    def _bode_too_high(self, level):
+        """Why the Bode step cannot run at `level` V pk, the lowest its amplitude box sets
+        ('' = it can): the output would be above Max. output power (review R27-03)."""
+        g, maxp = self._bode_gain, self.setup.max_power_w()
+        p = 0.0 if g is None else (level * g) ** 2 / (2 * self.setup.load_ohm())
+        if p <= maxp * POWER_TOL:
+            return ""
+        return (f"the lowest level of the Bode amplitude box, {level:.3g} V pk, gives about "
+                f"{fmt_w(p)} at the gain measured ({g:.3g}): above the max. output power "
+                f"{fmt_w(maxp)} (Amplifier tab). Turn the volume down, or raise Max. output "
+                "power")
 
     def _lower_bode_level(self):
         """The running Bode step's level is the lower of the generator limit and, when it was
@@ -598,6 +627,7 @@ class SequenceTab(QWidget):
         if not tab.is_running():
             return                      # the sweep is over: nothing more changes its level
         g, R = self._bode_gain, self.setup.load_ohm()
+        self._bode_load = R
         lim = self.setup.gen_limit_vpk()
         vin = math.inf if g is None else math.sqrt(2 * self._test_power * R) / max(g, 1e-6)
         limited, vin = lim <= vin, min(vin, lim)
@@ -614,7 +644,15 @@ class SequenceTab(QWidget):
         # compared with the level the note names, not with the box as it was found: the
         # generator limit has lowered the box before this is called
         new = tab.amplitude.value()
+        over = self._bode_too_high(new)
+        if over:                        # no level low enough: the sweep ends (review R27-03)
+            tab.stop_sweep()
+            self._log(f"✗ Bode sweep stopped: {html.escape(over)}.")
+        stopped = f"stopped: {over}" if over else ""
         if not new < self._bode_level:
+            if over:
+                base = (self._note or "").lstrip("⚠ ")
+                self._note = "⚠ " + (f"{base}; " if base else "") + stopped
             return                      # e.g. already at the box's minimum
         self._bode_level = new
         if self._bode_note0 is None:
@@ -637,6 +675,7 @@ class SequenceTab(QWidget):
             self._note += f": about {fmt_w((new * g) ** 2 / (2 * R))} from then on"
         if new > vin * 1.02:
             self._note += f" (the Bode amplitude box cannot set {vin:.3g} V pk)"
+        self._note += f"; {stopped}" if stopped else ""
 
     def _intro(self):
         self.log.setHtml(
@@ -686,6 +725,7 @@ class SequenceTab(QWidget):
         self._restore_poll.stop()
         # the step is over: its Bode level no longer follows the Amplifier tab (AMP10-6)
         self._bode_gain = self._bode_note0 = self._bode_vin = self._bode_level = None
+        self._bode_load = None
 
     def _configure_step(self, key, tab):
         """_configure, also remembering the widgets it changed only as a side effect (the
@@ -1052,6 +1092,16 @@ class SequenceTab(QWidget):
                 self._bode_gain = g
                 self._bode_vin = min(vin, tab.amplitude.maximum())
                 self._bode_level = tab.amplitude.value()
+                self._bode_load = self.setup.load_ohm()
+                over = self._bode_too_high(self._bode_level)
+                if over and self._bode_level > tab.amplitude.minimum():
+                    # rounded up by the box: one step down is the level below Max. output power
+                    self._set(tab.amplitude,
+                              self._bode_level - 10 ** -tab.amplitude.decimals())
+                    self._bode_level = tab.amplitude.value()
+                    over = self._bode_too_high(self._bode_level)
+                if over:
+                    raise RuntimeError(f"Not started: {over}.")
                 if vin > tab.amplitude.maximum():
                     # the generator limit cut the level: say what the sweep really ran at,
                     # and the '⚠' marks the step 'check' (review SEQ-3)
@@ -1201,12 +1251,11 @@ class SequenceTab(QWidget):
         rec = dict(key=key, title=title, group=group, state=state, status=status, dt=dt,
                    note=getattr(self, "_note", "") if tab is not None else "", html="",
                    image=None, csv=None, changed=self._setup_changed(),
-                   # the test power this step ran at: a Max. output power lowered later put
-                   # its own value on every step of the report (review R24-13)
+                   # the test power this step ran at, first and last
                    power=None if self._step_power is None else
-                   (self._step_power, min(self._step_power, self._bode_power()
-                                          if key == "bode" else self._test_power)))
-        self._note, self._step_power = "", None
+                   (self._step_power, self._end_power(key) if self._step_end is None
+                    else self._step_end))
+        self._note, self._step_power, self._step_end = "", None, None
         no_result = tab is not None and (
             getattr(tab, "last", 0) is None or getattr(tab, "result", 0) is None)
         # a tab that keeps its result in `last` / `result` is judged by that alone: IMD also

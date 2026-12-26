@@ -77,6 +77,7 @@ def load(path):
         # such as 'Voltage' or 'V out', and dB anywhere when there is no other column (DS23-4)
         unit = re.search(rf"[(\[]\s*({_VOLTS}|{_DB})[^)\]]*[)\]]", names[0])
         other = re.search(rf"[(\[]\s*({_LINEAR.pattern})\s*[)\]]", names[0])
+        re_v = _level_unit(names[0], unit, n)
         if unit and other and other.start() < unit.start():
             raise ValueError(NOT_DB.format(other[1]))
         unit = unit[0] if unit else (re.search(_DB, names[0]) if n <= 2 else None) and "db"
@@ -92,7 +93,8 @@ def load(path):
     f, dbv = _numbers([r[fi] for r in body], [r[li] for r in body], delim)
     if fi < len(names):
         f *= 1e3 if "khz" in names[fi] else 1e6 if "mhz" in names[fi] else 1.0
-    re_v = _DB_VOLTAGE.search(names[0] if joined else names[li] if li < len(names) else "")
+    if not joined:
+        re_v = _DB_VOLTAGE.search(names[li] if li < len(names) else "")
     if re_v and not own:
         dbv = dbv + _TO_DBV[re.sub("[µμ]", "u", re_v[1])]
     ok = np.isfinite(f) & np.isfinite(dbv) & (f > 0)
@@ -111,6 +113,22 @@ def load(path):
         k = int(np.argmax(d["dbv"]))
         d["f0"], d["v1_dbv"] = float(d["f"][k]), float(d["dbv"][k])
     return d
+
+
+def _level_unit(text, unit, n):
+    """The dB unit re another voltage of the level column (the first after the frequency), from
+    names whose places are not known: a later column's 'dBmV' was applied to the dBV of this
+    one (review R27-06). unit: the match of the level's unit in brackets, or None. ValueError
+    when a phase column stands before the level."""
+    if n <= 2:
+        return _DB_VOLTAGE.search(text)
+    at = unit or re.search(_DB, text)
+    if at is None:
+        return None
+    if "phase" in text[:at.start()]:
+        raise ValueError("The names of the columns do not tell which one holds the level: save "
+                         "the file with commas or semicolons between the columns.")
+    return _DB_VOLTAGE.search(unit[0]) if unit else _DB_VOLTAGE.match(text, at.start())
 
 
 def _rows(text):
@@ -147,8 +165,10 @@ def _other_bins(f, df):
 
 def _refuse_other_exports(rows):
     """This program's other CSV files: a '# title' and a date in the first row, or after the
-    amplifier's name and notes (dut_info.dut_rows; review DS20-2)."""
-    r = next((r for r in rows if r[0].strip() not in ("# Device", "# Notes")), [""])
+    amplifier's name and notes (dut_info.dut_rows; review DS20-2) and a test sequence's
+    "# Simulated" (review R27-07)."""
+    r = next((r for r in rows if r[0].strip() not in ("# Device", "# Notes", "# Simulated")),
+             [""])
     title = r[0].strip()
     if title.startswith("#") and not title.startswith(TITLE) and any(
             re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", c.strip()) for c in r):

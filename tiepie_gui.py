@@ -43,7 +43,7 @@ import bode_cal
 import bode_hs3
 from hs3_common import (GENERATOR_STUCK, HS3_FS_MAX, STUCK_AFTER, Aborted, driver_error, generator_stuck,
                         probe_factors, wait)
-from bode_refs import RefPanel
+from bode_refs import RefPanel, point_invalid
 from scope_tab import AxisOnlyViewBox, CH_COLORS, DeviceGuard, ScopeTab, _TimeOnlyAreaViewBox
 from plot_cursors import (
     CursorSet, ElidedLabel, FreqXCursor, YCursor, fmt_db, fmt_deg, info_label,
@@ -1483,8 +1483,11 @@ class BodeTab(QWidget):
         for key in ("phase_deg", "phase2_deg"):
             idx = [i for i, x in enumerate(out) if key in x]
             if idx:
+                # clipped points are not drawn and must not turn the others (review R27-09)
                 ph = bode_hs3.unwrap_deg([out[i][key] for i in idx],
-                                         [out[i]["freq_hz"] for i in idx])
+                                         [out[i]["freq_hz"] for i in idx],
+                                         skip=[point_invalid(out[i], key == "phase2_deg")
+                                               for i in idx])
                 for i, p in zip(idx, ph):
                     out[i][key] = float(p)
         self.results[:] = out

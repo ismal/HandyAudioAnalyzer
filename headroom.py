@@ -160,7 +160,7 @@ class HeadroomWorker(StepWorker):
         try:
             self.status.emit("Opening instrument…")
             dev = SimHeadroom(c) if c.simulate else StepHS3(probes=getattr(c, "probes", None))
-            dev.should_stop = self._stopping
+            dev.should_stop, dev.amp_cap = self._stopping, self._cap_now
             if self._stop:
                 raise Aborted
             self._measure(dev)

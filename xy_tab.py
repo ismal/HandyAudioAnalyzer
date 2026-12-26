@@ -92,7 +92,7 @@ class XYWorker(StepWorker):
         try:
             self.status.emit("Opening instrument…")
             dev = SimXY(c) if c.simulate else StepHS3()
-            dev.should_stop = self._stopping
+            dev.should_stop, dev.amp_cap = self._stopping, self._cap_now
             if self._stop:
                 raise Aborted
             self._p_actual = None

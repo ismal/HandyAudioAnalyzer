@@ -236,7 +236,7 @@ def test_tone_off_and_stop_gen_ramp_the_generator_down(app, monkeypatch):
         is_running = True
 
         def stop(self):
-            pass
+            self.is_running = False         # read back since R27-02
 
     class Dev:
         def __init__(self):

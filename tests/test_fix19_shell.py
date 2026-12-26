@@ -921,6 +921,9 @@ class _Bode(QWidget):
         self.running = True
         self.status.setText("Sweeping…")
 
+    def stop_sweep(self):
+        self.status.setText("Stopped")
+
     def is_running(self):
         return self.running
 
@@ -1006,6 +1009,8 @@ def test_sh19_4_limit_and_power_in_either_order(bode_step):
             "(generator limit 0.02 V pk), then 0.01 V pk (max. output power 0.001 W, load 8 Ω) "
             "during the sweep") in note, note
     assert "max. output power 0.001 W, load 8 Ω" in note
+    # no level low enough: the sweep ends (review R27-03)
+    assert "; stopped: the lowest level" in note
 
 
 def test_sh19_4_without_a_measured_gain(bode_step):

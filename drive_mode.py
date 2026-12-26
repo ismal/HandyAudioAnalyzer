@@ -148,7 +148,7 @@ class DriveWorker(StepWorker):
             self.status.emit("Opening instrument…")
             dev = SimPushPull(c) if c.simulate else StepHS3(probe=False)   # own probe factors
             no_test_signal(dev)                 # the idle currents are read first (R24-11)
-            dev.should_stop = self._stopping
+            dev.should_stop, dev.amp_cap = self._stopping, self._cap_now
             fs_max = dev.set_resolution(16)
             fs = min(fs_max, FS_HIGH if c.f > 2000 else FS_LOW)
             f = da.coherent_freq(c.f, fs, N_REC)

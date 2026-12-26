@@ -392,13 +392,17 @@ def test_amp10_6_bode_level_set_on_its_tab_is_left_alone(app, tmp_path):
 
 def test_amp10_6_level_at_the_box_minimum(app, tmp_path):
     """x20 at 1 W (0.2 V pk), Max. output power lowered to 0.1 mW: 2 mV pk is below the
-    box's 0.01 V pk minimum; the level goes to 0.01 V pk and the note says so."""
+    box's 0.01 V pk minimum; the level goes to 0.01 V pk, the note says so and the sweep is
+    stopped, as that is 2.5 mW still (review R27-03)."""
     setup = _Setup(maxp=15.0)
     s, bode = _start_bode_step(app, tmp_path, setup, test_power=1.0)
+    stopped = []
+    bode.stop_sweep = lambda: stopped.append(1)
     try:
         assert bode.amplitude.value() == pytest.approx(0.2)
         setup.maxp = 1e-4
         s.update_from_setup()
+        assert stopped
         assert bode.amplitude.value() == pytest.approx(0.01)
         bode.finish()
         assert pump(app, 10, lambda: not s._active)

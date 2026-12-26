@@ -187,16 +187,28 @@ def gain_db(H):
     return 20 * math.log10(max(abs(H), 1e-12))
 
 
-def unwrap_deg(phases, freqs=None, ref_hz=1e3, top=90.0):
+def unwrap_deg(phases, freqs=None, ref_hz=1e3, top=90.0, skip=None):
     """Unwrap a phase curve (degrees) and shift it by a whole number of turns so the
     point nearest ref_hz lies in (top - 360°, top]: up to 90°, where no amplifier has its
     mid-band phase. With the cut at 180° an inverting one read +180° or -180° there
     depending on its own small phase shift (review OD21-4).
     Points without a phase (NaN: a dead input or a failed trigger, DSP7-3/DSP7-10) are
-    left as NaN and do not disturb the unwrapping or the turn of the other points."""
+    left as NaN and do not disturb the unwrapping or the turn of the other points. Neither do
+    the points marked in skip (a mask: clipped, not drawn), which get the turn nearest to the
+    point before them (review R27-09)."""
     raw = np.asarray(phases, dtype=float)
     out = np.full(len(raw), np.nan)
     ok = np.isfinite(raw)
+    if skip is not None and np.any(ok & ~np.asarray(skip, bool)):
+        some = ok & ~np.asarray(skip, bool)
+        out[some] = unwrap_deg(raw[some], None if freqs is None or len(raw) != len(freqs)
+                               else np.asarray(freqs, float)[some], ref_hz, top)
+        near = out[some][0]
+        for i in np.flatnonzero(ok):
+            if not some[i]:
+                out[i] = raw[i] + 360.0 * round((near - raw[i]) / 360.0)
+            near = out[i]
+        return out
     if not ok.any():
         return out
     ph = np.degrees(np.unwrap(np.radians(raw[ok])))

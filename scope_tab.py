@@ -547,6 +547,11 @@ class HwScope:
                 offset_first = abs(off) < abs(gen.offset) or amp > gen.amplitude
             except Exception:
                 offset_first = True
+        if gen.is_running and self.stop_requested is not None and self.stop_requested():
+            # the same for a running generator: it goes on as it is, not first up to a level
+            # that may be above a limit lowered meanwhile (review R27-01)
+            self.unfinished = True
+            return self._gen_state(s)
         if offset_first:
             gen.offset = off
         if amp is not None:
@@ -563,6 +568,11 @@ class HwScope:
             gen.start()
         if ramp_to is not None:
             self.unfinished = not ramp_offset(gen, ramp_to, should_stop=self.stop_requested)
+        return self._gen_state(s)
+
+    def _gen_state(self, s):
+        """What the running generator puts out, read back."""
+        gen = self.gen
         return dict(on=True, wave=s.gen_wave,
                     freq=gen.frequency if gen.has_frequency else None,
                     amp=gen.amplitude if gen.has_amplitude else None,

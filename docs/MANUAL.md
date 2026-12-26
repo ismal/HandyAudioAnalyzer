@@ -326,7 +326,7 @@ first: they head the report and every CSV.
 | Step | Tab | Wiring |
 |---|---|---|
 | 1 Gain, balance and polarity | Amplifier (gain test, then 1 W) | **A** |
-| 2 Frequency response | Bode plot, stereo mode, the generator set for the test power from the gain of step 1 (when step 1 ran in this sequence and gave a gain, also if it was marked check for a harmless warning; otherwise the Bode tab's own amplitude, and the report says so). If the Bode amplitude box cannot set the level the test power needs (minimum 0.01 V pk, three decimals), the step is marked ⚠ check and the note gives the level and power it really ran at. A gain below 0.1 (the gain test saw hardly any output: amplifier off or on standby, volume at zero, a lead off) is refused: the step fails and the sequence stops instead of sweeping at the generator limit | **A** |
+| 2 Frequency response | Bode plot, stereo mode, the generator set for the test power from the gain of step 1 (when step 1 ran in this sequence and gave a gain, also if it was marked check for a harmless warning; otherwise the Bode tab's own amplitude, and the report says so). If the Bode amplitude box cannot set the level the test power needs (minimum 0.01 V pk, three decimals), the step is marked ⚠ check and the note gives the level and power it really ran at. Where even 0.01 V pk gives more than Max. output power (a gain of ×100 with a maximum below about 60 mW), the step is refused, or the sweep ends when the maximum is lowered that far while it runs, and the sequence stops. A gain below 0.1 (the gain test saw hardly any output: amplifier off or on standby, volume at zero, a lead off) is refused: the step fails and the sequence stops instead of sweeping at the generator limit | **A** |
 | 3 THD vs frequency at the test power | THD vs frequency | **A** |
 | 4 THD vs power | THD vs power | **A** |
 | 5 IMD (SMPTE) at the test power | IMD | **A** |
@@ -2426,9 +2426,10 @@ Files of other programs load too if they have a frequency (Hz, kHz or MHz) and a
 in dB, separated by commas, semicolons, tabs or spaces, with or without column names (also
 `frequency_hz` and `level_dbv`, as this program writes them, without its other lines). In a
 file separated by spaces whose names have several words, a unit in brackets after every name
-tells the columns apart; without those the first two columns are taken. Levels in dBu, dBmV and
-dBµV are converted to dBV; every other dB unit (dB, dBFS, dBc …) is taken as dBV as it is, and
-the highest line as the fundamental. Their bin width is not known, so there is no *⚠ floor*
+tells the columns apart; without those the first two columns are taken, with the first dB unit
+in the names, and a file with a phase before the level is refused. Levels in dBu, dBmV and dBµV
+are converted to dBV; every other dB unit (dB, dBFS, dBc …) is taken as dBV as it is, and the
+highest line as the fundamental. Their bin width is not known, so there is no *⚠ floor*
 warning; the tooltip says that the noise floor may not compare. With several level columns, one
 in dB is taken before one in another unit. This program's other CSV files (also the one from
 this tab's own *Export CSV…* button, which holds the harmonics) and levels in volts (also V
@@ -2694,20 +2695,20 @@ mean of CH2, its ripple lines (hum analysis, below the tone). A record in which 
 CH1 or B+ at CH2 comes and goes (a loose clip, also one that opens only for moments) is not
 used: it is read again, and after three such readings the run stops and names the lead. It
 stops when the THD exceeds Max. THD (Amplifier tab), at Max. output power, or at the generator
-limit. A record that clips the HS3's largest range is not used either: the run stops and asks
-for a 1:10 probe. When CH1 reads less than 1 % of what the drive and the gain give (a lead come
-off), it stops with *No signal on CH1 (check the wiring)*; that level is not stored, the ones
-before are kept. Likewise a B+ below 30 % of its value with no signal (the CH2 probe come off,
-or a supply that collapsed under load) stops it with *No B+ at CH2*. When both go at once (an
-HT fuse that blows or a rectifier that fails under load takes the output with it), it stops
-with *No output and no B+*, naming the supply rather than the CH1 wiring. A generator limit or
-Max. output power lowered on the Amplifier tab during the run lowers the drive at once, also
-during the hold; the level is then held and read again. A limit lowered on the way up or near
-clipping is kept too. When B+ reads more than 3 % higher under load than with no signal, which
-no supply does, there is *no verdict*: check the CH2 probe and run again. A changed Load stops
-the run. B+ on CH2 is read to about 25 mV (16 bit on ±800 V through the probe), enough for the
-sag and the reservoir's ripple; the ripple further down the chain is the *B+ ripple map*'s job
-(Hum & noise tab).
+limit. A record that clips the HS3's largest range is not used either, also the one with no
+signal: the run stops and asks for a 1:10 probe. When CH1 reads less than 1 % of what the drive
+and the gain give (a lead come off), it stops with *No signal on CH1 (check the wiring)*; that
+level is not stored, the ones before are kept. Likewise a B+ below 30 % of its value with no
+signal (the CH2 probe come off, or a supply that collapsed under load) stops it with *No B+ at
+CH2*. When both go at once (an HT fuse that blows or a rectifier that fails under load takes
+the output with it), it stops with *No output and no B+*, naming the supply rather than the CH1
+wiring. A generator limit or Max. output power lowered on the Amplifier tab during the run
+lowers the drive at once, also during the hold; the level is then held and read again. A limit
+lowered on the way up or near clipping is kept too. When B+ reads more than 3 % higher under
+load than with no signal, which no supply does, there is *no verdict*: check the CH2 probe and
+run again. A changed Load stops the run. B+ on CH2 is read to about 25 mV (16 bit on ±800 V
+through the probe), enough for the sag and the reservoir's ripple; the ripple further down the
+chain is the *B+ ripple map*'s job (Hum & noise tab).
 
 **Reading the result**: the top plot shows B+ against the power (dotted: with no signal), the
 bottom one the ripple; the table each level. **Sag** = (B+ idle − B+) / B+ idle at the last
@@ -2785,7 +2786,11 @@ the last step hit the generator limit: the status line says *⚠ … output no l
 drive at N of them*, and the Result box says *output no longer followed the drive at N
 frequencies (…): the output is at its limit there, lower the power*. The next frequency starts
 again from the last level that still raised the output, and after one such frequency a single
-step like that is enough. The generator is no longer driven on towards its limit.
+step like that is enough. The generator is no longer driven on towards its limit. Every next
+frequency is first looked at with half the level of the one before. A steep gain peak can give
+more than Max. output power even then: the level is lowered at once and the sweep goes on, but
+the status line ends with *⚠ … 1.56 W for a moment at 2 kHz, where the gain is higher*. At more
+than twice Max. output power the sweep ends there, and so does a test sequence.
 
 **Progress.** A point is plotted only when its frequency is levelled, and at low frequencies
 that takes a while: at 20 Hz one capture lasts 2 s, so a measurement (range captures plus the
@@ -2808,13 +2813,15 @@ point that clipped the HS3's input gives no power at the level. A frequency stop
 is not counted as "not reached". Where the level was not reached, "up to x" and the cursor's ">
 x" give the highest power at which THD was seen to be below it (CSV column `level_above_w`);
 `highest_power_w` is the highest power of the ramp, clipped or not. The −3 dB frequencies refer
-to the power at 1 kHz, taken from the frequencies around it. When a frequency between those two
-shows that this power is wrong (the level was passed well below it, or not yet reached well
+to the power at 1 kHz, taken from the frequencies around it. When a frequency between those
+two shows that this power is wrong (the level was passed well below it, or not yet reached well
 above it), the Result box says that the power at 1 kHz is not known and gives no −3 dB
-frequencies. A ramp also stops when no channel has a THD (no harmonic in the band), when a
-channel has no signal or the output no longer follows the drive (as on the THD vs power tab;
-the Result box then says *no signal on CH1 at N frequencies … check the wiring* rather than
-*not reached*), and **Start** refuses this mode when a frequency's 3rd harmonic lies above
+frequencies. Where other points only bound the power (the level not reached, or passed from the
+start), the Result box gives what they do tell: *between 2 kHz and 4 kHz*, or *> 1 kHz (not
+known further out)*. A ramp also stops when no channel has a THD (no harmonic in the band),
+when a channel has no signal or the output no longer follows the drive (as on the THD vs power
+tab; the Result box then says *no signal on CH1 at N frequencies … check the wiring* rather
+than *not reached*), and **Start** refuses this mode when a frequency's 3rd harmonic lies above
 THD+N band high (Stop frequency 40 kHz needs 120 kHz). When a channel does not reach the level,
 the Result box gives the reason the ramp ended: *power limit*, *generator limit*, *an input
 clipped*, *the output no longer followed the drive*, or *CH2 reached Max. THD first*. In the
@@ -3706,7 +3713,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-3884 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+3936 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list); the output-impedance maths
@@ -3879,7 +3886,11 @@ measurements that need it off, the test power of each step, dBu and dBmV).
 `test_fix25_external.py` covers a fourth external review (a Stop or a lower limit just before
 the generator starts, closing the program during a sequence, a sequence after a clipped step,
 the power of the Bode step, clipped points in a power at a THD and in Bode references, power
-bandwidth around 1 kHz, frequencies in kHz, clicks in the thump plot).
+bandwidth around 1 kHz, frequencies in kHz, clicks in the thump plot). `test_fix27_external.py`
+covers a fifth external review (a limit or a Stop while a tone is set up, a tone that does not
+stop, a Bode step above Max. output power, a gain peak in a frequency sweep, B+ clipped with no
+signal, bounds in the power bandwidth, the phase beside clipped points, units and simulated
+files among the FFT references).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

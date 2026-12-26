@@ -174,51 +174,80 @@ def fmt_run_powers(lo, hi, fmt=None):
     return f"{lo:g} W" if math.isclose(lo, hi, rel_tol=1e-9) else f"{lo:g}–{hi:g} W"
 
 
+OVERSHOOT_STOP = 2.0    # × Max. output power at the first look at a frequency: the run ends
 BOUND_TOL = 1.1         # a bound this close to the line between two points does not refute it
 
 
 def bandwidth_edges(points, ch, ref_f=1e3, drop=0.5):
     """Lowest and highest frequency where the power at the THD level is still `drop` (−3 dB)
     of its value at ref_f (interpolated in log-log). Returns (p_ref, f_lo, f_hi); f_lo / f_hi
-    None when the power does not fall that far inside the sweep.
-    A frequency whose THD was above the level from the ramp's first point (p["below"]: the
-    power at the level is below that) counts when that bound is already under the −3 dB
-    power: the edge then lies before it (review DPF-3); a higher bound says nothing.
-    p_ref is None too when a frequency between the two points around ref_f shows, with such a
-    bound or with a power that did not reach the level, that the line between them is wrong
-    there (review R26-05)."""
+    None when the power does not fall that far inside the sweep, or the points do not tell
+    where (bandwidth_range does)."""
+    p_ref, lo, hi = bandwidth_range(points, ch, ref_f, drop)
+    return p_ref, lo and lo[0], hi and hi[0]
+
+
+def bandwidth_range(points, ch, ref_f=1e3, drop=0.5):
+    """(p_ref, low edge, high edge), each edge (f, near, far): f interpolated, or None; near:
+    the last frequency going out from ref_f that shows the −3 dB power; far: the next one that
+    shows less, None when there is none in the sweep. (None, None, None) without p_ref.
+    A point whose level was not found is a bound: above the level from the ramp's first point
+    on (p["below"]: the power at the level is below that; review DPF-3), or not reached
+    (p["above"]: it is above that). f is None too where a bound contradicts the line between
+    its neighbours, or where the power at `near` is only known to be more than a bound
+    (review R27-08), and p_ref is None where that happens around ref_f (review R26-05)."""
     real = sorted((p["freq"], p["pmax"][ch]) for p in points
                   if p["pmax"][ch] is not None and p["pmax"][ch] > 0)
     if len(real) < 2 or not real[0][0] <= ref_f <= real[-1][0]:
         return None, None, None
     p_ref = 10 ** float(np.interp(math.log10(ref_f), np.log10([p[0] for p in real]),
                                   np.log10([p[1] for p in real])))
-    left = max(f for f, _ in real if f <= ref_f)
-    right = min(f for f, _ in real if f >= ref_f)
-    for p in points:
-        if p["pmax"][ch] is None and left < p["freq"] < right:
-            line = 10 ** float(np.interp(math.log10(p["freq"]), np.log10([f for f, _ in real]),
-                                         np.log10([v for _, v in real])))
-            top, least = _below(p, ch), _above(p, ch) or 0
-            if top and top * BOUND_TOL < line or not top and least > line * BOUND_TOL:
-                return None, None, None
-    bounds = [(p["freq"], _below(p, ch)) for p in points
-              if p["pmax"][ch] is None and _below(p, ch) and _below(p, ch) <= p_ref * drop]
-    pts = [(math.log10(f), math.log10(p)) for f, p in sorted(real + bounds)]
-    ref = (math.log10(ref_f), math.log10(p_ref))
-    target = math.log10(p_ref * drop)
+    bounds = [(p["freq"], _below(p, ch), None if _below(p, ch) else _above(p, ch))
+              for p in points if p["pmax"][ch] is None]
 
-    def cross(seq):
-        for (fa, pa), (fb, pb) in zip(seq, seq[1:]):
-            if pa >= target > pb or pa > target >= pb:
-                return 10 ** (fa + (target - pa) * (fb - fa) / (pb - pa))
-        return None
+    def refuted(a, b):
+        """A bound between the points a and b (frequency, power) contradicts their line."""
+        for f, top, least in bounds:
+            if min(a[0], b[0]) < f < max(a[0], b[0]):
+                k = math.log(f / a[0]) / math.log(b[0] / a[0])
+                line = a[1] * (b[1] / a[1]) ** k
+                if top and top * BOUND_TOL < line or least and least > line * BOUND_TOL:
+                    return True
+        return False
 
-    # both start at the reference itself: a fall between it and the next point was missed
-    # (review R26-04)
-    up = [ref] + [q for q in pts if q[0] > ref[0]]
-    down = [ref] + [q for q in pts[::-1] if q[0] < ref[0]]
-    return p_ref, cross(down), cross(up)
+    if refuted(max(q for q in real if q[0] <= ref_f), min(q for q in real if q[0] >= ref_f)):
+        return None, None, None
+    target = p_ref * drop
+    # (frequency, highest and lowest power possible at the level)
+    seen = sorted([(f, p, p) for f, p in real]
+                  + [(f, top or math.inf, least or 0.0) for f, top, least in bounds])
+
+    def edge(out):
+        near, exact = (ref_f, p_ref), True      # from the reference itself (review R26-04)
+        for f, top, least in out:
+            if top < target or top == target and top != least:
+                far = f, top
+                if not exact or refuted(near, far):
+                    return None, near[0], f
+                k = math.log(target / near[1]) / math.log(far[1] / near[1])
+                return near[0] * (f / near[0]) ** k, near[0], f
+            if least >= target:
+                near, exact = (f, least), top == least
+        return None, near[0], None
+
+    return (p_ref, edge([q for q in seen[::-1] if q[0] < ref_f]),
+            edge([q for q in seen if q[0] > ref_f]))
+
+
+def edge_text(edge, last, upper):
+    """A −3 dB frequency for the Result box; last: the sweep's last frequency on that side."""
+    f, near, far = edge
+    if f is not None:
+        return fmt_freq(f)
+    if far is not None:
+        return f"between {fmt_freq(min(near, far))} and {fmt_freq(max(near, far))}"
+    return f"{'&gt;' if upper else '&lt;'} {fmt_freq(near)}" + (
+        "" if near == last else " (not known further out)")
 
 
 def _around(points, ch, f):
@@ -287,7 +316,7 @@ class FreqSweepWorker(PowerSweepWorker):
                                  should_stop=self._stopping, status=self.status.emit)
             rates = dev.rates()
             if c.mode == 0:
-                reason = self._fixed_power(dev, rates)
+                reason = self._with_overshoot(self._fixed_power(dev, rates))
             else:
                 reason = self._power_bandwidth(dev, rates)
             self.status.emit("Stopped" if self._stop else f"Done — {reason}")
@@ -317,6 +346,18 @@ class FreqSweepWorker(PowerSweepWorker):
         self.safety_stop = over_power(p, chs, max_p)
         return f"⚠ {fmt_freq(f)}: " + "; ".join(
             filter(None, (self.safety_stop, no_signal_reason(dead))))
+
+    _overshoot = None              # (power, frequency, Max. output power) of the highest one
+
+    def _with_overshoot(self, reason):
+        """The end of the run with the highest power that a gain peak gave at half the level
+        of the frequency before, until the level was lowered: nothing said so (R27-04)."""
+        if self._overshoot is None or reason == self.safety_stop:
+            return reason
+        pw, f, max_p = self._overshoot
+        return ("" if reason.startswith("⚠") else "⚠ ") + (
+            f"{reason}; {fmt_w(pw)} for a moment at {fmt_freq(f)}, where the gain is higher "
+            f"(max. output power {fmt_w(max_p)})")
 
     def _limit_reason(self, p, f):
         """Stop reason when a measured point lies above the Amplifier tab's current limits
@@ -391,6 +432,7 @@ class FreqSweepWorker(PowerSweepWorker):
                 # … nor above the last level where that lies below the 10 mV probe: a very low
                 # Max. output power (review R24-02)
                 vin = min(max(vin / 2, min(PROBE_VRMS, vin)), lim / math.sqrt(2))
+                max_p = c.max_power                 # the limit this step is driven under
                 vin = self._set_drive(dev, vin)
                 f_act = self._set_freq(dev, f)
                 self._settle(dev, settle)
@@ -409,6 +451,19 @@ class FreqSweepWorker(PowerSweepWorker):
                 dead = dead_channels(p, chs, gain * vin)
                 if dead:
                     return self._dead_stop(p, chs, dead, f_act, c.max_power)    # (FFT10-1)
+                # a gain peak: this level may be above Max. output power already. The run goes
+                # on from a lower one and says so at its end; far above it, it ends here
+                # (review R27-04)
+                pw0, max_p = finite_max(p["power"][ch] for ch in chs), max(max_p, c.max_power)
+                if pw0 > max_p * 1.05 and (self._overshoot is None
+                                           or pw0 > self._overshoot[0]):
+                    self._overshoot = pw0, f_act, max_p
+                if pw0 > max_p * OVERSHOOT_STOP:
+                    self.safety_stop = (
+                        f"{fmt_freq(f_act)}: output {fmt_w(pw0)} above the max. output power "
+                        f"{fmt_w(max_p)} (Amplifier tab) at half the level of the frequency "
+                        "before: the gain rises steeply here")
+                    return self.safety_stop
                 g = max(p["v1"][ch] for ch in chs) / vin
                 if g > 0:
                     gain = g
@@ -1297,15 +1352,16 @@ class FreqTab(QWidget):
                     lines.append(f"&nbsp;&nbsp;power {fmt_w(min(pw))} … {fmt_w(max(pw))}")
             else:
                 c_level = self.cfg.level
-                p_ref, lo, hi = bandwidth_edges(self.points, ch)
+                p_ref, lo, hi = bandwidth_range(self.points, ch)
                 if p_ref is None and _around(self.points, ch, 1e3):
                     lines.append("&nbsp;&nbsp;⚠ no −3 dB frequencies: the power at 1 kHz is not "
                                  "known (the level was not found at a frequency next to it)")
                 if p_ref is not None:
                     lines.append(f"&nbsp;&nbsp;{fmt_w(p_ref)} at 1 kHz")
+                    ends = [p["freq"] for p in self.points]
                     lines.append("&nbsp;&nbsp;−3 dB (half power): "
-                                 f"{fmt_freq(lo) if lo else '&lt; ' + fmt_freq(self.points[0]['freq'])}"
-                                 f" … {fmt_freq(hi) if hi else '&gt; ' + fmt_freq(self.points[-1]['freq'])}")
+                                 f"{edge_text(lo, min(ends), False)} … "
+                                 f"{edge_text(hi, max(ends), True)}")
                 low = [p for p in self.points if _below(p, ch)]
                 if low:
                     lines.append(f"&nbsp;&nbsp;above {c_level:g} % from the ramp start at "

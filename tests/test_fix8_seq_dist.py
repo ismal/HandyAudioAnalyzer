@@ -111,7 +111,7 @@ def _fake_bode():
     return FakeBode()
 
 
-@pytest.mark.parametrize("P,gain", [(0.005, 40.0), (1.0, 2000.0)])
+@pytest.mark.parametrize("P,gain", [(0.005, 40.0), (1.0, 1000.0)])    # 6 W of 15 W
 def test_amp8_7_bode_level_raised_by_the_amplitude_box_is_noted(app, P, gain):
     st, seq = _seq()
     try:
