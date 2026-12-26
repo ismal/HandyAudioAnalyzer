@@ -261,11 +261,13 @@ def test_fft10_2_mixed_reasons_are_all_listed(app):
     tab.cfg, tab.mode_of_points = _cfg(mode=1, level=1.0), 1
     tab.points = [
         dict(freq=1e3, pmax=[None, None], below=[None, None], chs=[0], reason="stopped",
-             ramp=[], reached=[2.0, 0.0]),
+             ramp=[], reached=[2.0, 0.0], above=[2.0, None]),
         dict(freq=2e3, pmax=[None, None], below=[None, None], chs=[0],
-             reason="power limit 15 W reached", ramp=[], reached=[15.0, 0.0]),
+             reason="power limit 15 W reached", ramp=[], reached=[15.0, 0.0],
+             above=[15.0, None]),
         dict(freq=4e3, pmax=[None, None], below=[None, None], chs=[0],
-             reason="generator limit 12 V pk reached", ramp=[], reached=[9.0, 0.0])]
+             reason="generator limit 12 V pk reached", ramp=[], reached=[9.0, 0.0],
+             above=[9.0, None])]
     tab._update_summary()
     text = tab.summary.text()
     assert "not reached at 2 frequencies (up to 15 W: power limit, generator limit)" in text, text

@@ -516,6 +516,7 @@ class XYTab(QWidget):
         self.level_label.setText("")
         self.progress.setValue(0)
         self.result = None                # a failed run must not leave the old result to export
+        self.clipped_points = 0
         self.export_btn.setEnabled(False)
         # nor on screen, unmarked, after a failed or stopped new run (review HIS8-4, as
         # FFT4-1); a kept reference is still available through its button
@@ -604,6 +605,8 @@ class XYTab(QWidget):
     # ------------------------------------------------------------------ results
     def _on_result(self, r):
         self.result = r
+        # clipped on the largest range: the test sequence stops on it (review R25-02)
+        self.clipped_points = sum(bool(d["clip"]) for d in r["chans"].values())
         self.export_btn.setEnabled(True)
         self.ref_btn.setEnabled(True)
         self._redraw()

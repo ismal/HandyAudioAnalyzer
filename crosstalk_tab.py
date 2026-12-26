@@ -51,7 +51,8 @@ DIRECTIONS = ["Left → Right", "Right → Left", "HS3 floor"]
 FLOOR_COLOR = "#7f7f7f"
 GEN_FMIN, GEN_FMAX = 1.0, 2e6
 LEVEL_F = 1e3            # frequency of the gain measurement that sets the generator level
-LEVEL_PROBE_VPK = 0.05   # generator level for that measurement
+LEVEL_PROBE_VPK = 0.05   # generator level for that measurement …
+LEVEL_PROBE_GAIN = 100.0  # … lower where a gain up to this could pass Max. output power (R26-03)
 FALSE_MEASURED = 0.00135  # chance that a point of pure noise is called measured (as the FFT tab)
 REPORT_FREQS = (100.0, 1e3, 10e3)
 
@@ -447,7 +448,8 @@ class CrosstalkWorker(QThread):
             if self._load_error:
                 self.status.emit(self._load_error)
                 return
-            probe = min(LEVEL_PROBE_VPK, c.gen_limit)
+            probe = min(LEVEL_PROBE_VPK, c.gen_limit,
+                        math.sqrt(c.max_power * c.load) / LEVEL_PROBE_GAIN)
             if self._stop:               # stopped during the setup above (BIC7-8)
                 self.status.emit("Stopped")
                 return

@@ -1001,7 +1001,10 @@ def test_sh19_4_limit_and_power_in_either_order(bode_step):
     r = b.end()
     assert r["state"] == "check"
     note = r["note"]
-    assert "lowered to 0.141, then 0.02, then 0.01 V pk during the sweep" in note, note
+    # each with its own cause (review R25-07)
+    assert ("lowered to 0.141 V pk (max. output power 0.5 W, load 8 Ω), then 0.02 V pk "
+            "(generator limit 0.02 V pk), then 0.01 V pk (max. output power 0.001 W, load 8 Ω) "
+            "during the sweep") in note, note
     assert "max. output power 0.001 W, load 8 Ω" in note
 
 

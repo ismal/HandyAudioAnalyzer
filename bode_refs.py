@@ -31,6 +31,39 @@ N_SLOTS = 4
 _FREQ_COLS = ("freq_hz", "frequency_hz", "frequency", "freq", "f")
 _GAIN_COLS = ("gain_db", "gain", "magnitude_db", "mag_db", "magnitude", "mag", "db")
 _PHASE_COLS = ("phase_deg", "phase", "phase_degrees", "deg")
+# this program's flags of a point that is not valid (review R26-06)
+_FLAG_COLS = ("clip_ch1", "clip_ch2", "dead_ch1", "trigger_failed")
+_HZ = re.compile(r"(?<![a-z])([kmg]?)hz(?![a-z])")
+
+
+def freq_unit(name):
+    """What to multiply a column's frequencies with, from the unit in its name: 'f (kHz)',
+    'freq_mhz'. MHz is megahertz however it is written (review R26-07)."""
+    m = _HZ.search(name.lower())
+    return {"k": 1e3, "m": 1e6, "g": 1e9}.get(m.group(1), 1.0) if m else 1.0
+
+
+def point_invalid(p, second=False):
+    """Whether a Bode point's trace (second: CH2 of a stereo measurement) is not valid, as on
+    the Bode tab: an input clipped, CH1 had no signal or the trigger failed. A transfer point
+    depends on both inputs."""
+    if p.get("trigger_failed") or p.get("dead_ch1") and not second:
+        return True
+    if p.get("gain2_db") is not None or p.get("mode") == "stereo":
+        return bool(p.get("clip_ch2" if second else "clip_ch1"))
+    return not second and bool(p.get("clip_ch1") or p.get("clip_ch2"))
+
+
+def valid_points(points):
+    """The points with NaN for the values of a trace that is not valid: a hole, as a point
+    without signal leaves, and not a value of the curve (review R26-06)."""
+    out = []
+    for p in points:
+        bad = [k for second, keys in ((False, ("gain_db", "phase_deg")),
+                                      (True, ("gain2_db", "phase2_deg")))
+               if point_invalid(p, second) for k in keys if p.get(k) is not None]
+        out.append({**p, **dict.fromkeys(bad, math.nan)} if bad else p)
+    return out
 
 
 # '.' between groups of three digits, the first digit 1-9 as in si_units._GROUPED: '1.000',
@@ -259,7 +292,9 @@ def load_bode_csv(path):
         first = next(i for i, r in enumerate(rows) if len(r) > 1
                      and all(_looks_numeric(c) for c in r[:2]))
         head = rows[first - 1:first] if first and len(rows[first - 1]) == len(rows[first]) else []
-        return _bode_points(head + rows[first:], delim)
+        # 'Frequency (kHz) Gain (dB)' splits into more names than columns: the unit counts
+        unit = freq_unit(" ".join(rows[first - 1])) if first and not head else 1.0
+        return _bode_points(head + rows[first:], delim, unit)
     for source in (io.StringIO(text, newline=""), lines):
         try:
             found.append(_bode_points(_csv_rows(source, delim), delim))
@@ -284,8 +319,9 @@ def _csv_rows(source, delim):
     return rows
 
 
-def _bode_points(rows, delim):
-    """The points of load_bode_csv from the CSV rows of a file."""
+def _bode_points(rows, delim, unit=1.0):
+    """The points of load_bode_csv from the CSV rows of a file. unit: what the frequencies are
+    multiplied with when no column name says it."""
     if not rows:
         raise ValueError("File is empty.")
     comma_decimal = delim != ","
@@ -332,6 +368,9 @@ def _bode_points(rows, delim):
         pi = pi if pi is not None else filled["p"]
     if fi is None or gi is None:
         raise ValueError("No frequency and gain columns found.")
+    if header and fi < len(header):
+        unit = freq_unit(header[fi])
+    flags = [(k, header.index(k)) for k in _FLAG_COLS if k in header] if header else []
     # a stereo measurement of this program also has CH2 columns and a mode column
     g2 = header.index("gain2_db") if header and "gain2_db" in header else None
     p2 = header.index("phase2_deg") if header and "phase2_deg" in header else None
@@ -356,7 +395,7 @@ def _bode_points(rows, delim):
     out = Points()
     for r in data:
         try:
-            d = {"freq_hz": num(r[fi]), "gain_db": val(r[gi]), "phase_deg": None}
+            d = {"freq_hz": num(r[fi]) * unit, "gain_db": val(r[gi]), "phase_deg": None}
             if pi is not None:
                 try:
                     d["phase_deg"] = val(r[pi])
@@ -378,6 +417,9 @@ def _bode_points(rows, delim):
                     d["phase2_deg"] = val(r[p2])
                 except (ValueError, IndexError):
                     pass
+            for k, i in flags:
+                if i < len(r) and r[i].strip().lower() in ("true", "yes", "1"):
+                    d[k] = True
             if d["freq_hz"] > 0:
                 out.append(d)
         except (ValueError, IndexError):
@@ -573,10 +615,17 @@ class RefSlot(QFrame):
             self._refresh()
 
     # ---- display ----
+    def _count(self):
+        n = sum(point_invalid(p) or p.get("gain2_db") is not None and point_invalid(p, True)
+                for p in self.points)
+        return f"{len(self.points)} points" + (f" ({n} not valid, e.g. clipped: left out)"
+                                               if n else "")
+
     def _refresh(self):
         has = bool(self.points)
+        points = valid_points(self.points)
         for curve, key, dotted in self.curves:
-            pts = [p for p in self.points if p.get(key) is not None]
+            pts = [p for p in points if p.get(key) is not None]
             pen = pg.mkPen(self.color, width=2, style=Qt.DotLine if dotted else Qt.DashLine)
             curve.setData([p["freq_hz"] for p in pts], [p[key] for p in pts], pen=pen)
         self.swatch.setStyleSheet(
@@ -584,7 +633,7 @@ class RefSlot(QFrame):
             "border: 1px solid #555; border-radius: 3px;")
         self.show_box.setText(self.name if has else f"Ref {self.index + 1} (empty)")
         self.show_box.setEnabled(has)
-        self.show_box.setToolTip(f"{len(self.points)} points" if has else "Empty slot")
+        self.show_box.setToolTip(self._count() if has else "Empty slot")
         self.act_export.setEnabled(has)
         self.act_clear.setEnabled(has)
         self._apply_visibility()
@@ -598,10 +647,10 @@ class RefSlot(QFrame):
             curve.setVisible(vis)
         if other:
             self.show_box.setToolTip(
-                f"{len(self.points)} points, measured in {self.mode} mode; hidden while "
+                f"{self._count()}, measured in {self.mode} mode; hidden while "
                 f"{self.view_mode} results are shown")
         elif self.points:
-            self.show_box.setToolTip(f"{len(self.points)} points")
+            self.show_box.setToolTip(self._count())
 
 
 class RefPanel(QWidget):

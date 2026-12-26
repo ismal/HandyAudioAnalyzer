@@ -20,6 +20,7 @@ at the end.
 
 import csv
 import datetime
+import errno
 import html
 import math
 import os
@@ -90,6 +91,20 @@ THUMP_RANGES = ["8", "20", "40", "80"]
 
 def slug(text):
     return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")[:40] or "amplifier"
+
+
+def new_folder(path):
+    """Make a folder that did not exist: path, or path_2, path_3 … when another program window
+    started a sequence on the same amplifier in the same second (review R26-09)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    for k in range(1, 1000):
+        folder = path if k == 1 else f"{path}_{k}"
+        try:
+            os.mkdir(folder)
+            return folder
+        except FileExistsError:
+            continue
+    raise FileExistsError(errno.EEXIST, "Too many folders of this name", path)
 
 
 # dark-theme colour -> the light-theme colour written back for the white report page
@@ -199,6 +214,29 @@ def result_warning(tab, widgets):
         if any("⚠" in t or "clipped" in t.lower() for t in texts):
             return True
     return False
+
+
+def swing_text(m):
+    """The largest swing: a clipped one went further, up or down (review R25-10)."""
+    sign = "" if not m["clip"] else "≤ " if m["peak"] < 0 else "≥ "
+    return f"{sign}{m['peak']:+.3g} V"
+
+
+def thump_power_text(m):
+    return "–" if m["p_peak"] is None else ("≥ " if m["clip"] else "") + fmt_w(m["p_peak"])
+
+
+def thin_out(t, x, n=20000):
+    """At most n points of a long record for a plot, with the lowest and the highest sample of
+    every stretch: each 6th sample alone lost a click of up to 0.4 ms (review R25-11)."""
+    step = 2 * math.ceil(len(x) / n)
+    m = len(x) // step * step
+    if step <= 2:
+        return t, x
+    b = x[:m].reshape(-1, step)
+    i = np.sort(np.stack([b.argmin(axis=1), b.argmax(axis=1)], axis=1), axis=1)
+    i = np.concatenate([(i + step * np.arange(len(b))[:, None]).ravel(), np.arange(m, len(x))])
+    return t[i], x[i]
 
 
 def thump_metrics(xs, fs, load, rng):
@@ -536,6 +574,17 @@ class SequenceTab(QWidget):
                                f"{s.max_power_w():g} W, generator ≤ {s.gen_limit_vpk():g} V pk "
                                "(Amplifier tab)</span>")
 
+    def _bode_power(self):
+        """The power the Bode step's level gives at the gain measured: the generator limit or
+        the amplitude box may have set another level than the test power's. None when no gain
+        was measured: the level is that of the Bode tab, whatever power it gives. The report
+        gave the test power in both cases (review R25-07)."""
+        if self._bode_gain is None or self._bode_level is None:
+            return None
+        p = (self._bode_level * self._bode_gain) ** 2 / (2 * self.setup.load_ohm())
+        # (the box rounds the level: that is the test power still)
+        return self._test_power if abs(p / self._test_power - 1) < 0.05 else p
+
     def _lower_bode_level(self):
         """The running Bode step's level is the lower of the generator limit and, when it was
         levelled from the measured gain, the level for the test power. The Bode tab follows
@@ -571,14 +620,19 @@ class SequenceTab(QWidget):
         if self._bode_note0 is None:
             self._bode_note0 = getattr(self, "_note", "") or ""
             self._bode_lowered = []
-        self._bode_lowered.append(new)
         base = self._bode_note0.lstrip("⚠ ")
         cause = (f"generator limit {lim:g} V pk" if limited else
                  f"max. output power {self.setup.max_power_w():g} W, load {R:g} Ω")
+        self._bode_lowered.append((new, cause))
+        # a level lowered by the generator limit and one by Max. output power each say so:
+        # the last cause stood for all of them (review R25-07)
+        kinds = {c.split(" limit ")[0].split(" power ")[0] for _, c in self._bode_lowered}
+        levels = (", then ".join(f"{a:.3g}" for a, _ in self._bode_lowered)
+                  + f" V pk during the sweep (Amplifier tab: {cause})" if len(kinds) == 1 else
+                  ", then ".join(f"{a:.3g} V pk ({c})" for a, c in self._bode_lowered)
+                  + " during the sweep (Amplifier tab)")
         # '⚠': the points before ran at the higher level, so the step reads 'check'
-        self._note = ("⚠ " + (f"{base}; " if base else "") + "lowered to "
-                      + ", then ".join(f"{a:.3g}" for a in self._bode_lowered)
-                      + f" V pk during the sweep (Amplifier tab: {cause})")
+        self._note = "⚠ " + (f"{base}; " if base else "") + "lowered to " + levels
         if g is not None:
             self._note += f": about {fmt_w((new * g) ** 2 / (2 * R))} from then on"
         if new > vin * 1.02:
@@ -797,7 +851,7 @@ class SequenceTab(QWidget):
         self.folder = os.path.join(settings_store.default_folder(), "reports",
                                    f"{stamp:%Y-%m-%d_%H%M%S}_{slug(name)}")
         try:
-            os.makedirs(self.folder, exist_ok=True)
+            self.folder = new_folder(self.folder)
         except OSError as e:
             QMessageBox.warning(self, "Test sequence", f"Cannot create {self.folder}:\n{e}")
             return
@@ -875,6 +929,9 @@ class SequenceTab(QWidget):
     def _next(self):
         if not self._active:
             return
+        if getattr(self.main, "closing", False) and not self._stopping:
+            self._later(300)            # the question on closing is open (review R26-02)
+            return
         while not self._stopping and self._i < len(self._queue):
             key, title, group, attr, _ = self._queue[self._i]
             if self._is_stuck():        # no rewiring under signal, nor a step (SH22-2, R23-01)
@@ -934,7 +991,8 @@ class SequenceTab(QWidget):
                 " (F12 stops it)")
             self._t_step = time.monotonic()
             self._note = note
-            self._step_power = self._test_power if key in POWER_STEPS else None
+            self._step_power = None if key not in POWER_STEPS else \
+                self._bode_power() if key == "bode" else self._test_power
             pre_status = tab.status.text() if hasattr(tab, "status") else ""
             try:
                 if tab is self.main.bode:
@@ -1146,7 +1204,8 @@ class SequenceTab(QWidget):
                    # the test power this step ran at: a Max. output power lowered later put
                    # its own value on every step of the report (review R24-13)
                    power=None if self._step_power is None else
-                   (self._step_power, min(self._step_power, self._test_power)))
+                   (self._step_power, min(self._step_power, self._bode_power()
+                                          if key == "bode" else self._test_power)))
         self._note, self._step_power = "", None
         no_result = tab is not None and (
             getattr(tab, "last", 0) is None or getattr(tab, "result", 0) is None)
@@ -1274,8 +1333,8 @@ class SequenceTab(QWidget):
                                                                else "") + "</p>")
             if r.get("power"):
                 p0, p1 = r["power"]
-                h.append(f"<p><i>Test power</i>: {p0:g} W" + (
-                    f", lowered to {p1:g} W during the step" if p1 < p0 else "") + "</p>")
+                h.append(f"<p><i>Test power</i>: {fmt_w(p0)}" + (
+                    f", lowered to {fmt_w(p1)} during the step" if p1 < p0 else "") + "</p>")
             if r.get("changed"):
                 h.append("<p>⚠ Changed on the Amplifier tab before the end of this step: "
                          f"{e(r['changed'])}</p>")
@@ -1310,8 +1369,8 @@ class SequenceTab(QWidget):
         rows = []
         into = f" into {th['load']:g} Ω" if th.get("load") else ""    # as the log has it
         for ch, m in enumerate(th["m"]):
-            rows.append(f"<tr><td>CH{ch + 1}</td><td>{'≥ ' if m['clip'] else ''}{m['peak']:+.3g} V"
-                        f"</td><td>{m['t']:.2f} s</td><td>{fmt_w(m['p_peak'])}</td>"
+            rows.append(f"<tr><td>CH{ch + 1}</td><td>{swing_text(m)}"
+                        f"</td><td>{m['t']:.2f} s</td><td>{thump_power_text(m)}</td>"
                         f"<td>{m['dc_end'] * 1e3:+.1f} mV</td></tr>")
         return ("<h2>Power-up thump" + (" · simulated" if th.get("sim") else "")
                 + "</h2><table border='1' cellspacing='0' cellpadding='3'>"
@@ -1428,18 +1487,17 @@ class SequenceTab(QWidget):
               "volt or two) that settles within a second; the rest stays near 0 V.")
         self.plot_caption.setVisible(True)
         t = np.arange(len(r["x"][0])) / r["fs"]
-        step = max(1, len(t) // 20000)
         for ch in (0, 1):
             # the light colour: the theme hook maps it and keeps it as the original, so a
             # later theme switch shows the right one (a mapped colour stayed yellow / cyan
             # in the light theme; review SEQ-5)
-            self.plot.plot(t[::step], r["x"][ch][::step],
+            self.plot.plot(*thin_out(t, r["x"][ch]),
                            pen=pg.mkPen(CH_COLORS[ch], width=1.5),
                            name=f"CH{ch + 1}")
         lines = []
         for ch, m in enumerate(r["m"]):
-            lines.append(f"CH{ch + 1}: largest swing {'≥ ' if m['clip'] else ''}"
-                         f"{m['peak']:+.3g} V at {m['t']:.2f} s, peak {fmt_w(m['p_peak'])} into "
+            lines.append(f"CH{ch + 1}: largest swing {swing_text(m)} at {m['t']:.2f} s, "
+                         f"peak {thump_power_text(m)} into "
                          f"{r['load']:g} Ω, DC after 10 s {m['dc_end'] * 1e3:+.1f} mV"
                          + (" (clipped: use a larger range)" if m["clip"] else ""))
         self._log("<b>Power-up thump</b>" + (" · <b>simulated</b>" if sim else "") + "<br>"

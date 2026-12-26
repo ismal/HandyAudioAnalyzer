@@ -84,7 +84,7 @@ import bode_hs3
 import loop_gain as lg
 import step_analysis as sa
 import theme
-from bode_refs import RefSlot
+from bode_refs import RefSlot, valid_points
 from dut_info import dut_rows
 from hs3_common import HS3_FS_MAX, Aborted, driver_error, probe_factors, wait
 from power_tab import LogAxis
@@ -4089,8 +4089,8 @@ class LoopTab(QWidget):
         """(f, complex H) of the Bode tab's current transfer sweep, or None. lost: also the
         points without a value, as NaN."""
         bt = self.bode_tab
-        f, H = points_t([r for r in (getattr(bt, "results", None) or [])
-                         if "gain2_db" not in r])
+        f, H = points_t(valid_points([r for r in (getattr(bt, "results", None) or [])
+                                      if "gain2_db" not in r]))
         ok = np.isfinite(H)
         if ok.sum() < 2:
             return None
@@ -4319,7 +4319,9 @@ class LoopTab(QWidget):
             return d[0], d[1], "the Bode tab's current sweep"
         slot = bt.refs.slots[idx]
         # the points without a value stay, as NaN: a hole is no line across it (review FL23-6)
-        f, H = points_t([p for p in slot.points if p.get("mode", "transfer") != "stereo"])
+        # and so do clipped ones (review R26-06)
+        f, H = points_t([p for p in valid_points(slot.points)
+                         if p.get("mode", "transfer") != "stereo"])
         if np.isfinite(H).sum() < 2:
             raise ValueError(f"Bode tab Ref {idx + 1} holds no transfer sweep with phase.")
         return f, H, f"Bode Ref {idx + 1}"

@@ -553,6 +553,11 @@ class HwScope:
             gen.amplitude = amp
         if off is not None and not offset_first:
             gen.offset = off
+        if not gen.is_running and self.stop_requested is not None and self.stop_requested():
+            # Stop, other settings or a lower limit came while these were written: no start
+            # at a level that may be above it (review R26-01)
+            self.unfinished = True
+            return dict(on=False)
         gen.output_enable = True
         if not gen.is_running:
             gen.start()
@@ -709,6 +714,13 @@ class ScopeWorker(QThread):
                             no_trig_after = max(0.5, 1.5 * cfg["n"] / cfg["fs"] + 0.2)
                         except Exception:
                             no_trig_after = 0.5
+                        # setting up the inputs takes a while: the generator follows the
+                        # newest settings, and does not start after a Stop (review R26-01)
+                        with self._lock:
+                            newest, now = self._settings, self._version
+                        if self._stop.is_set() or now != ver:
+                            continue
+                        s = newest                      # (a lower limit is no new version)
                     if s.gen_key() != gen_key:
                         # Stop (review BOD10-2) or other generator settings than these
                         # (generator off, a new offset) end an offset ramp. So does a lower

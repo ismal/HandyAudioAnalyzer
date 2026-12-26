@@ -32,7 +32,9 @@ from wiring_sketch import GainSketch
 
 OWNER = "Gain test"
 GEN_MAX_VPK = 12.0                 # the HS3 generator's own maximum
-SAFE_FIRST_RMS = 0.010              # gain test: the first level rises from here (review SEQ4-6)
+SAFE_FIRST_RMS = 0.010              # gain test: the first level rises from here (review SEQ4-6) …
+SAFE_FIRST_GAIN = 100.0             # … or lower where a gain up to this could pass Max. output
+                                    # power with it (review R26-03)
 CH_COLORS = ("#1f77b4", "#d62728")
 REPORT_FONT_SCALE = 1.35          # result table and notes: larger than the setup controls
 F_MIN, F_MAX = 10.0, 100e3         # gain test frequency range
@@ -355,7 +357,8 @@ class GainWorker(QThread):
             # Limits lowered in the meantime are adopted before each step (review LIM6-6).
             self._adopt()
             target_vin = c.level_rms
-            vin = min(target_vin, SAFE_FIRST_RMS, c.gen_limit / math.sqrt(2))
+            vin = min(target_vin, SAFE_FIRST_RMS, c.gen_limit / math.sqrt(2),
+                      math.sqrt(c.max_power * c.load) / SAFE_FIRST_GAIN)
             requested_pk = vin * math.sqrt(2)
             if self._stop:
                 # Stop pressed while the instrument was opening: never start the

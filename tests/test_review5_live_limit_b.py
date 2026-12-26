@@ -248,7 +248,7 @@ def test_crosstalk_worker_lowers_generator_before_next_capture(app, monkeypatch)
 
     monkeypatch.setattr(crosstalk_tab, "SimCrosstalk", HookSim)
     cfg = SimpleNamespace(freqs=[100.0, 200.0, 400.0], direction=0, power=4.0, load=8.0,
-                          gen_limit=12.0, averages=1, resolution=12, simulate=True,
+                          max_power=15.0, gen_limit=12.0, averages=1, resolution=12, simulate=True,
                           mode="transfer", mains=50.0, record_length=2000, periods=20,
                           run=1)
     w = crosstalk_tab.CrosstalkWorker(cfg)

@@ -377,6 +377,13 @@ def thd_unresolved(points, ch, level_pct):
             and any(p.get("thd_limit", (False, False))[ch] for p in points))
 
 
+def power_below_thd(points, ch, level_pct):
+    """The highest power of channel `ch` at which THD was seen to be below level_pct: what
+    '> x' may say when the level was not reached. A clipped record or an upper limit above
+    the level shows nothing (review R25-04). None without such a point."""
+    return max((p for p, t in thd_points(points, ch, level_pct) if t < level_pct), default=None)
+
+
 def power_at_thd(points, ch, level_pct):
     """Output power where the THD of channel `ch` first crosses level_pct (log-log
     interpolation between the two points around it), or None. When the output fell at that
@@ -1623,11 +1630,11 @@ class PowerTab(QWidget):
                     # "< start" only when no point lies below the level: it also stood where
                     # the output fell as THD passed the level (review DS19-3), and where there
                     # was no THD at all (review DPF3-1)
-                    # finite_max: a point that lost this channel (no signal, FFT9-2) is NaN
+                    top = power_below_thd(pts, ch, lvl)
                     vals.append(fmt_w(pw) if pw else "–" if not thd_points(pts, ch) else
                                 "< start" if power_below_start(pts, ch, lvl) else
                                 "noise" if thd_unresolved(pts, ch, lvl) else
-                                f"> {fmt_w(finite_max(p['power'][ch] for p in pts))}")
+                                f"> {fmt_w(top)}" if top else "clipped")
                 rows.append((fmt_freq(f), ch, vals))
         self.summary.setRowCount(len(rows))
         for i, (f, ch, vals) in enumerate(rows):

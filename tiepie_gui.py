@@ -1879,7 +1879,10 @@ class MainWindow(QMainWindow):
         return self._write(self.settings_file)
 
     def save_settings_as(self):
-        os.makedirs(settings_store.default_folder(), exist_ok=True)
+        try:
+            os.makedirs(settings_store.default_folder(), exist_ok=True)
+        except OSError:                 # not there now (a network or cloud folder): another
+            pass                        # one can be chosen in the dialog (review R25-12)
         path, _ = QFileDialog.getSaveFileName(self, "Save settings as",
                                               settings_store.suggested_name(),
                                               "Settings (*.xml)")
@@ -2027,15 +2030,26 @@ class MainWindow(QMainWindow):
         box.setIcon(QMessageBox.Information)
         box.exec()
 
+    closing = False                     # the question on closing is open
+
     def closeEvent(self, e):
         """Ask every running measurement to stop at once, then keep the event loop
         running ("Stopping measurements…") until all workers have finished, so each
         one switches the generator off and gives the HS3 back before the program ends.
         One that has still not finished after the wait: asks before quitting (SH9-2)."""
         if self._close_deadline is None:
-            if not self._offer_save("Close " + app_info.NAME):
-                e.ignore()
-                return
+            # an error in the question left the event accepted: the window went and the
+            # measurement ran on (review R25-12)
+            e.ignore()
+            # a sequence starts no further step while the question is open; the one running
+            # goes on, as Cancel leaves everything as it was (review R26-02)
+            self.closing = True
+            try:
+                if not self._offer_save("Close " + app_info.NAME):
+                    return
+            finally:
+                self.closing = False
+            e.accept()
             self._close_deadline = time.monotonic() + 30
             self.stop_all()
         tabs = self._measuring_tabs()

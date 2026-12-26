@@ -38,7 +38,7 @@ import time
 import numpy as np
 
 from hs3_common import (CAPTURE_GRACE_S, GENERATOR_STUCK, HS3_FS_MAX, Aborted, close_instrument,
-                        generator_stuck, halt, hw_range, note_serial, probe_factors, real_limits)
+                        generator_off, generator_stuck, halt, hw_range, note_serial, probe_factors, real_limits)
 from si_units import fmt_freq
 
 
@@ -276,6 +276,10 @@ class HS3:
             # valid without any trigger.
             scp.trigger.timeout = 0
 
+            # one still running (a switch-off that failed before) goes off before anything
+            # is written to it, or the instrument is not used (review R25-08)
+            if not generator_off(self.gen):
+                raise RuntimeError(GENERATOR_STUCK)
             self.gen.signal_type = libtiepie.ST_SINE
             self.gen.offset = 0
         except Exception:

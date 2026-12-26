@@ -208,6 +208,8 @@ class HS3Scope(_Base):
             ch.coupling = lt.CK_DCV
             ch.trigger.enabled = False
         scp.trigger.timeout = 0                 # no trigger: capture starts at once
+        if not generator_off(self.gen):         # before anything is written (review R25-08)
+            raise RuntimeError(GENERATOR_STUCK)
         self.gen.signal_type = lt.ST_SINE
         self.gen.offset = 0
 

@@ -44,7 +44,8 @@ from power_tab import (CHANNEL_CHOICES, EXPANDING, FOLLOW_FRAC, FOLLOW_MIN, LIMI
                        SimAmp, check_band, check_band_low, dead_channels, finite_max,
                        fmt_pct, fmt_pct_axis, fmt_w, hum_share, mains_bins,
                        no_signal_reason, no_thd_stop, nominal_acquisition,
-                       power_at_thd, power_below_start, over_power, thd_unresolved)
+                       power_at_thd, power_below_start, power_below_thd, over_power,
+                       thd_unresolved)
 from si_units import fmt_freq, parse_freq
 from thd_tab import CH_COLORS, NOMINAL_RATES, Hs3Backend
 
@@ -173,24 +174,38 @@ def fmt_run_powers(lo, hi, fmt=None):
     return f"{lo:g} W" if math.isclose(lo, hi, rel_tol=1e-9) else f"{lo:g}–{hi:g} W"
 
 
+BOUND_TOL = 1.1         # a bound this close to the line between two points does not refute it
+
+
 def bandwidth_edges(points, ch, ref_f=1e3, drop=0.5):
     """Lowest and highest frequency where the power at the THD level is still `drop` (−3 dB)
     of its value at ref_f (interpolated in log-log). Returns (p_ref, f_lo, f_hi); f_lo / f_hi
     None when the power does not fall that far inside the sweep.
     A frequency whose THD was above the level from the ramp's first point (p["below"]: the
     power at the level is below that) counts when that bound is already under the −3 dB
-    power: the edge then lies before it (review DPF-3); a higher bound says nothing."""
+    power: the edge then lies before it (review DPF-3); a higher bound says nothing.
+    p_ref is None too when a frequency between the two points around ref_f shows, with such a
+    bound or with a power that did not reach the level, that the line between them is wrong
+    there (review R26-05)."""
     real = sorted((p["freq"], p["pmax"][ch]) for p in points
                   if p["pmax"][ch] is not None and p["pmax"][ch] > 0)
     if len(real) < 2 or not real[0][0] <= ref_f <= real[-1][0]:
         return None, None, None
     p_ref = 10 ** float(np.interp(math.log10(ref_f), np.log10([p[0] for p in real]),
                                   np.log10([p[1] for p in real])))
+    left = max(f for f, _ in real if f <= ref_f)
+    right = min(f for f, _ in real if f >= ref_f)
+    for p in points:
+        if p["pmax"][ch] is None and left < p["freq"] < right:
+            line = 10 ** float(np.interp(math.log10(p["freq"]), np.log10([f for f, _ in real]),
+                                         np.log10([v for _, v in real])))
+            top, least = _below(p, ch), _above(p, ch) or 0
+            if top and top * BOUND_TOL < line or not top and least > line * BOUND_TOL:
+                return None, None, None
     bounds = [(p["freq"], _below(p, ch)) for p in points
               if p["pmax"][ch] is None and _below(p, ch) and _below(p, ch) <= p_ref * drop]
-    pts = sorted(real + bounds)
-    lf = np.log10([p[0] for p in pts])
-    lp = np.log10([p[1] for p in pts])
+    pts = [(math.log10(f), math.log10(p)) for f, p in sorted(real + bounds)]
+    ref = (math.log10(ref_f), math.log10(p_ref))
     target = math.log10(p_ref * drop)
 
     def cross(seq):
@@ -199,10 +214,23 @@ def bandwidth_edges(points, ch, ref_f=1e3, drop=0.5):
                 return 10 ** (fa + (target - pa) * (fb - fa) / (pb - pa))
         return None
 
-    i_ref = int(np.searchsorted(lf, math.log10(ref_f)))
-    up = list(zip(lf[i_ref:], lp[i_ref:]))
-    down = list(zip(lf[:i_ref + 1][::-1], lp[:i_ref + 1][::-1]))
+    # both start at the reference itself: a fall between it and the next point was missed
+    # (review R26-04)
+    up = [ref] + [q for q in pts if q[0] > ref[0]]
+    down = [ref] + [q for q in pts[::-1] if q[0] < ref[0]]
     return p_ref, cross(down), cross(up)
+
+
+def _around(points, ch, f):
+    """Whether channel ch has a power at the level on both sides of f."""
+    fs = [p["freq"] for p in points if p["pmax"][ch]]
+    return len(fs) >= 2 and min(fs) <= f <= max(fs)
+
+
+def _above(p, ch):
+    """Power bandwidth point: the level was not reached -> the highest power at which THD was
+    seen to be below it (the power at the level is above it), else None."""
+    return (p.get("above") or (None, None))[ch]
 
 
 def _below(p, ch):
@@ -656,12 +684,17 @@ class FreqSweepWorker(PowerSweepWorker):
                     below[ch] = power_below_start(self._ramp, ch, c.level)
             last = self._ramp[-1] if self._ramp else None
             # no_signal: the channels without signal that ended the ramp; finite_max: a
-            # step that lost such a channel holds NaN for it (review FFT9-2)
+            # step that lost such a channel holds NaN for it (review FFT9-2). above: the
+            # highest power that shows a THD below the level, where it was not reached: a
+            # clipped record or an upper limit above the level shows none (review R25-04)
             self.point.emit(dict(freq=last["freq"] if last else f, pmax=pmax, below=below,
                                  noise=[ch in chs and thd_unresolved(self._ramp, ch, c.level)
                                         for ch in (0, 1)],
                                  chs=chs, reason=reason, ramp=self._ramp,
                                  no_signal=list(self.dead_chs),
+                                 above=[power_below_thd(self._ramp, ch, c.level)
+                                        if ch in chs and pmax[ch] is None else None
+                                        for ch in (0, 1)],
                                  reached=[finite_max((q["power"][ch] for q in self._ramp),
                                                      default=0)
                                           if ch in chs else None for ch in (0, 1)]))
@@ -1265,6 +1298,9 @@ class FreqTab(QWidget):
             else:
                 c_level = self.cfg.level
                 p_ref, lo, hi = bandwidth_edges(self.points, ch)
+                if p_ref is None and _around(self.points, ch, 1e3):
+                    lines.append("&nbsp;&nbsp;⚠ no −3 dB frequencies: the power at 1 kHz is not "
+                                 "known (the level was not found at a frequency next to it)")
                 if p_ref is not None:
                     lines.append(f"&nbsp;&nbsp;{fmt_w(p_ref)} at 1 kHz")
                     lines.append("&nbsp;&nbsp;−3 dB (half power): "
@@ -1290,11 +1326,12 @@ class FreqTab(QWidget):
                         and not _below(p, ch) and p.get("reason") != "stopped"
                         and not str(p.get("reason", "")).startswith("No signal")]
                 if miss:
-                    top = max(p["reached"][ch] or 0 for p in miss)
+                    top = max(_above(p, ch) or 0 for p in miss)
+                    shown = (f"up to {fmt_w(top)}: " if top else "no point tells: ")
                     # the reasons the ramps really ended (FFT9-5, FFT10-2)
                     why = ", ".join(dict.fromkeys(miss_cause(p, ch) for p in miss))
                     lines.append(f"&nbsp;&nbsp;⚠ {c_level:g} % not reached at {len(miss)} "
-                                 f"frequencies (up to {fmt_w(top)}: {why})")
+                                 f"frequencies ({shown}{why})")
         h2 = [p["freq"] for p in self.points
               if mode == 0 and any(h2_only(p, ch) for ch in p["chs"])]
         if h2:                                                          # (review DS19-1)
@@ -1376,7 +1413,8 @@ class FreqTab(QWidget):
                                                else "–" if p.get("no_signal")
                                                else "not known (noise)"
                                                if p.get("noise", (0, 0))[ch]
-                                               else f"> {fmt_w(p['reached'][ch] or 0)}"))
+                                               else f"> {fmt_w(_above(p, ch))}"
+                                               if _above(p, ch) else "not known (clipped)"))
         text = "   ".join(parts)
         self.cursor.setText(text)               # kept for compatibility, not shown
         self._hovering = True                   # the nearest-point readout takes the key line
@@ -1432,14 +1470,16 @@ class FreqTab(QWidget):
                                         "yes" if hum_marked(p, ch) else "no"])
                 else:
                     # level_below_w: THD above the level from the ramp's first point on; the
-                    # power at the level is below this
+                    # power at the level is below this. level_above_w: not reached, and THD
+                    # still below the level at this power
                     w.writerow(["freq_hz", "channel", "power_at_level_w", "level_below_w",
-                                "highest_power_w", "ramp_end"])
+                                "level_above_w", "highest_power_w", "ramp_end"])
                     for p in self.points:
                         for ch in p["chs"]:
                             w.writerow([p["freq"], f"CH{ch + 1}",
                                         p["pmax"][ch] if p["pmax"][ch] else "",
-                                        _below(p, ch) or "", p["reached"][ch], p["reason"]])
+                                        _below(p, ch) or "", _above(p, ch) or "",
+                                        p["reached"][ch], p["reason"]])
         except OSError as e:
             QMessageBox.warning(self, "Save failed", f"Could not write {path}:\n{e}")
             return

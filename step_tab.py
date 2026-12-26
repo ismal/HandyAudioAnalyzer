@@ -188,6 +188,15 @@ class StepHS3(bode_hs3.HS3):
         g.frequency = f
         if kind == "Square":
             g.symmetry = 0.5
+        return self._go(amplitude)
+
+    def _go(self, amplitude):
+        """Start the generator set up above, unless Stop came meanwhile: the tone before is
+        ramped down first and a waveform is uploaded, and the check before the call did not
+        see a Stop during that (review R25-01)."""
+        g = self.gen
+        if self.should_stop is not None and self.should_stop():
+            raise Aborted
         g.amplitude = amplitude
         g.offset = 0
         g.output_enable = True
@@ -201,11 +210,7 @@ class StepHS3(bode_hs3.HS3):
         g.frequency_mode = lt.FM_SAMPLERATE
         g.frequency = fa
         g.set_data(array.array("f", np.asarray(buf, dtype=np.float32)))
-        g.amplitude = amplitude
-        g.offset = 0
-        g.output_enable = True
-        g.start()
-        return float(g.frequency)
+        return self._go(amplitude)
 
 
 class SimStep:
@@ -2068,6 +2073,7 @@ class StepTab(QWidget):
         self.level_label.setText("")
         self.progress.setValue(0)
         self.result = None                # a failed run must not leave the old result to export
+        self.clipped_points = 0
         self.export_btn.setEnabled(False)
         # nor on screen, unmarked, after a failed or stopped new run (review HIS8-4, as
         # FFT4-1): plots, summary and key go; the stored references stay
@@ -2169,6 +2175,9 @@ class StepTab(QWidget):
     # ------------------------------------------------------------------ results
     def _on_result(self, r):
         self.result = r
+        # clipped on the largest range: the test sequence stops on it (review R25-02)
+        self.clipped_points = sum(bool(d.get("clip")) for d in r["chans"].values()) \
+            if r["mode"] == 0 else 0
         self.export_btn.setEnabled(True)
         self._update_ref_buttons()
         if r["mode"] == self.mode.currentIndex():

@@ -283,10 +283,16 @@ def open_stuck():
     devs = []
     for item in lt.device_list:
         serial = item.serial_number
-        if serial in _stuck and item.can_open(lt.DEVICETYPE_GENERATOR):
+        if serial not in _stuck:
+            continue
+        try:                            # one in use or gone must not keep the next one on
+            if not item.can_open(lt.DEVICETYPE_GENERATOR):          # (review R25-09)
+                continue
             gen = item.open_generator()
-            note_serial(gen, serial)
-            devs.append(SimpleNamespace(gen=gen, scp=None, serial=serial))
+        except Exception:
+            continue
+        note_serial(gen, serial)
+        devs.append(SimpleNamespace(gen=gen, scp=None, serial=serial))
     return _StuckGenerators(devs)
 
 

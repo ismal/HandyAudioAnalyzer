@@ -285,6 +285,13 @@ def _ring_bins(e, dt, zeta_max=1.0):
     return w, w * z / math.sqrt(1 - z * z)
 
 
+def _middle(y2, e0, h):
+    """The level in the later half of a plateau of h samples from e0. NaN when edges found in
+    noise lie so close that it holds no sample (an open input; review R26-08)."""
+    v = y2[int(e0 + 0.5 * h):int(e0 + 0.95 * h)]
+    return float(np.median(v)) if len(v) else math.nan
+
+
 def _plateau(y2, e0, e1, use_line, ring=None, curve=True, at=0.2, tau_min=PLATEAU_TAU_MIN,
              edge=0.0, settle=False):
     """Level of the plateau between edges e0 and e1 as a function of the index, whether the
@@ -318,7 +325,7 @@ def _plateau(y2, e0, e1, use_line, ring=None, curve=True, at=0.2, tau_min=PLATEA
     at PLATEAU_TAU_MIN (review DSP9-2)."""
     h = e1 - e0
     if not use_line:
-        v = float(np.median(y2[int(e0 + 0.5 * h):int(e0 + 0.95 * h)]))
+        v = _middle(y2, e0, h)
         return (lambda i: np.full(np.shape(i), v) if np.ndim(i) else v), False, math.inf
     start = max(at * h, min(EDGE_SETTLE * edge, RING_START_MAX * h))
     if ring is not None:
@@ -1044,8 +1051,8 @@ def square_metrics(y, period_s):
             clip_ring, fast = 1 / (2 * n * dt), False
             for e in (r, f):
                 e.update(ring_hz=None, zeta=None, slow=False)
-    hi = float(np.median(y2[int(e_r + 0.5 * (e_f - e_r)):int(e_r + 0.95 * (e_f - e_r))]))
-    lo = float(np.median(y2[int(e_f + 0.5 * (m - e_f + e_r)):int(e_f + 0.95 * (m - e_f + e_r))]))
+    hi = _middle(y2, e_r, e_f - e_r)
+    lo = _middle(y2, e_f, m - e_f + e_r)
     tilt = 0.5 * (r["tilt"] + f["tilt"]) if tilt_ok else None
     f_l = None
     if fast:

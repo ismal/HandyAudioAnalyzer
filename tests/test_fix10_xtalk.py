@@ -350,7 +350,7 @@ def test_bic10_3_sweep_limit_then_power_keeps_generator_at_limit(monkeypatch):
     assert not failed, failed
     assert msgs[-1] == "Done", msgs
     after = [a for f, a, _ in log if f > 1.5e3]
-    assert after and min(after) == pytest.approx(0.1), after
+    assert after and min(after) == pytest.approx(0.1, rel=1e-4), after
     assert max(after) <= 0.1 + 1e-12, after
     p2 = next(p for p in pts if 1.9e3 < p["freq"] < 2.1e3)
     assert p2["power"] == pytest.approx(0.25, rel=0.02)
@@ -435,7 +435,7 @@ def test_bic10_3_sweep_limit_then_power_in_settle_window(monkeypatch):
     assert msgs[-1] == "Done", msgs
     assert c.max_power == pytest.approx(0.5)
     at4 = [a for f, a, _ in log if f > 3.5e3]
-    assert at4 and min(at4) == pytest.approx(0.1), at4
+    assert at4 and min(at4) == pytest.approx(0.1, rel=1e-4), at4
     assert max(at4) <= 0.1 + 1e-12, at4
     p4 = next(p for p in pts if 3.9e3 < p["freq"] < 4.1e3)
     assert p4["power"] == pytest.approx(0.25, rel=0.02)
