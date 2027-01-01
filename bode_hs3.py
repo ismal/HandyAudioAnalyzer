@@ -79,6 +79,7 @@ RESULT_KEY_ORDER = (
     "mode",
     "calibrated", "cal_range_differs", "cal_probe_differs",
     "aliased", "trigger_timeouts", "trigger_failed", "cal_incomplete",
+    "noise_only_ch1", "noise_only_ch2",
 )
 
 
@@ -406,6 +407,7 @@ class Simulated:
         self.amp = 1.0
         self.rng_v = [8.0, 8.0]
         self.stereo = False
+        self.dc = (0.0, 0.0)              # V DC on the inputs
         self.should_stop = None
 
     def set_generator_trigger(self, on):
@@ -473,7 +475,7 @@ class Simulated:
         out = []
         for ch, x in enumerate((x1, x2)):
             r = self.rng_v[ch]
-            x = x + self.rng.normal(0, self.noise, n)
+            x = x + self.rng.normal(0, self.noise, n) + self.dc[ch]
             if self.hum:
                 x = x + self.hum * sum(a * np.cos(2 * np.pi * k * self.mains * tm + p)
                                        for k, a, p in SIM_HUM)
@@ -490,6 +492,7 @@ class Simulated:
 # --------------------------------------------------------------------------- #
 CLIP_FRACTION = 0.99       # a peak this close to full scale counts as clipped
 HUM_AVERAGES = 8           # captures averaged when f can't be separated from mains hum
+DROPOUT = 5.0              # … a capture so far above it beside one below: the signal went
 DEAD_INPUT_SIGMAS = 8.0    # |CH1 phasor| below this many fit standard errors: dead input
 TIMEOUT_RETRIES = 4        # stereo: timed-out captures skipped, with this many retries
 MIN_VALID_FRACTION = 0.5   # stereo: fewer valid captures than this of n_avg -> invalid
@@ -618,6 +621,26 @@ def measure_point(dev, f, args, rng_state):
             break
 
     clip = [False, False]
+    silent = [0, 0]                         # captures with nothing but noise at CH1, CH2
+    best = [0.0, 0.0]                       # the clearest one, against that limit
+
+    def fit(x1, x2):
+        """Both phasors and CH1's residual; counts a channel with no signal (OD25-7)."""
+        (p1, s1), (p2, s2) = (_fit_sine(x, fs_act, f, hum) for x in (x1, x2))
+        for ch, (p, s) in enumerate(((p1, s1), (p2, s2))):
+            least = max(DEAD_INPUT_SIGMAS * s * math.sqrt(2.0 / max(len(x1), 1)),
+                        1e-9 * max(float(rng_state[ch]), 1e-12))
+            silent[ch] += abs(p) <= least
+            best[ch] = max(best[ch], abs(p) / least)
+        return p1, p2, s1
+
+    def noise_only(r):
+        """The captures of a point in which a channel had no signal: a dead channel or a lead
+        off, or one that comes and goes, whose averaged level is too low (review OD25-7).
+        A weak signal near the limit in every capture is neither."""
+        r.update({f"noise_only_ch{ch + 1}": int(n) for ch, n in enumerate(silent)
+                  if n and (n >= r["captures"] or best[ch] > DROPOUT)})
+        return r
 
     def check_clip(x1, x2):
         for ch, x in enumerate((x1, x2)):
@@ -655,8 +678,7 @@ def measure_point(dev, f, args, rng_state):
 
     hum, near = hum_terms(f, fs_act, n, mains, getattr(args, "mains_cleared", False))
     check_clip(x1, x2)
-    p1, sigma1 = _fit_sine(x1, fs_act, f, hum)
-    p2 = sine_fit(x2, fs_act, f, hum)
+    p1, p2, sigma1 = fit(x1, x2)
     if stereo:
         # the generator-period trigger jitters by up to a sample: average more captures
         # when a sample is a larger part of a period (f/fs), and near mains hum
@@ -686,14 +708,13 @@ def measure_point(dev, f, args, rng_state):
                 if getattr(dev, "last_timeout", False):
                     timeouts += 1
                     continue
-                valid.append((_fit_sine(x1, fs_act, f, hum)[0],
-                              sine_fit(x2, fs_act, f, hum)))
+                valid.append(fit(x1, x2)[:2])
             if not again:
                 break
             fs_act, x1, x2 = first_capture()
             check_clip(x1, x2)
-            p1 = _fit_sine(x1, fs_act, f, hum)[0]
-            p2 = sine_fit(x2, fs_act, f, hum)
+            silent[:] = 0, 0
+            p1, p2, _ = fit(x1, x2)
         need = max(1, int(math.ceil(n_avg * MIN_VALID_FRACTION)))
         failed = len(valid) < need
         # average magnitudes and circular phases separately: averaging phasors of
@@ -737,7 +758,7 @@ def measure_point(dev, f, args, rng_state):
         }
         if failed:
             r["trigger_failed"] = True
-        return r
+        return noise_only(r)
 
     def ratio(p1, p2):
         return p2 / p1 if abs(p1) > 0 else complex(0.0)
@@ -754,16 +775,15 @@ def measure_point(dev, f, args, rng_state):
                 again = True
                 break
             check_clip(x1, x2)
-            q1 = _fit_sine(x1, fs_act, f, hum)[0]
-            q2 = sine_fit(x2, fs_act, f, hum)
+            q1, q2, _ = fit(x1, x2)
             H += ratio(q1, q2)
             vin, vout = vin + abs(q1), vout + abs(q2)
         if not again:
             break
         fs_act, x1, x2 = first_capture()
         check_clip(x1, x2)
-        p1, sigma1 = _fit_sine(x1, fs_act, f, hum)
-        p2 = sine_fit(x2, fs_act, f, hum)
+        silent[:] = 0, 0
+        p1, p2, sigma1 = fit(x1, x2)
     H, vin, vout = H / n_avg, vin / n_avg, vout / n_avg
     # a dead / disconnected CH1 gives only the fit's noise: do not turn it into a huge
     # random ratio (or the old fixed -240 dB phasor) (DSP7-10)
@@ -786,7 +806,7 @@ def measure_point(dev, f, args, rng_state):
             "aliased": f > fs_act / 2,
             "dead_ch1": True,
         }
-    return {
+    return noise_only({
         "freq_hz": f,
         "gain_db": gain_db(H),
         "phase_deg": math.degrees(np.angle(H)),
@@ -801,7 +821,7 @@ def measure_point(dev, f, args, rng_state):
         # above half the sample rate: measured through aliasing (both channels alike, so
         # the ratio holds), but not resolved - a 12-bit sweep is the better measurement
         "aliased": f > fs_act / 2,
-    }
+    })
 
 
 def sweep(dev, args):
@@ -838,13 +858,14 @@ def sweep(dev, args):
 
 def save_csv(results, path, comments=()):
     """Results as CSV; `comments`: rows written first ('# Device', …). The columns are every
-    key that occurs in any surviving result, globally in RESULT_KEY_ORDER (then unknown
-    keys in first-seen order). Dead-input points are left out (DSP7-10)."""
-    rows = [r for r in results if not r.get("dead_ch1")]
-    key_rows = rows if rows else results
-    present = {k for r in key_rows for k in r}
+    key that occurs in any result, globally in RESULT_KEY_ORDER (then unknown keys in
+    first-seen order). A dead input or a failed trigger leaves empty cells, not "nan": the
+    point stays in the file as a gap (review FL24-6)."""
+    rows = [{k: "" if isinstance(v, float) and not math.isfinite(v) else v
+             for k, v in r.items()} for r in results]
+    present = {k for r in rows for k in r}
     keys = [k for k in RESULT_KEY_ORDER if k in present]
-    for r in key_rows:
+    for r in rows:
         keys += [k for k in r if k not in keys]
     with open(path, "w", newline="", encoding="utf-8") as fh:
         csv.writer(fh).writerows(comments)

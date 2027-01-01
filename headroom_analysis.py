@@ -247,38 +247,57 @@ def valid(points, ch):
                   key=lambda p: p["vin"])
 
 
-def power_at(points, ch, thr):
-    """Power (W) of channel ch where THD first reaches thr (%): log-log interpolation between
-    the last point below and the first at or above it, the points taken in order of drive.
-    None when no point reaches thr, or the first one already does (no point below)."""
+def crossing(points, ch, thr):
+    """The two neighbouring points (in order of drive) between which THD rises through thr (%):
+    the last such pair. At low power crossover distortion or noise can be above thr as well,
+    and that is not clipping (review DS25-3). None without a point below and one above it."""
     pts = valid(points, ch)
-    for k, p in enumerate(pts):
-        d = p["ch"][ch]
-        if d["thd"] >= thr:
-            if k == 0:
-                return None
-            a = pts[k - 1]["ch"][ch]
-            if not (a["thd"] > 0 and a["p"] > 0 and d["p"] > 0):
-                return None
-            la, lb = math.log(a["thd"]), math.log(d["thd"])
-            if lb <= la:
-                return d["p"]
-            u = (math.log(thr) - la) / (lb - la)
-            return float(math.exp(math.log(a["p"]) + u * (math.log(d["p"]) - math.log(a["p"]))))
+    for a, b in zip(pts[-2::-1], pts[:0:-1]):
+        if a["ch"][ch]["thd"] < thr <= b["ch"][ch]["thd"]:
+            return a, b
     return None
+
+
+def power_at(points, ch, thr):
+    """Power (W) of channel ch where THD reaches thr (%) by clipping (crossing()): log-log
+    interpolation between the point below and the one at or above it. None without one."""
+    pair = crossing(points, ch, thr)
+    if pair is None:
+        return None
+    a, d = (p["ch"][ch] for p in pair)
+    if not (a["thd"] > 0 and a["p"] > 0 and d["p"] > 0):
+        return None
+    la, lb = math.log(a["thd"]), math.log(d["thd"])
+    if lb <= la:
+        return d["p"]
+    u = (math.log(thr) - la) / (lb - la)
+    return float(math.exp(math.log(a["p"]) + u * (math.log(d["p"]) - math.log(a["p"]))))
 
 
 def bracket(points, ch, thr):
-    """(vin below, vin at/above) around the first crossing of thr for channel ch, or None."""
-    pts = valid(points, ch)
-    for k, p in enumerate(pts):
-        if p["ch"][ch]["thd"] >= thr:
-            return (pts[k - 1]["vin"], p["vin"]) if k else None
-    return None
+    """(vin below, vin at/above) around the crossing of thr for channel ch, or None."""
+    pair = crossing(points, ch, thr)
+    return None if pair is None else (pair[0]["vin"], pair[1]["vin"])
 
 
 def crossed(points, ch, thr):
-    return any(p["ch"][ch]["thd"] >= thr for p in valid(points, ch))
+    return crossing(points, ch, thr) is not None
+
+
+FALLING = 0.97                 # THD lower than this part of the last level's: it falls
+
+
+def higher(points, ch, thr):
+    """Without a crossing yet: does a higher level promise one? "below": THD is below thr.
+    "falls": above it, but falling with the level (crossover distortion), or only one level is
+    known. "": it rises, so the crossing, if any, lies lower down (review DS25-3)."""
+    pts = valid(points, ch)
+    if not pts:
+        return ""
+    last = pts[-1]["ch"][ch]["thd"]
+    if last < thr:
+        return "below"
+    return "falls" if len(pts) < 2 or last < FALLING * pts[-2]["ch"][ch]["thd"] else ""
 
 
 def headroom_db(p_burst, p_cont):

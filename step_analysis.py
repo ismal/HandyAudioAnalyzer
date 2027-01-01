@@ -521,6 +521,8 @@ def _bent(y2, e_r, e_f, m, claim, all_):
         h = b - a
         # (ringing that the exponential took for a decay of all of it is over early)
         i0, i1, i2 = (int(a + q * h) for q in (0 if all_ else BENT_RING[2], 0.5, 0.95))
+        if i1 - i0 < 1 or i2 - i1 < 2:           # edges of noise, next to each other (SQ25-2)
+            return False
         v = s * y2[i0:i2]
         c = np.polyfit(np.arange(i1 - i0, i2 - i0), v[i1 - i0:], 1)
         fall -= 0.45 * h * c[0]

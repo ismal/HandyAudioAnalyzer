@@ -77,10 +77,14 @@ QUIET_DB = -20.0          # quiet tone re the power limit
 OVERDRIVES = (0, 6, 12, 20)
 RERANGE_MAX = 3            # a round whose captures clip is measured again on the next range, at
                            # most this many times (review SQ22-2)
-CLIMB = 3.0              # _climb(): the drive goes up at most x this between two gain readings,
-CLIMB_AGAIN = 10         # (a limit raised during the climb is followed so many times)
-CLIMB_LAST = 1.5         # and x this in the last step to the level;
-CLIMB_TRIM = (1.02, 1.3) # there a gain this much higher lowers the drive (more: a wrong gain)
+CLIMB = 2.0              # _climb(): the drive goes up at most x this between two gain readings,
+CLIMB_TRIES = 40         # (readings in all, also of a limit raised during the climb)
+CLIMB_LAST = 1.3         # and x this in the last steps to the level,
+CLIMB_TOL = 0.01         # until the output is this near to the one wanted (x2, x3 … later);
+CLIMB_SLOPE = 0.04       # a step at least this large tells how steeply the output rises;
+CLIMB_FLAT = 0.7         # an output that rises by less than this share of the drive's dB clips
+CLIMB_LOWER = 0.9        # a level this far below the one climbed to has a gain of its own
+CLIMB_TRIM = 1.02        # a gain this much above the probe's is shown instead of it
 BURSTS_MS = (20, 50, 100)
 GRID_PROBE_MIN = 10.0     # CH1 at the grid: probe factor needed (−40 V ± 50 V, 1 MΩ input)
 GRID_NOISE = 0.02         # simulated grid: V rms of noise (as tests/test_grid_block.py)
@@ -357,6 +361,10 @@ class SimStep:
 # --------------------------------------------------------------------------- #
 # Worker
 # --------------------------------------------------------------------------- #
+def yes_no(flag):
+    return "yes" if flag else "no"
+
+
 class StepWorker(QThread):
     status = Signal(str)
     progress = Signal(int, int)
@@ -377,6 +385,9 @@ class StepWorker(QThread):
         self._burst_gain = None          # Overload recovery bursts: the gain (HIS9-3)
         self._gain_shown = None          # Square: the midband gain shown (HIS10-1)
         self._power_share = 1.0          # Square: _level_cap (TS19-3)
+        # _climb, _follow_up: the last drive read, the largest gain of the run, the slope and
+        # the output there
+        self._climbed = 0.0, 0.0, None, 0.0
         self._stage = None               # Overload recovery: _stage_od (SQ21-4)
 
     def stop(self):
@@ -481,7 +492,7 @@ class StepWorker(QThread):
         With force (a round/decision start) a raised limit is followed too."""
         c = self.cfg
         self._adopt_limit()
-        new = min(self._level_cap() / gain, c.gen_limit)
+        new = min(self._drive_to(self._level_cap(), gain), c.gen_limit)
         if new < amp:
             amp = new
             self._lower_if_above(dev, amp)
@@ -616,6 +627,13 @@ class StepWorker(QThread):
         self._check_output_power(v, top, square, advice="The generator is down to "
                                  f"{driven * 1e3:.2g} mV pk already: turn the volume down.")
 
+    @staticmethod
+    def _quiet(probe):
+        """The output V pk below which there is hardly any signal at the first level: 2 mV
+        at its usual 50 mV, less where that level is lower (a small Max. output power; a right
+        wiring was refused at 10 mW into 2 ohm, review SQ24-5), never below 0.3 mV."""
+        return max(2e-3 * min(probe / PROBE_VPK, 1.0), 3e-4)
+
     def _check_gain(self, amps, probe=None):
         """Gain from the probe capture; probe: the amplitude actually driven (HIS8-1)."""
         c = self.cfg
@@ -623,68 +641,103 @@ class StepWorker(QThread):
             probe = self._probe()
         v = max(amps[ch] for ch in c.channels)
         gain = v / probe
-        if gain < 0.05 or v < 2e-3:
+        if gain < 0.05 or v < self._quiet(probe):
             raise RuntimeError(
                 f"Hardly any signal at the output ({v * 1e3:.2f} mV pk for {probe * 1e3:.0f} "
                 "mV pk from the generator). Check the wiring, and that the amplifier is on.")
         return gain
 
-    def _climb(self, dev, gain, driven, settle_s, target, read, last=True):
+    def _climb(self, dev, gain, driven, settle_s, target, read, last=True, slope=None):
         """The gain at the working level, from the probe's (gain, at the drive driven). Output
         tubes almost cut off at idle amplify a small signal far less than a large one: with
         the gain of the 50 mV probe, read inside the crossover notch, the output was 1.4 ... 7
         times the power asked for (review SQ21-1, as HB20-9 in B+ sag). So up in small steps,
         with the gain read again at each; target(): the output wanted now, read(): (the output
-        V pk at the present drive, the drive) as _gain_capture gives them. The largest gain
-        counts: one that falls again is the amplifier's clipping, which the level must not
-        make up for. last False: the level itself is not driven."""
+        V pk at the present drive, the drive) as _gain_capture gives them.
+        The climb ends where the output read is the one wanted, not where the gain of the step
+        before says so: with a crossover notch the last step gave 1.2 ... 2 times the power, and
+        the gain read there, larger than at the level kept, 0.3 ... 0.9 times (review SQ24-1).
+        How steeply the output rose with the drive tells the size of the next step. Where it
+        hardly follows (CLIMB_FLAT) the largest gain counts: that is the amplifier's clipping,
+        which the level must not make up for. last False: the level itself is not driven.
+        slope: as told by a climb before, dB of output per dB of drive."""
         c = self.cfg
-
-        def step(amp):
-            self._set_amp(dev, amp)
+        top, v, near = max(gain, self._climbed[1]), gain * driven, 0
+        for _ in range(CLIMB_TRIES):
+            self._adopt_limit()              # lowered or raised meanwhile (SQ22-5, SQ23-2)
+            if self._stop:
+                raise Aborted
+            goal, lim = target(), c.gen_limit
+            flat = slope is not None and slope < CLIMB_FLAT
+            tol = CLIMB_TOL * (1 + near)     # hum or noise in the reading: it ends all the same
+            if v > goal * (1 + tol):   # too much: down to where it is the one wanted
+                if not last:
+                    break
+                want = driven * (goal / v) ** (1 / max(slope or 1.0, 1.0))
+            else:
+                want = goal / top if flat else driven * (goal / v) ** (1 / max(slope or 1.0, 1.0))
+            want = min(want, lim)
+            ratio = want / driven
+            if abs(ratio - 1) <= tol or flat and ratio < 1 and v <= goal or (
+                    not last and ratio <= CLIMB_LAST):
+                break
+            near += 1
+            if ratio > CLIMB_LAST:           # far away: closer first
+                ratio = min(CLIMB, max(ratio / CLIMB_LAST, CLIMB_LAST))
+                near = 0
+            self.status.emit("Measuring the gain: raising the level…" if ratio > 1 else
+                             "Measuring the gain…")
+            self._set_amp(dev, driven * ratio)
             self._settle(settle_s, dev)
             if self._stop:
                 raise Aborted
             out, a = read()
-            return (out / a if a else 0.0), a
+            if not a or not out > 0:
+                break
+            if abs(a / driven - 1) > CLIMB_SLOPE:
+                slope = min(math.log(out / v) / math.log(a / driven), 5.0)
+            driven, v = a, out
+            top = max(top, out / a)
+        flat = slope is not None and slope < CLIMB_FLAT
+        self._climbed = driven, top, slope, v
+        return top if flat or not last else v / driven
 
-        for _ in range(CLIMB_AGAIN):
-            while True:
-                self._adopt_limit()
-                if self._stop:
-                    raise Aborted
-                want = min(target() / gain, c.gen_limit)
-                if want <= CLIMB_LAST * driven * (1 + 1e-6):
-                    break
-                self.status.emit("Measuring the gain: raising the level…")
-                g, a = step(min(CLIMB * driven, want / CLIMB_LAST))
-                gain = max(gain, g)
-                if a <= driven:              # a limit was lowered meanwhile
-                    break
-                driven = a
-            if not last:
-                break
-            self._adopt_limit()              # a limit may have come down since (SQ22-5)
-            want = min(target() / gain, c.gen_limit)
-            if driven < want <= CLIMB_LAST * driven * (1 + 1e-6):
-                g, driven = step(want)
-                if CLIMB_TRIM[0] * gain < g <= CLIMB_TRIM[1] * gain:
-                    gain = g
-            # … or have been raised during that step: climbed to as well (review SQ23-2)
-            self._adopt_limit()
-            if min(target() / gain, c.gen_limit) <= CLIMB_LAST * driven * (1 + 1e-6):
-                break
-        return gain
+    def _drive_to(self, out, gain):
+        """The drive for the output V pk out. gain holds at the level climbed to; far below it
+        an amplifier that compressed there gives more, so the largest gain read counts until
+        _follow_up has read it again: 4 W lowered to 1 W gave 1.17 W."""
+        amp = out / gain
+        at, top = self._climbed[:2]
+        return out / max(gain, top) if amp < CLIMB_LOWER * at else amp
 
     def _follow_up(self, dev, gain, amp, settle_s, target, read):
         """A limit, power or load raised after the climb: followed by climbing on from the
         present drive amp, not in one jump with the gain read at that lower level, which gave
-        up to 4 times Max. output power with a crossover notch (review SQ23-2). Returns (gain,
-        the drive now); as given when the new level is no more than CLIMB_LAST higher."""
+        up to 4 times Max. output power with a crossover notch (review SQ23-2), and 1.5 times
+        for a limit raised by less than half (SQ24-2). A lowered level is read again too.
+        Returns (gain, the drive now); as given when the level wanted is the present one."""
         self._adopt_limit()
-        if min(target() / gain, self.cfg.gen_limit) <= CLIMB_LAST * amp * (1 + 1e-6):
+        low = min(self._drive_to(target(), gain), self.cfg.gen_limit, amp)
+        at, top, slope, v = self._climbed
+        if low < CLIMB_LOWER * at:
+            self._set_amp(dev, low)
+            self._settle(settle_s, dev)
+            if self._stop:
+                raise Aborted
+            out, a = read()
+            if a and out > 0:
+                gain, amp = out / a, a
+                # the largest gain of the run stays: where the amplifier still compresses, the
+                # gain read here is too low for the next, lower level (review SQ25-1)
+                slope = (min(math.log(out / v) / math.log(a / at), 5.0)
+                         if v > 0 and abs(a / at - 1) > CLIMB_SLOPE else None)
+                self._climbed = amp, max(top, gain), slope, out
+                if slope is not None and slope < CLIMB_FLAT:
+                    gain = self._climbed[1]
+        if min(self._drive_to(target(), gain), self.cfg.gen_limit) <= amp * (1 + CLIMB_TOL):
             return gain, amp
-        return self._climb(dev, gain, amp, settle_s, target, read), self._driven
+        slope = self._climbed[2]
+        return self._climb(dev, gain, amp, settle_s, target, read, slope=slope), self._driven
 
     def _no_signal(self, amps, probe):
         """Channels with hardly any signal at the gain capture (a lead off, a dead channel):
@@ -695,7 +748,7 @@ class StepWorker(QThread):
         chans = self.cfg.channels
         v = max(amps[ch] for ch in chans)
         return [ch for ch in chans
-                if amps[ch] < 2e-3 or amps[ch] / probe < 0.05 or amps[ch] < 0.05 * v]
+                if amps[ch] < self._quiet(probe) or amps[ch] / probe < 0.05 or amps[ch] < 0.05 * v]
 
     def _level_cap(self, share=None):
         """Square wave: the output level, never above the power limit (V pk² / R). The tab
@@ -781,10 +834,13 @@ class StepWorker(QThread):
     def _square_metrics(x, fs, f=None):
         """(square_metrics or None, period in samples or None) of a record; f: the
         generator's frequency (see step_analysis.period_fit)."""
-        t0, p = sa.period_fit(sa.edges(x), fs / f if f else None)
-        if p is None:
-            return None, None
-        return sa.square_metrics(sa.fold(x, t0, p, sa.fold_bins(p)), p / fs), p
+        try:
+            t0, p = sa.period_fit(sa.edges(x), fs / f if f else None)
+            if p is None:
+                return None, None
+            return sa.square_metrics(sa.fold(x, t0, p, sa.fold_bins(p)), p / fs), p
+        except (TypeError, ValueError, IndexError, np.linalg.LinAlgError):
+            return None, None                # "edges" in the pickup of an open input (SQ25-2)
 
     @staticmethod
     def _square_readings(x, fs, f=None):
@@ -884,7 +940,8 @@ class StepWorker(QThread):
         def peaks(out):
             # the drive from the output's peak at the edges: the Output level is the peak
             # output voltage, also with LF tilt (review HIS10-1)
-            levels[:] = [self._square_readings(x, out[0], f_act) for x in out[1]]
+            levels[:] = [self._square_readings(x, out[0], f_act) if ch in c.channels
+                         else (None, 0.0, False) for ch, x in enumerate(out[1])]
             return [pk for _mid, pk, _ in levels]
 
         (fs, xs, _), amps, probe = self._probe_capture(
@@ -900,7 +957,7 @@ class StepWorker(QThread):
         # other's noise must not be reported as a step response (review HIS9-1, square part)
         self._dead = self._no_signal(amps, probe)
         live = [ch for ch in c.channels if ch not in self._dead]
-        first, last = gain, []
+        first, last, peak_only = gain, [], mid is None or mid == _pk
         self._power_share = 1.0
 
         def set_share(x, pk):
@@ -924,10 +981,12 @@ class StepWorker(QThread):
         set_share(xs, max(amps[ch] for ch in live))
 
         def shown(gain):
-            if last and gain > CLIMB_TRIM[0] * first:    # the probe's gain was too low
-                (mid, _pk, midband), a = last
-                self._gain_shown = mid / a if mid is not None else gain
+            if last and gain > CLIMB_TRIM * first:    # the probe's gain was too low
+                (mid, pk, midband), a = last
+                self._gain_shown = mid / a if mid is not None and mid != pk else gain
                 c.gain_midband = bool(midband and mid is not None)
+            elif peak_only:                              # no midband step: the peak's gain
+                self._gain_shown = gain
 
         def level(gain, amp):
             """The drive for the level wanted now, a raised one climbed to (SQ23-2)."""
@@ -1036,7 +1095,8 @@ class StepWorker(QThread):
             self._note_limited(amp_avg, gain)
             # gain: the midband gain shown; gain_peak: output peak at the edges / drive,
             # the one the level is set with (review HIS10-1)
-            self.result.emit(dict(run=c.run, mode=0, f=f_act, fs=fs, bits=bits,
+            self.result.emit(dict(run=c.run, simulate=bool(c.simulate),
+                                  mode=0, f=f_act, fs=fs, bits=bits,
                                   period=period_s, chans=chans, amp=amp_avg,
                                   gain=self._gain_shown, gain_peak=gain, round=rnd,
                                   load=c.load_note, dead=list(self._dead)))
@@ -1236,7 +1296,8 @@ class StepWorker(QThread):
                 d.pop("residual")
                 idle[ch].pop("residual", None)
             self._note_limited(amp, gain)
-            self.result.emit(dict(run=c.run, mode=1, f=f_act, fs=fs, chans=chans, amp=amp,
+            self.result.emit(dict(run=c.run, simulate=bool(c.simulate),
+                                  mode=1, f=f_act, fs=fs, chans=chans, amp=amp,
                                   gain=gain, round=rnd, load=c.load_note,
                                   dead=list(self._dead), motorboat=mb))
             if not c.repeat:
@@ -1564,7 +1625,8 @@ class StepWorker(QThread):
                                                   q_swing, ref_level, gain=q_gain,
                                                   load=c.load),
                           gain=q_gain, clip=grid_clip, range=rng[0], n=len(grid_curves))
-        self.result.emit(dict(run=c.run, mode=2, f=f_t, fs=fs, chans=chans, amp=burst_in,
+        self.result.emit(dict(run=c.run, simulate=bool(c.simulate),
+                                  mode=2, f=f_t, fs=fs, chans=chans, amp=burst_in,
                               gain=gain, overdrive=od_act, burst_s=burst_s, round=1,
                               load=c.load_note, quiet_db=quiet_db, dead=list(self._dead),
                               grid=grid_r))
@@ -2679,7 +2741,7 @@ class StepTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                w.writerows(dut_rows(getattr(self, "setup", None), r.get("simulate", False)))
                 head = ["# " + MODES[r["mode"]], time.strftime("%Y-%m-%d %H:%M:%S"),
                         f"{r['f']:.6g} Hz", f"load {r['load']}",
                         f"generator {r['amp']:.4g} V pk", f"gain {r['gain']:.4g}"]
@@ -2695,7 +2757,8 @@ class StepTab(QWidget):
                 if r["mode"] == 0:
                     keys = ("pp", "rise", "fall", "overshoot", "undershoot", "ring_hz", "zeta",
                             "tilt", "f_l", "f_h", "jump", "edge_pp",           # HIS10-1
-                            "unsettled", "slow", "clip_ring")         # TS19-3, SQ21-2, SQ22-4
+                            "unsettled", "slow", "clip_ring",         # TS19-3, SQ21-2, SQ22-4
+                            "ring_left")                              # SQ24-4
                     for ch in chs:
                         if r["chans"][ch].get("no_signal"):            # HIS9-1
                             w.writerow([f"# CH{ch + 1}", "no signal"])
@@ -2703,7 +2766,8 @@ class StepTab(QWidget):
                         m = r["chans"][ch]["metrics"] or {}
                         q, tau = sa.pole_figures(m.get("ring_hz"), m.get("zeta"))
                         w.writerow([f"# CH{ch + 1}"] + [f"{k}={m.get(k)}" for k in keys]
-                                   + [f"q={q}", f"decay_tau_s={tau}"])
+                                   + [f"q={q}", f"decay_tau_s={tau}",
+                                      f"input_clipped={yes_no(r['chans'][ch].get('clip'))}"])
                     w.writerow(["time_s"] + [f"CH{ch + 1}_V" for ch in chs])
                     y0 = r["chans"][chs[0]]["y"]
                     t = (np.arange(len(y0)) / len(y0) - sa.EDGE_AT) * r["period"]
@@ -2740,7 +2804,8 @@ class StepTab(QWidget):
                         if d.get("no_signal"):                         # HIS10-4
                             w.writerow([f"# CH{ch + 1}", "no signal"])
                             continue
-                        w.writerow([f"# CH{ch + 1}", f"burst_w={d['burst_w']:.4g}"]
+                        w.writerow([f"# CH{ch + 1}", f"burst_w={d['burst_w']:.4g}",
+                                    f"input_clipped={yes_no(d.get('clip'))}"]    # SQ24-4
                                    + [f"{k}={v}" for k, v in d["metrics"].items()])
                     gr = r.get("grid")
                     if gr is not None:
@@ -2754,9 +2819,12 @@ class StepTab(QWidget):
                                + (["CH1_grid_dc_v", "CH1_grid_pos_v", "CH1_grid_neg_v"]
                                   if gr is not None else []))
                     g = r["chans"][chs[0]]["grid"]
+                    # the curves of the screen: the gain within the burst against its own
+                    # level, nothing across the edges (it read +19 dB for -7; review SQ24-3)
                     for i in range(len(g)):
-                        w.writerow([f"{g[i]:.5f}"] + [f"{r['chans'][ch][q][i]:.5g}" for ch in chs
-                                                      for q in ("gain_db", "lf")]
+                        v = [r["chans"][ch][q][i] for ch in chs for q in ("gain_plot", "lf_plot")]
+                        w.writerow([f"{g[i]:.5f}"]
+                                   + [f"{x:.5g}" if math.isfinite(x) else "" for x in v]
                                    + ([f"{gr[q][i]:.5g}" for q in ("dc", "pos", "neg")]
                                       if gr is not None else []))
         except OSError as e:

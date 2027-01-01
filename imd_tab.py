@@ -59,6 +59,10 @@ POWER_MARGIN = 1.2         # an output peak (equivalent sine) above 1.2 × Max. 
                            # lowers the small f2 the level comes from more than the peak (up to
                            # 1.13 × in the simulated amplifier); +6 dB more gain at f1 gave 3.2 ×
 POWER_TRIES = 3            # re-levels down per result, then the run stops
+COMP_SLOPE = 0.35          # a raise that gives less than this share of its dB at the output:
+                           # the amplifier is at its limit, more drive only overloads it
+COMP_STEP = 1.05           # raises smaller than this are not judged (noise, drift)
+GAIN_AT = 0.005            # the gain holds for a drive this close to the one it was read at
 MIN_GAIN = 0.1             # gain at the reference tone below this: no signal
 NO_SIGNAL = 0.01           # a channel below 1 % (−40 dB) of the louder one, or of what gain
                            # MIN_GAIN gives, has no signal (review HIS10-3; power_tab's FFT9-2)
@@ -175,7 +179,9 @@ class _LoadChanged(Exception):
 
 class ImdWorker(QThread):
     level = Signal(float, float, float)     # generator V pk, gain, equivalent-sine power
-    held = Signal(bool)     # sent before each level: the peak cap holds the drive (HIS10-2)
+    # sent before each level, what holds the drive below the target: "" (nothing, or the
+    # generator limit), "peak" (the peak cap, HIS10-2) or "comp" (the amplifier, SH24-2)
+    held = Signal(str)
     result = Signal(object)
     progress = Signal(int, int)
     status = Signal(str)
@@ -194,9 +200,11 @@ class ImdWorker(QThread):
         self._amp = None                 # generator V pk currently applied
         self._probe_amp = PROBE_VPK      # the first level driven, lower at a low Max. power
         self._gain = None                # latest gain estimate (for retargeting)
+        self._gain_amp = 0.0             # … and the V pk it was read at (review DS25-1)
         self._base_power = None          # None: follow cfg.power; sweep: level power
         self._level_index = 0
         self._need_relevel = False       # target changed: gain must be re-measured
+        self._comp_cap = math.inf        # V pk above which more drive gives no more output
         # output peak (peak_equivalent) per generator volt, the larger output's: the drive
         # is held where it reaches Max. output power (review HIS10-2)
         self._peak_gain = None
@@ -256,28 +264,33 @@ class ImdWorker(QThread):
         return math.sqrt(2 * mx * c.load) / g
 
     def _drive_for(self, gain, base_power):
-        """Generator V pk for the target power at this gain, within the generator limit and
-        the peak cap (review HIS10-2)."""
+        """Generator V pk for the target power at this gain, within the generator limit, the
+        peak cap (review HIS10-2) and what the amplifier follows (SH24-2)."""
         c = self.cfg
         want = math.sqrt(2 * self._target_power(base_power) * c.load) / gain
-        return min(want, self._peak_cap(want), c.gen_limit)
+        return min(want, self._peak_cap(want), c.gen_limit, self._comp_cap)
 
     def _held(self, gain, base_power, amp):
-        """(at the generator limit, held by the peak cap) for a drive `amp` below the one the
-        target needs."""
+        """(at the generator limit, "peak" / "comp" / "": held by the peak cap or by the
+        amplifier's own limit) for a drive `amp` below the one the target needs."""
         c = self.cfg
         want = math.sqrt(2 * self._target_power(base_power) * c.load) / gain
         if want <= amp * 1.0005:
-            return False, False
+            return False, ""
         cap = self._peak_cap(want)
-        capped = cap < c.gen_limit and cap < want and amp >= cap * 0.999
-        return not capped, capped
+        if cap < c.gen_limit and cap < want and amp >= cap * 0.999:
+            return False, "peak"
+        if self._comp_cap < min(want, c.gen_limit) and amp >= self._comp_cap * 0.999:
+            return False, "comp"
+        if amp < c.gen_limit * 0.99:            # below the limit: that is not what holds it
+            return False, "comp" if want > amp * 1.02 else ""
+        return True, ""
 
     def _emit_level(self, amp, gain, p, base_power):
         """The level, preceded by whether the output's peak at Max. output power (not the
         generator limit) holds the drive: a capped run read "Generator limit" while it
         measured at 1.3 of 12 V pk (review HIS10-2 verifier)."""
-        self.held.emit(bool(self._held(gain, base_power, amp)[1]))
+        self.held.emit(self._held(gain, base_power, amp)[1])
         self.level.emit(amp, gain, p)
 
     @staticmethod
@@ -438,8 +451,12 @@ class ImdWorker(QThread):
         step, correcting the gain from the measured f_ref tone (review FHI4-3). The target
         is recomputed from the adopted Max. output power / target at every step; after a
         target change the gain is re-measured at the new level before returning (HIS7-3).
+        A raise the output hardly follows (COMP_SLOPE) ends the climb at the level before it:
+        an amplifier that can't give the power was driven on to the generator limit, 12 V
+        for one that clips at 0.6 V (review SH24-2).
         Returns (amp, gain)."""
         c = self.cfg
+        last = None                      # (drive, reference tone at the output) read here
         force_left = 8 if (force or self._need_relevel) else 0
         self._need_relevel = False
         for _ in range(16):
@@ -453,7 +470,9 @@ class ImdWorker(QThread):
             want = self._drive_for(gain, base_power)
             nxt = min(want, max(amp, self._probe_amp) * MAX_STEP)
             need = abs(nxt - amp) > amp * 0.0005
-            if not need and force_left <= 0:   # there: the caller measures
+            # … and the gain read at this drive, not at a higher one that was taken back: the
+            # power shown was up to 2.6 x too low (review DS25-1, DS25-2)
+            if not need and force_left <= 0 and abs(nxt - self._gain_amp) <= GAIN_AT * nxt:
                 return nxt, gain
             if force_left > 0:
                 force_left -= 1
@@ -470,15 +489,29 @@ class ImdWorker(QThread):
                 g = v[1] / max(v[0], 1e-12)
             else:
                 g = max(v) / (driven * a_ref)
+            out = v[1] if c.reference else max(v)
+            if last and driven >= last[0] * COMP_STEP and out > 0 and (
+                    math.log(out / last[1]) < COMP_SLOPE * math.log(driven / last[0])):
+                # back to it and the gain read again; after a large step to half way (in
+                # dB) first, which is compared with that level again
+                near = driven <= 1.5 * last[0]
+                self._comp_cap = min(self._comp_cap,
+                                     last[0] if near else math.sqrt(driven * last[0]))
+                if near:
+                    last = None
+            elif out > 0:
+                last = driven, out
             if g > 0:
                 gain = g
-                self._gain = gain
+                self._gain, self._gain_amp = gain, driven
                 self._set_peak_gain(lv, driven)                     # HIS10-2
                 if force_left > 0:
                     new_nxt = min(self._drive_for(gain, base_power),
                                   max(amp, self._probe_amp) * MAX_STEP)
                     if abs(new_nxt - amp) <= amp * 0.0005:
                         return amp, gain
+        if self._drive_for(gain, base_power) > amp * 1.02:
+            self._comp_cap = amp         # the gain fell at every raise: it won't get there
         return amp, gain
 
     def run(self):
@@ -558,7 +591,7 @@ class ImdWorker(QThread):
                     f"{fmt_freq(f_ref)} for {probe * 1e3:.0f} mV pk from the generator). "
                     "Check the wiring, and that the amplifier is on.")
 
-            self._gain = gain
+            self._gain, self._gain_amp = gain, probe
             self._set_peak_gain(lv, probe)          # the output peak per volt (HIS10-2)
             levels = c.levels if c.sweep else [c.power]
             total = len(levels) * c.averages
@@ -584,6 +617,8 @@ class ImdWorker(QThread):
                     self._set_amp(dev, want)        # lowered Max. output power / target
                 if self._amp is not None:
                     amp = min(self._amp, c.gen_limit)
+                if c.gen_limit != old_lim and abs(amp - self._gain_amp) > GAIN_AT * amp:
+                    self._need_relevel = True       # the gain is that of the higher drive
                 if amp != old_amp or c.gen_limit != old_lim or target_power != old_target:
                     at_limit = (vpk_eq / gain > c.gen_limit * 1.0001
                                 and self._peak_cap(vpk_eq / gain) >= c.gen_limit)
@@ -798,8 +833,14 @@ class ImdWorker(QThread):
                     # output's peak at Max. output power is not the generator limit
                     # (review HIS10-2).
                     at_limit, capped = self._held(gain, base_power, amp_avg)
-                    p_act = (amp_avg * gain) ** 2 / 2 / c.load
-                    self._emit_level(amp_avg, gain, p_act, base_power)
+                    # the power and the gain of these captures, not of the last levelling read
+                    # (review DS25-1)
+                    v_ref = [chans[ch]["ref_amp"] for ch in (0, 1)]
+                    g_avg = (v_ref[1] / max(v_ref[0], 1e-12) if c.reference else
+                             max(v_ref) / max(amp_avg * a_ref, 1e-12)) or gain
+                    p_act = (amp_avg * g_avg) ** 2 / 2 / c.load
+                    self.held.emit(capped)
+                    self.level.emit(amp_avg, g_avg, p_act)
                     # channels with hardly any signal: no IMD, not in the sweep's stop
                     # test (review HIS10-3)
                     dead = self._no_signal([chans[ch]["ref_amp"] for ch in (0, 1)],
@@ -815,10 +856,12 @@ class ImdWorker(QThread):
                                  p=[chans[ch]["p_eq"] for ch in (0, 1)],
                                  main=[chans[ch]["res"][key] for ch in (0, 1)],
                                  clip=[chans[ch]["clip"] for ch in (0, 1)],
-                                 dead=dead, power_capped=capped, p_peak=list(peak_p),
+                                 dead=dead, power_capped=capped == "peak",
+                                 compressed=capped == "comp", p_peak=list(peak_p),
                                  max_power=self._max_power())
                     self.result.emit(dict(
-                        run=c.run, method=c.method, comps=comps, freqs=freqs, f1=f1a, f2=f2a,
+                        run=c.run, simulate=bool(c.simulate), method=c.method, comps=comps,
+                        freqs=freqs, f1=f1a, f2=f2a,
                         fs=fs, spec_f=np.fft.rfftfreq(N_REC, 1 / fs), chans=chans,
                         averages=c.averages, round=rnd, crest=crest, counts=counts,
                         point=point, level_index=li, n_levels=len(levels), dead=dead))
@@ -853,6 +896,11 @@ class ImdWorker(QThread):
                             f"Done: power limit {fmt_w(self._max_power())} reached at "
                             f"{fmt_w(p_act)}: the tones together peak at it (gain higher "
                             "at f1, or compression near clipping)." + self._note())
+                        return
+                    if point["compressed"]:
+                        self.status.emit(
+                            f"Done: the amplifier compresses at {fmt_w(p_act)}: more drive "
+                            "gives hardly more output." + self._note())
                         return
                     if at_limit:
                         self.status.emit(f"Done: generator limit reached at {fmt_w(p_act)}."
@@ -1325,6 +1373,10 @@ class ImdTab(QWidget):
                        f"({fmt_w(pt.get('max_power', peaks[ch]))} equivalent sine) at "
                        f"CH{ch + 1}, so the level was held at {got:.3g} W instead of "
                        f"{want:g} W (gain higher at f1, or compression near clipping).")
+            elif not self.cfg.sweep and self.level is not None and pt.get("compressed"):
+                st += (f"  ⚠ the amplifier compresses: {self.level[2]:.3g} W instead of "
+                       f"{self.cfg.power:g} W, more drive gives hardly more output: lower "
+                       "the power.")
             elif not self.cfg.sweep and self.level is not None:
                 # as crosstalk (XT-1): the worker's "Measuring…" / "Done" overwrote
                 # _on_level's warning, so a run held back by the generator limit ended
@@ -1351,7 +1403,11 @@ class ImdTab(QWidget):
             return
         self.level = (vpk, gain, p)
         if not self.cfg.sweep and p < self.cfg.power * 0.98:
-            if self._capped:
+            if self._capped == "comp":
+                self.status.setText(
+                    f"The amplifier compresses: {p:.3g} W instead of {self.cfg.power:g} W. "
+                    "Measuring…")
+            elif self._capped:
                 # held by the output's peak, not the generator (review HIS10-2 verifier)
                 self.status.setText(
                     "Power limit: the tones together peak at the max. output power, "
@@ -1590,7 +1646,7 @@ class ImdTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                w.writerows(dut_rows(getattr(self, "setup", None), r.get("simulate", False)))
                 # a sweep leaves its last level in `level`: name it instead of nan
                 # (review FHI4-5)
                 lvl = r.get("level") or (float("nan"),) * 3

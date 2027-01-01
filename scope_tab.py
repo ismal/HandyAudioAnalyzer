@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from hs3_common import (CAPTURE_GRACE_S, GENERATOR_STUCK, HS3_FS_MAX, HS3_RECORD_MAX, OFFSET_MIN,
-                        driver_error, generator_off, hw_range, note_serial, probe_factors,
+                        dc_coupling, driver_error, generator_off, hw_range, note_serial, probe_factors,
                         ramp_down, ramp_offset, real_limits)
 from si_units import fmt_freq, fmt_rate, fmt_time, parse_freq, parse_time
 from ref_slot import ChannelRefSlot
@@ -638,6 +638,7 @@ class HwScope:
                 self._halt()
         except Exception:
             pass
+        dc_coupling(self.scp)                           # (review SH25-1)
         self.scp = self.gen = None                      # drop handles -> device closed
         # libtiepie keeps a USB device claimed in its device list even after it
         # is closed, which hides it from other programs; remove it from the list
@@ -939,6 +940,9 @@ class ScopeTab(QWidget):
                            "factor (Amplifier tab) the HS3's ranges are multiplied by it.")
             cpl = QComboBox()
             cpl.addItems(["DC", "AC"])
+            cpl.setToolTip("Coupling. ⚠ Never AC on a point above 200 V DC (B+, plates), not "
+                           "even\nthrough a 1:10 probe: behind the coupling capacitor the probe "
+                           "may not\ndivide the DC, and the full voltage can reach the HS3.")
             for w, row in ((en, 0), (rng, 1), (cpl, 2)):
                 grid.addWidget(w, i + 1, row)
             self.ch_en.append(en)

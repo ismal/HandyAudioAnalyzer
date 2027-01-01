@@ -114,7 +114,7 @@ def test_sh9_1_number_and_file_rules():
 
 
 # --------------------------------------------------------------------------- BOD9-5
-def test_bod9_5_reference_export_leaves_out_nan_points(app, tmp_path, monkeypatch):
+def test_bod9_5_reference_export_has_no_nan_and_keeps_the_gaps(app, tmp_path, monkeypatch):
     import pyqtgraph as pg
     import settings_store
     from PySide6.QtWidgets import QFileDialog
@@ -139,9 +139,9 @@ def test_bod9_5_reference_export_leaves_out_nan_points(app, tmp_path, monkeypatc
     slot.export_csv()
     text = out.read_text(encoding="utf-8")
     assert "nan" not in text.lower()
-    assert "dead_ch1" not in text and "trigger_failed" not in text
-    pts = bode_refs.load_bode_csv(str(out))
-    assert [d["freq_hz"] for d in pts] == [100.0, 800.0]
+    pts = bode_refs.load_bode_csv(str(out))              # the gaps too (FL24-6)
+    assert [d["freq_hz"] for d in pts] == [100.0, 200.0, 400.0, 800.0]
+    assert [np.isnan(d["gain_db"]) for d in pts] == [False, True, True, False]
 
 
 def test_bod9_5_save_bode_csv_blanks_other_nan_cells(tmp_path):

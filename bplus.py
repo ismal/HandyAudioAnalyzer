@@ -3,8 +3,9 @@ B+ supply measurements, analysis in bplus_analysis.py:
 
 * "B+ ripple map", a mode of the Hum & noise tab (RippleMode): CH1 through a 1:10 probe on one
   B+ node after the other (reservoir, after the choke, after each RC stage). Per node the DC
-  voltage (DC coupled, largest range) and the ripple (AC coupled, once the coupling has
-  settled, on the smallest range that holds it), split into mains harmonics. The table of
+  voltage and the ripple on it, split into mains harmonics, both DC coupled on the smallest
+  range that holds the node: behind a coupling capacitor the 1:10 probe may not divide the DC,
+  and the full B+ could reach the HS3's input (review SH25-1). The table of
   nodes takes each stage's components (R or L, C): the expected attenuation and the
   capacitance that actually works there follow, and the rectifier's balance at the reservoir.
 * "B+ sag", a mode of the THD vs power tab (SagMode): the generator to both amplifier inputs,
@@ -52,13 +53,13 @@ MIN_DC = 1.0                # V: less is no B+ at the probe
 B_LOST = 0.3                # B+ sag: a level below this × the idle B+ is a lead off (or a
                             # supply that collapsed): stop, never a "sag" of 70 % or more
 CLIP = 0.98                 # of the range: clipped
+RANGE_ROOM = 0.92           # ripple map: a node may take this much of a range
 SIM_TIME = 1.0              # tests set 0: simulated waits take no time
 SIM_PROBE = 10.0
 
 # ripple map
-FS_RIP, N_RIP = 48828.125, 65536        # 1.34 s, bin 0.75 Hz
-N_AVG_RIP = 2
-SETTLE_MAX_S = 40.0                     # the AC coupling's settling (1:10 probe: τ ≈ 1 s)
+FS_RIP, N_RIP = 97656.25, 131072        # 1.34 s, bin 0.75 Hz; the largest record: the ripple is
+N_AVG_RIP = 8                           # read on the range of the DC, where the noise is higher
 DEFAULT_NODES = (("Reservoir", ba.FIRST), ("After the choke", ba.LC),
                  ("Screens / driver", ba.RC), ("Input stage", ba.RC))
 
@@ -156,7 +157,7 @@ def _level_html(level, text):
 # Ripple map: instruments
 # --------------------------------------------------------------------------- #
 class RippleHS3(Hs3Backend):
-    """CH1 only, generator off; the coupling switches between DC and AC."""
+    """CH1 only, generator off, DC coupled (review SH25-1)."""
 
     def __init__(self, timeout=15.0, should_stop=None, status=None):
         super().__init__([0], False, timeout=timeout, should_stop=should_stop, status=status)
@@ -165,11 +166,8 @@ class RippleHS3(Hs3Backend):
     def range_max(self):
         return max(self.ranges)
 
-    def set_ac(self, ac):
-        self.scp.channels[0].coupling = self.lt.CK_ACV if ac else self.lt.CK_DCV
 
-
-SIM_MAINS = 50.02
+SIM_MAINS = 1.0004          # x the Mains setting (review HB24-5)
 # name, filter, R (Ω) or L (H), C marked (µF), C working (µF), DC (V)
 SIM_CHAIN = (("Reservoir", ba.FIRST, 0.0, 47.0, 47.0, 432.0),
              ("After the choke", ba.LC, 10.0, 47.0, 47.0, 418.0),
@@ -177,30 +175,32 @@ SIM_CHAIN = (("Reservoir", ba.FIRST, 0.0, 47.0, 47.0, 432.0),
              ("Input stage", ba.RC, 22000.0, 22.0, 22.0, 268.0))
 SIM_RESERVOIR = {1: 0.40, 2: 3.2, 4: 0.9, 6: 0.35}      # V rms
 SIM_NOISE = 250e-6          # V rms at the tip (the HS3's noise through a 1:10 probe)
-SIM_TAU = 0.25              # s: the simulated AC coupling
+SIM_NOISE_RANGE = 1.5e-5    # … and × the range: half a step of 16 bit
 
 
-def sim_lines(i):
+def sim_mains(cfg):
+    return getattr(cfg, "mains", 50.0) * SIM_MAINS
+
+
+def sim_lines(i, mains=50.0 * SIM_MAINS):
     """The ripple lines (V rms) of the simulated chain at node i."""
     lines = dict(SIM_RESERVOIR)
     for _, kind, val, _, c, _ in SIM_CHAIN[1:i + 1]:
-        lines = {k: v / ba.expected_atten(kind, k * SIM_MAINS, val, c)
+        lines = {k: v / ba.expected_atten(kind, k * mains, val, c)
                  for k, v in lines.items()}
     return lines
 
 
 class SimSupply:
-    """The B+ chain of SIM_CHAIN at node cfg.row (beyond it: the last node), with an AC
-    coupling that settles with SIM_TAU."""
+    """The B+ chain of SIM_CHAIN at node cfg.row (beyond it: the last node)."""
 
     def __init__(self, cfg):
         self.node = min(cfg.row, len(SIM_CHAIN) - 1)
+        self.mains = sim_mains(cfg)
         self.k = [SIM_PROBE, SIM_PROBE]
         self.ranges = [r * SIM_PROBE for r in HS3_RANGES]
         self.r = self.ranges[-1]
         self.fs, self.n = FS_RIP, N_RIP
-        self.ac = False
-        self.offset = 0.0
         self.rng = np.random.default_rng()
 
     def configure(self, bits, fs, n, fs_min=None):
@@ -214,21 +214,13 @@ class SimSupply:
         self.r = min((r for r in self.ranges if r >= v * 0.9999), default=self.ranges[-1])
         return self.r
 
-    def set_ac(self, ac):
-        self.ac = ac
-        self.offset = SIM_CHAIN[self.node][5] if ac else 0.0
-
     def capture(self, should_stop=None):
         _wait(min(self.n / self.fs, 0.1), should_stop or (lambda: False), SIM_TIME)
         t = np.arange(self.n) / self.fs
-        x = self.rng.normal(0.0, SIM_NOISE, self.n)
-        for k, v in sim_lines(self.node).items():
-            x += math.sqrt(2) * v * np.cos(2 * np.pi * k * SIM_MAINS * t + 0.7 * k)
-        if self.ac:
-            x += self.offset * np.exp(-t / SIM_TAU)
-            self.offset *= math.exp(-(self.n / self.fs + 0.05) / SIM_TAU)
-        else:
-            x += SIM_CHAIN[self.node][5]
+        x = self.rng.normal(SIM_CHAIN[self.node][5],
+                            max(SIM_NOISE, SIM_NOISE_RANGE * self.r), self.n)
+        for k, v in sim_lines(self.node, self.mains).items():
+            x += math.sqrt(2) * v * np.cos(2 * np.pi * k * self.mains * t + 0.7 * k)
         q = 2 * self.r / 2 ** 16
         return [np.clip(np.round(x / q) * q, -self.r, self.r - q)]
 
@@ -237,7 +229,7 @@ class SimSupply:
 
 
 class RippleWorker(QThread):
-    """One node: DC, then the AC coupling's settling, then the ripple."""
+    """One node: its DC on the largest range, then DC and ripple on the smallest that holds it."""
     result = Signal(object)
     status = Signal(str)
     failed = Signal(str)
@@ -271,7 +263,6 @@ class RippleWorker(QThread):
                     raise SettingsError(f"CH1's probe factor is {dev.k[0]:g}: B+ needs a 1:10 "
                                         f"probe ({PROBE_BOX}: CH1 probe / divider 10).")
             fs, n = dev.configure(16, FS_RIP, N_RIP)
-            dev.set_ac(False)
             rng = dev.set_range(dev.range_max(), 0)
             self.status.emit("Measuring the DC voltage…")
             x = self._cap(dev)
@@ -282,9 +273,8 @@ class RippleWorker(QThread):
             if abs(dc) < MIN_DC:
                 raise SettingsError("No DC voltage at the probe: is the amplifier on, the probe "
                                     "on the node and its ground on the chassis?")
-            dev.set_ac(True)
-            self.status.emit("AC coupling: waiting for it to settle…")
-            rng = self._settle(dev, rng, n / fs)
+            pk = float(np.max(np.abs(x)))
+            rng = dev.set_range(min((r for r in dev.ranges if RANGE_ROOM * r >= pk), default=rng), 0)
             recs = []
             tries = 0
             while len(recs) < N_AVG_RIP:
@@ -298,7 +288,8 @@ class RippleWorker(QThread):
                     recs = []
                     continue
                 recs.append(x)
-            meas = ba.analyze_node(recs, fs, dc, c.mains)
+            dc = float(np.mean(recs))
+            meas = ba.analyze_node(recs, fs, dc, c.mains, step=2 * rng / 2 ** 16)
             # Simulate kept with the node, not read from the box at export (review BP11-3)
             meas.update(range=rng, fs=fs, n=n, simulated=bool(c.simulate))
             self.result.emit(dict(run=c.run, row=c.row, meas=meas))
@@ -314,27 +305,6 @@ class RippleWorker(QThread):
                     dev.close()
                 except Exception:
                     pass
-
-    def _settle(self, dev, rng, rec_s):
-        """Step the range down while the AC coupling's charge decays; settled when a record's
-        start and end differ by less than a tenth of the range."""
-        ranges = sorted(dev.ranges)
-        elapsed = 0.0
-        while True:
-            x = self._cap(dev)
-            elapsed += rec_s
-            pk = float(np.max(np.abs(x)))
-            if pk >= CLIP * rng and rng < ranges[-1]:
-                rng = dev.set_range(rng * 1.01, 0)
-                continue
-            want = min((r for r in ranges if 0.6 * r >= pk), default=ranges[-1])
-            if want < rng:
-                rng = dev.set_range(want, 0)
-                continue
-            q = len(x) // 4
-            drift = abs(float(np.mean(x[-q:]) - np.mean(x[:q])))
-            if drift < 0.1 * rng or elapsed > SETTLE_MAX_S:
-                return rng
 
 
 # --------------------------------------------------------------------------- #
@@ -370,6 +340,7 @@ class RipplePage(QWidget):
         hh.setSectionResizeMode(C_VERD, QHeaderView.Stretch)
         tips = {C_VAL: "RC stage: the series resistor in Ω (4.7k); LC stage: the choke in H.",
                 C_CAP: "The capacitor at this node, as marked, in µF.",
+                C_TOT: "All the mains lines together (20 Hz … 2 kHz), without the noise.",
                 C_ATT: "Ripple at the node before / here, at the ripple frequency (2 × mains "
                        "full-wave). ≥: the ripple here is below the noise.",
                 C_EXP: "What the stage should give with the values entered (unloaded).",
@@ -544,7 +515,7 @@ class RipplePage(QWidget):
             if m is not None:
                 # a node measured in Simulate says so (review BP11-3)
                 vals[C_DC] = fmt_dc(m["dc"]) + (" (sim.)" if m.get("simulated") else "")
-                vals[C_TOT] = fmt_v(m["total"])
+                vals[C_TOT] = fmt_v(m["total"]) if m["total"] else "–"
                 for col, kk in ((C_F2, 2), (C_F1, 1)):
                     v, present, up = ba.line(m, kk)
                     vals[col] = fmt_v(v) if present else f"< {fmt_v(up)}"
@@ -561,16 +532,15 @@ class RipplePage(QWidget):
             for col, bad in ((C_VAL, [t for c, t in n["unread"].items() if c != "C"]),
                              (C_CAP, [t for c, t in n["unread"].items() if c == "C"])):
                 it = self.table.item(r, col)
-                it.setForeground(QColor(ba.LEVEL_COLORS["bad"]) if bad else
-                                 self.palette().text().color())
+                # None: the table's own colour, also after a theme switch (review HB25-4)
+                it.setData(Qt.ForegroundRole, QColor(ba.LEVEL_COLORS["bad"]) if bad else None)
                 it.setToolTip("Can't read this value: " + CELL_FORMS[col] if bad else "")
             for col in range(C_DC, len(COLS)):
                 it = self.table.item(r, col)
                 it.setText(vals[col])
                 if col == C_VERD:
                     col_hex = ba.LEVEL_COLORS.get(res["level"]) if m is not None else None
-                    it.setForeground(QColor(col_hex) if col_hex else
-                                     self.palette().text().color())
+                    it.setData(Qt.ForegroundRole, QColor(col_hex) if col_hex else None)
                     it.setToolTip("\n".join(res["notes"]))
         self._filling = False
         self._redraw(nodes, k)
@@ -604,7 +574,7 @@ class RipplePage(QWidget):
                 self.plot.plot(xu, yu, pen=None, symbol="t", symbolBrush=None,
                                symbolPen=col, symbolSize=9)
             keys.append(f"<span style='color:{col}'>● {label}</span>")
-        xt = [i for i, n in enumerate(nodes) if n["meas"] is not None]
+        xt = [i for i, n in enumerate(nodes) if n["meas"] is not None and n["meas"]["total"]]
         if xt:
             self.plot.plot(xt, [nodes[i]["meas"]["total"] for i in xt],
                            pen=pg.mkPen("#999", width=1, style=Qt.DashLine))
@@ -761,7 +731,7 @@ class RippleMode(QObject):
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_finished)
         tab.acq_label.setText(f"16 bit · {FS_RIP / 1e3:.4g} kSa/s · {N_RIP} pts "
-                              f"({N_RIP / FS_RIP:.3g} s) × {N_AVG_RIP} · CH1 DC, then AC "
+                              f"({N_RIP / FS_RIP:.3g} s) × {N_AVG_RIP} · CH1 DC "
                               "coupled")
         self._node = self.page.node_name(row)
         self.set_running(True)
@@ -912,6 +882,7 @@ class SimSag:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.mains = sim_mains(cfg)
         self.k = [1.0, SIM_PROBE]
         self.hw = list(HS3_RANGES)
         self.r = {0: 8.0, 1: 800.0}
@@ -961,9 +932,9 @@ class SimSag:
         y = vclip * np.tanh(self.GAIN * x / vclip) + self.rng.normal(0, 0.3e-3, self.n)
         cur = self.I_IDLE + self.I_PER_VPK * vpk
         sc = cur / self.I_IDLE
-        z = b + self.rng.normal(0, SIM_NOISE, self.n)
+        z = b + self.rng.normal(0, max(SIM_NOISE, SIM_NOISE_RANGE * self.r[1]), self.n)
         for k, v in SIM_RESERVOIR.items():
-            z += math.sqrt(2) * v * sc * np.cos(2 * np.pi * k * SIM_MAINS * t + 0.7 * k)
+            z += math.sqrt(2) * v * sc * np.cos(2 * np.pi * k * self.mains * t + 0.7 * k)
         # class AB: the supply current carries 2 × f
         z += 0.004 * self.R_SUPPLY * self.I_PER_VPK * vpk * np.cos(4 * np.pi * self.f * t)
         out = []

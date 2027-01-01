@@ -57,6 +57,7 @@ INVALID_RETRIES = 3                # invalid (NaN) captures in a row before stop
 # below this gain at the small level no amplifier answers (off, standby, volume at zero, a
 # lead off): the same threshold as power_tab.MIN_GAIN (review AMP9-1)
 MIN_GAIN = 0.1
+DEAD_RATIO = 0.03       # a channel 30 dB below the other one has no signal (review SH25-2)
 # every raise of the drive, small-signal steps and the 1 W stage's approach to the quarter
 # level and to the target, is at most STEP_MAX x the last drive: one low reading set the
 # next drive from that reading alone, 56 W from a x20 amplifier (review SEQ4-6, AMP10-1).
@@ -1270,20 +1271,28 @@ class AmpTab(QWidget):
             self.results.append(res)
         self._fill_table()
 
+    def _dead(self):
+        """Per channel: nothing but noise at the last level, against the other one (review
+        SH25-2): a dead channel or a lead off."""
+        g = [x if math.isfinite(x) else 0.0 for x in self.results[-1]["gain"]]
+        return [x < DEAD_RATIO * max(g) for x in g]
+
     def _fill_table(self):
         rows = []
         load = self.results[0]["load"]
+        dead = self._dead()
         for res in self.results:
             rows.append((f"Input ({res['label']})", [fmt_v(res["vin"]) + " rms"] * 2))
             rows.append(("  Output", [f"{fmt_v(v)} rms = {fmt_w(p)}" + (" ⚠ clipped" if c else "")
                                       for v, p, c in zip(res["vout"], res["power"], res["clip"])]))
             rows.append(("  Gain", [f"{gd:.2f} dB (×{g:.3g})"
                                     for gd, g in zip(res["gain_db"], res["gain"])]))
-            rows.append(("  Phase / polarity", [f"{ph:+.1f}° · {polarity(ph)}"
-                                                for ph in res["phase"]]))
+            rows.append(("  Phase / polarity", ["–" if d else f"{ph:+.1f}° · {polarity(ph)}"
+                                                for ph, d in zip(res["phase"], dead)]))
         last = self.results[-1]
         rows.append(("Channel balance (CH2 − CH1)",
-                     [f"{last['gain_db'][1] - last['gain_db'][0]:+.2f} dB", ""]))
+                     ["–" if any(dead) else
+                      f"{last['gain_db'][1] - last['gain_db'][0]:+.2f} dB", ""]))
         rated = self.rated_w()
         # the inputs for 1 W / rated power from the last gain, unless it fell more than
         # COMPRESS_DROP below the largest measured on the channel (a stop on a gain drop,
@@ -1296,11 +1305,13 @@ class AmpTab(QWidget):
             g_use.append(top if math.isfinite(g) and g < top * (1 - COMPRESS_DROP) else g)
         for p, extra in ((1.0, ""), (rated, " (extrapolated)" if rated > 1 else "")):
             vin = [math.sqrt(p * load) / g if g > 0 else float("nan") for g in g_use]
-            rows.append((f"Input for {p:g} W{extra}", [f"{fmt_v(v)} rms ({fmt_v(v * math.sqrt(2))} pk)"
-                                                     for v in vin]))
+            rows.append((f"Input for {p:g} W{extra}", [
+                "–" if d else f"{fmt_v(v)} rms ({fmt_v(v * math.sqrt(2))} pk)"
+                for v, d in zip(vin, dead)]))
         if len(self.results) > 1:
             d = [b - a for a, b in zip(self.results[0]["gain_db"], last["gain_db"])]
-            rows.append(("Gain change small → 1 W", [f"{x:+.2f} dB" for x in d]))
+            rows.append(("Gain change small → 1 W", ["–" if off else f"{x:+.2f} dB"
+                                                     for x, off in zip(d, dead)]))
         self.table.setRowCount(len(rows))
         for i, (name, vals) in enumerate(rows):
             it = QTableWidgetItem(name)
@@ -1316,21 +1327,26 @@ class AmpTab(QWidget):
                     cell.setForeground(QColor(theme.map_color("#cc0000")))
                 self.table.setItem(i, j + 1, cell)
         self.table.resizeRowsToContents()       # rows fit the larger font
-        pol = [polarity(p) for p in last["phase"]]
+        pol = [polarity(p) for p, d in zip(last["phase"], dead) if not d]
         notes = [f"At {fmt_freq(last['freq'])} into {load:g} Ω. Gain is the output over the "
                  "generator's set level (±0.1 dB); phase is against the generator."]
-        if pol[0] != pol[1]:
+        if any(dead):
+            ch = dead.index(True) + 1
+            notes.append(f"⚠ Hardly anything but noise at CH{ch}: is that channel dead (tubes, fuse, "
+                         "volume or balance control), or its lead off? The figures below are the "
+                         "other channel's.")
+        elif pol[0] != pol[1]:
             notes.append("⚠ The channels have opposite polarity: check the output transformer "
                          "or speaker wiring of one channel.")
         elif pol[0] == "inverted":
             notes.append("Both channels invert (normal for some designs; the speaker wiring "
                          "can compensate).")
-        if abs(last["gain_db"][1] - last["gain_db"][0]) > 1.0:
+        if not any(dead) and abs(last["gain_db"][1] - last["gain_db"][0]) > 1.0:
             notes.append("⚠ The channels differ by more than 1 dB: check the tubes, the "
                          "feedback network and the volume/balance control.")
         # a non-finite (failed-capture) gain must not crash the table (review AMP8-2)
-        need = max((math.sqrt(rated * load) / g for g in g_use
-                    if math.isfinite(g) and g > 0), default=float("nan")) * math.sqrt(2)
+        need = max((math.sqrt(rated * load) / g for g, d in zip(g_use, dead)
+                    if math.isfinite(g) and g > 0 and not d), default=float("nan")) * math.sqrt(2)
         if not math.isfinite(need):
             notes.append("⚠ No valid gain at the last level: no signal or the trigger "
                          "failed.")

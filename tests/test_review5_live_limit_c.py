@@ -185,7 +185,9 @@ def test_step_lowered_limit_reaches_running_worker(app, monkeypatch):
     _wait(app, lambda: len(results) >= 1)
     first = len(results)
     assert tab.is_running()
-    assert results[0]["amp"] == pytest.approx(0.4, rel=0.05)
+    # the output is the 8 V asked for (SQ24-1); 0.4 V with the probe's gain gave 7 V
+    assert results[0]["chans"][0]["metrics"]["edge_pp"] / 2 == pytest.approx(8.0, rel=0.02)
+    assert 0.4 < results[0]["amp"] < 0.52
 
     setup._gen = 0.3
     tab.update_from_setup()

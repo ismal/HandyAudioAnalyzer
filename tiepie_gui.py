@@ -339,7 +339,8 @@ class BodeTab(QWidget):
         # ---- settings panel ----
         self.mode = QComboBox()
         self.mode.addItems([MODE_TRANSFER, MODE_STEREO])
-        self.mode.setToolTip(
+        theme.full_entry(
+            self.mode,
             "Transfer: generator → CH1 and the device input; device output → CH2.\n"
             "   H = CH2 / CH1, so the generator's own response cancels out.\n"
             "Stereo: generator → both inputs of a stereo device; its outputs → CH1 and CH2.\n"
@@ -821,7 +822,8 @@ class BodeTab(QWidget):
             "CSV (*.csv)")
         if path:
             try:
-                bode_hs3.save_csv(self.results, path, dut_rows(getattr(self, "setup", None)))
+                bode_hs3.save_csv(self.results, path, dut_rows(
+                    getattr(self, "setup", None), getattr(self._cfg, "simulate", False)))
             except OSError as e:
                 QMessageBox.warning(self, "Save failed",
                                     f"Could not write {path}:\n{e}\n\n"
@@ -1009,6 +1011,15 @@ class BodeTab(QWidget):
     def _stereo_data(self):
         return any("gain2_db" in r for r in self.results)
 
+    def _silent_channels(self):
+        """The channels (1, 2) that gave nothing but noise at more than half of the points: dead,
+        or not connected; a deep stop band alone is not that wide (review OD25-7). A dead CH1 in
+        transfer mode has its own message."""
+        pts = self.raw_results
+        return [ch for ch in (1, 2) if 2 * sum(
+            (r.get(f"noise_only_ch{ch}") or 0) >= (r.get("captures") or 1)
+            for r in pts) > len(pts)]
+
     def _uncalibrated(self, side):
         """Per point of trace `side`: a calibration for its kind of data exists and is
         applied, but the point is outside its frequencies (so it is shown uncorrected)."""
@@ -1060,11 +1071,16 @@ class BodeTab(QWidget):
         if res_mode is not None and res_mode != ui_mode:
             lines.append(f"⚠ the shown result was measured in <b>{res_mode}</b> mode; "
                          f"Mode is {ui_mode} – run a sweep to measure in {ui_mode}.")
+        silent = self._silent_channels()
         for side, s in enumerate(self._summ):
             if s is None:
                 continue
             name = f"CH{side + 1}" if stereo else "CH2 / CH1"
             col = self._side_color(side)
+            if (side + 1 if stereo else 2) in silent:
+                lines.append(f"<b style='color:{col}'>{name}</b> ⚠ only noise at CH"
+                             f"{side + 1 if stereo else 2}: dead, or its lead is off?")
+                continue
             pol = ("<b>inverted</b>" if s.inverted else "normal") + f" ({s.phase_deg:+.0f}°)"
             lines.append(f"<b style='color:{col}'>{name}</b> {s.gain_db:+.2f} dB at "
                          f"{fmt_freq(s.ref_hz)}<br>&nbsp;&nbsp;polarity {pol}")
@@ -1077,7 +1093,7 @@ class BodeTab(QWidget):
                 if pk is not None:
                     lines.append(f"&nbsp;&nbsp;⚠ {what} peak +{pk[1]:.2f} dB at {fmt_freq(pk[0])}")
         b = self._bal
-        if b is not None:
+        if b is not None and not silent:
             lines.append(f"<b>CH1 − CH2</b> {b.diff_ref_db:+.2f} dB at {fmt_freq(b.ref_hz)}")
             lines.append(f"&nbsp;&nbsp;largest {b.max_db:+.2f} dB at {fmt_freq(b.f_max_db)}, "
                          f"{b.max_deg:+.1f}° at {fmt_freq(b.f_max_deg)} "
@@ -1219,6 +1235,18 @@ class BodeTab(QWidget):
                 f"{self.status.text()}  ⚠ no signal at CH1 at {len(dead)} point(s) "
                 f"({', '.join(fmt_freq(f) for f in dead[:3])}{' …' if len(dead) > 3 else ''}): "
                 "not valid.")
+        silent = self._silent_channels()
+        for ch in silent:
+            self.status.setText(f"{self.status.text()}  ⚠ only noise at CH{ch}: a dead channel, or "
+                                "its lead is off? Its curve is no measurement.")
+        gone = [r["freq_hz"] for r in self.raw_results if any(
+            0 < (r.get(f"noise_only_ch{ch}") or 0) < (r.get("captures") or 1)
+            for ch in (1, 2) if ch not in silent)]
+        if gone:
+            self.status.setText(
+                f"{self.status.text()}  ⚠ the signal came and went at {len(gone)} point(s) "
+                f"({', '.join(fmt_freq(f) for f in gone[:3])}{' …' if len(gone) > 3 else ''}): a "
+                "loose lead? They read too low.")
         failed = [r["freq_hz"] for r in self.raw_results if r.get("trigger_failed")]
         if failed:
             self.status.setText(
@@ -1547,10 +1575,11 @@ class BodeTab(QWidget):
         r = min(pts, key=lambda r: abs(np.log10(r["freq_hz"]) - np.log10(x)))
         if view == VIEW_DIFF and "gain2_db" in r:
             opp = 180.0 if (self._bal and self._bal.opposite_polarity) else 0.0
+            bad = "   ⚠ clipped: not valid" if _clipped(r, 0) or _clipped(r, 1) else ""
             self._show_hover(
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   CH1 − CH2 "
                 f"{r['gain_db'] - r['gain2_db']:+.3f} dB "
-                f"{bb.wrap_deg(r['phase_deg'] - r['phase2_deg'] - opp):+.2f}°")
+                f"{bb.wrap_deg(r['phase_deg'] - r['phase2_deg'] - opp):+.2f}°{bad}")
             return
         if view == VIEW_NORM:
             o1 = self._summ[0].gain_db if self._summ[0] else 0.0
@@ -1560,8 +1589,10 @@ class BodeTab(QWidget):
                 r["gain2_db"] -= o2
         if "gain2_db" in r:
             def side(g, p):                 # one channel without a value: say so, no "nan"
-                return (f"{r[g]:+.3f} dB {r[p]:+.2f}°" if _finite(r, g, p)
-                        else "not valid")
+                if not _finite(r, g, p):
+                    return "not valid"      # a clipped one has a wrong value (OD25-6)
+                return f"{r[g]:+.3f} dB {r[p]:+.2f}°" + (
+                    " ⚠ clipped: not valid" if _clipped(r, int(g == "gain2_db")) else "")
             self._show_hover(
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
                 f"CH1 {side('gain_db', 'phase_deg')}   "
@@ -1569,7 +1600,8 @@ class BodeTab(QWidget):
         else:
             self._show_hover(
                 f"Nearest point:  {fmt_freq(r['freq_hz'])}   "
-                f"{r['gain_db']:+.3f} dB   {r['phase_deg']:+.2f}°")
+                f"{r['gain_db']:+.3f} dB   {r['phase_deg']:+.2f}°"
+                + ("   ⚠ clipped: not valid" if _clipped(r, 0) else ""))
 
     def is_running(self):
         return self.worker is not None and self.worker.isRunning()

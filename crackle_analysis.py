@@ -124,6 +124,11 @@ CONT_S = 0.0005             # a record whose first CONT_S is loud goes on from t
 N_HUM = 10
 PULSE_TOL_S = 0.0006        # pulses in step with the mains keep their place in its half cycle
                             # within this (review HB19-3)
+PART_S = 0.001              # judged part by part of an event: samples this close are one part
+                            # (two pulses a few ms apart are one event: review HB24-1)
+PART_WEAK = 1.5             # a part this near the threshold, seen now and then, needs no step,
+PART_MATES = 3              # only so many others at its place in the half cycle (HB25-1)
+PULSE_PARTS = 1200          # so many parts of the last events
 PULSE_SPAN_S = 10.0         # they are looked for in the last events of a channel within this
 PULSE_EVENTS = 400          # time, and at most so many
 PULSE_DF = 0.03             # Hz around the mains frequency measured from the hum
@@ -783,6 +788,17 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
             e["snip_t0"] = (a - i0) / fs
         return e
 
+    def parts(i0, i1):
+        """The runs of y beyond the threshold in i0 .. i1, with pauses of PART_S or more
+        between them, as rows of (their start in s, peak, length in s, peak / threshold), for
+        PulseFinder: what a pulse of the mains is told by. Not those cut by the record's
+        ends."""
+        runs = [(i0 + a, i0 + b, i0 + p) for a, b, p in
+                find_events(y[i0:i1 + 1], fs, thr[i0:i1 + 1], PART_S)]
+        whole = [r for r in runs if r[0] >= edge and r[1] < n - edge] or runs
+        return np.array([(t0 + a / fs, abs(y[p]), (b - a + 1) / fs, abs(y[p]) / thr[p])
+                         for a, b, p in whole]).reshape(-1, 4)
+
     def add(e, i1):
         """e is done, or waits for the next record: it reaches this one's end (i1)."""
         if carry is not None and next_noise is not None and more.tail and i1 >= n - gap:
@@ -804,7 +820,8 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
             if cont > edge and abs(y[ip]) > e["peak"]:
                 e.update(peak=float(abs(y[ip])), ratio=float(abs(y[ip]) / thr[ip] * factor))
             e.update(dur=t0 + cont / fs - e["t"], kind="burst",
-                     clipped=e["clipped"] or clipped)
+                     clipped=e["clipped"] or clipped,
+                     parts=np.vstack([e["parts"], parts(0, cont - 1)]))
             add(e, cont)
         else:
             events += [e] if before["varies"] and not more.start else before["other"]
@@ -826,6 +843,7 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
                 continue
             ip = a + int(np.argmax(np.abs(y[a:b + 1])))
         e = event(i0, i1, ip, thr)
+        e["parts"] = parts(i0, i1)
         if carry is not None and more.wait is not None and i0 >= more.wait:
             found.append(e)
         else:
@@ -840,6 +858,7 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
         if i.size:
             ip = int(i[0]) + int(np.argmax(np.abs(y[i[0]:n - edge])))
             e = event(int(i[0]), n - 1, ip, thr)
+            e["parts"] = parts(int(i[0]), n - 1)
             out.update(event=e, other=found, varies=more.varies)
         else:
             events += found
@@ -938,8 +957,8 @@ def _in_step(t, mains, df):
 
 
 def _steps(t, mains, df):
-    """(names, score). Names: which of the events at the times t (s, sorted) are pulses in step with the mains, whose
-    frequency is within df of mains: their rate in Hz, 1 or 2 x that, or 0. A pulse has far
+    """(names, score, frequency). Names: which of the events at the times t (s, sorted) are
+    pulses in step with the mains, whose frequency is within df of mains: their rate in Hz, 1 or 2 x that, or 0. A pulse has far
     more others at the same place in the mains' half cycle (within PULSE_TOL_S) than events
     at random times do, by 5 sigmas and 3: at least 11, all in step; of 400 one in five.
     Score: how many of the others each of them has there, in all: 60 pulses a second are in
@@ -949,7 +968,7 @@ def _steps(t, mains, df):
     chance = (n - 1) * 4 * mains * PULSE_TOL_S
     need = chance + 5 * math.sqrt(chance) + 3
     if need > n - 1 or not t[-1] > t[0]:
-        return out, 0
+        return out, 0, mains
     t = t - (t[0] + t[-1]) / 2
     m = int(math.ceil(df * 2 * t[-1] / 0.04))   # steps of 0.04 cycles at the ends
 
@@ -970,13 +989,26 @@ def _steps(t, mains, df):
     apart = np.round(np.diff(at[c >= need / 2])).astype(int)
     if apart.size and np.median(apart) > 2 and 2 * np.bincount(apart).max() > apart.size:
         out[:] = 0
-    return out, int(c[out > 0].sum())
+    return out, int(c[out > 0].sum()), f
+
+
+def _parts(e):
+    """The parts of an event (see analyze_record), or the event itself as one."""
+    p = e.get("parts")
+    return p if p is not None and len(p) else np.array(
+        [(e["t"], e["peak"], e["dur"], math.inf)])
 
 
 class PulseFinder:
     """Names the events that are pulses in step with the mains, 1 or 2 a cycle (a rectifier's
     switching, a lamp dimmer: review HB19-3), record by record: add gives every event its
-    "pulse": the rate in Hz (see _in_step), or 0. An event far larger or longer than the
+    "pulse": the rate in Hz (see _in_step), or 0. An event is one when all its parts are: a
+    rectifier that switches on and off, or one and a dimmer, gives pulses a few ms apart,
+    joined into one event, up to a whole record of them, which begins at either (review
+    HB24-1); a part near the threshold (PART_WEAK) does not count against the others when it
+    keeps its place as well, seen now and then (PART_MATES): a faint click beside a pulse is
+    crackle (review HB25-1). A part
+    far larger or longer than the
     pulses it is in step with (more than 3 x the peak of nearly all, or 2.5 ms longer) is not
     one: crackle that hides one. Nor is one less far beyond them (POP_K) that starts within
     BOTH_S of an event in the other channel that is no pulse: a pop in both channels, whose
@@ -988,7 +1020,7 @@ class PulseFinder:
         self.mains = []                         # as measured from the hum, either channel
 
     def _step(self, t):
-        """_in_step at the mains frequency found in the hum and at the nominal one near it:
+        """(_in_step, the frequency) at the mains frequency found in the hum and at the nominal one near it:
         the one that fits best. In one short record a weak line reads up to 1.5 Hz off, and
         with that alone the pulses of a rectifier were crackle again (review HB22-1). Without
         a clear hum at 50 and 60 Hz; with one the other of the two is not the mains, and what
@@ -997,7 +1029,8 @@ class PulseFinder:
         if self.mains:
             m = float(np.median(self.mains))
             at = [(m, PULSE_DF), min(at, key=lambda a: abs(a[0] - m))]
-        return max((_steps(t, *a) for a in at), key=lambda s: s[1])[0]
+        names, _, f = max((_steps(t, *a) for a in at), key=lambda s: s[1])
+        return names, f
 
     def add(self, stats, events):
         """stats: the record's {channel: stats}; events: those that came with it. Returns
@@ -1015,28 +1048,52 @@ class PulseFinder:
             if not add:
                 continue
             ev = sorted(last + add, key=lambda e: e["t"])[-PULSE_EVENTS:]
-            self.last[ch] = ev = [e for e in ev if e["t"] >= ev[-1]["t"] - PULSE_SPAN_S]
-            t = np.array([e["t"] for e in ev])
-            step = self._step(t)
+            ev = [e for e in ev if e["t"] >= ev[-1]["t"] - PULSE_SPAN_S]
+            part = [_parts(e) for e in ev]
+            # the newest PULSE_PARTS parts, this record's all the same
+            many = np.cumsum([len(p) for p in part[::-1]])[::-1] > PULSE_PARTS
+            k = next((i for i, e in enumerate(ev) if not many[i] or id(e) in new), 0)
+            ev, part = ev[k:], part[k:]
+            kept = set(map(id, ev))
+            for e in last:                      # (hours of frying would fill the memory)
+                if id(e) not in kept:
+                    e.pop("parts", None)
+            self.last[ch] = ev
+            of = np.repeat(np.arange(len(ev)), [len(p) for p in part])
+            part = np.concatenate(part)
+            order = np.argsort(part[:, 0], kind="stable")
+            of, (t, pk, dur, over) = of[order], part[order].T
+            step, f = self._step(t)
             # … or in step with those of its own record: nothing there depends on when the
             # record began, and one that began a few ms later than t says (the driver, a busy
             # PC) was the channel's own crackle (review HB20-4)
-            own = np.array([id(e) in new for e in ev])
-            step[own] = np.where(step[own] > 0, step[own], self._step(t[own]))
+            own = np.array([id(e) in new for e in ev])[of]
+            step[own] = np.where(step[own] > 0, step[own], self._step(t[own])[0])
             if not step.any():
                 continue
-            pk, dur = (np.array([e[q] for e in ev]) for q in ("peak", "dur"))
             (pk5, pk9), (dur5, dur9) = (np.percentile(v[step > 0], (50, 90))
                                         for v in (pk, dur))
             step[(pk > 3 * pk9) | (dur > dur9 + 0.0025)] = 0
             pop = ((pk > pk9 + max(POP_MORE * pk9, POP_K * (pk9 - pk5)))
-                   | (dur > dur9 + max(POP_LONGER_S, POP_K * (dur9 - dur5))))
-            found.append((ch, ev, step, np.flatnonzero(pop & (step > 0))))
+                   | (dur > dur9 + max(POP_LONGER_S, POP_K * (dur9 - dur5)))) & (step > 0)
+            # the event: the rate of its largest part, 0 with one that is no pulse
+            hz = np.zeros(len(ev), int)
+            big = np.lexsort((pk, of))          # (its largest part comes last)
+            hz[of[big]] = step[big]
+            off = np.flatnonzero(step == 0)
+            place = 2 * f * (t - t[-1]) % 1
+            apart = np.abs(np.subtract.outer(place[off], place))
+            mates = (np.minimum(apart, 1 - apart) < 2 * f * PULSE_TOL_S).sum(1) - 1
+            hz[of[off[(over[off] >= PART_WEAK) | (mates < PART_MATES)]]] = 0
+            found.append((ch, ev, hz, [(i, t[(of == i) & pop]) for i in
+                                       np.unique(of[pop]).tolist() if hz[i]]))
         named = {id(e) for _, ev, step, _ in found for e, s in zip(ev, step) if s}
         for ch, ev, step, pop in found:
-            for i in pop:
+            for i, at in pop:
                 e = ev[i]
-                half = [o for o in self.last[1 - ch] if abs(o["t"] - e["t"]) <= BOTH_S]
+                half = [o for o in self.last[1 - ch]
+                        if touch(o, dict(t=at[0], dur=at[-1] - at[0]))
+                        and np.min(np.abs(np.subtract.outer(_parts(o)[:, 0], at))) <= BOTH_S]
                 if half:                        # (else as before: it is no longer kept there)
                     e["pop"] = not all(o["pulse"] or id(o) in named for o in half)
                 if e.get("pop"):

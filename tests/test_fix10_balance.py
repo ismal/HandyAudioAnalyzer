@@ -545,7 +545,7 @@ def test_bic10_5_weak_live_phase_splitter_half_is_measured(monkeypatch, amplitud
     """Control: one half at −40 dB (a dead tube's leakage) is a measurement, not 'no
     signal'."""
     _sim(monkeypatch, lambda s, f: -0.01 + 0j)
-    out = _run(_bal_cfg(1, amplitude=amplitude))
+    out = _run(_bal_cfg(1, amplitude=amplitude, resolution=16))
     assert not out["failed"], out["failed"]
     assert out["status"][-1] == "Done"
     assert len(out["points"]) == 6

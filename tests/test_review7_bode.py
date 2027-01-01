@@ -528,7 +528,7 @@ def test_dsp7_10_dead_ch1_is_flagged_and_not_a_fixed_phasor(with_noise):
     assert math.isnan(r["gain_db"]) and math.isnan(r["phase_deg"])
 
 
-def test_dsp7_10_dead_point_excluded_from_csv_and_summary(app, tmp_path):
+def test_dsp7_10_dead_point_is_a_gap_in_the_csv_and_not_in_the_summary(app, tmp_path):
     dead = dict(freq_hz=2e3, gain_db=float("nan"), phase_deg=float("nan"), vin_pk=0.0,
                 vout_pk=1.0, fs=1e6, range_ch1=0.2, range_ch2=2.0, captures=1,
                 clip_ch1=False, clip_ch2=False, aliased=False, dead_ch1=True,
@@ -541,8 +541,9 @@ def test_dsp7_10_dead_point_excluded_from_csv_and_summary(app, tmp_path):
     bode_hs3.save_csv([dead, good], path)
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    assert "2000" not in text and "1000" in text
-    assert "dead_ch1" not in text.splitlines()[0]
+    # an empty cell, never 'nan': a gap that is there after loading too (FL24-6)
+    assert "nan" not in text and [ln for ln in text.splitlines() if ln.startswith("2000.0,,,")]
+    assert "\n1000.0,0.0," in text
     tab = tiepie_gui.BodeTab()
     try:
         tab._cfg = SimpleNamespace(simulate=True, mode="transfer")

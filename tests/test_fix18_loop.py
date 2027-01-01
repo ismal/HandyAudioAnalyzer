@@ -125,6 +125,7 @@ def run(monkeypatch, target=0.3, wiring=OPEN, fstart=20.0, fstop=20e3, ppd=6, ma
         f = np.geomspace(20.0, 2e6, 400)
         c.trim_freqs, c.level_f = list(trim), f
         c.level_T = m.measured_t(f) if wiring == OPEN else m.series_t(f)
+        c.sweep_f, c.sweep_T = c.level_f, c.level_T
     w = loop_tab.LoopWorker(c)
     pts, msgs, fail, trims = [], [], [], []
     w.point.connect(pts.append)

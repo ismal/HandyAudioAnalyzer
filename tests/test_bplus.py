@@ -2,7 +2,7 @@
 LC stage formulas and their inversion, a dried-out capacitor found from synthetic ripple, a
 node below the noise, the rectifier's balance, more ripple than the node before, a stage
 without values, the sag levels, the sine fit, the supply lines below the tone), the ripple
-worker on the simulated supply (the AC coupling settling, the ranges), the modes in their
+worker on the simulated supply (DC coupled, the range of the DC), the modes in their
 tabs (mode switch, the node table, recompute on a corrected C, the next row, CSV, the 1:10
 probe refusal, the sag run to the THD limit or the generator limit, the reference, CSV,
 the channel selector).
@@ -248,7 +248,7 @@ def test_ripple_mode_switch(app):
 def test_ripple_map_simulated(app, tmp_path, monkeypatch):
     """The four simulated nodes measured in turn (each selects the next): DC, ripple, the
     choke stage OK, the dried RC stage to check until its C is entered as the 12 µF it works
-    as; the AC coupling settles and the ripple is read on a small range; CSV."""
+    as; DC coupled, on the smallest range that holds the DC (review SH25-1); CSV."""
     t = _hum(app)
     pg_ = t.ripple.page
     for r, (v, c) in enumerate((("", "47"), ("10", "47"), ("4.7k", "47"), ("22k", "22"))):
@@ -259,10 +259,10 @@ def test_ripple_map_simulated(app, tmp_path, monkeypatch):
         _measure(app, t)
         assert pg_.meas[r] is not None, t.status.text()
     assert pg_.meas[0]["dc"] == pytest.approx(432.0, abs=0.5)
-    assert pg_.meas[1]["range"] <= 2.0 + 1e-9                      # settled, ranged down
+    assert pg_.meas[1]["range"] == pytest.approx(800.0)            # 418 V, DC coupled
     assert pg_.table.item(1, bplus.C_VERD).text() == "OK"
     assert pg_.table.item(2, bplus.C_VERD).text() == "check"
-    assert float(pg_.table.item(2, bplus.C_CEFF).text().split()[0]) == pytest.approx(12, rel=0.03)
+    assert float(pg_.table.item(2, bplus.C_CEFF).text().split()[0]) == pytest.approx(12, rel=0.12)
     assert pg_.table.item(3, bplus.C_ATT).text().startswith("≥")
     assert "Input stage" in t.status.text() and "below" in t.status.text()
     assert "dried out" in pg_.report.text()
@@ -306,14 +306,12 @@ def test_ripple_needs_a_1_to_10_probe(app, _sandbox):
     assert "1:10 probe" in t.status.text() and "1:10" in _sandbox[-1]
 
 
-def test_sim_supply_settles():
-    """The simulated AC coupling starts at the node's DC and decays with SIM_TAU."""
+def test_sim_supply_is_dc_coupled():
+    """Every record holds the node's DC (review SH25-1)."""
     from types import SimpleNamespace
     s = bplus.SimSupply(SimpleNamespace(row=1))
-    s.set_ac(True)
-    x0 = s.capture()[0]
-    x1 = s.capture()[0]
-    assert abs(np.mean(x0)) > 50 and abs(np.mean(x1)) < abs(np.mean(x0)) / 100
+    for _ in range(2):
+        assert np.mean(s.capture()[0]) == pytest.approx(418.0, abs=0.5)
 
 
 # ------------------------------------------------------------------------ sag

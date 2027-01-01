@@ -264,7 +264,8 @@ def test_his10_2_tab_warns_power_limit(app, monkeypatch):
 def test_his10_2_power_limit_names_the_cause_neutrally(app, monkeypatch):
     """Verifier of HIS10-2: the simulated amplifier (flat, soft clipping at about 9 W) at
     target = Max. output power = 8 W: compression near clipping, not a gain difference
-    between the tones, holds the level. The warning must not claim 'the gain differs'."""
+    between the tones, holds the level. The warning must not claim 'the gain differs'. Since
+    SH24-2 the climb ends where the output stops following, before the peak cap."""
     fast_time(monkeypatch)
     tab = imd_tab.ImdTab()
     tab.setup = FakeSetup(max_power=8.0)
@@ -281,10 +282,9 @@ def test_his10_2_power_limit_names_the_cause_neutrally(app, monkeypatch):
     pump(app, 0.1)
     st = tab.status.text()
     assert tab.last is not None, st
-    assert tab.last["point"]["power_capped"], st
-    assert "⚠ power limit" in st, st
+    assert tab.last["point"]["compressed"], st
+    assert "⚠ the amplifier compresses" in st and "generator limit" not in st, st
     assert "gain differs" not in st, st
-    assert "gain higher at f1, or compression near clipping" in st, st
     tab.close()
 
 
@@ -312,14 +312,14 @@ def _status_history(app, monkeypatch, max_power, gen_limit, power=8.0):
 def test_his10_2_measuring_status_names_the_power_limit(app, monkeypatch):
     """Verifier of HIS10-2: while a run held by the peak cap measured (1.3 of 12 V pk), the
     status read 'Generator limit: 6.66 W instead of 8 W. Measuring…'. It now names the
-    power limit, and never the generator limit."""
+    power limit or (SH24-2) the amplifier, and never the generator limit."""
     tab, hist = _status_history(app, monkeypatch, max_power=8.0, gen_limit=12.0)
-    assert tab.last["point"]["power_capped"], hist
+    assert tab.last["point"]["power_capped"] or tab.last["point"]["compressed"], hist
     assert tab.level[0] < 0.5 * 12.0
     measuring = [t for t in hist if t.endswith("Measuring…") and " instead of " in t]
     assert measuring, hist
-    assert all(t.startswith("Power limit: the tones together peak at the max. output "
-                            "power") for t in measuring), measuring
+    assert all(t.startswith(("Power limit: the tones together peak at the max. output "
+                             "power", "The amplifier compresses: ")) for t in measuring), measuring
     assert not any("enerator limit" in t for t in hist), hist
     tab.close()
 

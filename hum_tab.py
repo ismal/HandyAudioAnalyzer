@@ -964,8 +964,15 @@ class HumTab(QWidget):
                                 f"unweighted {_db(vref / res.total_rms):.1f} dB"
                                 if res.total_rms > 0 else ""))
             tiles["mains"].append((ch, f"{res.mains:.3f} Hz" if res.mains_found else "–",
-                                   "measured from the hum" if res.mains_found
-                                   else f"no hum found ({res.mains_nominal:g} Hz assumed)"))
+                                   f"no hum found ({res.mains_nominal:g} Hz assumed)"
+                                   if not res.mains_found else
+                                   f"but Mains is set to {res.mains_nominal:g} Hz"
+                                   if res.other_mains else "measured from the hum"))
+            if res.other_mains:                                        # HB24-3
+                text = (f"the hum is at {res.mains:.0f} Hz: set Mains on the Amplifier tab, it is "
+                        f"{res.mains_nominal:g} Hz there")
+                if text not in warnings:                               # once (SH25-4)
+                    warnings.append(text)
             if x["clipped"]:
                 warnings.append(f"CH{ch + 1} clipped: choose a larger range")
             if res.total_rms > BIG_SIGNAL:
@@ -1154,6 +1161,8 @@ class HumTab(QWidget):
                 w = csv.writer(fh)
                 w.writerows(dut_rows(getattr(self, "setup", None)))
                 w.writerow(["# Hum and noise", time.strftime("%Y-%m-%d %H:%M:%S")])
+                w.writerow(["Simulated", "yes" if getattr(c, "simulate", False) else "no",
+                            ""])                                        # HB24-4
                 w.writerow(["Load", c.load, "ohm"])
                 w.writerow(["Reference power", c.ref_power, "W"])
                 for x in d["chans"]:
@@ -1169,6 +1178,8 @@ class HumTab(QWidget):
                             w.writerow(row)
                     if x.get("steps"):
                         continue
+                    if res.mains_note():        # 0 V of hum, and 50 Hz, were not measured
+                        w.writerow(["Mains", res.mains_note(), ""])
                     vref = math.sqrt(c.ref_power * c.load)
                     if res.a_rms > 0:
                         w.writerow(["S/N A-weighted", _db(vref / res.a_rms), "dB"])

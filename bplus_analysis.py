@@ -5,8 +5,8 @@ B+ supply analysis (pure numpy, no Qt): the ripple map along the B+ chain (Hum &
 Ripple map
 ----------
 Each node of the B+ chain (reservoir, after the choke, after each RC stage) is measured in
-turn: its DC voltage (DC coupled) and its ripple (AC coupled), split into the mains harmonics
-by hum_analysis.analyze. The rectifier's ripple frequency is fr = 2 × mains with a full-wave
+turn: its DC voltage and the ripple on it (DC coupled), split into the mains harmonics by
+hum_analysis.analyze. The rectifier's ripple frequency is fr = 2 × mains with a full-wave
 rectifier (centre-tapped or bridge), mains with a half-wave one.
 
 Between two neighbouring nodes the filter stage's attenuation at fr is A = V_prev / V_node.
@@ -75,20 +75,30 @@ def ripple_k(rectifier):
     return 1 if rectifier == HALF else 2
 
 
-def analyze_node(records, fs, dc, mains=50.0):
-    """One node: records of its AC-coupled ripple (V at the probe tip, each detrended), its DC
-    voltage. Returns a dict with dc, mains (measured), total (ripple rms in 20 Hz … 2 kHz),
+DITHER = 0.45       # of a step: with less noise than this the converter's steps falsify a small line
+
+
+def analyze_node(records, fs, dc, mains=50.0, step=0.0):
+    """One node: records of its ripple (V at the probe tip, with or without the DC; each
+    detrended), its DC voltage; step: the converter's step there (V). A record that moves less
+    than DITHER steps says nothing about a ripple below one. Returns a dict with dc, mains (measured), total (all its mains lines, rms, in
+    20 Hz … 2 kHz: without the noise of the input's range),
     lines {k: V rms}, present {k: bool}, upper {k: V rms, the most a line below the noise
     may be}."""
     recs = []
     for x in records:
         x = np.asarray(x, float)
         t = np.arange(len(x))
-        recs.append(x - np.polyval(np.polyfit(t, x, 1), t))     # the AC coupling's tail
+        recs.append(x - np.polyval(np.polyfit(t, x, 1), t))     # B+ drifting
     res = ha.analyze(recs, fs, mains=mains, n_harmonics=N_LINES, f_low=F_LOW,
                      f_high=min(F_HIGH, 0.4 * fs))
+    if step and max(float(np.std(x)) for x in recs) < DITHER * step:
+        for ln in res.lines:
+            ln.upper_vrms = max(ln.vrms, ln.upper_vrms or 0.0, step / 2)
+            ln.present = False
     return dict(dc=float(dc), mains=float(res.mains), mains_found=bool(res.mains_found),
-                total=float(res.total_rms), hum=float(res.hum_rms), peak=float(res.peak),
+                mains_note=res.mains_note() if res.other_mains else "",          # HB24-3
+                total=float(res.hum_rms), hum=float(res.hum_rms), peak=float(res.peak),
                 lines={ln.k: float(ln.vrms) for ln in res.lines},
                 present={ln.k: bool(ln.present) for ln in res.lines},
                 upper={ln.k: float(ln.vrms if ln.present else ln.upper_vrms)
@@ -101,24 +111,45 @@ def line(meas, k):
             meas["upper"].get(k, float("nan")))
 
 
-def expected_atten(kind, f, value, c_uf):
-    """The unloaded attenuation of an RC (value = R in Ω) or LC (value = L in H) stage with
-    C in µF at f; None without values."""
+def expected_atten(kind, f, value, c_uf, load=0.0):
+    """The attenuation of an RC (value = R in Ω) or LC (value = L in H) stage with C in µF at
+    f; None without values. load: what the next stage's R (or L) and C take from its output,
+    as an admittance (complex, 1/Ω; see stage_load)."""
     if kind not in (RC, LC) or not value or not c_uf or value <= 0 or c_uf <= 0:
         return None
     w = 2 * math.pi * f
     c = c_uf * 1e-6
-    if kind == RC:
-        return abs(1 + 1j * w * value * c)
-    return abs(1 - w * w * value * c)
+    z = value if kind == RC else 1j * w * value
+    return abs(1 + z * (1j * w * c + load))
 
 
-def c_effective(kind, f, atten, value):
-    """The capacitance (µF) that gives the measured attenuation; None if it cannot be told
-    (no value, an RC stage that does not attenuate, an LC stage below its resonance)."""
+def stage_load(kind, f, value, c_uf, load=0.0):
+    """The admittance (1/Ω) at f of a stage seen from the node before it: its R or L, then its
+    capacitor with the load behind it; 0 when it is no RC or LC stage with values. Behind a
+    small series resistor the next capacitor filters the node before as well: an open 16 µF
+    before 100 Ω and 100 µF worked "as 16 µF" (review HB24-2)."""
+    if kind not in (RC, LC) or not value or not c_uf or value <= 0 or c_uf <= 0:
+        return 0.0
+    w = 2 * math.pi * f
+    z = value if kind == RC else 1j * w * value
+    return 1 / (z + 1 / (1j * w * c_uf * 1e-6 + load))
+
+
+def c_effective(kind, f, atten, value, load=0.0):
+    """The capacitance (µF) that gives the measured attenuation with that load (see
+    stage_load); None if it cannot be told (no value, an RC stage that does not attenuate, an
+    LC stage below its resonance). 0: the load alone attenuates as much."""
     if atten is None or not value or value <= 0:
         return None
     w = 2 * math.pi * f
+    if load and kind in (RC, LC) and atten > 1:
+        a = 1 + (value if kind == RC else 1j * w * value) * load
+        # the capacitor adds j·w·R·C to a, or takes w²·L·C from it
+        if kind == RC:
+            return max(math.sqrt(max(atten ** 2 - a.real ** 2, 0.0)) - a.imag, 0.0) \
+                / (w * value) * 1e6
+        return max(math.sqrt(max(atten ** 2 - a.imag ** 2, 0.0)) + a.real, 0.0) \
+            / (w * w * value) * 1e6
     if kind == RC:
         return math.sqrt(atten * atten - 1) / (w * value) * 1e6 if atten > 1 else None
     if kind == LC:
@@ -147,6 +178,7 @@ def ripple_map(nodes, rectifier=FULL, mains=50.0):
     ('ok' / 'warn' / 'bad' / None), notes (list of str)."""
     k = ripple_k(rectifier)
     out = []
+    loads = _loads(nodes, k, mains)
     for i, n in enumerate(nodes):
         m = n.get("meas")
         kind = n.get("kind", OTHER)
@@ -158,7 +190,8 @@ def ripple_map(nodes, rectifier=FULL, mains=50.0):
             r["missing"] = " and ".join(
                 nm for nm, q in (("R" if kind == RC else "L", "value"), ("C", "c_uf"))
                 if not n.get(q))
-        exp = expected_atten(kind, f_r, n.get("value"), n.get("c_uf"))
+        load, span = loads[i]
+        exp = expected_atten(kind, f_r, n.get("value"), n.get("c_uf"), load)
         if exp is not None and exp > 0:
             r["expected_db"] = 20 * math.log10(exp)
         out.append(r)
@@ -166,6 +199,8 @@ def ripple_map(nodes, rectifier=FULL, mains=50.0):
             r["notes"].append(f"can't read {cell} “{text}”")
         if m is None:
             continue
+        if m.get("mains_note"):
+            r["notes"].append(f"mains {m['mains']:.1f} Hz: {m['mains_note']}")
         levels = []
         if i == 0 or kind == FIRST:
             levels += _reservoir(m, rectifier, r["notes"])
@@ -179,9 +214,59 @@ def ripple_map(nodes, rectifier=FULL, mains=50.0):
                 r["notes"].append("one of this node and the node before was measured in "
                                   "Simulate: no attenuation")
             else:
-                levels += _stage(prev, m, n, k, f_r, r)
+                levels += _stage_sure(prev, m, n, k, f_r, r, load, span,
+                                      i + 1 < len(nodes) and nodes[i + 1].get("meas") is None)
         r["level"] = _worst(levels)                 # None: nothing to judge
     return out
+
+
+def _loads(nodes, k, mains):
+    """What the stage after each node takes from it (see stage_load), from the last one back:
+    with its capacitor at the value it works at, where that can be told, else as marked. Per
+    node (load, (least, most)): the two ends are equal where the load is known. A node not
+    measured yet may have an open capacitor, and behind a small resistor two readings that
+    differ by LEVEL_ERR can mean any value: a good capacitor before an open one was "replace
+    it" (review HB25-3)."""
+    loads = [(0.0, (0.0, 0.0))] * len(nodes)
+    for i in range(len(nodes) - 1, 0, -1):
+        n, m, prev = nodes[i], nodes[i].get("meas"), nodes[i - 1].get("meas")
+        kind, value, c = n.get("kind", OTHER), n.get("value"), n.get("c_uf")
+        f = k * (m["mains"] if m is not None and m.get("mains_found") else mains)
+        load, (least, most) = loads[i]
+        lo, hi = 0.0, c
+        if m and prev and c and bool(m.get("simulated")) == bool(prev.get("simulated")):
+            (vp, pp, _), (vn, pn, _) = line(prev, k), line(m, k)
+            if pp and pn and vn >= GROUND_V:
+                works = c_effective(kind, f, vp / vn, value, load)
+                c = min(works, c) if works else c
+                lo = min(c_effective(kind, f, vp / vn * (1 - LEVEL_ERR), value, most) or 0.0, hi)
+                hi = min(c_effective(kind, f, vp / vn * (1 + LEVEL_ERR), value, least) or 0.0, hi)
+            elif pp and vp > 0 and not pn:
+                lo = c                  # hardly any ripple there: it filters
+        loads[i - 1] = (stage_load(kind, f, value, c, load),
+                        (stage_load(kind, f, value, lo, least),
+                         stage_load(kind, f, value, hi, most)))
+    return loads
+
+
+def _stage_sure(prev, m, n, k, f_r, r, load, span, unmeasured):
+    """_stage, but a capacitor is called worn or open only when both ends of the next stage's
+    load say so (review HB25-3)."""
+    said = len(r["notes"])
+    levels = _stage(prev, m, n, k, f_r, r, load)
+    if r["c_eff"] is None or _worst(levels) not in ("warn", "bad") or span[0] == span[1]:
+        return levels
+    ends = []
+    for ld in span:
+        e = dict(r, notes=[], c_eff=None)
+        ends.append((_worst(_stage(prev, m, n, k, f_r, e, ld)), e["c_eff"]))
+    if all(lv in ("warn", "bad") for lv, _ in ends):
+        return levels
+    r["notes"][said:] = ["no verdict: the next stage's capacitor filters this node too, and "
+                         + ("its node is not measured yet. Measure it next" if unmeasured else
+                            "what it works as cannot be told from the two readings")]
+    r["c_eff"], r["c_lower"] = None, False
+    return []
 
 
 def _reservoir(m, rectifier, notes):
@@ -215,12 +300,15 @@ def _reservoir(m, rectifier, notes):
     return levels
 
 
+LOAD_NOTE, LOAD_MOST = 0.15, 3.0    # what the next stage takes from a node, against its own
+                           # capacitor: said from the one on, no verdict beyond the other
+LEVEL_ERR = 0.02           # two nodes' readings may be this far off each other (drift)
 GROUND_V = 1e-3            # V rms: ripple below this can come through the ground
 GROUND = ("or this little ripple comes through the ground: measure again with the probe's ground "
           "clip at this capacitor's minus lead, and replace it if the ripple stays")
 
 
-def _stage(prev, m, n, k, f_r, r):
+def _stage(prev, m, n, k, f_r, r, load=0.0):
     """The levels of one filter stage. A ripple below GROUND_V that should have been lower
     still is no proof against the capacitor: behind a choke and an RC stage a healthy node
     carries less than the 5 ... 500 µV between two points of the chassis (review HB22-2: 42 of
@@ -248,8 +336,15 @@ def _stage(prev, m, n, k, f_r, r):
                           + (" (measure again with the probe's ground clip at this capacitor's "
                              "minus lead)" if vn < GROUND_V else ""))
         return levels
-    c_eff = c_effective(kind, f_r, a, n.get("value"))
+    c_eff = c_effective(kind, f_r, a, n.get("value"), load)
     c_uf = n.get("c_uf")
+    share = abs(load) / (2 * math.pi * f_r * c_uf * 1e-6) if c_uf else 0.0
+    if c_eff is not None and share > LOAD_MOST:
+        r["notes"].append("the next stage's capacitor filters this node far more than its own "
+                          "does: it cannot be judged from the ripple")
+        return levels
+    if c_eff is not None and share > LOAD_NOTE:
+        r["notes"].append("the next stage's capacitor filters this node too: counted")
     if c_eff is not None:
         r["c_eff"] = c_eff
         r["c_lower"] = r["lower"]

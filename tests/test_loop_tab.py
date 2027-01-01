@@ -296,7 +296,11 @@ def test_live_trim_follows_the_trimmer(app):
     pm1 = t.trim["margins"]["hf"]["pm_deg"]
     assert abs(pm1 - truth(cfb=100e-12)["hf"]["pm_deg"]) < 2.0
     assert "PM" in t.big.text() and "pass" in t.big.text()
-    assert len(t.trim["points"]) == loop_tab.TRIM_POINTS
+    # the pass's own points, and a few more at the f180 and the fc of the passes before (FL25-1)
+    at = [p["freq_hz"] for p in t.trim["points"]]
+    own = t.worker.cfg.trim_freqs
+    assert len(own) == loop_tab.TRIM_POINTS and set(own) <= set(at)
+    assert len(own) < len(at) <= len(own) + sum(n for n, _ in loop_tab.TRIM_AT)
     t.stop()
     wait_done(app, t)
     assert t.status.text().startswith("Stopped") and t.worker.dev.amp == 0.0

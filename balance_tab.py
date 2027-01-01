@@ -6,9 +6,10 @@ transformer.
                            current = V / R per tube, their match, the ripple at the mains
                            frequency and its double, and (with the plate voltage) the dissipation
   Push-pull balance        the two phase-splitter (or output-tube grid) signals against frequency:
-                           amplitude ratio CH2 / CH1 and the phase error from 180°. AC coupled
-                           (the plates sit at B+), normally with 1:10 probes rated for it. Also
-                           the two halves of an output transformer primary (amplifier off)
+                           amplitude ratio CH2 / CH1 and the phase error from 180°, through 1:10
+                           probes rated for B+ (the plates sit there). DC coupled: behind a
+                           coupling capacitor the probe may not divide the DC (SH25-1). Also the two
+                           halves of an output transformer primary (amplifier off)
   Input impedance          generator → CH1 and → series resistor Rs → amplifier input and CH2:
                            Zin = Rs·H / (1 − H), H = CH2 / CH1, with the HS3's own input (1 MΩ ∥
                            its capacitance, or a measured "open" calibration) taken out
@@ -613,11 +614,15 @@ def ch2_live_n(n_low, near):
     return float(np.median(n_low)) if n_low else 0.0
 
 
-def no_ch2_advice(mode, calibrating=False):
+def no_ch2_advice(mode, calibrating=False, resolution=16):
     """What to check when CH2 shows no signal in Push-pull balance or Input impedance."""
     if mode == 1:
+        # one step of 12 bit on the range that holds the plate's DC is 20 mV: a weak half
+        # does not show at all there (SH25-1)
         return ("check the CH2 probe and its ground clip, or that half of the phase splitter "
-                "has no signal")
+                "has no signal" + ("" if resolution >= 16 else
+                                   f" (or one too small for {resolution} bit beside the DC "
+                                   "voltage: choose 16 bit)"))
     if calibrating:
         return "check the CH2 probe and its ground, at the far end of the series resistor"
     return "check the CH2 probe and its ground (or the amplifier input is a short)"
@@ -673,10 +678,10 @@ def bias_reading(x, fs, mains, r_ohm):
 # Instruments
 # --------------------------------------------------------------------------- #
 class BalanceHS3(bode_hs3.HS3):
-    def set_coupling(self, ac):
-        lt = self.lt
-        for ch in self.scp.channels:
-            ch.coupling = lt.CK_ACV if ac else lt.CK_DCV
+    """DC coupled in every mode (review SH25-1)."""
+
+
+SIM_SPLIT_DC = (212.0, 88.0)          # V at the two phase-splitter outputs
 
 
 class SimBalance(bode_hs3.Simulated):
@@ -687,9 +692,14 @@ class SimBalance(bode_hs3.Simulated):
     def __init__(self, cfg):
         super().__init__(noise=0.2e-3, resolution=cfg.resolution)
         self.cfg = cfg
+        if cfg.mode == 1:               # the splitter's plate and cathode (1:1: a transformer)
+            self.dc = tuple(v / k if k >= 9 else 0.0
+                            for v, k in zip(SIM_SPLIT_DC, (cfg.probe1, cfg.probe2)))
 
-    def set_coupling(self, ac):
-        pass
+    def acquire(self, *a, **k):
+        # the HS3's noise goes with its range: about half a step of 16 bit
+        self.noise = max(0.2e-3, 1.5e-5 * max(self.rng_v))
+        return super().acquire(*a, **k)
 
     def transfer_h(self, f):
         c = self.cfg
@@ -1632,8 +1642,9 @@ class SweepWorker(QThread):
                 self.status.emit("Stopped")
                 return
             dev.should_stop = lambda: self._abort_check(dev)
-            dev.set_coupling(c.mode == 1)
-            rng = [dev.set_range(0, 8), dev.set_range(1, 8)]
+            # the splitter's outputs carry B+: from the largest range down (review SH25-1)
+            r0 = max(dev.ranges(0)) if c.mode == 1 else 8
+            rng = [dev.set_range(0, r0), dev.set_range(1, r0)]
             dev.set_generator_trigger(False)
             # a limit lowered while opening applies to the very first start (BIC7-3)
             self._adopt_amp(None)
@@ -1650,14 +1661,6 @@ class SweepWorker(QThread):
             else:
                 start_amp = c.amplitude
             dev.start_generator(c.freqs[0], start_amp)
-            if c.mode == 1:
-                try:
-                    wait(0.05 if c.simulate else 1.0,
-                         lambda: self._abort_check(dev))     # AC coupling settles
-                except Aborted:
-                    if self._stop or not self._restart_point:
-                        raise
-                    self._restart_point = False
             if c.mode == 3:
                 # the low scan autoranges; keep the sweep's own range state and restore
                 # the device ranges afterwards
@@ -1829,7 +1832,8 @@ class SweepWorker(QThread):
                     len(dead_freqs) + len(no_ch2) == len(c.freqs):
                 # nothing measured (review BIC10-5)
                 raise RuntimeError(
-                    f"No signal on CH2 at any frequency: {no_ch2_advice(c.mode, c.calibrating)}"
+                    "No signal on CH2 at any frequency: "
+                    + no_ch2_advice(c.mode, c.calibrating, c.resolution)
                     + (f" (and no signal on CH1 at {freq_span(dead_freqs)})" if dead_freqs
                        else "") + ".")
             if c.mode == OPTM and not (self._stop or stopped) and opt_pts:
@@ -1844,7 +1848,7 @@ class SweepWorker(QThread):
                 # refused (review BIC10-5)
                 ch1 = (f" No signal at CH1 at {freq_span(dead_freqs)}: check the generator → "
                        "CH1 wiring." if dead_freqs else "")
-                advice = no_ch2_advice(c.mode, c.calibrating)
+                advice = no_ch2_advice(c.mode, c.calibrating, c.resolution)
                 if c.calibrating:
                     self.status.emit(f"Calibration not stored: no signal at CH2 at "
                                      f"{freq_span(no_ch2)}. {advice[0].upper()}{advice[1:]}."
@@ -1912,6 +1916,7 @@ class BalanceTab(QWidget):
         self.drive_points = []
         self.drive_idle = None
         self.drive_cfg = None
+        self.bias_cfg = None                # of the readings shown
         self.drive_notes = []
         self.drive_h2_min = None          # Live trim: the lowest H2 of the difference current
 
@@ -1919,6 +1924,7 @@ class BalanceTab(QWidget):
         self.mode.addItems(MODES)
         self.mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.mode.setMinimumContentsLength(10)
+        theme.full_entry(self.mode)
         # bias
         self.r1 = QDoubleSpinBox()
         self.r2 = QDoubleSpinBox()
@@ -2359,7 +2365,7 @@ class BalanceTab(QWidget):
             "amplifier ground. A cathode resistor carries the tube's whole current.",
             "<b>Wiring</b>: generator to the amplifier input (load connected); CH1 and CH2 on "
             "the two phase-splitter outputs (or the output-tube grids), <b>through 1:10 probes "
-            "rated for B+</b>; probe grounds to the amplifier ground. AC coupled. Small "
+            "rated for B+</b>; probe grounds to the amplifier ground. Small "
             f"signal: generator at most {BALANCE_MAX_VPK:g} V pk (0.1 V pk default). <br>"
             "Output transformer halves: amplifier <b>off</b>, generator on the secondary, "
             "centre tap to ground, CH1 / CH2 on the two plate ends.",
@@ -2502,6 +2508,7 @@ class BalanceTab(QWidget):
             for q in self.avg.values():
                 q.clear()
             self.last = None
+            self.bias_cfg = cfg
         elif calibrate:
             self._cal_points = []
         else:
@@ -3297,6 +3304,13 @@ class BalanceTab(QWidget):
         super().changeEvent(e)
 
     # ------------------------------------------------------------------ export
+    def _export_simulate(self, mode):
+        """Whether the result that is exported in this mode came from Simulate (DS25-4)."""
+        c = self.drive_cfg if mode == DRIVE else self.bias_cfg if mode == 0 else None
+        if c is not None:
+            return bool(getattr(c, "simulate", False))
+        return bool(self._sweep_simulate(mode)) if mode not in (0, DRIVE) else False
+
     def export_csv(self):
         import settings_store
         mode = self.mode.currentIndex()
@@ -3310,7 +3324,8 @@ class BalanceTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                sim = self._export_simulate(mode)
+                w.writerows(dut_rows(getattr(self, "setup", None), sim))
                 w.writerow(["# " + MODES[mode], time.strftime("%Y-%m-%d %H:%M:%S")])
                 if mode == OPTM:
                     # the record of the sweep: its probe settings and the Result box's

@@ -325,6 +325,11 @@ class HeadroomWorker(StepWorker):
         self._emit()
         return p
 
+    def _above(self, st, ch):
+        """Every level measured so far is above the threshold at channel ch."""
+        pts = ha.valid(st["points"], ch)
+        return bool(pts) and all(p["ch"][ch]["thd"] >= self.cfg.thr for p in pts)
+
     def _ramp(self, dev, st, rng, vin0, step_db, n_refine):
         c = self.cfg
         vin = min(vin0, self._vin_cap())
@@ -332,7 +337,10 @@ class HeadroomWorker(StepWorker):
             if self._stop:
                 raise Aborted
             self._point(dev, st, rng, vin)
-            if all(ha.crossed(st["points"], ch, c.thr) for ch in self._live):
+            # a channel already above the threshold: on upwards as long as its THD falls
+            # (crossover distortion at low power), the clipping comes higher up (DS25-3)
+            if not any(ha.higher(st["points"], ch, c.thr) for ch in self._live
+                       if not ha.crossed(st["points"], ch, c.thr)):
                 break
             if any(d["clip"] for d in st["points"][-1]["ch"].values()):
                 # on the HS3's largest range: a higher level cannot be read either (R23-06)
@@ -351,13 +359,17 @@ class HeadroomWorker(StepWorker):
                       if vin < cap * LIMIT_AIM * 0.999 else cap)
         # the first point already above the threshold: step down for a point below it
         for _ in range(DOWN_TRIES):
-            low = min(p["vin"] for p in st["points"])
-            first = next(p for p in st["points"] if p["vin"] == low)
-            if not any(first["ch"][ch]["thd"] >= c.thr for ch in self._live if ch in first["ch"]):
+            if not any(self._above(st, ch) for ch in self._live):
                 break
             if self._stop:
                 raise Aborted
-            self._point(dev, st, rng, low * 10 ** (-2 * step_db / 20))
+            self._point(dev, st, rng, min(p["vin"] for p in st["points"])
+                        * 10 ** (-2 * step_db / 20))
+        for ch in self._live:
+            if self._above(st, ch):
+                st["capped"][ch] = "above"
+            elif ha.crossed(st["points"], ch, c.thr):
+                st["capped"].pop(ch, None)
         for _ in range(n_refine):
             for ch in self._live:
                 br = ha.bracket(st["points"], ch, c.thr)
@@ -393,8 +405,9 @@ def summarize(snap):
             else:
                 r["p_burst"][st["key"]] = p
                 if st["key"] == ha.IHF_MS:
+                    # the droop is that of a burst that clips (review DS25-3)
                     pt = env_point(st, ch, snap["thr"])
-                    if pt is not None:
+                    if pt is not None and ha.crossed(st["points"], ch, snap["thr"]):
                         d = pt["ch"][ch]
                         r["droop"], r["droop_pos"], r["droop_neg"] = (
                             d["droop"], d["droop_pos"], d["droop_neg"])
@@ -408,18 +421,21 @@ def summarize(snap):
 
 def env_point(st, ch, thr):
     """The point of a stage shown in the envelope plot and giving the droop: the lowest drive
-    that reaches the threshold (the burst just clipping, where the supply's sag shows in the
-    output), else the highest drive."""
+    that reaches the threshold by clipping (the burst just clipping, where the supply's sag
+    shows in the output), else the highest drive."""
+    pair = ha.crossing(st["points"], ch, thr)
+    if pair is not None:
+        return pair[1]
     pts = ha.valid(st["points"], ch)
-    if not pts:
-        return None
-    above = [p for p in pts if p["ch"][ch]["thd"] >= thr]
-    return (min(above, key=lambda p: p["vin"]) if above
-            else max(pts, key=lambda p: p["vin"]))
+    return pts[-1] if pts else None
 
 
 def _capped_text(why, cont, snap):
     lim = snap["max_power"] * (1 if cont else BURST_CAP)
+    if why == "above":
+        more = [t for t in THRESHOLDS if t > snap["thr"]]
+        return (f"THD is above {snap['thr']:g} % at every level measured"
+                + (f": choose {more[0]:g} %" if more else ""))
     if why == "generator":
         return "not reached: the generator limit came first"
     if why == "input":
@@ -463,6 +479,7 @@ def summary_html(snap, ref=None):
         longer = [m for m in sorted(r["p_burst"]) if m != ha.IHF_MS]
         if longer:
             parts = [f"{m} ms {fmt_w(r['p_burst'][m]) if r['p_burst'][m] else '–'}"
+                     + ("" if r["p_burst"][m] or not r["capped"].get(m) else " (not reached)")
                      for m in longer]
             tau = (f" → supply τ ≈ {r['tau_s'] * 1e3:.0f} ms" if r["tau_s"] is not None
                    else "")
@@ -491,7 +508,8 @@ def summary_html(snap, ref=None):
 
 
 CSV_SUMMARY = (["channel", "p_continuous_w"] + [f"p_burst_{m}ms_w" for m in ha.BURSTS_MS]
-               + ["dynamic_headroom_db", "supply_tau_s", "droop", "droop_pos", "droop_neg"])
+               + ["dynamic_headroom_db", "supply_tau_s", "droop", "droop_pos", "droop_neg",
+                  "no_power_because"])
 CSV_POINTS = ["stage", "burst_ms", "gen_vpk", "channel", "out_vpk", "power_w", "thd_pct",
               "h2_pct", "h3_pct", "droop", "droop_pos", "droop_neg", "range_clipped"]
 
@@ -509,7 +527,11 @@ def csv_rows(snap):
         summ.append([f"CH{ch + 1}", _v(r["p_cont"])]
                     + [_v(r["p_burst"].get(m)) for m in ha.BURSTS_MS]
                     + [_v(r["headroom_db"]), _v(r["tau_s"]), _v(r["droop"]),
-                       _v(r["droop_pos"]), _v(r["droop_neg"])])
+                       _v(r["droop_pos"]), _v(r["droop_neg"]),
+                       # the reason the screen gives for an empty power (review DS25-3)
+                       "; ".join(("continuous: " if k == "cont" else f"{k} ms: ")
+                                 + _capped_text(why, k == "cont", snap)
+                                 for k, why in r["capped"].items())])
     pts = []
     for st in snap["stages"]:
         for p in sorted(st["points"], key=lambda q: q["vin"]):

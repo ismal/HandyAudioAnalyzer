@@ -28,6 +28,7 @@ except ImportError:
     from scope import HwSettings, choose_rate  # type: ignore
 
 AUTO_RANGE_FILL = 0.6        # aim for a peak at most 60 % of full scale (see HARDWARE.md)
+SOURCE_OFF = 0.1             # external source this far from the Frequency box: said in the hints
 NO_CAPTURE = "no usable capture yet"     # Runner.waiting_text() starts with it
 MAX_SETUP_RESTARTS = 8       # bound on restarts when settings keep changing during begin()
 
@@ -611,6 +612,9 @@ class Runner:
             self.skipped += 1
             self.rejected_run += 1
             self.last_hint = str(e)
+            if not s.gen_on and "sample rate" in self.last_hint:
+                self.last_hint += (" (type the source's frequency in the Frequency box: the "
+                                   "sample rate follows it)")
             return False
         reason = self.acc.change_reason(cap)
         if reason:
@@ -692,6 +696,12 @@ class Runner:
             hints.append(f"only H2-H{single['K']} lie below half the sample rate: a faster "
                          "sample rate measures more of them")
         hints += single.get("hints", [])
+        if not s.gen_on and s.gen_freq and abs(single["freq"] / s.gen_freq - 1) > SOURCE_OFF:
+            # the rate was chosen for the typed frequency: a source far above it read a THD 15
+            # times too low, the harmonics beyond half the rate (review DS24-2)
+            hints.append(f"the source is at {single['freq']:.5g} Hz, the Frequency box says "
+                         f"{s.gen_freq:.5g} Hz: type the source's frequency there, the sample "
+                         "rate follows it")
         i08 = config.RANGES_V.index(0.8)
         for ch in self.channels():
             # the HS3's attenuated path starts at its own 2 V range, i.e. 2 V × the probe

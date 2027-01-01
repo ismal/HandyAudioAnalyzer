@@ -199,8 +199,10 @@ def test_his10_5_xy_power_lowered_during_ranging_capture_ranges_again():
     dev.acquire = acquire
     w._measure(dev)                                # no "above the power limit" stop
     assert pushed
-    # probe, full level, 1st averaged, ranging (setup changed), ranging again, 2 averaged
-    assert flags == [True, True, False, True, True, False, False]
+    # probe, full level, 1st averaged, then the climb to the raised level (the setup changes in
+    # its first capture; it ends where the output is the one wanted, SQ24-1), ranging, 2 averaged
+    assert flags[:3] == [True, True, False] and flags[-2:] == [False, False]
+    assert 2 <= len(flags[3:-2]) <= 5 and all(flags[3:-2])
     r = res[-1]
     assert r["power_achieved"] == pytest.approx(0.4, rel=0.02)
     assert r["amp"] == pytest.approx(math.sqrt(2 * 0.4 * 8.0) / r["gain"], rel=0.02)

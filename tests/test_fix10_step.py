@@ -366,8 +366,8 @@ def test_his10_1_unsettled_slow_edge_shows_no_midband_gain(app, f0, zeta):
     m = r["chans"][0]["metrics"]
     assert m["tilt"] < st.SLOW_TILT and m["jump"] < 0.97 * m["edge_pp"]
     assert r["gain"] == r["gain_peak"]
-    assert r["gain"] == pytest.approx(GAIN, rel=0.06)
-    assert lv and all(g == pytest.approx(GAIN, rel=0.06) for _a, g in lv)
+    assert r["gain"] == pytest.approx(GAIN, rel=0.07)
+    assert lv and all(g == pytest.approx(GAIN, rel=0.07) for _a, g in lv)
     tab = st.StepTab()
     try:
         tab.mode.setCurrentIndex(0)

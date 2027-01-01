@@ -190,7 +190,7 @@ shared clock, etc.) are in [diana/HARDWARE.md](diana/HARDWARE.md).
 | `thd_tab.py`, `thd_analysis.py` | FFT tab and analysis |
 | `spectrum_csv.py` | CSV files of the FFT tab's reference spectra |
 | `power_tab.py` | THD vs power tab |
-| `compression.py` | Gain compression of a THD vs power sweep |
+| `gain_compression.py` | Gain compression of a THD vs power sweep |
 | `headroom.py`, `headroom_analysis.py` | Dynamic headroom (THD vs power) and its analysis |
 | `freq_tab.py` | THD vs frequency tab |
 | `step_tab.py`, `step_analysis.py` | Square & stability tab and analysis |

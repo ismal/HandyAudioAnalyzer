@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 import bode_hs3
 import theme
 from levels import PowerSpin
-from dut_info import dut_rows
+from dut_info import dut_rows, sim_of
 from hs3_common import Aborted, driver_error
 from power_tab import LogAxis, fmt_w
 from scope_tab import CH_COLORS
@@ -863,7 +863,7 @@ class CrosstalkTab(QWidget):
         self.cfg = cfg
         self.data[cfg.direction] = []
         self.levels.pop(cfg.direction, None)
-        self.meta[cfg.direction] = dict(load=cfg.load)
+        self.meta[cfg.direction] = dict(load=cfg.load, simulate=bool(cfg.simulate))
         self._redraw()
         self.progress.setRange(0, len(freqs))
         self.progress.setValue(0)
@@ -1061,7 +1061,7 @@ class CrosstalkTab(QWidget):
         x = 10 ** self.plot.getPlotItem().vb.mapSceneToView(pos).x()
         parts = []
         for d in (0, 1, 2):
-            pts = self.data[d]
+            pts = [p for p in self.data[d] if not p["clip"]]     # those drawn (review OD25-6)
             if not pts:
                 continue
             p = min(pts, key=lambda p: abs(math.log10(p["freq"] / x)))
@@ -1091,7 +1091,9 @@ class CrosstalkTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                sims = {DIRECTIONS[d]: bool((self.meta.get(d) or {}).get("simulate"))
+                        for d in (0, 1, 2) if self.data[d]}
+                w.writerows(dut_rows(getattr(self, "setup", None), sim_of(sims)))
                 # the load the stored captures were measured at, not the current setup
                 loads = []
                 for d in (0, 1, 2):

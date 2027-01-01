@@ -33,14 +33,93 @@ _GAIN_COLS = ("gain_db", "gain", "magnitude_db", "mag_db", "magnitude", "mag", "
 _PHASE_COLS = ("phase_deg", "phase", "phase_degrees", "deg")
 # this program's flags of a point that is not valid (review R26-06)
 _FLAG_COLS = ("clip_ch1", "clip_ch2", "dead_ch1", "trigger_failed")
-_HZ = re.compile(r"(?<![a-z])([kmg]?)hz(?![a-z])")
+# a unit, not a figure with one: '0 dB at 1 kHz' in a title made 20 Hz 20 kHz (review OD24-1)
+_HZ = re.compile(r"(?<![a-z\d])(?<!\d[ \u00a0])([kmg]?)hz(?![a-z])")
 
 
-def freq_unit(name):
+def freq_unit(name, default=1.0):
     """What to multiply a column's frequencies with, from the unit in its name: 'f (kHz)',
-    'freq_mhz'. MHz is megahertz however it is written (review R26-07)."""
+    'freq_mhz'. MHz is megahertz however it is written (review R26-07). `default`: when the
+    name has no unit."""
     m = _HZ.search(name.lower())
-    return {"k": 1e3, "m": 1e6, "g": 1e9}.get(m.group(1), 1.0) if m else 1.0
+    return {"k": 1e3, "m": 1e6, "g": 1e9}.get(m.group(1), 1.0) if m else default
+
+
+# what tells the second column of a header from a note: '# Frequency axis in kHz' names none
+_SECOND = re.compile(r"db|spl|gain|mag|ampl|level|pegel|phas|fas[ei]?\b|deg|°|ohm|Ω|ω|imp|\bz\b")
+# 'Frequency range (kHz): 0.02 - 20': a figure behind the unit
+_UNIT_OF_FIGURE = re.compile(r"hz\s*[\])]?\s*[:=]?\s*[-+]?\d")
+# a note on the unit alone: 'Frequency in kHz', 'f / kHz'
+_UNIT_ALONE = re.compile(r"(?:f|fr[eéq]\w*)?\s*(?:in\b|[/\[(])?\s*[kmg]?hz\s*[\])]?")
+_MARKS = "*#;!'\"/ \t"           # what starts a comment or a header line in other programs
+
+
+def lines_unit(lines):
+    """The frequency unit named above data columns that are not told apart by their names (a
+    speaker file, a '#' header, another language), from the last line that is a header or a row
+    of units; 1 (Hz) without one. lines: those above the data. The line directly above it
+    counts in any words (review OD25-2), others and comments only when they name a second
+    column, and never a unit that belongs to figures (OD25-3)."""
+    last = next((i for i in reversed(range(len(lines))) if lines[i].strip()), -1)
+    for i in reversed(range(len(lines))):
+        s = lines[i].strip().lower()
+        text = s.lstrip(_MARKS)
+        unit = freq_unit(text, None)
+        if unit is None or _UNIT_OF_FIGURE.search(text):
+            continue
+        if _SECOND.search(text) or _UNIT_ALONE.fullmatch(text) or i == last and s[:1] not in ("#", "*", "!", "/"):
+            return unit
+    return 1.0
+
+
+_FREQ_OTHER = ("fréq", "frec", "frek", "częst", "czest", "taajuus")
+# words of a title, not of a column: 'Left channel gain', 'Gain vs frequency' (review OD25-1)
+_TITLE_WORDS = {"vs", "vs.", "versus", "and", "over", "of", "at", "with", "for", "from", "the",
+                "response", "plot", "test", "result", "results", "measurement", "measured",
+                "channel", "left", "right", "curve", "sweep", "data", "amplifier", "amp"}
+
+
+def _split_names(line):
+    """The column names of a line whose columns are separated by spaces, a unit joined to the
+    name before it: 'Frequency (Hz) Gain / dB Phase in deg' gives three (review OD25-9)."""
+    s = line.strip().lstrip(_MARKS)
+    s = re.sub(r"\s+(log\w*\s*\([^()]*\))", r"_\1", s, flags=re.I)
+    s = re.sub(r"\s+([\[(][^\])]*[\])])", lambda m: m.group(1).replace(" ", ""), s)
+    s = re.sub(r"\s*/\s*(?=\S)", "/", s)
+    s = re.sub(r"\s+(?:in|en|i)\s+(?=[kmg]?hz\b|db\w*\b|deg|rad|°|ohm|Ω)", "/", s, flags=re.I)
+    return s.split()
+
+
+def _spaced_header(lines, n_cols):
+    """The column names above space-separated data: of the last line that has n_cols of them,
+    a frequency and a gain or phase among them, and no word of a title; None without one."""
+    for ln in reversed(lines):
+        row = _split_names(ln)
+        low = [w.lower() for w in row]
+        if len(row) != n_cols or _TITLE_WORDS.intersection(low):
+            continue
+        if (any(_named(w, _FREQ_COLS + _FREQ_OTHER) for w in low)
+                and any(_named(w, _GAIN_COLS + _PHASE_COLS) for w in low)):
+            return row
+        if freq_unit(ln, None) is not None:
+            return None                 # names in another language: the usual order
+    return None
+
+
+def _named(h, names):
+    """Whether the column name h (lower case) begins with one of names ('f' as a word only)."""
+    return any(h.startswith(n) if len(n) > 1 else re.match(n + r"(?![a-z])", h) for n in names)
+
+
+def _first_data(lines, delim):
+    """Index of the first line that starts with two numbers, or the number of lines: not a
+    title that starts with a figure, '8 ohm woofer, 15 inch' (review OD25-5)."""
+    for i, ln in enumerate(lines):
+        cells = ln.lstrip("* \t").split(None if delim == " " else delim)
+        cells = [c.strip(' \t"') for c in cells]
+        if len(cells) > 1 and all(_looks_numeric(c) for c in cells[:2]):
+            return i
+    return len(lines)
 
 
 def point_invalid(p, second=False):
@@ -288,16 +367,18 @@ def load_bode_csv(path):
     # an unclosed quote would otherwise swallow the rows after it).
     found, error = [], None
     if delim == " ":
-        rows = [ln.lstrip("* \t").split() for ln in lines]
-        first = next(i for i, r in enumerate(rows) if len(r) > 1
-                     and all(_looks_numeric(c) for c in r[:2]))
-        head = rows[first - 1:first] if first and len(rows[first - 1]) == len(rows[first]) else []
-        # 'Frequency (kHz) Gain (dB)' splits into more names than columns: the unit counts
-        unit = freq_unit(" ".join(rows[first - 1])) if first and not head else 1.0
-        return _bode_points(head + rows[first:], delim, unit)
+        every = [ln for ln in re.split(r"\r\n|\r|\n", text) if ln.strip()]
+        first = _first_data(every, delim)
+        rows = [ln.lstrip("* \t").split() for ln in every[first:]
+                if not ln.lstrip().startswith("#")]
+        head = _spaced_header(every[:first], len(rows[0]))
+        return _bode_points(([head] if head else []) + rows, delim, lines_unit(every[:first]))
+    above = re.split(r"\r\n|\r|\n", text)
+    above = above[:_first_data(above, delim)]
+    unit = lines_unit([ln for ln in above if ln.lstrip().startswith("#")])
     for source in (io.StringIO(text, newline=""), lines):
         try:
-            found.append(_bode_points(_csv_rows(source, delim), delim))
+            found.append(_bode_points(_csv_rows(source, delim), delim, unit))
         except (ValueError, csv.Error) as e:
             error = error or e
     if not found:
@@ -319,6 +400,30 @@ def _csv_rows(source, delim):
     return rows
 
 
+def _names_both(row):
+    """Whether a row of texts names a frequency and a gain column."""
+    row = [c.strip().lower() for c in row]
+    return all(any(c.startswith(n) for c in row for n in names)
+               for names in (_FREQ_COLS[:-1] + ("f ", "f("), _GAIN_COLS)) \
+        or "f" in row and any(c.startswith(n) for c in row for n in _GAIN_COLS)
+
+
+def _header_at(rows, is_num):
+    """Index of the row of column names above the data, or None: the last one that names both
+    a frequency and a gain, else the last with a name for every column, else the first row (a
+    title was taken for the names: review OD24-2)."""
+    data = next((i for i, r in enumerate(rows)
+                 if sum(bool(c.strip()) and is_num(c) for c in r) >= 2 and is_num(r[0])), None)
+    if data is None:
+        return None if all(is_num(c) for c in rows[0]) else 0
+    text = rows[:data]
+    for ok in (_names_both, lambda r: len(r) >= max(2, len(rows[data]))):
+        hit = [i for i, r in enumerate(text) if ok(r)]
+        if hit:
+            return hit[-1]
+    return 0 if text else None
+
+
 def _bode_points(rows, delim, unit=1.0):
     """The points of load_bode_csv from the CSV rows of a file. unit: what the frequencies are
     multiplied with when no column name says it."""
@@ -337,8 +442,9 @@ def _bode_points(rows, delim, unit=1.0):
         except ValueError:
             return False
 
-    header = None if all(is_num(c) for c in rows[0]) else [c.strip().lower() for c in rows[0]]
-    data = rows[1:] if header else rows
+    at = _header_at(rows, is_num)
+    header = None if at is None else [c.strip().lower() for c in rows[at]]
+    data = rows if at is None else rows[at + 1:]
     n_cols = max(len(r) for r in data) if data else 0
 
     def pick(names, fallback):
@@ -347,7 +453,7 @@ def _bode_points(rows, delim, unit=1.0):
                 if n in header:
                     return header.index(n)
             for i, h in enumerate(header):           # e.g. "Frequency (Hz)"
-                if any(h.startswith(n) for n in names):
+                if _named(h, names):
                     return i
             return None
         return fallback if fallback < n_cols else None
@@ -368,8 +474,19 @@ def _bode_points(rows, delim, unit=1.0):
         pi = pi if pi is not None else filled["p"]
     if fi is None or gi is None:
         raise ValueError("No frequency and gain columns found.")
+    log_f = False
+    if header and fi < len(header) and re.search(r"(?<![a-z])log", header[fi]):
+        # 'Frequency Log(Hz)': the logarithm, unless another column has the frequency itself
+        # (review OD25-8)
+        plain = [i for i, h in enumerate(header)
+                 if _named(h, _FREQ_COLS) and not re.search(r"(?<![a-z])log", h)]
+        fi, log_f = (plain[0], False) if plain else (fi, True)
     if header and fi < len(header):
-        unit = freq_unit(header[fi])
+        below = data[0][fi] if data and len(data[0]) > fi else ""    # a row of units
+        unit = freq_unit(header[fi], freq_unit(below, unit))
+    # this program's own files keep a point without a valid gain as an empty cell: a hole,
+    # which the margins of the Feedback loop tab need to know of (review FL24-6)
+    own = bool(header) and header[fi] == "freq_hz" and header[gi] in ("gain_db", "t_db")
     flags = [(k, header.index(k)) for k in _FLAG_COLS if k in header] if header else []
     # a stereo measurement of this program also has CH2 columns and a mode column
     g2 = header.index("gain2_db") if header and "gain2_db" in header else None
@@ -395,7 +512,10 @@ def _bode_points(rows, delim, unit=1.0):
     out = Points()
     for r in data:
         try:
-            d = {"freq_hz": num(r[fi]) * unit, "gain_db": val(r[gi]), "phase_deg": None}
+            hole = own and (len(r) <= gi or not r[gi].strip())
+            f = num(r[fi])
+            d = {"freq_hz": (10 ** f if log_f else f) * unit, "gain_db": math.nan if hole else val(r[gi]),
+                 "phase_deg": math.nan if hole else None}
             if pi is not None:
                 try:
                     d["phase_deg"] = val(r[pi])
@@ -427,7 +547,7 @@ def _bode_points(rows, delim, unit=1.0):
             if len(r) > max(fi, gi) and re.match(r"\s*[-+]?[.,]?\d", r[fi]) and r[gi].strip():
                 out.skipped += 1
             continue
-    if not out:
+    if not any(_finite(d["gain_db"]) or _finite(d.get("gain2_db")) for d in out):
         raise ValueError("No numeric frequency / gain rows found.")
     out.sort(key=lambda d: d["freq_hz"])
     # a file of an earlier version, or of another program, may have an inverting amplifier at
@@ -465,12 +585,11 @@ def _finite(v):
 
 
 def save_bode_csv(points, path):
-    """A reference's points as CSV. A stored reference keeps the NaN points of a dead CH1 or
-    a failed trigger (a gap in its curve); like the Bode tab's Save CSV they are left out
-    here, and any other non-finite cell is written empty, not "nan" (review BOD9-5)."""
+    """A reference's points as CSV. The points of a dead CH1 or a failed trigger (a gap in the
+    curve) have empty cells for what is not finite, not "nan" (review BOD9-5), so that the
+    gap is there after loading too (review FL24-6)."""
     rows = [{k: ("" if isinstance(v, float) and not math.isfinite(v) else v)
-             for k, v in p.items()} for p in points
-            if not p.get("dead_ch1") and _finite(p.get("freq_hz")) and _finite(p.get("gain_db"))]
+             for k, v in p.items()} for p in points if _finite(p.get("freq_hz"))]
     keys = []
     for p in rows or points:
         keys += [k for k in p if k not in keys]

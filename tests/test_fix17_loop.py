@@ -284,6 +284,7 @@ def test_fl17_1_live_trim_halves_after_a_point_without_ch2(app, monkeypatch):
                         level_T=np.array([10.0 * cmath.exp(1j * math.pi),
                                           0.5 * cmath.exp(1j * math.pi / 2)]),
                         trim_freqs=[2e4, 3e4, 4e4])
+    c.sweep_f, c.sweep_T = c.level_f, c.level_T
     w = loop_tab.LoopWorker(c)
     asked = []
 

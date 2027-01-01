@@ -13,7 +13,7 @@ Curves THD / THD+N / H2 / H3 against power (log-log) with marks at 1, 3, 5 and 1
 and the power at those THD levels (interpolated). Low test frequencies (20, 40 Hz) show
 output-transformer saturation as a curve that rises earlier.
 Below it, on the same power axis, how far the gain has moved from its small-signal value, with
-marks at 0.1, 0.5, 1 and 3 dB of compression (compression.py).
+marks at 0.1, 0.5, 1 and 3 dB of compression (gain_compression.py).
 """
 
 import csv
@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-import compression
+import gain_compression as compression
 import thd_analysis as ta
 from hs3_common import driver_error, probe_factors, wait, Aborted
 from si_units import fmt_freq, parse_freq
@@ -1547,6 +1547,7 @@ class PowerTab(QWidget):
         self.hr_cfg = cfg
         self.hr_last = None
         self.hr_page.clear()
+        self.acq_label.setText("")        # no acquisition line of the last sweep (DS25-5)
         self.export_btn.setEnabled(False)
         self.hr_ref_btn.setEnabled(False)
         self.worker = hr.HeadroomWorker(cfg)
@@ -1806,7 +1807,7 @@ class PowerTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                w.writerows(dut_rows(getattr(self, "setup", None), c.simulate))
                 w.writerow(["# THD vs power", time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"load {c.load:g} ohm", f"harmonics H2-H{c.n_harm}",
                             f"THD+N band high {c.bandwidth:g} Hz",
@@ -1870,7 +1871,7 @@ class PowerTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                w.writerows(dut_rows(getattr(self, "setup", None), self.hr_cfg.simulate))
                 w.writerow(["# Dynamic headroom (IHF tone burst)",
                             time.strftime("%Y-%m-%d %H:%M:%S"), f"load {snap['load']:g} ohm",
                             f"tone {snap['f']:.6g} Hz", f"clipping at {snap['thr']:g} % THD",

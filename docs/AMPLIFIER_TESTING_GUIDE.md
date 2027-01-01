@@ -35,6 +35,14 @@ numbers in them are examples, not measurements.
 > capacitors can hold that charge for minutes after switch-off, longer when a bleeder resistor
 > has failed. Read this section before you connect anything.
 
+> **⚠ DANGER: NO AC COUPLING ABOVE 200 V DC, NOT EVEN THROUGH A 1:10 PROBE.** With AC coupling the
+> probe may not divide the DC: the full B+ can then reach the HS3 input, which takes 200 V at
+> most. Until your HS3 has been checked with an ohmmeter, never choose AC coupling on the
+> Oscilloscope tab on such a point, and take the probe off it before you go to a tab for amplifier
+> outputs (FFT, Hum & noise, IMD, THD vs power): those are AC coupled. The modes made for B+ and
+> plates (**B+ ripple map**, **B+ sag**, **Push-pull balance**) are DC coupled.
+> Why, and how to check: [MANUAL: High voltage and AC coupling](MANUAL.md#high-voltage-and-ac-coupling).
+
 **High voltage**
 - Work on a powered amplifier only if you know how to do it safely. Keep one hand away from the
   chassis (in a pocket), use insulated tools, and never work alone.
@@ -80,7 +88,7 @@ numbers in them are examples, not measurements.
   cannot be measured.
 - The **absolute maximum input voltage is 200 V** (DC + AC peak, below 10 kHz) on every range
   ([HS3 datasheet](https://www.tiepie.com/en/usb-oscilloscope/handyscope-hs3)); 600 V only with
-  a 1:10 probe. A tube amplifier's B+ (250–500 V), plate and screen voltages, and a coupling
+  a 1:10 probe and DC coupling. A tube amplifier's B+ (250–500 V), plate and screen voltages, and a coupling
   capacitor charged to B+, are far above it: **never connect an HS3 input to them directly**.
   Measure them with a multimeter, or with a 1:10 (better 1:100) probe rated for the voltage.
   Even "only signal" nodes in front of a coupling capacitor (plates, cathode-follower outputs)
@@ -88,8 +96,8 @@ numbers in them are examples, not measurements.
 - The ±80 V range takes about 400 W into 8 Ω, so the output of any tube power amplifier can be
   connected directly, without an attenuator.
 - Inside the amplifier (B+, plates, splitter outputs, 250–500 V DC plus signal) use only a
-  **1:10 probe rated for the voltage** (600 V or more), with AC coupling, and never with the
-  ground clip anywhere but ground. Enter its factor (10) under *Probes and units* on the
+  **1:10 probe rated for the voltage** (600 V or more), with **DC coupling** (**never AC coupling
+  above 200 V DC**, see the warning above), and never with the ground clip anywhere but ground. Enter its factor (10) under *Probes and units* on the
   Amplifier tab: every tab then reads volts at the probe tip (Bias & balance has its own
   probe setting).
 
@@ -524,6 +532,11 @@ Every change should be checked with the same measurement:
 
 ### 4.10 The B+ supply: ripple map and sag
 
+> **⚠ DANGER: B+ is lethal, and above what the HS3 input takes.** Only through a 1:10 probe rated
+> for it, clipped on with the amplifier off and discharged. Both modes here are DC coupled; take
+> the probe off B+ before you go to an AC coupled tab ([section 1](#1-safety-first),
+> [MANUAL](MANUAL.md#high-voltage-and-ac-coupling)).
+
 When the hum is mostly 100 Hz (4.3), follow the ripple along the B+ chain to the stage that
 lets it through. **Hum & noise → Mode → B+ ripple map**; the HS3 on CH1 through a **1:10
 probe** (factor 10 in the Amplifier tab, Probes and units). With the amplifier off and the capacitors
@@ -533,7 +546,8 @@ up. Keep one hand away from the chassis while you move the probe.
 1. Enter the chain in the table: the reservoir, then each stage with its filter (RC: the
    series resistor and the node's capacitor; LC: the choke and the capacitor), from the
    schematic or the parts.
-2. Probe the reservoir, **Measure node**; then the next node, and so on.
+2. Probe the reservoir, **Measure node**; then the next node, and so on. Ripple under about
+   0.2–0.5 mV cannot be read: the quiet nodes at the end show *at least* so many dB.
 3. Read **C works as**: below half its marking a capacitor is dried out or open; replace it
    and measure again. At *check*, first repeat with the probe ground moved to its minus lead
    (amplifier off, discharged). A stage without values shows only its attenuation (under 6 dB:
@@ -908,14 +922,14 @@ Wiring as in [7.1](#71-wiring). Before you start:
 
 Measurement:
 
-3. **Frequencies** `997` first. **Start sweep**. The tab measures the gain at 10 mV, then steps
+1. **Frequencies** `997` first. **Start sweep**. The tab measures the gain at 10 mV, then steps
    from 10 mW up (6 steps per decade), re-levelling the generator from the gain it just
    measured, and stops at the THD or power limit. Stop at any time with **Stop** or **F12**.
-4. For output transformer saturation run again with **`997, 43, 23`** (each frequency gets its
+2. For output transformer saturation run again with **`997, 43, 23`** (each frequency gets its
    own curves; 43 and 23 Hz rather than 40 and 20 Hz, so the harmonics miss the hum lines).
    Use a lower Max. output power for this: a transformer that saturates also loads the output
    tubes hard.
-5. **Export CSV…** keeps the points and the power-at-THD table.
+3. **Export CSV…** keeps the points and the power-at-THD table.
 
 Reading the result:
 
@@ -1206,7 +1220,10 @@ opposite phase. An unbalanced splitter gives H2 in a push-pull amplifier, uneven
 tab, mode *Push-pull balance*.
 
 > The splitter's outputs sit at 100–300 V DC. Use **1:10 probes rated for B+**, connect them with
-> the amplifier off, and set both probe factors to 10×. The tab measures AC coupled.
+> the amplifier off, and set both probe factors to 10×.
+>
+> This mode is DC coupled, so the probes divide the DC as well. Choose **16 bit**: at 12 bit a weak
+> signal does not show beside the DC.
 
 1. Generator to the amplifier input (0.1 V pk), dummy loads connected.
 2. CH1 and CH2 on the two output-tube grids (or the two splitter outputs before the coupling
@@ -1333,8 +1350,9 @@ Reading it:
   capacitive load a stable amplifier still rings down within a few cycles; **ζ below 0.2**
   (marked ⚠) is close to oscillation, and ringing that does not die out, or the oscillation check
   flagging with the capacitor, means the feedback loop has too little phase margin.
-- **Tilt** at 40 Hz: a few to 20 % is normal for a transformer-coupled amplifier; f<sub>L</sub>
-  is the corner of a first-order high-pass with the same tilt. Left and right should match; much
+- **Tilt** at 40 Hz: 8 to 40 % is normal for a push-pull amplifier with feedback, up to 65 %
+  for a single-ended one; f<sub>L</sub> is the corner of a first-order high-pass with the same
+  tilt (8 % is 2 Hz, 37 % is 10 Hz, 66 % is 20 Hz). Left and right should match; much
   more tilt on one side points to a coupling capacitor or the output transformer.
 
 **Never** test with a capacitor alone (without the dummy load): for a tube amplifier that is an
@@ -1421,12 +1439,12 @@ an amplifier mostly with itself (before / after, left / right) and with its own 
 | Largest hum line | 50 Hz or 100 Hz, < 0.5 mV | 100 Hz, < 2 mV | a line > 3 mV |
 | THD at 1 W, 997 Hz | 0.05–0.5 %, mostly H3 | 0.5–3 %, mostly H2 | H2 > H3 in push-pull; channels differ > 2× |
 | SMPTE IMD at 1 W | 0.05–0.5 % | 1–5 % | channels differ > 2×, d2 ≫ d3 in push-pull |
-| −3 dB bandwidth at 1 W | ~10 Hz – 50…100 kHz | ~20 Hz – 20…40 kHz | HF peak > 2 dB |
+| −3 dB bandwidth at 1 W | 2…10 Hz – 50…100 kHz | 10…20 Hz – 20…40 kHz | HF peak > 2 dB |
 | Gain difference L / R at 1 kHz | < 0.5 dB | < 0.5 dB | > 1 dB |
 | Crosstalk at 1 kHz | −50…−70 dB | −50…−70 dB | > −40 dB |
 | Square-wave rise time (10–90 %) | 2–7 µs | 5–15 µs | channels differ > 30 % |
 | Overshoot, resistive / with 1 µF across the load | < 10 % / < 40 %, dies out in 2–3 cycles | similar | ζ < 0.2, or ringing that does not die out |
-| Tilt of a 40 Hz square wave | 3–15 % | 5–25 % | channels differ > 2× |
+| Tilt of a 40 Hz square wave | 8–40 % | 35–65 % | channels differ > 2× |
 | Power bandwidth at 1 % THD (half power) | 30 Hz – > 20 kHz | 50 Hz – 15…20 kHz | one end far narrower on one channel |
 | Gain dip after a +6 dB, 50 ms overload | < 1 dB, back within 20 ms | < 2 dB, back within 50 ms | several dB for > 100 ms |
 | Output impedance at 1 kHz (8 Ω tap) | 0.5–2 Ω (DF 4–16) | 2–8 Ω (DF 1–4) | channels differ > 20 %, sharp HF peak |

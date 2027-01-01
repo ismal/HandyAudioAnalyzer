@@ -318,6 +318,19 @@ def no_test_signal(obj):
         raise RuntimeError(GENERATOR_STUCK)
 
 
+def dc_coupling(scp):
+    """Leave every input DC coupled. A 1:10 probe divides the DC only then: behind a coupling
+    capacitor the input would charge to the full voltage of the next point probed, B+ included
+    (review SH25-1)."""
+    import sys
+    lt = sys.modules.get("libtiepie")
+    for ch in getattr(scp, "channels", None) or ():
+        try:
+            ch.coupling = lt.CK_DCV
+        except Exception:
+            pass
+
+
 def close_instrument(obj):
     """Release the instrument held by a driver object with attributes `scp`, `gen`
     and `serial`: generator off, scope halted, handles dropped, and the device removed
@@ -331,6 +344,7 @@ def close_instrument(obj):
             halt(scp)
         except Exception:
             pass
+        dc_coupling(scp)
     obj.scp = obj.gen = None
     del gen, scp                       # last references: closes the device handles
     serial = getattr(obj, "serial", None)

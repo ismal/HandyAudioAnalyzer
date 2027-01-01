@@ -230,6 +230,53 @@ def interp_t(f, T, f_new, outside=np.nan, gaps=False):
     return out
 
 
+def update_t(f, T, f_new, T_new):
+    """A sweep T(f) brought up to date with a few points of a later, shorter one, as the live
+    trim measures it: (f, T) with the change T_new / T, which is smooth, interpolated over the
+    sweep's own points and held beyond the new ones. The new points alone lost a narrow
+    resonance between them, with the gain margin several dB too high (review FL24-1). NaN where
+    more than one new point in a row is not valid (review FL24-5), and in the sweep's own wide
+    gaps, as far as the new points do not fill them (review FL25-2)."""
+    f0, lost = np.asarray(f, float), ~np.isfinite(np.asarray(T, complex))
+    gone = np.zeros(len(f0), bool)
+    for a, b in wide_gaps(f, T):
+        gone |= lost & (f0 > a) & (f0 < b)
+    gone = f0[gone]
+    f, T = _clean(f, T)
+    f_new, T_new = np.asarray(f_new, float), np.asarray(T_new, complex)
+    order = np.argsort(f_new)
+    f_new, T_new = f_new[order], T_new[order]
+    ok = np.isfinite(T_new) & (np.abs(T_new) > 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r = T_new / interp_t(f, T, f_new)
+    use = np.isfinite(r) & ok
+    if not use.any():
+        return np.concatenate([f, f_new]), np.concatenate([T, T_new])
+    x, lx = np.log(f), np.log(f_new[use])
+    out = T * np.exp(np.interp(x, lx, np.log(np.abs(r[use])))
+                     + 1j * np.interp(x, lx, np.unwrap(np.angle(r[use]))))
+    i = 0
+    while i < len(ok):                              # the runs of lost points
+        k = i
+        while k < len(ok) and not ok[k]:
+            k += 1
+        if k - i > 1:
+            lo = f_new[i - 1] if i else f_new[0] * (1 - 1e-9)
+            hi = f_new[k] if k < len(ok) else f_new[-1] * (1 + 1e-9)
+            out[(f > lo) & (f < hi)] = np.nan
+        i = k + 1
+    # a single lost point is drawn across: its neighbours and the sweep's shape tell enough
+    lone = ~ok & np.r_[True, ok[:-1]] & np.r_[ok[1:], True]
+    gone = gone[~np.isin(gone, f_new[ok])]
+    # the new reading in place of the sweep's at the same frequency, not beside it
+    both = np.isin(f, f_new[ok])
+    f, out = f[~both], out[~both]
+    f_all = np.concatenate([f, f_new[~lone], gone])
+    T_all = np.concatenate([out, T_new[~lone], np.full(len(gone), np.nan, complex)])
+    order = np.argsort(f_all, kind="stable")
+    return f_all[order], T_all[order]
+
+
 def peak_parabolic(f, db, mask=None):
     """(peak dB, f) of db over the points in mask: a parabola in dB against log f through the
     highest point and its neighbours (the highest point itself at an end). (None, None) when
@@ -370,6 +417,9 @@ def _side_verdict(name, s):
     end = f"{_fmt_db(s['end_db'])} at {fmt_freq(s['end_hz'])}"
     edge = "top" if name == "hf" else "bottom"
     reasons = []
+    if s["max_db"] is None and s["end_db"] > 0:
+        # no point on this side: 'no loop gain above 1' was not measured (review FL24-2)
+        return "unknown", [f"{tag}: not measured, |T| is still {end}, the {edge} of the sweep."]
     if s["max_db"] is None or (s["max_db"] < 0 and not s["crossovers"]):
         return "none", [f"{tag}: no loop gain above 1 on this side."]
     pm, gm = s["pm_deg"], s["gm_db"]

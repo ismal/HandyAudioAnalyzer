@@ -1284,6 +1284,9 @@ class SequenceTab(QWidget):
                     parts.append(table_html(w))
             rec["html"] = "<br>".join(p for p in parts if p)
             img = f"{len(self._records) + 1:02d}_{key}.png"
+            # twice: with the window minimised the first one only makes the plots rescale
+            # (review SH25-3)
+            tab.grab()
             if tab.grab().save(os.path.join(self.folder, img)):
                 rec["image"] = img
             with naming(self._rows()):

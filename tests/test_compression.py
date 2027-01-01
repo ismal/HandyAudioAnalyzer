@@ -13,7 +13,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import compression as cp  # noqa: E402
+import gain_compression as cp  # noqa: E402
 import power_tab  # noqa: E402
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFileDialog  # noqa: E402
@@ -122,7 +122,7 @@ def test_start_where_it_already_compresses():
 
 def test_first_point_already_at_the_mark():
     low = {k: v for k, v in point(0.001).items() if k in ("vin", "v1", "power", "clip")}
-    pts = [dict(p, probe=low) for p in (point(0.1, -0.14), point(0.2), point(4.0, -2))]
+    pts = [dict(p, probe=low) for p in (point(0.1, -0.13), point(0.2, -0.13), point(4.0, -2))]
     c = cp.Compression(pts, 0)
     assert c.state == cp.OK and c.at(0.1) is None
     assert c.text(0.1, power_tab.fmt_w) == "< start"

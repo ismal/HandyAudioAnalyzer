@@ -44,8 +44,9 @@ from PySide6.QtWidgets import (
 import bode_hs3
 import theme
 from wiring_sketch import ZoutSketch
-from dut_info import dut_rows
-from bode_refs import Points, _looks_numeric, _number, number_format, read_text
+from dut_info import dut_rows, sim_of
+from bode_refs import (Points, _looks_numeric, _number, lines_unit, number_format,
+                       read_text)
 from hs3_common import GENERATOR_STUCK, Aborted, driver_error, generator_off, wait
 from power_tab import LogAxis
 from scope_tab import CH_COLORS
@@ -188,24 +189,32 @@ def speaker_model(f):
             + 4.0 / (1 + 1j * 1.5 * x))
 
 
+def _speaker_cells(ln):
+    """(cells, comma_decimal) of a line of a speaker file: "20 6.1 -3", "20;6,1;-3",
+    "20,6.1,-3", "20, 6.1, -3", "20\\t6,1": spaces, tabs and semicolons separate (a comma
+    inside a cell is then a decimal comma), else commas."""
+    cells = [c.strip(",") for c in ln.replace(";", " ").replace("\t", " ").split()]
+    if len(cells) >= 2:
+        return cells, True
+    return next(csv.reader([ln]), []), False        # a quoted cell keeps its comma
+
+
 def load_speaker(path):
     """A speaker impedance file: frequency (Hz), |Z| (Ω) and, optionally, phase (°) per line
     (.zma / .txt / .csv as written by REW, ARTA, LIMP, DATS and others: spaces, tabs,
-    commas or semicolons; lines that do not start with numbers are skipped). Returns
+    commas or semicolons; lines that do not start with numbers are skipped, but a header
+    in kHz counts: review OD24-3). Returns
     (sorted list (bode_refs.Points) of (f, complex Z), has_phase)."""
     lines = [ln.strip() for ln in read_text(path).splitlines()]
+    # the first line of two numbers: a title may start with a figure, '8 ohm woofer' (OD25-5)
+    first = next((i for i, ln in enumerate(lines)
+                  if len(two := _speaker_cells(ln)[0][:2]) == 2 and all(map(_looks_numeric, two))),
+                 len(lines))
+    unit = lines_unit(lines[:first])
     # a line starting with '"' may be a quoted comma-separated row ("1,000",6.1,-3): kept,
     # it is skipped below when it does not start with numbers (review SH10-2)
     lines = [ln for ln in lines if ln and ln[0] not in "*#;!'"]
-    rows = []
-    for ln in lines:
-        # "20 6.1 -3", "20;6,1;-3", "20,6.1,-3", "20, 6.1, -3", "20\t6,1": spaces, tabs and
-        # semicolons separate (a comma inside a cell is then a decimal comma), else commas
-        cells = [c.strip(",") for c in ln.replace(";", " ").replace("\t", " ").split()]
-        comma_decimal = len(cells) >= 2
-        if not comma_decimal:
-            cells = next(csv.reader([ln]), [])      # a quoted cell keeps its comma
-        rows.append((cells, comma_decimal))
+    rows = [_speaker_cells(ln) for ln in lines]
 
     def data_cells(kind, first=0):
         # the cells read (frequency, |Z|, phase; from `first`) of the data lines (frequency
@@ -228,7 +237,7 @@ def load_speaker(path):
     for cells, comma_decimal in rows:
         dot_groups, comma_groups, value_groups = fmt[comma_decimal]
         try:
-            f = _number(cells[0], comma_decimal, dot_groups, comma_groups)
+            f = _number(cells[0], comma_decimal, dot_groups, comma_groups) * unit
             m = _number(cells[1], comma_decimal, dot_groups, value_groups)
         except (ValueError, IndexError):
             if len(cells) >= 2 and re.match(r"[-+]?[.,]?\d", cells[0]):
@@ -1072,8 +1081,9 @@ class ZoutTab(QWidget):
         self.cfg = cfg
         self.data[cfg.channel] = []
         self.meta[cfg.channel] = dict(method=method, rs=cfg.rs, load=cfg.load, r1=cfg.r1,
-                                      r2=cfg.r2)
+                                      r2=cfg.r2, simulate=bool(cfg.simulate))
         self._redraw()
+        self.cursor.setText(" ")
         self.progress.setRange(0, len(freqs) * (2 if method == TWO_LOADS else 1))
         self.progress.setValue(0)
         self.worker = ZoutWorker(cfg)
@@ -1184,6 +1194,7 @@ class ZoutTab(QWidget):
         self.data = {0: [], 1: []}
         self.meta = {0: None, 1: None}
         self._redraw()
+        self.cursor.setText(" ")                 # (review OD25-6)
         self.save_btn.setEnabled(False)
 
     # ------------------------------------------------------------------ results
@@ -1338,7 +1349,8 @@ class ZoutTab(QWidget):
         x = 10 ** plot.getPlotItem().vb.mapSceneToView(pos).x()
         parts = []
         for ch in (0, 1):
-            pts = [p for p in self.data[ch] if p["zout"] is not None]
+            # the points drawn: a clipped one is no value (review OD25-6)
+            pts = [p for p in self.data[ch] if p["zout"] is not None and not p["clip"]]
             if not pts:
                 continue
             p = min(pts, key=lambda p: abs(math.log10(p["freq"] / x)))
@@ -1369,7 +1381,9 @@ class ZoutTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                sims = {CHANNELS[ch]: bool((self.meta.get(ch) or {}).get("simulate"))
+                        for ch in (0, 1) if self.data[ch]}
+                w.writerows(dut_rows(getattr(self, "setup", None), sim_of(sims)))
                 w.writerow(["# Output impedance", time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"nominal {nom:g} ohm"])
                 for ch in (0, 1):                 # each sweep's own settings

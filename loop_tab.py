@@ -127,6 +127,11 @@ GEN_R = 50.0                # Ω, the HS3 generator's output resistance (simulat
 R_KEEP = 47.0               # Ω, R_keep from X to ground (simulator)
 REFINE_PASSES = 2           # bisection passes after the sweep …
 REFINE_MAX = 30             # … with at most this many points each
+TRIM_AT = ((3, 1.15), (2, 1.15))        # … and up to so many more at the f180 and the fc of the
+                            # passes before, as long as they are this near to the present one:
+                            # a resonance there lies between the sweep's points (FL25-1)
+TRIM_NEW = 1.005            # a crossing this near to a point of the pass has its point
+TRIM_MOVED = 1.05           # f180 this far from the sweep's: a full sweep has to tell
 TRIM_POINTS = 12            # live trim: points per pass, fc_HF/3 … 3·f180_HF
 RES16_F_MAX = 60e3          # 16 bit up to here (195 kSa/s) …
 RES14_F_MAX = 1e6           # … 14 bit up to here (3.125 MSa/s), 12 bit above
@@ -560,6 +565,41 @@ def vy_cap_pk(cfg):
     return cap * math.sqrt(2.0)
 
 
+def trim_grid(lo, hi, f180, f, T=None):
+    """Frequencies of a live-trim pass: TRIM_POINTS spread from lo to hi, one of them just
+    above f180, where a larger Cfb moves it; each on the nearest frequency of the sweep, so
+    that what the trimmer changed is told from the sweep's own reading there, not from a line
+    between two of its points (review FL24-1). T: the sweep's; its wide gaps get points close
+    enough to fill them, should the signal be back (review FL25-2)."""
+    x = np.geomspace(lo, hi, TRIM_POINTS)
+    if f180:
+        x[np.argmin(np.abs(np.log(x[1:-1] / (1.15 * f180)))) + 1] = 1.15 * f180
+    at = np.asarray(f, float)[np.argmin(np.abs(np.log(np.divide.outer(x, f))), axis=1)]
+    x = np.where(np.abs(np.log(at / x)) < math.log(x[1] / x[0]) / 2, at, x)
+    for a, b in lg.wide_gaps(f, T) if T is not None else ():
+        a, b = max(a, lo), min(b, hi)
+        if b > a:
+            n = int(math.log(b / a) / math.log(lg.GAP_RATIO) * 1.01) + 1
+            x = np.concatenate([x, np.geomspace(a, b, n + 1)[1:-1]])
+    return [float(v) for v in np.unique(x)]
+
+
+def trim_extra(extra, freqs, hf):
+    """The points a pass takes besides freqs: at the f180 and the fc of the pass before (hf: its
+    margins, None: none), and those of earlier passes still near them (review FL25-1)."""
+    out = []
+    for key, (n, near) in zip(("f180_hz", "fc_hz"), TRIM_AT):
+        x = hf and hf[key]
+        if not x:
+            continue
+        keep = [e for e in extra if abs(math.log(e / x)) < math.log(near)]
+        if all(abs(math.log(e / x)) > math.log(TRIM_NEW) for e in (*keep, *freqs)):
+            keep = [float(x), *keep]
+        # the newest first: those at a crossing that has moved on go
+        out += [e for e in keep[:n] if e not in out]
+    return out
+
+
 def write_sweep_csv(points, path, comments=()):
     """The sweep as CSV (sorted by frequency): f, |T| dB, ∠T, Vx, Vy, the generator level and
     the flags of every point; NaN cells empty."""
@@ -635,7 +675,7 @@ def results_rows(m, pred=None, search=None, trim=None):
             t = trim["margins"]["hf"]
             rows += [["live trim PM_HF", t["pm_deg"], "deg"],
                      ["live trim GM_HF", t["gm_db"], "dB"],
-                     ["live trim Ms", trim["margins"]["ms_db"], "dB"]]
+                     ["live trim Ms_HF", t["ms_db"], "dB"]]
     return [[q, "" if isinstance(v, float) and not math.isfinite(v) else
              "" if v is None else v, u] for q, v, u in rows]
 
@@ -2148,7 +2188,7 @@ class LoopWorker(QThread):
         c = self.cfg
         self._idle_check(dev, rng)
         lf_, lT = np.asarray(c.level_f, float), np.asarray(c.level_T, complex)
-        freqs = list(c.trim_freqs)
+        freqs, extra = list(c.trim_freqs), []
         if self._stop:
             raise Aborted
         self._adopt(dev)
@@ -2163,13 +2203,14 @@ class LoopWorker(QThread):
             k += 1
             pts = []
             self._slow_v, self._noise_v = {True: 0.0, False: 0.0}, (0.0, False)
-            for i, f in enumerate(freqs):
+            at = sorted([*freqs, *extra])
+            for i, f in enumerate(at):
                 tn = lg.interp_t(lf_, lT, [f])[0]
                 d = self._drive_for(t_near(lf_, lT, f), f)
                 # each point without CH2 in a row halves the next level (review FL17-1)
                 d = max(d * LOST_STEP ** self._dead2_row, min(d, VX_MIN))
                 pts.append(self._measure(dev, f, d, "trim", rng, t_exp=tn))
-                self.progress.emit(i + 1, len(freqs))
+                self.progress.emit(i + 1, len(at))
             self.trim_pass.emit(dict(n=k, points=pts))
             # the next pass is levelled with this one (T follows the trimmer)
             pf, pT = points_t(pts)
@@ -2183,6 +2224,8 @@ class LoopWorker(QThread):
             low = sum(bool(p.get("low_dist")) and _finite(p["gain_db"]) for p in pts)
             warn = [f"{low} point(s) measured below the target, as the output clipped or "
                     "distorted at it"] if low else []                             # (XC18-2)
+            if not ok.all():
+                warn.append(f"{int((~ok).sum())} of {len(pts)} points gave no valid T")  # FL24-5
             warn += [w for w in (self._slow_note(), self._noise_note()) if w]
             self.status.emit(f"Live trim: pass {k} done (Stop ends it)…"
                              + (f"  ⚠ {'; '.join(warn)}." if warn else ""))
@@ -2192,6 +2235,8 @@ class LoopWorker(QThread):
                 lT = np.concatenate([lT[keep], pT[ok]])
                 order = np.argsort(lf_)
                 lf_, lT = lf_[order], lT[order]
+                extra = trim_extra(extra, freqs, lg.margins(
+                    *lg.update_t(c.sweep_f, c.sweep_T, pf, pT))["hf"])
 
     def run(self):
         c = self.cfg
@@ -2665,7 +2710,7 @@ class LoopTab(QWidget):
             "tap the feedback is taken from.")
         self.view = QComboBox()
         self.view.addItems(VIEWS)
-        self.view.setToolTip("The plot next to the Bode plot.")
+        theme.full_entry(self.view, "The plot next to the Bode plot.")
         self.predict_btn = QPushButton("Predict")
         theme.set_role(self.predict_btn, "alt")
         self.predict_btn.setToolTip("Predict T′ for the new values (computed only: verify by "
@@ -3119,12 +3164,12 @@ class LoopTab(QWidget):
             f180 = m["hf"]["f180_hz"]
             lo = max(GEN_FMIN, fc / 3)
             hi = min(GEN_FMAX, 3 * f180 if f180 else 9 * fc)
-            cfg.trim_freqs = [float(x) for x in np.geomspace(lo, hi, TRIM_POINTS)]
-            cfg.level_f, cfg.level_T = points_t(self.points)
+            cfg.level_f, cfg.level_T = cfg.sweep_f, cfg.sweep_T = points_t(self.points)
             ok = np.isfinite(cfg.level_T)
             cfg.level_f, cfg.level_T = cfg.level_f[ok], cfg.level_T[ok]
             order = np.argsort(cfg.level_f)
             cfg.level_f, cfg.level_T = cfg.level_f[order], cfg.level_T[order]
+            cfg.trim_freqs = trim_grid(lo, hi, f180, cfg.sweep_f, cfg.sweep_T)
         if not simulate and self.busy is not None:
             if not self.busy.try_acquire(OWNER):
                 self._refuse("Instrument busy",
@@ -3291,15 +3336,20 @@ class LoopTab(QWidget):
             return
         pts = d["points"]
         pf, pT = points_t(pts)
-        f, T = self._base if self._base is not None else points_t(self.points)
-        ok = np.isfinite(pT)
-        if ok.sum() >= 2:
-            lo, hi = pf[ok].min() * (1 - 1e-6), pf[ok].max() * (1 + 1e-6)
-            keep = (f < lo) | (f > hi)
-            mt = lg.margins(np.concatenate([f[keep], pf[ok]]),
-                            np.concatenate([T[keep], pT[ok]]))
-        else:
-            mt = None
+        mt = None
+        if np.isfinite(pT).sum() >= 2:
+            # the change against the sweep as measured, and the sweep's loading correction on
+            # top: with nothing touched the figures are the sweep's (review FL25-3)
+            f, T = points_t(self.points)
+            fu, Tu = lg.update_t(f, T, pf, pT)
+            if self._base is not None and len(self._base[1]) == len(T):
+                ok = np.isfinite(T) & np.isfinite(self._base[1]) & (T != 0)
+                if ok.sum() >= 2:
+                    o = np.argsort(f[ok])
+                    k = (self._base[1][ok] / T[ok])[o]
+                    x, lx = np.log(fu), np.log(f[ok][o])
+                    Tu = Tu * (np.interp(x, lx, k.real) + 1j * np.interp(x, lx, k.imag))
+            mt = lg.margins(fu, Tu)
         self.trim = dict(n=d["n"], points=pts, margins=mt)
         self._show_trim()
         self._redraw()
@@ -3323,13 +3373,22 @@ class LoopTab(QWidget):
                 if _finite(vb) else ""
             return f"{name} {va:{spec}}{unit}{d}"
         col = VERDICT_COLORS.get(a["hf"]["verdict"], "#666666")
+        x, y = a["hf"]["f180_hz"], b["hf"]["f180_hz"]
+        moved = bool(x and y) and abs(math.log(x / y)) > math.log(TRIM_MOVED) or bool(x) != bool(y)
         self.big.setText(
             f"<span style='color:{col}'>"
             + " &nbsp; ".join([part("PM", a["hf"]["pm_deg"], b["hf"]["pm_deg"], ".1f", "°"),
                                part("GM", a["hf"]["gm_db"], b["hf"]["gm_db"], ".1f", " dB"),
-                               part("Ms", a["ms_db"], b["ms_db"], ".1f", " dB")])
+                               # the trimmer moves the HF side: the overall Ms stood still
+                               # where the LF side has the larger one (review FL24-4)
+                               part("Ms (HF)", a["hf"]["ms_db"], b["hf"]["ms_db"], ".1f",
+                                    " dB")])
+            + (" &nbsp; <span style='font-size:9pt; color:#b35900'>points lost: no valid T "
+               + ", ".join(f"{fmt_freq(x)} to {fmt_freq(y)}" for x, y in a["hf"]["unseen"])
+               + "</span>" if a["hf"]["unseen"] else "")
             + f"</span> <span style='font-size:9pt; color:#666666'>pass {t['n']}, Δ against the "
-              "full sweep</span>")
+              "full sweep" + ("; f180 has moved: finish with a full sweep" if moved else "")
+            + "</span>")
         self.big.show()
 
     def _zk(self):
@@ -4156,6 +4215,20 @@ class LoopTab(QWidget):
             self.sq_new.setData([], [])
             self._sq_note = ("Square wave: not predicted, T is not known over the band it "
                              "needs.")
+            return
+        # nor beyond the sweep's own ends (review FL24-3)
+        known = p["f"][np.isfinite(p["T0"])]
+        need = 1 / rec[1] if rec is not None else F_REF
+        ends = [p["compare"][k]["hf"] for k in ("before", "after")]
+        if not len(known) or known.min() > need * 1.01 or not all(
+                s["coverage_ok"] for s in ends):
+            self.sq_meas.setData([], [])
+            self.sq_new.setData([], [])
+            self._sq_note = "Square wave: not predicted, " + (
+                f"the sweep has to start at {fmt_freq(need)} or below."
+                if len(known) and known.min() > need * 1.01 else
+                f"|T| has not fallen to {lg.COVERAGE_DB:.0f} dB at the top of the sweep: sweep "
+                "further up.")
             return
         if cut is not None:
             a = p["compare"]["after"]

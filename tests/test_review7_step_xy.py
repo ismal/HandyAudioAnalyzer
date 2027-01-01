@@ -102,8 +102,9 @@ def test_his7_1_xy_mid_average_change_restarts_at_new_amplitude():
     w._measure(dev)
     r = results[-1]
     fresh = math.sqrt(2 * 1.0 * 8.0) / r["gain"]
+    # the gain is read at each level (SQ24-1): it is 8 % lower at 4 W than at 1 W here
     old = math.sqrt(2 * 4.0 * 8.0) / r["gain"]
-    assert state["amps"][0] == pytest.approx(old, rel=0.02)
+    assert old < state["amps"][0] < 1.12 * old
     assert r["amp"] == pytest.approx(fresh, rel=0.02)
     assert r["power"] == pytest.approx(1.0)
     assert r["power_achieved"] == pytest.approx(1.0, rel=0.05)

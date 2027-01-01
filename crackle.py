@@ -36,6 +36,8 @@ from power_tab import LogAxis
 from thd_tab import CH_COLORS, HS3_RANGES, Hs3Backend, theme_color
 import theme
 
+FACTOR_MIN = 6.0                    # "Event at": at 5 x the noise itself gives 3 events a minute
+                                    # on a healthy amplifier, and a red line (review HB25-5)
 FS, N = 97656.25, 65536             # 16 bit, 0.67 s per record
 DURATIONS = [("5 min", 300.0), ("15 min", 900.0), ("30 min", 1800.0), ("1 h", 3600.0),
              ("2 h", 7200.0), ("4 h", 14400.0), ("8 h", 28800.0), ("Until Stop", None)]
@@ -720,13 +722,14 @@ class CrackleMode(QObject):
             tab.crk_duration.addItem(name, s)
         tab.crk_duration.setCurrentIndex(DEFAULT_DURATION)
         tab.crk_factor = QDoubleSpinBox()
-        tab.crk_factor.setRange(4.0, 50.0)
+        tab.crk_factor.setRange(FACTOR_MIN, 50.0)
         tab.crk_factor.setDecimals(1)
         tab.crk_factor.setValue(ca.DEFAULT_FACTOR)
         tab.crk_factor.setSuffix(" × noise")
         tab.crk_factor.setToolTip(
             "An event: the output above 1 kHz exceeds this many times its noise (robust "
-            "sigma).\nLower: smaller clicks too, and more false ones from the HS3's own noise.")
+            "sigma).\nLower: smaller clicks too, and more false ones; below 6 the noise itself "
+            "passes it several times a minute.")
         tab.crk_start_btn = QPushButton("Start log")
         theme.set_role(tab.crk_start_btn, "start")
         tab.crk_start_btn.setToolTip("Record until the time is up or Stop; the log keeps "

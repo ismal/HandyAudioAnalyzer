@@ -15,11 +15,13 @@ import math
 import statistics
 
 MARKS = (0.1, 0.5, 1.0, 3.0)   # dB below the small-signal gain
-# Small-signal gain: the median of the points from the lowest level up, until there are
-# REF_MIN of them over REF_SPAN_DB of drive. A fixed number of points alone spans next to
-# nothing with many steps per decade, a fixed span alone holds too few with few steps
+# Small-signal gain: from the points from the lowest level up, until there are REF_MIN of
+# them over REF_SPAN_DB of drive. A fixed number of points alone spans next to nothing with
+# many steps per decade, a fixed span alone holds too few with few steps
 REF_MIN = 3
 REF_SPAN_DB = 3.0
+REF_LEVER = 4.0                # power ratio of these points from which a line through them is
+                               # drawn back to no power; closer together: their median
 REF_FLAT_DB = 0.15             # they may differ by this much; more: no small-signal gain
 FLOOR_DB = 0.02                # interpolation: less than this counts as this (noise)
 OK, FEW, NOT_FLAT = "ok", "too few points", "not flat"
@@ -59,20 +61,25 @@ class Compression:
             if s is None or data and s[0] <= data[-1][1]:
                 break
             data.append((p, s[0], s[2], _db(s[1] / s[0])))
-        ref = [(v, g) for _, v, _, g in data]
+        ref = [(v, w, g) for _, v, w, g in data]
         probe = data[0][0].get("probe") if data else None
         if probe:
             # the gain the sweep read at 10 mV, before the start power: a sweep that starts
             # where the amplifier already compresses shows in it
             s = _sample(probe, ch)
             if s and s[0] < ref[0][0]:
-                ref.insert(0, (s[0], _db(s[1] / s[0])))
+                ref.insert(0, (s[0], s[2], _db(s[1] / s[0])))
         self.state, self.gain_db = FEW, None
         n = next((i for i in range(REF_MIN, len(ref) + 1)
                   if _db(ref[i - 1][0] / ref[0][0]) >= REF_SPAN_DB), 0)
         if n:
-            g = [x for _, x in ref[:n]]
+            w, g = [r[1] for r in ref[:n]], [r[2] for r in ref[:n]]
             self.gain_db = statistics.median(g)
+            if max(w) >= REF_LEVER * min(w):
+                # the gain falls about as the power rises: the line's end at no power. The
+                # median of a sweep from 0.3 W was a point 0.1 dB down already, and the
+                # 0.5 dB power read up to 16 % high (review DS24-1)
+                self.gain_db = statistics.linear_regression(w, g).intercept
             self.state = OK if max(g) - min(g) <= REF_FLAT_DB else NOT_FLAT
         g0 = math.nan if self.gain_db is None else self.gain_db
         self.rows = [(p, v, w, g, g - g0) for p, v, w, g in data]

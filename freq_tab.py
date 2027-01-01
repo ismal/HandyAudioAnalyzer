@@ -1496,7 +1496,7 @@ class FreqTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                w.writerows(dut_rows(getattr(self, "setup", None), c.simulate))
                 w.writerow(["# " + MODES[self.mode_of_points], time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"load {c.load:g} ohm",
                             f"power {fmt_run_powers(*run_powers(c))}"

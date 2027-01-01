@@ -38,6 +38,8 @@ LINE_FACTOR = 4.0          # lobe power / expected noise power for a line to cou
 # … and for one of the first three to tell the mains frequency. At 40 a hum with peaks 23 dB
 # above the floor was "no hum line found" (review HB21-3); below 8 steep noise could pass
 MAINS_FACTOR = 8.0
+MAINS_RANGE = 0.05         # the mains lies this near the nominal frequency: a small generating
+                           # set runs at 62.5 Hz with little load (review HB25-2)
 FEW_CODES, FEW_SHARE = 4, 0.999     # see few_steps (review HB19-4)
 
 
@@ -103,6 +105,19 @@ class HumNoiseResult:
     peak: float                 # largest |sample| (AC part), V
     freqs: np.ndarray = field(default=None, repr=False)
     spectrum_vrms: np.ndarray = field(default=None, repr=False)
+
+    @property
+    def other_mains(self):
+        """The hum is that of the other mains frequency than the one set (50 or 60 Hz)."""
+        return self.mains_found and abs(self.mains / self.mains_nominal - 1) > MAINS_RANGE
+
+    def mains_note(self):
+        """What the figure in mains is when it is not simply measured, or ''."""
+        if not self.mains_found:
+            return f"no hum found, {self.mains_nominal:g} Hz assumed"
+        if self.other_mains:
+            return f"Mains is set to {self.mains_nominal:g} Hz on the Amplifier tab: correct it"
+        return ""
 
     def summary(self):
         return [
@@ -176,25 +191,40 @@ def analyze(x, fs, mains=50.0, n_harmonics=10, f_low=20.0, f_high=20e3, window="
         c = int(round(f / df))
         return max(c - L, 1), min(c + L, nb - 1)
 
-    best, f_mains = None, float(mains)
-    for k in (1, 2, 3):
-        lo = int(math.floor(k * mains * 0.97 / df))
-        hi = int(math.ceil(k * mains * 1.03 / df))
-        if hi + L >= nb or lo <= L:
-            continue
-        c = lo + int(np.argmax(pbin[lo:hi + 1]))
-        a, b = max(c - L, 1), min(c + L, nb - 1)
-        p = pbin[a:b + 1]
-        near = np.r_[pbin[max(a - 6 * L, 1):a], pbin[b + 1:b + 1 + 6 * L]]
-        noise = float(np.median(near)) * corr * (b - a + 1) if len(near) else 0.0
-        # an empty lobe or noise that is exactly zero (a record quantised to a few LSB, a
-        # dead channel) is no line: its centroid would be NaN and its SNR infinite
-        if p.sum() <= 0 or noise <= 0:
-            continue
-        fk = float(np.dot(p, freqs[a:b + 1]) / p.sum())
-        snr = p.sum() / noise
-        if math.isfinite(fk) and snr > MAINS_FACTOR and (best is None or snr > best[0]):
-            best = (snr, fk / k)
+    def line_near(mains, ks=(1, 2, 3)):
+        """(SNR, mains frequency) of the strongest of the lines ks of a mains near
+        this one, or None. Its centre lies within MAINS_RANGE of it: the skirt of a line
+        beyond it (Mains set to 50 Hz in a 60 Hz country) read as a mains of 58.1 Hz, with
+        most of the hum counted as noise (review HB24-3)."""
+        best = None
+        for k in ks:
+            lo = int(math.floor(k * mains * (1 - MAINS_RANGE) / df))
+            hi = int(math.ceil(k * mains * (1 + MAINS_RANGE) / df))
+            if hi + L >= nb or lo <= L:
+                continue
+            c = lo + int(np.argmax(pbin[lo:hi + 1]))
+            a, b = max(c - L, 1), min(c + L, nb - 1)
+            p = pbin[a:b + 1]
+            near = np.r_[pbin[max(a - 6 * L, 1):a], pbin[b + 1:b + 1 + 6 * L]]
+            noise = float(np.median(near)) * corr * (b - a + 1) if len(near) else 0.0
+            # an empty lobe or noise that is exactly zero (a record quantised to a few LSB, a
+            # dead channel) is no line: its centroid would be NaN and its SNR infinite
+            if p.sum() <= 0 or noise <= 0:
+                continue
+            fk = float(np.dot(p, freqs[a:b + 1]) / p.sum())
+            snr = p.sum() / noise
+            if (math.isfinite(fk) and abs(fk / k / mains - 1) <= MAINS_RANGE
+                    and snr > MAINS_FACTOR and (best is None or snr > best[0])):
+                best = (snr, fk / k)
+        return best
+
+    best, f_mains = line_near(float(mains)), float(mains)
+    if best is None:
+        # none there: at the other mains frequency? Then the setting is wrong, not the hum
+        other = 110.0 - round(mains)            # 50 <-> 60
+        if other in (50.0, 60.0) and other / df >= 2 * L + 6:
+            # by its first two lines: the fourth of a 47 Hz supply is near the third of 60 Hz
+            best = line_near(other, (1, 2))
     found = best is not None
     if found:
         f_mains = best[1]

@@ -36,7 +36,8 @@ from hs3_common import Aborted, driver_error
 from power_tab import fmt_w
 from si_units import fmt_freq, parse_freq
 from step_tab import (
-    CLIMB_LAST, RERANGE_MAX, SimStep, StepHS3, StepWorker, redraw_keeping_view)
+    CLIMB_LAST, RERANGE_MAX, SimStep, StepHS3, StepWorker, redraw_keeping_view,
+    yes_no)
 from thd_tab import CH_COLORS
 
 OWNER = "XY transfer"
@@ -136,7 +137,7 @@ class XYWorker(StepWorker):
         c = self.cfg
         # the tab pushes power and Max. output power together; clamp anyway (HIS8-1)
         target = math.sqrt(2 * min(c.power, c.max_power) * c.load)
-        new = min(target / gain, c.gen_limit)
+        new = min(self._drive_to(target, gain), c.gen_limit)
         changed = False
         if new < amp:
             amp = new
@@ -191,7 +192,7 @@ class XYWorker(StepWorker):
         m = xa.bins_for(fs, f)
         self.cfg.channels = outs
         gain = self._check_gain(amps, probe)
-        if c.mode == 0 and amps[0] < 2e-3:
+        if c.mode == 0 and amps[0] < self._quiet(probe):
             # the generator is wired straight to CH1: nothing there means it is unplugged
             raise RuntimeError(
                 f"Hardly any signal at CH1 ({amps[0] * 1e3:.2f} mV pk from the generator at "
@@ -310,7 +311,7 @@ class XYWorker(StepWorker):
                       else xa.transfer(None, folded[ch], self_ref=True))
                 chans[ch] = dict(t=tr, m=xa.metrics(tr), clip=clipped[ch] or
                                  (c.mode == 0 and clipped[0]), range=rng[ch])
-            self.result.emit(dict(run=c.run, f=f, fs=fs, chans=chans, amp=amp, gain=gain,
+            self.result.emit(dict(run=c.run, simulate=bool(c.simulate), f=f, fs=fs, chans=chans, amp=amp, gain=gain,
                                   round=rnd, mode=c.mode, power=c.power,
                                   power_achieved=self._p_actual,
                                   power_out=p_out, load=c.load,
@@ -771,7 +772,7 @@ class XYTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                w.writerows(dut_rows(getattr(self, "setup", None), r.get("simulate", False)))
                 got = r.get("power_achieved")
                 head = ["# XY transfer", time.strftime("%Y-%m-%d %H:%M:%S"),
                         f"{r['f']:.6g} Hz", MODES[r["mode"]],
@@ -790,7 +791,8 @@ class XYTab(QWidget):
                                 "check the wiring"])
                 for ch in chs:
                     m = r["chans"][ch]["m"]
-                    w.writerow([f"# CH{ch + 1}"] + [f"{k}={v}" for k, v in m.items()])
+                    w.writerow([f"# CH{ch + 1}"] + [f"{k}={v}" for k, v in m.items()]
+                               + [f"input_clipped={yes_no(r['chans'][ch].get('clip'))}"])
                 w.writerow(["phase_of_cycle"] + [f"CH{ch + 1}_{q}" for ch in chs
                                                  for q in ("gain_x_input_v", "output_v",
                                                            "deviation_v")])

@@ -30,14 +30,24 @@ def naming(rows):
         _named = old
 
 
-def dut_rows(setup):
+def dut_rows(setup, simulated=False):
     """['# Device', name] and ['# Notes', notes] from the Amplifier tab, when filled in,
-    each on one line (clean_text). `setup` is the Amplifier tab (or None)."""
-    if _named is not None:
+    each on one line (clean_text). `setup` is the Amplifier tab (or None). `simulated`: the
+    result comes from Simulate (or a text: which part of it); the file says so, as no one can
+    tell from the figures a month later (review DS25-4)."""
+    if _named is not None:                  # a test sequence: its rows say it already
         return [list(r) for r in _named]
+    rows = [["# Simulated", simulated if isinstance(simulated, str) else "yes"]] \
+        if simulated else []
     if setup is None or not hasattr(setup, "dut_name"):
-        return []
-    return info_rows(setup.dut_name(), setup.dut_notes())
+        return rows
+    return info_rows(setup.dut_name(), setup.dut_notes()) + rows
+
+
+def sim_of(flags):
+    """For dut_rows from {part of the result: whether simulated}: True, False, or which."""
+    on = [name for name, s in flags.items() if s]
+    return len(on) == len(flags) > 0 or ", ".join(on)
 
 
 def info_rows(name, notes):

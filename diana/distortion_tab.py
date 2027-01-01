@@ -249,7 +249,9 @@ class DistortionTab(QWidget):
         self.gen_on.setChecked(True)
         self.freq = QLineEdit("1k")
         self.freq.setToolTip("Test frequency: 1000, 1k, 20k …\nWith 'lock to sample clock' the "
-                             "nearest frequency with a whole number of periods is used.")
+                             "nearest frequency with a whole number of periods is used.\n"
+                             "With an external source: type its frequency here, the sample rate\n"
+                             "follows this box.")
         self.amp = QDoubleSpinBox()
         self.amp.setRange(0.01, 12.0)
         self.amp.setDecimals(3)

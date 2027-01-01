@@ -683,6 +683,16 @@ def fit_column(scroll, width=300, most=360):
     _FitColumn(scroll, width, most)
 
 
+def full_entry(combo, tip=""):
+    """A drop-down narrower than its longest entries: its tooltip starts with the whole entry
+    chosen, then tip (review SH24-4)."""
+    def show(text):
+        combo.setToolTip(text + ("\n\n" + tip if tip else ""))
+
+    combo.currentTextChanged.connect(show)
+    show(combo.currentText())
+
+
 def set_role(button, role):
     """Colour a push button by what it does: 'start' (green: starts a measurement, a
     sweep, the generator), 'stop' (red), 'alt' (blue: another way to start, e.g. Single,
