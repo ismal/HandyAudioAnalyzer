@@ -250,11 +250,26 @@ def valid(points, ch):
 def crossing(points, ch, thr):
     """The two neighbouring points (in order of drive) between which THD rises through thr (%):
     the last such pair. At low power crossover distortion or noise can be above thr as well,
-    and that is not clipping (review DS25-3). None without a point below and one above it."""
+    and that is not clipping (review DS25-3). None without a point below and one above it, and
+    where THD at the highest level is below thr again or still falling: what rose lower down
+    was the crossover distortion then, a few mW (review DS26-4); the same where it fell far
+    after that and came back (HUMP). Where THD only wavers about thr (FLAT) the first such pair
+    counts: whether a stage saw the dip below thr depended on its steps."""
     pts = valid(points, ch)
-    for a, b in zip(pts[-2::-1], pts[:0:-1]):
-        if a["ch"][ch]["thd"] < thr <= b["ch"][ch]["thd"]:
-            return a, b
+    if not pts or pts[-1]["ch"][ch]["thd"] < thr or _falls(pts, ch):
+        return None
+    thd = [p["ch"][ch]["thd"] for p in pts]
+    up = [i for i in range(1, len(pts)) if thd[i - 1] < thr <= thd[i]]
+    while up:
+        i = up.pop()
+        high = 0.0
+        for v in thd[i:]:
+            high = max(high, v)
+            if v < HUMP * high:
+                return None
+        while up and all(FLAT[0] * thr <= v <= FLAT[1] * thr for v in thd[up[-1]:i]):
+            i = up.pop()
+        return pts[i - 1], pts[i]
     return None
 
 
@@ -284,20 +299,58 @@ def crossed(points, ch, thr):
     return crossing(points, ch, thr) is not None
 
 
+HUMP = 0.7                     # THD above thr that falls below this x what it was: a hump, of the
+                               # crossover distortion
+FLAT = 0.75, 1.5               # x thr: THD that stays within these wavers about it
 FALLING = 0.97                 # THD lower than this part of the last level's: it falls
+RISING = 1.005                 # a gain larger than this x the last level's: no clipping yet
+
+
+def _before(pts):
+    """The point before the highest one, a real step (0.8 dB) below it: the last step up to a
+    limit is a small one, and tells little. None without one."""
+    return next((p for p in pts[-2::-1] if p["vin"] < pts[-1]["vin"] / 1.1), None)
+
+
+def _falls(pts, ch):
+    a = _before(pts) if pts else None
+    if a is None:
+        return False
+    a, b = a["ch"][ch]["thd"], pts[-1]["ch"][ch]["thd"]
+    return b < FALLING * a or b < a and _gain_rises(pts, ch)
+
+
+def _gain_rises(pts, ch):
+    """Crossover distortion: the gain still goes up with the level. Clipping takes it down."""
+    a = _before(pts)
+    if a is None or a["ch"][ch].get("p") is None:
+        return False
+    a, b = (math.sqrt(p["ch"][ch]["p"]) / p["vin"] for p in (a, pts[-1]))
+    return b > RISING * a
+
+
+def steepness(points, ch):
+    """How much faster than the drive the output rose in the last step (dB per dB, 1 at least)."""
+    pts = valid(points, ch)
+    a = _before(pts) if pts else None
+    if a is None or not (a["ch"][ch]["p"] > 0 and pts[-1]["ch"][ch]["p"] > 0):
+        return 1.0
+    return max(1.0, 0.5 * math.log(pts[-1]["ch"][ch]["p"] / a["ch"][ch]["p"])
+               / math.log(pts[-1]["vin"] / a["vin"]))
 
 
 def higher(points, ch, thr):
-    """Without a crossing yet: does a higher level promise one? "below": THD is below thr.
-    "falls": above it, but falling with the level (crossover distortion), or only one level is
-    known. "": it rises, so the crossing, if any, lies lower down (review DS25-3)."""
+    """Does a higher level promise the crossing? "below": THD is below thr. "falls": above it,
+    but falling with the level, or rising with a gain that rises too (both crossover
+    distortion, review DS26-4), or only one level is known. "": it clips, so the crossing, if
+    any, lies lower down (review DS25-3)."""
     pts = valid(points, ch)
     if not pts:
         return ""
     last = pts[-1]["ch"][ch]["thd"]
     if last < thr:
         return "below"
-    return "falls" if len(pts) < 2 or last < FALLING * pts[-2]["ch"][ch]["thd"] else ""
+    return "falls" if len(pts) < 2 or _falls(pts, ch) or _gain_rises(pts, ch) else ""
 
 
 def headroom_db(p_burst, p_cont):

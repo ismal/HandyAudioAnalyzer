@@ -38,8 +38,9 @@ numbers in them are examples, not measurements.
 > **⚠ DANGER: NO AC COUPLING ABOVE 200 V DC, NOT EVEN THROUGH A 1:10 PROBE.** With AC coupling the
 > probe may not divide the DC: the full B+ can then reach the HS3 input, which takes 200 V at
 > most. Until your HS3 has been checked with an ohmmeter, never choose AC coupling on the
-> Oscilloscope tab on such a point, and take the probe off it before you go to a tab for amplifier
-> outputs (FFT, Hum & noise, IMD, THD vs power): those are AC coupled. The modes made for B+ and
+> Oscilloscope, FFT or Hum & noise tab on such a point, and take the probe off it before you go to a
+> mode for amplifier outputs that is AC coupled: Hum & noise (its default), the tap test, THD vs
+> power, THD vs frequency. The modes made for B+ and
 > plates (**B+ ripple map**, **B+ sag**, **Push-pull balance**) are DC coupled.
 > Why, and how to check: [MANUAL: High voltage and AC coupling](MANUAL.md#high-voltage-and-ac-coupling).
 

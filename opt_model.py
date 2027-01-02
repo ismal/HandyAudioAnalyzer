@@ -44,6 +44,8 @@ GOOD_FIT_DB = 1.5          # rms misfit of |Z| above this: the model does not de
 GOOD_FIT_DEG = 10.0        # … and of the phase (the same log residual as 1.5 dB): a Zobel left
                            # on fits |Z| to 1.2 dB but its phase to 19° rms, with C +63 % and
                            # Rw +90 % (review OT11-3). A clean or 5 %-noise fit is below 3°
+LM_MIN_LL = 25.0           # Lm below this x the leakage: no transformer winding with its core (2000 to
+                           # 20 000 when healthy), but a shorted primary or turn (review OD26-5)
 RC_MIN_LOAD = 10.0         # core loss Rc at the secondary below this × the load: a shorted turn
                            # or a load left on. Both sit across the magnetising branch, where
                            # Rc is, and fit perfectly as a low Rc (5 Ω on SIM: 0.00 dB): only
@@ -391,6 +393,11 @@ def rc_low(p, rl):
     return k if k < RC_MIN_LOAD else None
 
 
+def shorted(p):
+    """Whether Lm is far too low against the leakage: see LM_MIN_LL."""
+    return p["lm"] < LM_MIN_LL * p["ll"]
+
+
 def model_warnings(res, rl):
     """The Result box's warnings on the model as plain text (for the Result box and the
     CSV, review OD14-4): a fit shown in red, and an Rc low against the load rl."""
@@ -408,6 +415,11 @@ def model_warnings(res, rl):
                    f"transformer: well above {RC_MIN_LOAD:g} ×): a shorted turn, or a load "
                    "left on the secondary"
                    + (". With a fit this poor that is no proof." if out else "."))
+    if shorted(res["p"]):
+        out.append("The primary inductance is hardly larger than the leakage inductance (usual: "
+                   "2000 to 20 000 ×): is the primary shorted, or still tied to B+ or a tube, or "
+                   "is there a shorted turn? Lp, the capacitance and the core loss mean nothing "
+                   "then.")
     return out
 
 

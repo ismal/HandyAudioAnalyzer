@@ -686,6 +686,7 @@ class DistortionTab(QWidget):
         if self._stale_sender():
             return
         self.latest = r
+        self._latest_sim = bool(getattr(self.worker, "simulate", False))
         self._stale = False
         self._dirty = True
         self.save_btn.setEnabled(True)
@@ -709,9 +710,9 @@ class DistortionTab(QWidget):
             try:
                 from dut_info import dut_rows       # part of the main program
             except ImportError:                     # diana on its own
-                def dut_rows(_):
-                    return []
-            export_csv(self.latest, path, dut_rows(self.setup))
+                def dut_rows(_, simulated=False):
+                    return [["# Simulated", "yes"]] if simulated else []
+            export_csv(self.latest, path, dut_rows(self.setup, self._latest_sim))   # DS26-3
             _saved_status(self.status, path)
         except PermissionError:
             QMessageBox.warning(self, "Export failed",

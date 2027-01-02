@@ -210,7 +210,10 @@ class XYWorker(StepWorker):
         def read():
             (_, x, _), a = self._gain_capture(
                 dev, 0.3 + 5 / f, lambda: self._capture(dev, fs, N_REC, rng))
-            return max(abs(xa.fundamental(xa.fold(x[ch], fs, f, m))) for ch in live), a
+            return output(x), a
+
+        def output(x):
+            return max(abs(xa.fundamental(xa.fold(x[ch], fs, f, m))) for ch in live)
 
         def target():
             return math.sqrt(2 * min(c.power, c.max_power) * c.load)
@@ -301,6 +304,7 @@ class XYWorker(StepWorker):
                 break
             amp = amp_avg if amp_avg is not None else amp
             self._p_actual = (gain * amp) ** 2 / (2 * c.load)
+            self._seen = amp, lambda x=xs: output(x)
             folded = [s / c.averages for s in sums]
             chans = {}
             p_out = max(abs(xa.fundamental(folded[ch])) for ch in live) ** 2 / (2 * c.load)

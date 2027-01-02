@@ -134,8 +134,9 @@ about 100 pF per metre of cable). Use a BNC T-piece to split the generator outpu
 >
 > **This concerns**, at any point above 200 V DC:
 > - **AC coupling chosen on the Oscilloscope tab**
-> - every tab that measures AC coupled (FFT, Hum & noise, IMD, THD vs power …): they are made for
->   an amplifier's output, so never move a probe to B+ or a plate while one of them runs
+> - every mode that measures AC coupled: Hum & noise (its default), the microphonics tap test, THD vs
+>   power and THD vs frequency, and the FFT tab when AC is chosen there. They are made for an
+>   amplifier's output, so never move a probe to B+ or a plate while one of them runs
 >
 > **Safe**: **DC coupling** through a 1:10 probe rated for the voltage. The three modes made for
 > such points, **B+ ripple map**, **B+ sag** and **Push-pull balance**, always use it. A
@@ -332,8 +333,10 @@ and the generator-limit tip, come from the gain at the last level; if that gain 
 they come from the largest gain instead, which gives the lower, safe input. Notes warn about opposite polarity of the
 channels (a reversed output transformer or speaker connection), a balance worse than 1 dB, and
 a rated power that needs more than the generator limit. A channel with hardly anything but noise
-(less than 3 % of the other one) shows “–” and is named as dead or not connected, and then no
-polarity or balance is judged. A capture without a valid signal (no
+(less than 3 % of the other one) shows “–” and is named with its level (*CH2 is 34 dB below CH1:
+is that channel dead (tubes, fuse, volume or balance control), or its lead off?*), and then no
+polarity or balance is judged. When neither output gives a signal, only that is said (*Hardly any
+signal at either output*), without figures. A capture without a valid signal (no
 signal, or the trigger failed on a channel) is repeated up to three times; then the test stops
 with *no valid capture* and never raises the level. The results and the notes are shown
 in a larger font than the rest of the tab, to be read from a distance at the bench.
@@ -743,7 +746,8 @@ channels have opposite polarity this is said, and the 180° is left out of the p
 Clipped points are left out of the summary, and the cursor line says *clipped: not valid* at
 one. A **dead channel** or a lead that is off is named when the sweep ends (*only noise at CH2: a
 dead channel, or its lead is off?*) and in the Result box, and so is a signal that *came and went*
-at some points. If Mode is changed after a sweep, the curves, axis
+at some points. A channel with three or more clear points (above −40 dB, away from the mains lines)
+is not called dead, also when most of the sweep lies in the noise, as behind a steep low-pass. If Mode is changed after a sweep, the curves, axis
 labels, summary and Difference view follow the mode the result was measured in, with a note
 that Mode now differs. The polarity in stereo mode is measured against the
 generator; the loop-back calibration removes the small trigger delay. At 12 bit it matters only
@@ -837,11 +841,15 @@ Frequencies in kHz, MHz or GHz are converted when the header of their column say
 below the header (`kHz;dB;deg`) or, when no column name tells the unit, a header line starting
 with `#`; otherwise they are read as Hz. A unit behind a figure (*Gain at 1 kHz*) or in a comment
 about a range (*Frequency range (kHz): 0.02 - 20*) is not the column's unit. A column of
-logarithms (`Frequency Log(Hz)`, as FRA4PicoScope writes) is converted. In a file separated by
+logarithms (`Frequency Log(Hz)`, as FRA4PicoScope writes) is converted, when its values can be
+logarithms: a *Log Frequency* column with 20, 1000, 20000 is plain Hz. LTspice's own export with
+`(-2.9e+01dB,8.8e+01°)` in one cell is read too. In a file separated by
 spaces, title lines above the header are skipped. Without a header, or with
 column names it doesn't know (another language), the first three columns are frequency, gain,
 phase; with a partly recognised header (e.g. `Frequency;Phase;Verstärkung`) the recognised
 columns keep their meaning and only the missing ones are filled from the remaining columns. A
+column in dB or volt, or a second frequency column, is never taken for the phase: a file with two
+levels (`Left (dBV)`, `Right (dBV)`) gives the first one, without a phase. A
 `mode` column (stereo/transfer) is read, and any point with CH2 data makes the reference
 stereo. Lines starting with `#` are skipped, also a quoted `#` row that runs over several lines
 (Notes with a line break in a file from an older version). A file with only frequency and gain
@@ -1139,12 +1147,17 @@ sweep; it stops a live trim.
 After a full sweep, set Mode to *Live trim* and Start: 12 of the sweep's frequencies from
 fc_HF/3 to 3·f180_HF, one of them just above f180, are measured again and again until Stop
 (2–3 s per pass on the HS3). When f180 or fc moves, and where the sweep itself had lost points,
-up to five more are measured there, so a pass can take a second or two longer. What the trimmer changed at those points is applied to the whole
+up to five more are measured there, so a pass can take a second or two longer. Their level comes
+from the sweep's own points, so a resonance between the 12 points does not raise the output. They
+count for the stop after three points in a row without a signal at CH2: a lead that comes off near
+f180 can end the trim. What the trimmer changed at those points is applied to the whole
 sweep, so resonances between them keep their shape: with nothing changed the figures are those
 of the sweep, also with *Correct for the opened loop* on. Give it two or three passes after each
 change. Once f180 has moved by more than a little the line says *f180 has moved: finish with a
 full sweep*: with a large Cfb and a sharp resonance the gain margin can still read a few dB too
-high, and now and then a loop that would oscillate reads as stable. A gap in the sweep stays a
+high, and now and then a loop that would oscillate reads as stable. When the full sweep ended
+below f180 the line says *the full sweep has no f180 to compare with*. *Save results…* writes
+these remarks and the trim's f180 too. Start brings the Result page to the front. A gap in the sweep stays a
 gap (margins “–”) until points in it are measured. Above the end of the full
 sweep, where |T| is not known, the level stays that of its last point. Large PM, GM and
 *Ms (HF)* figures, with their change against the full sweep, follow a trimmer across Rfb or a
@@ -1438,6 +1451,10 @@ generator level, used to set the level). With a negative tilt behind a slow edge
 not settled), no midband value is given and the gain shown is the peak gain; behind a fast edge
 a rising plateau is a real LF boost (a bass shelf) and the midband value is shown. The level
 line says *Midband gain* only when a tilt was measured and the edge settled, otherwise *Gain*.
+With a limit lowered, the level is aimed with the largest gain the run has read, as an amplifier
+that compresses has more gain at the lower level. When the output at the same drive has changed by
+more than 10 % since (the volume control was turned), that gain is forgotten and the level is
+climbed to again. This holds for the XY transfer tab as well.
 If the level changes during a run (a generator limit raised or lowered during a sequence step),
 the input ranges are set again at the new level before the average is taken. With *Repeat until
 Stop* they are also set again at every round that needs it, here and on the XY transfer tab:
@@ -1724,7 +1741,9 @@ on that range. Leaving the tab stops the readout.
 Wiring: generator to the amplifier input, dummy load connected; CH1 and CH2 on the two
 phase-splitter outputs or the two output-tube grids, **through 1:10 probes rated for B+**
 (a plate sits at 150–400 V DC). DC coupled: the range has to hold the DC and the signal, so
-**choose 16 bit**. At 12 bit one step is then 20 mV or more at the input, and a weak half may not
+**choose 16 bit**. At 12 bit one step is then 20 mV or more at the input: with a splitter signal of
+a few volts the difference can read several % wrong (30 % read as 19 %, 2 % as −6 %, in
+simulation), without a warning, and a weak half may not
 show at all (the message says so). The probe factors default to 1:10 on both channels
 and Start refuses 1× probes; a probe value you choose is kept when you switch modes. The generator's default
 0.1 V pk is for a sensitive amplifier: the splitter's signal is then a few volts.
@@ -1969,6 +1988,11 @@ The model is fitted when the sweep is done. The **Result** box gives:
   a shorted turn, or a load left on the secondary. Both sit across the primary inductance,
   where Rc is, so they fit perfectly and show only as a low Rc (a healthy transformer reads
   well above 10 ×, typically 50–100 ×). Beside a red fit the warning adds that it is no proof;
+- a red warning when the primary inductance is less than 25 × the leakage inductance: the
+  secondary then reads hardly more than a resistance and the leakage, as with the **primary
+  shorted**, a winding half shorted or a heavy shorted turn. The fit can be perfect and its values
+  mean nothing (a healthy transformer: several hundred ×). The Zs note for the Feedback loop tab
+  says it too;
 - a red warning when the sweep ran with CH2 set above 1×: on a secondary that reads below
   15 % of CH1 (a shorted turn) the sweep cannot tell a real ×10 probe from a ×10 setting on a
   1:1 lead, and on a 1:1 lead every value is 10 × off;
@@ -2741,7 +2765,9 @@ long bursts from few samples per second (131 kSa/s at 200 ms); the images of its
 fitted too and left out, and a tone that would have one right on a harmonic is moved by up to
 3 % (never at the default 1 kHz).
 
-**Limits.** The continuous sine goes up to Max. output power; the bursts up to **twice** it
+**Limits.** The continuous sine is climbed to its first level, a twentieth of Max. output power,
+with the gain read again at each step: an output stage biased too cold has far less gain at 50 mV
+than at the working level. It goes up to Max. output power; the bursts up to **twice** it
 (+3 dB): at 4–10 % duty their average power is small. A stage that reaches its cap, or the
 generator limit, without clipping says so: *not reached up to 30 W (2 × Max. output power)*,
 or *not reached: the generator limit came first*. Captures that clip the HS3's largest range
@@ -2752,8 +2778,11 @@ once; the record being taken keeps the level it was driven with. A changed **Loa
 run (*load changed from 8 Ω to 4 Ω*), as in the sweep: powers into two loads give no headroom.
 Start again. A channel with hardly any signal at the gain measurement is left out (*CH2: no
 signal*). Where THD is above the threshold at low power already (crossover distortion) and falls
-as the level rises, the run goes on upward to the level where the amplifier clips. If THD is above
-the threshold at every level measured, the Result box says so: choose 3 %. Leaving the tab stops
+as the level rises, the run goes on upward to the level where the amplifier clips. The edge of the
+crossover notch, a few milliwatts, is not taken for clipping. If THD is above
+the threshold at every level measured, or from the crossover distortion up to the clipping, the
+Result box says so: choose 3 %. Where THD wavers about the threshold without rising clearly above
+it, the first crossing counts, for the continuous tone and the bursts alike. Leaving the tab stops
 the run.
 
 **Results.**
@@ -3043,7 +3072,7 @@ actually used.
 | Output power / Sweep from | Level as the power of a **sine with the same peak** (IEC): at 1 W into 8 Ω the tones together peak at 4 V. The tab first measures the gain at f2 (multitone: the tone nearest 1 kHz) with 50 mV pk, then sets the generator; limited on the Amplifier tab. With a sweep, the first power |
 | Sweep to, Levels / decade | The last power of a sweep (limited on the Amplifier tab) and how many levels per decade (default 5: 1, 1.6, 2.5, 4, 6.3, 10 W) |
 | Averages | Captures of 1.34 s each (default 4), averaged as complex numbers. With 1 there is no scatter to test against, so every product is shown as an upper limit, not as measured: use at least 2 to see which products are really there |
-| Repeat until Stop | Measure again and again, to watch the IMD while adjusting bias or balance. Leaving the tab stops it |
+| Repeat until Stop | Measure again and again, to watch the IMD while adjusting bias or balance. When the generator limit held the level and is raised meanwhile, the level is climbed to again. Leaving the tab stops it |
 
 Changing **Method** or **Mode** after a result clears the previous table and plots
 (*Settings changed: measure again*), so nothing stays labelled with the wrong method.
@@ -3303,7 +3332,7 @@ The generator is switched off at the start of each measurement.
 | Mode | **Hum & noise** (this section), **Microphonics tap test** ([below](#microphonics-tap-test)), **B+ ripple map** ([below](#b-ripple-map)) or **Crackle hunter / warm-up log** ([below](#crackle-hunter--warm-up-log)) |
 | Channels | CH1 + CH2 (both amplifier channels), CH1 or CH2 |
 | Range | **Auto** picks the smallest range that does not clip. In **Continuous** a range raised by a clipping peak (a switch-on thump) comes back down one step after 3 results in a row that would fit the next lower range with twice the usual headroom. The ±0.2 … ±0.8 V ranges have the least noise: from ±2 V the attenuator adds about 12 dB, and a quiet amplifier can stay below the converter's steps (see Results). A fixed value is an HS3 hardware range: with ×10 probes ±80 V is the 80 V range, i.e. ±800 V at the tip |
-| Coupling | AC (default) removes a DC offset at the output, so the small ranges can be used |
+| Coupling | AC (default) removes a DC offset at the output, so the small ranges can be used. **⚠️ Never AC on a point above 200 V DC, not even through a 1:10 probe**: see [High voltage and AC coupling](#high-voltage-and-ac-coupling). With DC coupling on such a point the hum is too small to read beside the DC; the page then says so and sends you to the amplifier's output, not to AC coupling |
 | Mains | Set on the [Amplifier tab](#5-amplifier-tab) (50 or 60 Hz). The actual mains frequency (e.g. 49.98 Hz) is measured from the hum itself. Hum at the other mains frequency than the one set is measured all the same, and an orange line asks to correct the setting. Mains up to 5 % off (a generating set) is found too |
 | Band low / high | Band for the noise and hum totals: 20 Hz – 20 kHz (AES17) by default; 22 Hz – 22 kHz is also common |
 | Hum lines | Number of mains harmonics shown (table and bars); the totals include all of them inside the band |
@@ -3516,6 +3545,10 @@ only the attenuation is shown). Resistors are read in Ω, chokes in H, capacitor
 without the unit: 4700, 4.7k, 4k7 or 4.7 kΩ; 10 or 10 H; 47, 47 µF, 100n or 40 MFD. A value
 that can't be read (*47/450*) turns red. Select a row and **Measure node** (about 12 s); the
 next row is selected after it. Values entered or corrected later are taken at once.
+Each row is compared with the row above it, so the table holds one chain. For a **second branch**
+from the same node (left and right driver supply, or screens and input stage both after the choke),
+add that node once more as *First node (reservoir)*, measure it again and put the branch below it;
+straight below the first branch a good capacitor can read as a fault.
 *Rectifier*: full-wave (two anodes, two diodes on a centre tap, a bridge: the ripple is at 2 ×
 mains) or half-wave (at mains).
 
@@ -3524,7 +3557,8 @@ the probe), then eight records of 1.34 s on the smallest range that holds the no
 analysed as on the Hum & noise page (mains measured, lines at 1 … 6 × mains). *Ripple total* is
 the sum of those lines, without the noise. The range of the DC is far larger than the ripple, so
 the smallest ripple that can be read is about 0.2–0.5 mV at the probe tip, estimated from the
-converter's steps and not yet checked on the HS3. That is enough to judge the reservoir and the
+converter's steps and not yet checked on the HS3. Ripple below that gets only the upper bound
+(*< 12 mV*): *Ripple total* shows “–” and its cells in the CSV are empty. That is enough to judge the reservoir and the
 first stages; of the last, quiet nodes you often get only *at least so many dB*.
 
 **Reading the result** (table, plot and the text on the right):
@@ -3650,7 +3684,8 @@ cycle: a rectifier's switching or a lamp dimmer, not crackle. It takes about a d
 switches on and off in each half cycle, or a rectifier and a dimmer) are one event, on 60 Hz
 mains even a whole record of them; it is a mains pulse when each of its parts keeps its place. A faint part
 (less than 1.5 × the threshold) out of step counts as crackle too, unless three or more others
-keep its place in the half cycle. A record that began a few ms late (a busy
+keep its place in the half cycle. Where the other channel shows mains pulses, a faint event at their
+place is one too: a pulse that passes the threshold only now and then in the weaker channel. A record that began a few ms late (a busy
 PC) is judged by its own pulses. One more than 3 × as high, or 2.5 ms longer, than the pulses
 is still an event of its own. One that stands out less (at least 20 % higher or 0.5 ms longer,
 more where the pulses differ much) is a pop in both channels when an event in the other channel
@@ -3687,6 +3722,7 @@ What it tells you:
 | Seen | Likely cause |
 |---|---|
 | Events in **one channel only**, 1 per minute or more | A part in that channel: a carbon-composition plate resistor (the classic), a leaky coupling capacitor, a noisy tube, a cracked solder joint, a dirty switch or pot. Tap gently, warm one part with a hair dryer or cool it with freezer spray while the log runs, and see the rate change |
+| *Faint clicks* in one channel, hardly any more than 1.5 × the *Event at* level | Crackle, or pulses of the rectifier or a dimmer that only just pass it: no verdict. Measure again with a lower *Event at*, which shows more of them and so whether they keep step with the mains |
 | Occasional single clicks in one channel | Watch: a rate that rises over hours or days points at a part going |
 | **Seconds of frying or dense crackle** in one channel only (a burst longer than 0.5 s) | The same parts as above, or an oscillation that comes and goes. It is one event, however long, so the rate per minute stays low: the result names its length |
 | Events in **both channels at once** | From what the channels share: the mains (a fridge, a heater thermostat or a light switch nearby), the power switch or fuse contacts, the rectifier, the B+ capacitors, the heater supply |
@@ -3864,7 +3900,7 @@ The whole suite takes about 20 minutes. Earlier tests leave their windows open, 
 process a later theme switch (`test_review8_theme.py`) can take minutes; run the files in a few
 groups if that gets in the way.
 
-4100 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
+4179 tests in `tests/` check the hum & noise analysis: hum lines and mains frequency (50 and 60 Hz),
 noise without hum and A-weighted noise against theory, a stray tone at a mains multiple that
 is not counted as hum, a record too short to separate the lines, and the band edges; and the
 THD-vs-power helpers (power at a THD level, frequency list, gain compression); the
@@ -4051,7 +4087,12 @@ covers the twenty-fifth review (B+ modes that never use AC coupling, titles, uni
 in Bode and speaker files, dead channels in a Bode sweep and the gain test, limits lowered while
 the amplifier compresses, the gain an IMD level is stated with, headroom with crossover
 distortion, files that say they are simulated, a live trim at a moved f180 and across the sweep's
-gaps, faint crackle beside mains pulses, a generating set).
+gaps, faint crackle beside mains pulses, a generating set). `test_review26.py` covers the
+twenty-sixth review (no AC coupling advised on B+, dynamic headroom with cold output tubes, mains
+pulses that only now and then pass the threshold, a volume turned down during a square wave run, an
+IMD limit that is raised, levels and remarks of a live trim, ripple below a converter step, Bode
+headers in more languages and LTspice's own export, a steep low-pass that is no dead channel, a
+shorted primary).
 
 65 tests check the distortion engine against synthetic signals with known harmonics, noise and
 quantisation (including that a pure sine never reports noise as distortion, and the two-channel

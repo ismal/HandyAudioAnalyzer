@@ -1272,10 +1272,14 @@ class AmpTab(QWidget):
         self._fill_table()
 
     def _dead(self):
-        """Per channel: nothing but noise at the last level, against the other one (review
-        SH25-2): a dead channel or a lead off."""
-        g = [x if math.isfinite(x) else 0.0 for x in self.results[-1]["gain"]]
-        return [x < DEAD_RATIO * max(g) for x in g]
+        """Per channel: next to nothing at the last level, against the other one (review
+        SH25-2) or at all (MIN_GAIN, which ends the run; review SH26-2): a dead channel, or a
+        lead off."""
+        g = self.results[-1]["gain"]
+        if not any(math.isfinite(x) for x in g):
+            return [False] * len(g)             # no valid capture: that is said, not "dead"
+        g = [x if math.isfinite(x) else 0.0 for x in g]
+        return [x < max(DEAD_RATIO * max(g), MIN_GAIN) for x in g]
 
     def _fill_table(self):
         rows = []
@@ -1285,7 +1289,7 @@ class AmpTab(QWidget):
             rows.append((f"Input ({res['label']})", [fmt_v(res["vin"]) + " rms"] * 2))
             rows.append(("  Output", [f"{fmt_v(v)} rms = {fmt_w(p)}" + (" ⚠ clipped" if c else "")
                                       for v, p, c in zip(res["vout"], res["power"], res["clip"])]))
-            rows.append(("  Gain", [f"{gd:.2f} dB (×{g:.3g})"
+            rows.append(("  Gain", ["–" if all(dead) else f"{gd:.2f} dB (×{g:.3g})"
                                     for gd, g in zip(res["gain_db"], res["gain"])]))
             rows.append(("  Phase / polarity", ["–" if d else f"{ph:+.1f}° · {polarity(ph)}"
                                                 for ph, d in zip(res["phase"], dead)]))
@@ -1330,11 +1334,19 @@ class AmpTab(QWidget):
         pol = [polarity(p) for p, d in zip(last["phase"], dead) if not d]
         notes = [f"At {fmt_freq(last['freq'])} into {load:g} Ω. Gain is the output over the "
                  "generator's set level (±0.1 dB); phase is against the generator."]
+        if all(dead):
+            notes = ["⚠ Hardly any signal at either output: is the amplifier on and warm, the volume "
+                     "up, the input connected? No gain, polarity or balance is given."]
+            self.note.setText("\n".join(notes))
+            return
         if any(dead):
-            ch = dead.index(True) + 1
-            notes.append(f"⚠ Hardly anything but noise at CH{ch}: is that channel dead (tubes, fuse, "
-                         "volume or balance control), or its lead off? The figures below are the "
-                         "other channel's.")
+            i = dead.index(True)
+            a, b = last["gain"][1 - i], last["gain"][i]
+            notes.append(f"⚠ CH{i + 1} "
+                         + (f"is {20 * math.log10(a / b):.0f} dB below CH{2 - i}"
+                            if math.isfinite(b) and b > 0 else "has no signal")
+                         + ": is that channel dead (tubes, fuse, volume or balance control), or its "
+                           "lead off? The figures below are the other channel's.")
         elif pol[0] != pol[1]:
             notes.append("⚠ The channels have opposite polarity: check the output transformer "
                          "or speaker wiring of one channel.")

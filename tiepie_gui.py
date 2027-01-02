@@ -310,6 +310,7 @@ def _ordered_result(r):
 # Bode tab
 # --------------------------------------------------------------------------- #
 MODE_TRANSFER = "Transfer: CH2 / CH1"
+LIVE_DB, LIVE_POINTS = -40.0, 3     # a channel with so many points above this is not dead
 MODE_STEREO = "Stereo: CH1 and CH2 vs generator"
 GAIN_COLOR, PHASE_COLOR = "#1f77b4", "#d62728"       # transfer mode traces
 CLIP_COLOR = "#ff7f0e"                                # marks clipped (invalid) points
@@ -1013,12 +1014,21 @@ class BodeTab(QWidget):
 
     def _silent_channels(self):
         """The channels (1, 2) that gave nothing but noise at more than half of the points: dead,
-        or not connected; a deep stop band alone is not that wide (review OD25-7). A dead CH1 in
-        transfer mode has its own message."""
+        or not connected (review OD25-7). Not one with a pass band: LIVE_POINTS or more above
+        LIVE_DB, more than the crosstalk gives at 1 MHz, and not hum (a steep low-pass at 100 Hz
+        was "dead"; review OD26-3). A dead CH1 in transfer mode has its own message."""
         pts = self.raw_results
-        return [ch for ch in (1, 2) if 2 * sum(
-            (r.get(f"noise_only_ch{ch}") or 0) >= (r.get("captures") or 1)
-            for r in pts) > len(pts)]
+
+        def noise(r, ch):
+            return (r.get(f"noise_only_ch{ch}") or 0) >= (r.get("captures") or 1)
+
+        def live(r, ch):
+            g = r.get("gain2_db" if ch == 2 and "gain2_db" in r else "gain_db")
+            f = r["freq_hz"]
+            hum = f < 1e3 and any(abs(f - m * max(round(f / m), 1)) < 0.03 * m for m in (50, 60))
+            return not noise(r, ch) and not hum and g is not None and g > LIVE_DB
+        return [ch for ch in (1, 2) if 2 * sum(noise(r, ch) for r in pts) > len(pts)
+                and sum(live(r, ch) for r in pts) < LIVE_POINTS]
 
     def _uncalibrated(self, side):
         """Per point of trace `side`: a calibration for its kind of data exists and is

@@ -356,7 +356,7 @@ def test_sh25_2_a_dead_channel_in_the_gain_test(app, g2, dead):                 
         cells = [a.table.item(r, 2).text() for r in range(a.table.rowCount())]
     finally:
         a.close()
-    assert ("noise at CH2" in note) == dead
+    assert ("dB below CH1: is that channel dead" in note) == dead
     assert ("opposite polarity" in note) == (not dead)
     assert ("–" in cells) == dead
     if dead:

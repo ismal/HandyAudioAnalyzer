@@ -128,6 +128,7 @@ PART_S = 0.001              # judged part by part of an event: samples this clos
                             # (two pulses a few ms apart are one event: review HB24-1)
 PART_WEAK = 1.5             # a part this near the threshold, seen now and then, needs no step,
 PART_MATES = 3              # only so many others at its place in the half cycle (HB25-1)
+CLEAR_SHARE = 0.2           # crackle of its own: at least this share of the clicks beyond that
 PULSE_PARTS = 1200          # so many parts of the last events
 PULSE_SPAN_S = 10.0         # they are looked for in the last events of a channel within this
 PULSE_EVENTS = 400          # time, and at most so many
@@ -780,7 +781,8 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
         dur = (i1 - i0 + 1) / fs
         e = dict(t=t0 + i0 / fs, ch=ch, peak=float(abs(y[ip])), dur=dur,
                  kind="click" if dur < CLICK_MAX_S else "burst", both=False,
-                 clipped=clipped, ratio=float(abs(y[ip]) / thr[ip] * factor))
+                 clipped=clipped, ratio=float(abs(y[ip]) / thr[ip] * factor),
+                 over=float(abs(y[ip]) / thr[ip]))
         if snippets:
             a, b = max(0, i0 - pre), min(len(x), i0 + post)
             e["snippet"] = (x[a:b] - dc).astype(np.float32)
@@ -818,7 +820,8 @@ def analyze_record(x, fs, mains=50.0, sigma_ref=None, factor=DEFAULT_FACTOR, t0=
         if cont:
             ip = min(edge, cont - 1) + int(np.argmax(np.abs(y[min(edge, cont - 1):cont])))
             if cont > edge and abs(y[ip]) > e["peak"]:
-                e.update(peak=float(abs(y[ip])), ratio=float(abs(y[ip]) / thr[ip] * factor))
+                e.update(peak=float(abs(y[ip])), ratio=float(abs(y[ip]) / thr[ip] * factor),
+                         over=float(abs(y[ip]) / thr[ip]))
             e.update(dur=t0 + cont / fs - e["t"], kind="burst",
                      clipped=e["clipped"] or clipped,
                      parts=np.vstack([e["parts"], parts(0, cont - 1)]))
@@ -1012,12 +1015,14 @@ class PulseFinder:
     pulses it is in step with (more than 3 x the peak of nearly all, or 2.5 ms longer) is not
     one: crackle that hides one. Nor is one less far beyond them (POP_K) that starts within
     BOTH_S of an event in the other channel that is no pulse: a pop in both channels, whose
-    half here is in step by chance or on top of a pulse. Events that came before are named
-    too, once there are enough."""
+    half here is in step by chance or on top of a pulse. A faint event (PART_WEAK) at the
+    place of the other channel's pulses is theirs, however few come through there (review
+    HB26-4). Events that came before are named too, once there are enough."""
 
     def __init__(self):
         self.last = {0: [], 1: []}
         self.mains = []                         # as measured from the hum, either channel
+        self.known = {}                         # the last pulses: {ch: (frequency, times)}
 
     def _step(self, t):
         """(_in_step, the frequency) at the mains frequency found in the hum and at the nominal one near it:
@@ -1071,6 +1076,7 @@ class PulseFinder:
             step[own] = np.where(step[own] > 0, step[own], self._step(t[own])[0])
             if not step.any():
                 continue
+            self.known[ch] = f, t[step > 0]
             (pk5, pk9), (dur5, dur9) = (np.percentile(v[step > 0], (50, 90))
                                         for v in (pk, dur))
             step[(pk > 3 * pk9) | (dur > dur9 + 0.0025)] = 0
@@ -1102,6 +1108,8 @@ class PulseFinder:
                 if s and not e["pulse"]:        # (once named, it keeps the name)
                     e["pulse"] = s
                     renamed |= id(e) not in new
+        for ch in self.last:
+            renamed |= self._faint(ch, new)
         if any(e["both"] and not e["pulse"] for e in events) and any(
                 e["pulse"] for e in events):
             # a pulse and something else at the same moment are not one disturbance
@@ -1113,6 +1121,28 @@ class PulseFinder:
                                  == bool(part[0]["pulse"])])
                 for e, b in zip(part, was):
                     e["both"] = b and e["both"]
+        return renamed
+
+
+    def _faint(self, ch, new):
+        """Names the faint events of ch at the place in the mains' half cycle of the other
+        channel's pulses, which reach it weakly: too few come through to be told by
+        themselves, and they were "crackles on its own" (review HB26-4). Returns whether one
+        not in new (ids) was named."""
+        f, at = self.known.get(1 - ch, (0.0, ()))
+        todo = [e for e in self.last[ch] if not e["pulse"] and e.get("over", 9) < PART_WEAK]
+        if not len(at) or not todo or todo[-1]["t"] - at[-1] > PULSE_SPAN_S:
+            return False
+        others = [o for o in self.last[1 - ch] if not o["pulse"]]
+        renamed = False
+        for e in todo:
+            p = np.abs(np.subtract.outer(2 * f * (_parts(e)[:, 0] - at[-1]),
+                                         2 * f * (at - at[-1]))) % 1
+            near = np.minimum(p, 1 - p) < 2 * f * PULSE_TOL_S
+            if (near.sum(1) >= max(PART_MATES, 0.1 * len(at))).all() and not any(
+                    touch(o, e) for o in others):
+                e["pulse"] = round(f) if len(at) < 1.5 * f * (at[-1] - at[0]) else round(2 * f)
+                renamed |= id(e) not in new
         return renamed
 
 
@@ -1133,10 +1163,10 @@ def name_pulses(records, events):
 def tally(events, into=None):
     """The counts summarize needs, of events (each with its "pulse"), added to those in into:
     dict(n_both, ch={0, 1: dict(n, n_click, n_burst, n_pulse {rate in Hz: number}, n_only,
-    n_long, long_s, biggest)}). n_both counts disturbances, not events: what overlaps, or is
+    n_clear (of those, the ones PART_WEAK beyond the threshold), n_long, long_s, biggest)}). n_both counts disturbances, not events: what overlaps, or is
     within BOTH_S, in the two channels is one, whichever channel it is in more pieces in."""
     out = into or dict(n_both=0, ch={ch: dict(
-        n=0, n_click=0, n_burst=0, n_pulse={}, n_only=0, n_long=0, long_s=0.0,
+        n=0, n_click=0, n_burst=0, n_pulse={}, n_only=0, n_clear=0, n_long=0, long_s=0.0,
         biggest=None) for ch in (0, 1)})
     end = -math.inf
     for e in sorted((e for e in events if e["both"] and not e["pulse"]),
@@ -1154,6 +1184,7 @@ def tally(events, into=None):
         c["n_click" if e["kind"] == "click" else "n_burst"] += 1
         if not e["both"]:
             c["n_only"] += 1
+            c["n_clear"] += e.get("over", math.inf) >= PART_WEAK
             if e["dur"] > LONG_S:
                 c["n_long"] += 1
                 c["long_s"] += e["dur"]
@@ -1241,7 +1272,7 @@ def summarize(records, events, channels, elapsed=None, series=None, more=None):
             noise = [r["ch"][ch]["noise"] for r in records if ch in r["ch"]]
             dc = [r["ch"][ch]["dc"] for r in records if ch in r["ch"]]
         out["ch"][ch] = dict(
-            n=c["n"], n_only=c["n_only"], n_click=c["n_click"], n_burst=c["n_burst"],
+            n=c["n"], n_only=c["n_only"], n_clear=c["n_clear"], n_click=c["n_click"], n_burst=c["n_burst"],
             n_pulse=sum(c["n_pulse"].values()),
             pulse_hz=max(c["n_pulse"], key=c["n_pulse"].get, default=None),
             rate=c["n"] / minutes if minutes else None,
@@ -1278,6 +1309,13 @@ def verdict(summary, channels):
         if r is None:
             continue
         short = (c["n_only"] - c["n_long"]) / minutes
+        if r >= 0.1 and not c["n_long"] and c["n_clear"] < CLEAR_SHARE * c["n_only"]:
+            # pulses of which a few only pass the threshold look the same (review HB26-4)
+            lines.append(("warn", f"CH{ch + 1}: faint clicks ({r:.2g} per minute), hardly any "
+                          f"more than {PART_WEAK:g} × the level of “Event at”: crackle, or pulses of the "
+                          "rectifier or a dimmer of which only a few pass it. Measure again with "
+                          "a lower “Event at”: pulses in step with the mains are then recognised."))
+            continue
         if len(channels) == 1:
             if r >= 0.1 or c["n_long"]:
                 long_ = (f", and {c['long_s']:.1f} s of frying or dense crackle"

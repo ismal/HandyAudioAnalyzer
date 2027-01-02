@@ -30,7 +30,12 @@ N_SLOTS = 4
 # column names accepted when loading a CSV (first match wins, case-insensitive)
 _FREQ_COLS = ("freq_hz", "frequency_hz", "frequency", "freq", "f")
 _GAIN_COLS = ("gain_db", "gain", "magnitude_db", "mag_db", "magnitude", "mag", "db")
-_PHASE_COLS = ("phase_deg", "phase", "phase_degrees", "deg")
+_PHASE_COLS = ("phase_deg", "phase", "phase_degrees", "deg", "ph")
+_NO_PHASE = re.compile(r"db|hz|(?<![a-z])[mµu]?v(?![a-z])")      # a second level or frequency
+_IS_PHASE = re.compile(r"(?<![^\W\d_])ph(?![^\W\d_])|phas|fas|f[áa]z|deg|°")
+# LTspice's own export of a level and a phase: '(-2.9e+01dB,8.8e+01°)' (review OD26-6)
+_LTSPICE = re.compile(r"\(\s*([-+.\de]+)\s*dB\s*,\s*([-+.\de]+)\s*°\s*\)", re.I)
+LOG_MAX = 9.5                       # a column of log10(Hz) has no value above this
 # this program's flags of a point that is not valid (review R26-06)
 _FLAG_COLS = ("clip_ch1", "clip_ch2", "dead_ch1", "trigger_failed")
 # a unit, not a figure with one: '0 dB at 1 kHz' in a title made 20 Hz 20 kHz (review OD24-1)
@@ -107,8 +112,10 @@ def _spaced_header(lines, n_cols):
 
 
 def _named(h, names):
-    """Whether the column name h (lower case) begins with one of names ('f' as a word only)."""
-    return any(h.startswith(n) if len(n) > 1 else re.match(n + r"(?![a-z])", h) for n in names)
+    """Whether the column name h (lower case) begins with one of names ('f' and 'ph' as a word
+    only: 'förstärkning', 'fáze' are none; review OD26-1)."""
+    return any(re.match(n + r"(?![^\W\d_])", h) if n in ("f", "ph") else h.startswith(n)
+               for n in names)
 
 
 def _first_data(lines, delim):
@@ -353,7 +360,7 @@ def load_bode_csv(path):
     comma (European spreadsheets: '1,5;-3,2'). A file with only frequency and gain gives a
     gain curve without phase. Returns a list (Points) of dicts (phase_deg None when there is
     none); the phase nearest 1 kHz lies in (-270\u00b0, 90\u00b0], as in a sweep."""
-    text = read_text(path)
+    text = _LTSPICE.sub(r"\1\t\2", read_text(path))
     # physical lines split at CR / LF only (str.splitlines also splits at VT, FF, ...)
     lines = [ln for ln in re.split(r"\r\n|\r|\n", text) if ln.strip() and
              not ln.lstrip().startswith("#")]
@@ -458,7 +465,14 @@ def _bode_points(rows, delim, unit=1.0):
             return None
         return fallback if fallback < n_cols else None
 
-    fi, gi, pi = pick(_FREQ_COLS, 0), pick(_GAIN_COLS, 1), pick(_PHASE_COLS, 2)
+    def no_phase(i):
+        """Whether the name or unit of column i says that it holds no phase (OD26-6)."""
+        name = header[i] if i < len(header) else ""
+        unit_ = data[0][i].strip().lower() if data and i < len(data[0]) else ""
+        name += "" if is_num(unit_) else " " + unit_
+        return bool(_NO_PHASE.search(name)) and not _IS_PHASE.search(name)
+
+    fi, gi, pi = pick(_FREQ_COLS + _FREQ_OTHER, 0), pick(_GAIN_COLS, 1), pick(_PHASE_COLS, 2)
     if header and (fi is None or gi is None):
         # unknown names (e.g. "Frequenz;Verstärkung"): keep every recognised column and
         # fill only the missing ones from the lowest unused columns, so
@@ -468,10 +482,15 @@ def _bode_points(rows, delim, unit=1.0):
         missing = [name for name, idx in (("f", fi), ("g", gi), ("p", pi)) if idx is None]
         filled = {}
         for name in missing:
+            if name == "p":
+                free = [i for i in free if not no_phase(i)]
             filled[name] = free.pop(0) if free else None
         fi = fi if fi is not None else filled["f"]
         gi = gi if gi is not None else filled["g"]
         pi = pi if pi is not None else filled["p"]
+    if header and pi is None:               # 'Frekvens;Gain;Fas': in the words of OD26-1
+        pi = next((i for i, h in enumerate(header[:n_cols]) if i not in (fi, gi)
+                   and _IS_PHASE.search(h) and not _NO_PHASE.search(h)), None)
     if fi is None or gi is None:
         raise ValueError("No frequency and gain columns found.")
     log_f = False
@@ -506,6 +525,8 @@ def _bode_points(rows, delim, unit=1.0):
         [r[i] for r in rows_read for i in cols if i < len(r)], comma_decimal,
         [r[i] for r in rows_read for i in cols if i != fi and i < len(r)],
         [r[fi] for r in rows_read])
+    # 'Frequency (log) (Hz)' above plain Hz: a logarithmic sweep or axis (review OD26-2)
+    log_f = log_f and all(num(r[fi]) <= LOG_MAX for r in rows_read)
 
     def val(s):                                   # gain / phase: '1,000' grouped only in
         return _number(s, comma_decimal, dot_groups, value_groups)   # a dot-decimal file
@@ -542,7 +563,7 @@ def _bode_points(rows, delim, unit=1.0):
                     d[k] = True
             if d["freq_hz"] > 0:
                 out.append(d)
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, OverflowError):
             # skip malformed lines; one that starts with a figure was a data row (OD21-1)
             if len(r) > max(fi, gi) and re.match(r"\s*[-+]?[.,]?\d", r[fi]) and r[gi].strip():
                 out.skipped += 1

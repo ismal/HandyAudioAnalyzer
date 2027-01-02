@@ -600,6 +600,21 @@ def trim_extra(extra, freqs, hf):
     return out
 
 
+def trim_warning(t, full):
+    """What limits the margins t of a live-trim pass, full being the full sweep's; "" for
+    nothing. On the screen and in the results file (reviews FL26-2, FL26-5)."""
+    t, full = t["hf"], full["hf"]
+    if t["unseen"]:
+        return "points lost: no valid T " + ", ".join(
+            f"{fmt_freq(x)} to {fmt_freq(y)}" for x, y in t["unseen"])
+    x, y = t["f180_hz"], full["f180_hz"]
+    if y and (not x or abs(math.log(x / y)) > math.log(TRIM_MOVED)):
+        return "f180 has moved: finish with a full sweep"
+    if x and not y:
+        return "the full sweep has no f180 to compare with"
+    return ""
+
+
 def write_sweep_csv(points, path, comments=()):
     """The sweep as CSV (sorted by frequency): f, |T| dB, ∠T, Vx, Vy, the generator level and
     the flags of every point; NaN cells empty."""
@@ -675,7 +690,11 @@ def results_rows(m, pred=None, search=None, trim=None):
             t = trim["margins"]["hf"]
             rows += [["live trim PM_HF", t["pm_deg"], "deg"],
                      ["live trim GM_HF", t["gm_db"], "dB"],
-                     ["live trim Ms_HF", t["ms_db"], "dB"]]
+                     ["live trim Ms_HF", t["ms_db"], "dB"],
+                     ["live trim f180_HF", t["f180_hz"], "Hz"]]
+            w = trim_warning(trim["margins"], m) if m is not None else ""
+            if w:
+                rows.append(["live trim warning", w, ""])
     return [[q, "" if isinstance(v, float) and not math.isfinite(v) else
              "" if v is None else v, u] for q, v, u in rows]
 
@@ -2203,7 +2222,8 @@ class LoopWorker(QThread):
             k += 1
             pts = []
             self._slow_v, self._noise_v = {True: 0.0, False: 0.0}, (0.0, False)
-            at = sorted([*freqs, *extra])
+            # (a T from a file may go beyond what the generator gives: review FL26-7)
+            at = sorted({min(max(f, GEN_FMIN), GEN_FMAX) for f in (*freqs, *extra)})
             for i, f in enumerate(at):
                 tn = lg.interp_t(lf_, lT, [f])[0]
                 d = self._drive_for(t_near(lf_, lT, f), f)
@@ -2230,13 +2250,12 @@ class LoopWorker(QThread):
             self.status.emit(f"Live trim: pass {k} done (Stop ends it)…"
                              + (f"  ⚠ {'; '.join(warn)}." if warn else ""))
             if ok.sum() >= 2:
-                keep = (lf_ < pf[ok].min()) | (lf_ > pf[ok].max())
-                lf_ = np.concatenate([lf_[keep], pf[ok]])
-                lT = np.concatenate([lT[keep], pT[ok]])
-                order = np.argsort(lf_)
-                lf_, lT = lf_[order], lT[order]
-                extra = trim_extra(extra, freqs, lg.margins(
-                    *lg.update_t(c.sweep_f, c.sweep_T, pf, pT))["hf"])
+                # … and the sweep's own points between its: a straight line across a resonance
+                # drove the new point at f180 up to 10 x above the target (review FL26-1)
+                fu, Tu = lg.update_t(c.sweep_f, c.sweep_T, pf, pT)
+                fin = np.isfinite(Tu)
+                lf_, lT = fu[fin], Tu[fin]
+                extra = trim_extra(extra, freqs, lg.margins(fu, Tu)["hf"])
 
     def run(self):
         c = self.cfg
@@ -3181,6 +3200,7 @@ class LoopTab(QWidget):
         self.cfg = cfg
         if trim:
             self.trim = None
+            self.out_tabs.setCurrentIndex(0)        # the figures are there (review FL26-6)
             self.big.setText("Live trim: waiting for the first pass…")
             self.big.show()
         else:
@@ -3373,8 +3393,7 @@ class LoopTab(QWidget):
                 if _finite(vb) else ""
             return f"{name} {va:{spec}}{unit}{d}"
         col = VERDICT_COLORS.get(a["hf"]["verdict"], "#666666")
-        x, y = a["hf"]["f180_hz"], b["hf"]["f180_hz"]
-        moved = bool(x and y) and abs(math.log(x / y)) > math.log(TRIM_MOVED) or bool(x) != bool(y)
+        warn = trim_warning(a, b)
         self.big.setText(
             f"<span style='color:{col}'>"
             + " &nbsp; ".join([part("PM", a["hf"]["pm_deg"], b["hf"]["pm_deg"], ".1f", "°"),
@@ -3383,12 +3402,9 @@ class LoopTab(QWidget):
                                # where the LF side has the larger one (review FL24-4)
                                part("Ms (HF)", a["hf"]["ms_db"], b["hf"]["ms_db"], ".1f",
                                     " dB")])
-            + (" &nbsp; <span style='font-size:9pt; color:#b35900'>points lost: no valid T "
-               + ", ".join(f"{fmt_freq(x)} to {fmt_freq(y)}" for x, y in a["hf"]["unseen"])
-               + "</span>" if a["hf"]["unseen"] else "")
+            + (f" &nbsp; <span style='font-size:9pt; color:#b35900'>{warn}</span>" if warn else "")
             + f"</span> <span style='font-size:9pt; color:#666666'>pass {t['n']}, Δ against the "
-              "full sweep" + ("; f180 has moved: finish with a full sweep" if moved else "")
-            + "</span>")
+              "full sweep</span>")
         self.big.show()
 
     def _zk(self):
@@ -3722,8 +3738,10 @@ class LoopTab(QWidget):
                 # on the sweep's unwrapped phase: the turn nearest the sweep there
                 base = np.interp(np.log10(tf[ok]), np.log10(ref_f), m["phase_deg"])
                 tph = tph + 360 * np.round((base - tph) / 360)
-            self.trim_mag.setData(tf[ok], 20 * np.log10(np.maximum(np.abs(tT[ok]), 1e-12)))
-            self.trim_ph.setData(tf[ok], tph)
+            x, db, tph = lg.break_at(                       # (review FL26-4)
+                tf[ok], lg.wide_gaps(tf, tT), 20 * np.log10(np.maximum(np.abs(tT[ok]), 1e-12)), tph)
+            self.trim_mag.setData(x, db)
+            self.trim_ph.setData(x, tph)
         else:
             self.trim_mag.setData(*empty)
             self.trim_ph.setData(*empty)
@@ -4179,7 +4197,9 @@ class LoopTab(QWidget):
             r[(fb < p["cut"][0]) | (fb > p["cut"][1])] = np.nan
         ref = lg.interp_t(fb, H, [F_REF])[0]
         norm = abs(ref) if np.isfinite(ref) and abs(ref) > 0 else 1.0
-        self.cl_meas.setData(fb, 20 * np.log10(np.maximum(np.abs(H) / norm, 1e-12)))
+        self.cl_meas.setData(*lg.break_at(                  # (review FL26-4)
+            fb, lg.wide_gaps(*self._bode_closed(lost=True)),
+            20 * np.log10(np.maximum(np.abs(H) / norm, 1e-12))))
         ok = np.isfinite(r)
         self.cl_new.setData(*lg.break_at(
             fb[ok], lg.wide_gaps(p["f"], p["ratio"]) if ok.sum() > 1 else [],

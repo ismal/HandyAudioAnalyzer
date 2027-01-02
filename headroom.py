@@ -44,6 +44,8 @@ DOWN_TRIES = 3             # the first point already above the threshold: step d
 SETTLE_CONT_S = 2.0        # a continuous level: the supply sags in about a second
 SETTLE_PERIODS = 3         # bursts: settle 3 periods (at least 1.5 s)
 MAX_POINTS = 30            # per stage
+NEAR_THR = 1.5             # a least THD this near the threshold is looked for between the levels
+STEEP = 1.05               # an output that rises faster than this x the drive's dB
 FIND_TRIES = 3             # captures to find a complete burst
 THRESHOLDS = (1.0, 3.0, 10.0)
 F_RANGE = (500.0, 5000.0)  # at least 10 cycles in 20 ms; H4 fits at 48.8 kSa/s
@@ -219,6 +221,23 @@ class HeadroomWorker(StepWorker):
         self._gains = {ch: amps[ch] / probe for ch in self._live}
         self._top_gains, self._gain_max_p = dict(self._gains), c.max_power
 
+        # up to the first level in small steps, the gain read at each: output tubes almost cut
+        # off at idle amplify the small tone far less than a large one, and with its gain the
+        # first level gave up to 7 x Max. output power (review DS26-1, as SQ21-1)
+        def read():
+            (fs, x, clip), a = self._gain_capture(
+                dev, 1.0, lambda: self._capture(dev, FS_GAIN, N_GAIN, rng))
+            v = {ch: ha.steady_point(x[ch], fs, f_t, 3)["v1"] for ch in self._live}
+            self._gains = {ch: v[ch] / a for ch in self._live}
+            for ch, g in self._gains.items():
+                self._top_gains[ch] = max(self._top_gains[ch], g)
+            self._gain_max_p = c.max_power
+            return max(v.values()), a
+
+        self._climb(dev, max(self._gains.values()), probe, 1.0,
+                    lambda: math.sqrt(2 * c.load * CONT_START * c.max_power), read)
+        probe = self._driven
+
         # ---- continuous
         st = self._new_stage("cont", None)
         self._load(dev, st, fa_nom, probe)
@@ -229,6 +248,9 @@ class HeadroomWorker(StepWorker):
         # ---- bursts, from the continuous crossing
         start = [ha.bracket(st["points"], ch, c.thr) for ch in self._live]
         lows = [b[0] for b in start if b is not None]
+        # the bursts go at least as far as the continuous sine had to: a hump of THD that its
+        # larger steps missed gave a headroom of -2.5 dB (review DS26-5)
+        reach = max([b[1] for b in start if b is not None], default=0.0)
         vin_b = (min(lows) if lows else max(p["vin"] for p in st["points"])) \
             * 10 ** (BURST_START_DB / 20)
         for ms in self._lengths():
@@ -237,7 +259,7 @@ class HeadroomWorker(StepWorker):
             st = self._new_stage(ms, ms / 1000)
             self._cap_factor = BURST_CAP
             self._load(dev, st, ha.awg_rate(ms / 1000, N_BUF), min(vin_b, self._vin_cap()))
-            self._ramp(dev, st, rng, vin_b, BURST_STEP_DB, BURST_REFINE)
+            self._ramp(dev, st, rng, vin_b, BURST_STEP_DB, BURST_REFINE, reach)
 
     def _new_stage(self, key, burst_s):
         st = dict(key=key, burst_s=burst_s, burst_ms=None if burst_s is None else key,
@@ -330,7 +352,24 @@ class HeadroomWorker(StepWorker):
         pts = ha.valid(st["points"], ch)
         return bool(pts) and all(p["ch"][ch]["thd"] >= self.cfg.thr for p in pts)
 
-    def _ramp(self, dev, st, rng, vin0, step_db, n_refine):
+    def _next_cap(self, st):
+        """_vin_cap for the step after the last point. Output tubes almost cut off at idle give
+        more than the drive's rise (4 dB for 2 dB): with the gain of the last level the next one
+        gave twice Max. output power (review DS26-1)."""
+        cap, c = self._vin_cap(), self.cfg
+        last = st["points"][-1]
+        top = math.sqrt(2 * c.load * self._cap_factor * c.max_power)
+        for ch in self._live:
+            d = last["ch"].get(ch)
+            if d and d["v1"] > 0 and not d["clip"]:
+                s = ha.steepness(st["points"], ch)
+                if s > STEEP:
+                    cap = min(cap, last["vin"] * (top / d["v1"]) ** (1 / s))
+        return cap
+
+    def _ramp(self, dev, st, rng, vin0, step_db, n_refine, reach=0.0):
+        """Up from vin0 until every channel clips (at least to the drive reach), down when the
+        first level is above the threshold already, then the crossings bisected."""
         c = self.cfg
         vin = min(vin0, self._vin_cap())
         while True:
@@ -338,9 +377,10 @@ class HeadroomWorker(StepWorker):
                 raise Aborted
             self._point(dev, st, rng, vin)
             # a channel already above the threshold: on upwards as long as its THD falls
-            # (crossover distortion at low power), the clipping comes higher up (DS25-3)
-            if not any(ha.higher(st["points"], ch, c.thr) for ch in self._live
-                       if not ha.crossed(st["points"], ch, c.thr)):
+            # (crossover distortion at low power), the clipping comes higher up (DS25-3); so
+            # does one where it has risen through it without clipping (DS26-4)
+            if vin >= reach * 0.999 and not any(ha.higher(st["points"], ch, c.thr)
+                                                for ch in self._live):
                 break
             if any(d["clip"] for d in st["points"][-1]["ch"].values()):
                 # on the HS3's largest range: a higher level cannot be read either (R23-06)
@@ -348,7 +388,7 @@ class HeadroomWorker(StepWorker):
                     if not ha.crossed(st["points"], ch, c.thr):
                         st["capped"][ch] = "input"
                 break
-            cap = self._vin_cap()
+            cap = self._next_cap(st)
             if vin >= cap * 0.999 or len(st["points"]) >= MAX_POINTS:
                 why = ("generator" if cap >= c.gen_limit * 0.999 else "power")
                 for ch in self._live:
@@ -357,17 +397,38 @@ class HeadroomWorker(StepWorker):
                 break
             vin = min(vin * 10 ** (step_db / 20), cap * LIMIT_AIM
                       if vin < cap * LIMIT_AIM * 0.999 else cap)
-        # the first point already above the threshold: step down for a point below it
+        # the first point already above the threshold: step down for a point below it; not
+        # where THD was still falling at the top, as it is small again below the crossover
+        # notch as well (review DS26-4)
+        rest = [ch for ch in self._live if not ha.higher(st["points"], ch, c.thr)]
         for _ in range(DOWN_TRIES):
-            if not any(self._above(st, ch) for ch in self._live):
+            if not any(self._above(st, ch) for ch in rest):
                 break
             if self._stop:
                 raise Aborted
             self._point(dev, st, rng, min(p["vin"] for p in st["points"])
                         * 10 ** (-2 * step_db / 20))
+        # above the threshold at the crossover hump and when clipping, and less between them: the
+        # steps may have missed where it is below (review DS26-4)
         for ch in self._live:
+            for side in (1, -1):
+                pts = ha.valid(st["points"], ch)
+                i = min(range(len(pts)), key=lambda k: pts[k]["ch"][ch]["thd"]
+                        if pts[k]["ch"][ch]["thd"] >= c.thr else math.inf, default=0)
+                if ha.crossed(st["points"], ch, c.thr) or not 0 < i < len(pts) - 1 \
+                        or pts[i]["ch"][ch]["thd"] > NEAR_THR * c.thr \
+                        or len(st["points"]) >= MAX_POINTS:
+                    break
+                if self._stop:
+                    raise Aborted
+                self._point(dev, st, rng, math.sqrt(pts[i]["vin"] * pts[i + side]["vin"]))
+        for ch in self._live:
+            pts = ha.valid(st["points"], ch)
             if self._above(st, ch):
                 st["capped"][ch] = "above"
+            elif pts and pts[-1]["ch"][ch]["thd"] >= c.thr \
+                    and not ha.crossed(st["points"], ch, c.thr):
+                st["capped"][ch] = "top" if ha.higher(st["points"], ch, c.thr) else "hump"
             elif ha.crossed(st["points"], ch, c.thr):
                 st["capped"].pop(ch, None)
         for _ in range(n_refine):
@@ -436,6 +497,13 @@ def _capped_text(why, cont, snap):
         more = [t for t in THRESHOLDS if t > snap["thr"]]
         return (f"THD is above {snap['thr']:g} % at every level measured"
                 + (f": choose {more[0]:g} %" if more else ""))
+    if why == "top":
+        return (f"THD is still above {snap['thr']:g} % at the highest level, from crossover "
+                "distortion, not from clipping")
+    if why == "hump":
+        more = [t for t in THRESHOLDS if t > snap["thr"]]
+        return (f"THD is above {snap['thr']:g} % from the crossover distortion at low power up "
+                "to the clipping" + (f": choose {more[0]:g} %" if more else ""))
     if why == "generator":
         return "not reached: the generator limit came first"
     if why == "input":

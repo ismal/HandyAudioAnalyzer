@@ -282,8 +282,8 @@ class ImdWorker(QThread):
             return False, "peak"
         if self._comp_cap < min(want, c.gen_limit) and amp >= self._comp_cap * 0.999:
             return False, "comp"
-        if amp < c.gen_limit * 0.99:            # below the limit: that is not what holds it
-            return False, "comp" if want > amp * 1.02 else ""
+        if amp < c.gen_limit * 0.99:            # a limit just raised: followed next (DS26-2)
+            return False, ""
         return True, ""
 
     def _emit_level(self, amp, gain, p, base_power):
@@ -359,6 +359,7 @@ class ImdWorker(QThread):
             self._pending_load = None
         c = self.cfg
         old_target = self._target_power(self._base_power) if self._gain else None
+        raised = lim is not None and lim > c.gen_limit
         if lim is not None:
             c.gen_limit = lim
         if max_power is not None:
@@ -378,6 +379,11 @@ class ImdWorker(QThread):
                                                          abs(new_target)):
                 # the drive was only clamped with the old gain: re-level with a fresh
                 # gain measurement before averaging a new point at this target
+                self._need_relevel = True
+            if raised and self._amp is not None and \
+                    self._drive_for(self._gain, self._base_power) > self._amp * 1.0005:
+                # the limit held the drive: on up to the power wanted. It stayed where it
+                # was, and the amplifier was said to compress (review DS26-2)
                 self._need_relevel = True
         if load is not None and not self._load_error:
             old = getattr(c, "load", None)

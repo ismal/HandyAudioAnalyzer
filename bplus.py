@@ -647,7 +647,9 @@ class RippleMode(QObject):
             f"CH1 through a <b>1:10 probe</b> ({PROBE_BOX}: CH1 probe / divider 10), probe "
             "ground on the chassis. Switch on, no signal, input shorted, warmed up. Hold or "
             "clip the probe on one node after the other, from the reservoir onwards, and "
-            "enter each stage's R (or the choke's L) and C in the table.")
+            "enter each stage's R (or the choke's L) and C in the table. Each row is compared "
+            "with the row above it: for a second branch from the same node, add that node "
+            "again as “First node (reservoir)”, measure it, and put the branch below it.")
         wiring.setWordWrap(True)
         form = QFormLayout()
         form.addRow(wiring)
@@ -855,8 +857,8 @@ def write_ripple_csv(path, page, setup=None):
             if m is None:
                 w.writerow(row)
                 continue
-            row += [m["dc"], m["total"], m["mains"], m["lines"].get(1, 0.0),
-                    m["lines"].get(2, 0.0), "yes" if m["present"].get(2) else "no",
+            row += [m["dc"], m["total"] or "", m["mains"], m["lines"].get(1) or "",
+                    m["lines"].get(2) or "", "yes" if m["present"].get(2) else "no",
                     "" if res["atten_db"] is None else res["atten_db"],
                     "yes" if res["lower"] else "no",
                     "" if res["expected_db"] is None else res["expected_db"],

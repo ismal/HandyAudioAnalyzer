@@ -76,12 +76,29 @@ def ripple_k(rectifier):
 
 
 DITHER = 0.45       # of a step: with less noise than this the converter's steps falsify a small line
+TWO_CODES = 0.99    # ... also when B+ lies on the edge between two codes, which hold this share of
+                    # the samples: the record then moves half a step whatever its noise (HB26-1)
+
+
+def below_step(records, flat, step):
+    """Whether the converter's steps hide what the records (and flat, the same without their
+    slope) hold: see DITHER and TWO_CODES."""
+    if not step:
+        return False
+    if max(float(np.std(x)) for x in flat) < DITHER * step:
+        return True
+    share = []
+    for x in records:
+        n = np.sort(np.unique(np.asarray(x), return_counts=True)[1])
+        share.append(n[-2:].sum() / n.sum())
+    return float(np.median(share)) >= TWO_CODES
 
 
 def analyze_node(records, fs, dc, mains=50.0, step=0.0):
     """One node: records of its ripple (V at the probe tip, with or without the DC; each
-    detrended), its DC voltage; step: the converter's step there (V). A record that moves less
-    than DITHER steps says nothing about a ripple below one. Returns a dict with dc, mains (measured), total (all its mains lines, rms, in
+    detrended), its DC voltage; step: the converter's step there (V). Records that say nothing
+    about a ripple below one step (below_step) give an upper bound only: no total and no lines
+    (0; review HB26-2). Returns a dict with dc, mains (measured), total (all its mains lines, rms, in
     20 Hz … 2 kHz: without the noise of the input's range),
     lines {k: V rms}, present {k: bool}, upper {k: V rms, the most a line below the noise
     may be}."""
@@ -92,13 +109,15 @@ def analyze_node(records, fs, dc, mains=50.0, step=0.0):
         recs.append(x - np.polyval(np.polyfit(t, x, 1), t))     # B+ drifting
     res = ha.analyze(recs, fs, mains=mains, n_harmonics=N_LINES, f_low=F_LOW,
                      f_high=min(F_HIGH, 0.4 * fs))
-    if step and max(float(np.std(x)) for x in recs) < DITHER * step:
+    total = float(res.hum_rms)
+    if below_step(records, recs, step):
         for ln in res.lines:
             ln.upper_vrms = max(ln.vrms, ln.upper_vrms or 0.0, step / 2)
-            ln.present = False
+            ln.present, ln.vrms = False, 0.0
+        total = 0.0
     return dict(dc=float(dc), mains=float(res.mains), mains_found=bool(res.mains_found),
                 mains_note=res.mains_note() if res.other_mains else "",          # HB24-3
-                total=float(res.hum_rms), hum=float(res.hum_rms), peak=float(res.peak),
+                total=total, hum=total, peak=float(res.peak),
                 lines={ln.k: float(ln.vrms) for ln in res.lines},
                 present={ln.k: bool(ln.present) for ln in res.lines},
                 upper={ln.k: float(ln.vrms if ln.present else ln.upper_vrms)
@@ -330,7 +349,8 @@ def _stage(prev, m, n, k, f_r, r, load=0.0):
     r["atten_db"] = 20 * math.log10(a)
     if r["atten_db"] < 0 and not r["lower"]:
         levels.append("warn" if vn < GROUND_V else "bad")
-        r["notes"].append("more ripple than the node before: the probe order, an open "
+        r["notes"].append("more ripple than the node before: the probe order, a branch fed "
+                          "from another node than the row above, an open "
                           "capacitor at this node, or ripple coupled in through a shared "
                           "ground return"
                           + (" (measure again with the probe's ground clip at this capacitor's "

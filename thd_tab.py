@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 
 import thd_analysis as ta
 from dut_info import dut_rows
-from hs3_common import (HS3_FS_MAX, HS3_RECORD_MAX, Aborted, close_instrument, driver_error,
+from hs3_common import (COUPLING_TIP, HS3_FS_MAX, HS3_RECORD_MAX, Aborted, close_instrument, driver_error,
                         hw_range, no_test_signal, note_serial, probe_factors, real_limits, wait)
 
 try:                                   # shared helpers (no Qt, no circular import)
@@ -908,6 +908,7 @@ class ThdTab(QWidget):
                               "Re-measures if a capture clips.")
         self.coupling = QComboBox()
         self.coupling.addItems(["DC", "AC"])
+        self.coupling.setToolTip(COUPLING_TIP)
         in_form = QFormLayout()
         in_form.addRow("Channel", self.channel)
         in_form.addRow("Range", self.range)

@@ -318,6 +318,12 @@ def no_test_signal(obj):
         raise RuntimeError(GENERATOR_STUCK)
 
 
+# the tooltip of every Coupling box (reviews SH25-1, SH26-1)
+COUPLING_TIP = ("Coupling. ⚠ Never AC on a point above 200 V DC (B+, plates), not even\n"
+                "through a 1:10 probe: behind the coupling capacitor the probe may not\n"
+                "divide the DC, and the full voltage can reach the HS3.")
+
+
 def dc_coupling(scp):
     """Leave every input DC coupled. A 1:10 probe divides the DC only then: behind a coupling
     capacitor the input would charge to the full voltage of the next point probed, B+ included

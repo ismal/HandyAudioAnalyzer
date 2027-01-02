@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 import hum_analysis as ha
-from hs3_common import GENERATOR_STUCK, driver_error, generator_off, probe_factors
+from hs3_common import COUPLING_TIP, GENERATOR_STUCK, driver_error, generator_off, probe_factors
 from si_units import fmt_freq, parse_freq
 from thd_tab import (CLIP_FRACTION, CH_COLORS, HEADROOM, HS3_RANGES, NOMINAL_RATES,
                      Hs3Backend, HzAxis, fmt_volt, pick_range, range_list, theme_color)
@@ -58,6 +58,7 @@ CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 # lines must be resolved (0.6 s of signal at least), so a shorter record would not be faster.
 RESOLUTIONS = [(1, "1.5 Hz (0.67 s)"), (2, "0.75 Hz (1.3 s)"), (4, "0.37 Hz (2.7 s)")]
 FLOOR_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0]   # instrument floor measured on these
+HIGH_DC = 50.0          # V at the probe tip: from here on never advise AC coupling (SH26-1)
 BIG_SIGNAL = 0.1        # V rms: more than hum + noise of any amplifier at rest
 # Continuous with Auto range: a range raised by one switch-on thump comes back down one step
 # after DOWN_RECORDS records in a row whose peak fits the next lower range with DOWN_MARGIN
@@ -212,7 +213,8 @@ class HumWorker(QThread):
                     res = ha.analyze([x[i] for x in caps], fs, mains=c.mains,
                                      n_harmonics=c.n_lines, f_low=c.f_low, f_high=c.f_high)
                     per.append(dict(ch=ch, res=res, range=rng[i], clipped=clipped[i],
-                                    steps=ha.few_steps([x[i] for x in caps])))
+                                    steps=ha.few_steps([x[i] for x in caps]),
+                                    dc=float(np.mean([np.mean(x[i]) for x in caps]))))
                 self.result.emit(dict(chans=per, fs=fs, bits=bits, n=n, cfg=c, probe=k))
                 if not c.continuous:
                     break
@@ -356,7 +358,8 @@ class HumTab(QWidget):
                               "switched in, with more noise of its own.")
         self.coupling = QComboBox()
         self.coupling.addItems(["AC", "DC"])
-        self.coupling.setToolTip("AC removes a DC offset, so the small ranges can be used.")
+        self.coupling.setToolTip("AC removes a DC offset, so the small ranges can be used.\n"
+                                 + COUPLING_TIP)
         in_form = QFormLayout()
         in_form.addRow("Channels", self.channel)
         in_form.addRow("Range", self.range)
@@ -1001,6 +1004,11 @@ class HumTab(QWidget):
         what = (f"CH{x['ch'] + 1} " + ("is flat" if x["steps"] == "flat" else
                                        "stays below the converter's steps")
                 + f" on ±{x['range']:g} V: ")
+        dc = x.get("dc", 0.0)
+        if abs(dc) > HIGH_DC and not c.coupling_ac:
+            # on a B+ node "use AC coupling" was the one thing not to do (review SH26-1)
+            return what + (f"it carries {dc:.0f} V DC, and the hum beside it is too small to "
+                           "read. Do NOT use AC coupling here: measure at the amplifier's output")
         if c.range is not None and c.range > HS3_RANGES[0]:
             return what + "choose a smaller range or Auto"
         if x["steps"] == "flat":

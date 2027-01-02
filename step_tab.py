@@ -85,6 +85,8 @@ CLIMB_SLOPE = 0.04       # a step at least this large tells how steeply the outp
 CLIMB_FLAT = 0.7         # an output that rises by less than this share of the drive's dB clips
 CLIMB_LOWER = 0.9        # a level this far below the one climbed to has a gain of its own
 CLIMB_TRIM = 1.02        # a gain this much above the probe's is shown instead of it
+CHANGED = 1.1            # another output than this at the same drive, or one that fell so much
+CHANGED_SLOPE = 2.5      # steeper than the drive: not the same amplifier, volume or load
 BURSTS_MS = (20, 50, 100)
 GRID_PROBE_MIN = 10.0     # CH1 at the grid: probe factor needed (−40 V ± 50 V, 1 MΩ input)
 GRID_NOISE = 0.02         # simulated grid: V rms of noise (as tests/test_grid_block.py)
@@ -388,6 +390,9 @@ class StepWorker(QThread):
         # _climb, _follow_up: the last drive read, the largest gain of the run, the slope and
         # the output there
         self._climbed = 0.0, 0.0, None, 0.0
+        self._seen = None                # (drive, output V pk at it: a function) of the last round
+        self._goal = None                # what the level was last set for
+        self._changed = False            # the amplifier's gain has changed during the run
         self._stage = None               # Overload recovery: _stage_od (SQ21-4)
 
     def stop(self):
@@ -674,6 +679,10 @@ class StepWorker(QThread):
                 if not last:
                     break
                 want = driven * (goal / v) ** (1 / max(slope or 1.0, 1.0))
+                if v > CHANGED * goal:
+                    # the limit was lowered meanwhile: compressed at this drive, the amplifier
+                    # gives more per volt at the lower one (review SQ26-2)
+                    want = min(want, goal / top)
             else:
                 want = goal / top if flat else driven * (goal / v) ** (1 / max(slope or 1.0, 1.0))
             want = min(want, lim)
@@ -715,8 +724,20 @@ class StepWorker(QThread):
         present drive amp, not in one jump with the gain read at that lower level, which gave
         up to 4 times Max. output power with a crossover notch (review SQ23-2), and 1.5 times
         for a limit raised by less than half (SQ24-2). A lowered level is read again too.
-        Returns (gain, the drive now); as given when the level wanted is the present one."""
+        Returns (gain, the drive now); as given when the level wanted is the present one.
+        The volume control or the load may have been changed since the level was set: the gain
+        of the last round counts then, not the largest one of the run (review SQ26-1)."""
         self._adopt_limit()
+        goal, before = (target(), self.cfg.gen_limit, self.cfg.load), self._goal
+        self._goal = goal
+        if before is not None and goal != before and self._seen is not None:
+            a, output = self._seen
+            at, _top, slope, v = self._climbed
+            if a and v > 0 and 1 / CLIMB_LAST < a / at < CLIMB_LAST:
+                out, e = output(), v * (a / at) ** max(slope or 1.0, 1.0)
+                if out > 0 and not min(v, e) / CHANGED < out < max(v, e) * CHANGED:
+                    gain = out / a
+                    self._climbed, self._changed = (a, gain, None, out), True
         low = min(self._drive_to(target(), gain), self.cfg.gen_limit, amp)
         at, top, slope, v = self._climbed
         if low < CLIMB_LOWER * at:
@@ -731,6 +752,9 @@ class StepWorker(QThread):
                 # gain read here is too low for the next, lower level (review SQ25-1)
                 slope = (min(math.log(out / v) / math.log(a / at), 5.0)
                          if v > 0 and abs(a / at - 1) > CLIMB_SLOPE else None)
+                if slope is not None and slope > CHANGED_SLOPE or \
+                        before is not None and goal[2] != before[2]:
+                    top, slope, self._changed = 0.0, None, True                 # SQ26-1
                 self._climbed = amp, max(top, gain), slope, out
                 if slope is not None and slope < CLIMB_FLAT:
                     gain = self._climbed[1]
@@ -957,7 +981,8 @@ class StepWorker(QThread):
         # other's noise must not be reported as a step response (review HIS9-1, square part)
         self._dead = self._no_signal(amps, probe)
         live = [ch for ch in c.channels if ch not in self._dead]
-        first, last, peak_only = gain, [], mid is None or mid == _pk
+        last, peak_only = [], mid is None or mid == _pk
+        first = dict(gain=gain, out=gain * probe, shown=self._gain_shown, mid=c.gain_midband)
         self._power_share = 1.0
 
         def set_share(x, pk):
@@ -981,12 +1006,27 @@ class StepWorker(QThread):
         set_share(xs, max(amps[ch] for ch in live))
 
         def shown(gain):
-            if last and gain > CLIMB_TRIM * first:    # the probe's gain was too low
-                (mid, pk, midband), a = last
+            (mid, pk, midband), a = last or ((None, 0.0, False), 0.0)
+            # the probe's gain was too low; or, with a crossover notch, the level is now below
+            # the probe's and its gain too (review SQ26-3); or the amplifier has changed
+            lower = a and pk / a < first["gain"] / CLIMB_TRIM and pk < first["out"] * CHANGED
+            if last and (gain > CLIMB_TRIM * first["gain"] or lower or self._changed):
+                if lower or self._changed:
+                    gain = pk / a
                 self._gain_shown = mid / a if mid is not None and mid != pk else gain
                 c.gain_midband = bool(midband and mid is not None)
+                if self._changed:
+                    first.update(gain=gain, out=pk, shown=self._gain_shown, mid=c.gain_midband)
+                    self._changed = False
             elif peak_only:                              # no midband step: the peak's gain
                 self._gain_shown = gain
+            else:
+                self._gain_shown, c.gain_midband = first["shown"], first["mid"]
+
+        def seen(x, a):
+            last[:] = [max((self._square_readings(x[ch], fs, f_act) for ch in live),
+                           key=lambda v: v[1]), a]
+            return last[0][1]
 
         def level(gain, amp):
             """The drive for the level wanted now, a raised one climbed to (SQ23-2)."""
@@ -1093,6 +1133,7 @@ class StepWorker(QThread):
                 chans[ch] = dict(y=y, metrics=None if dead else sa.square_metrics(y, period_s),
                                  clip=clipped[ch], range=rng[ch], no_signal=dead)
             self._note_limited(amp_avg, gain)
+            self._seen = amp_avg, lambda x=xs, a=amp_avg: seen(x, a)
             # gain: the midband gain shown; gain_peak: output peak at the edges / drive,
             # the one the level is set with (review HIS10-1)
             self.result.emit(dict(run=c.run, simulate=bool(c.simulate),

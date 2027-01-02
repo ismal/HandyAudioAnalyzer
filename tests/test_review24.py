@@ -281,7 +281,7 @@ def _notch(depth, width, gain=20.0, top=25.0):
 
 
 def _climber(monkeypatch, out, limit=12.0, start=0.05):
-    w = step_tab.StepWorker(SimpleNamespace(gen_limit=limit))
+    w = step_tab.StepWorker(SimpleNamespace(gen_limit=limit, load=8.0))
     drives = [start]
     w._driven = start
 

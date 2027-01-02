@@ -1998,7 +1998,9 @@ class BalanceTab(QWidget):
         self.resolution.addItems(["12", "14", "16"])
         self.resolution.setCurrentText("16")
         self.resolution.setToolTip("Resolution of the sweep: 16 bit (up to 195 kSa/s) reaches\n"
-                                   "about 20 kHz well; 12 bit (10 MSa/s) for higher frequencies.")
+                                   "about 20 kHz well; 12 bit (10 MSa/s) for higher frequencies.\n"
+                                   "Push-pull balance: 16 bit. Beside the plates' DC one step of\n"
+                                   "12 bit is 20 to 40 mV, and a small signal reads some % wrong.")
         # output stage under drive
         self.drive_freq = QComboBox()
         for fr in dm.FREQS:
@@ -3053,6 +3055,8 @@ class BalanceTab(QWidget):
             # shown in red on Bias & balance; said here too (review XC11-6)
             note += (f" ⚠ the model does not fit well ({res['rms_db']:.1f} dB, "
                      f"{res['rms_deg']:.0f}° rms): rough")
+        if opt_model.shorted(res["p"]):
+            note += " ⚠ the model reads as a shorted primary or turn: no use for Zs"
         p2 = self._opt_probe_unchecked()
         if p2:
             note += (f" ⚠ CH2 was set to {p2:g}× for the model's sweep: on a 1:1 lead the "
