@@ -50,8 +50,9 @@ import hum_analysis as ha
 
 RECTIFIERS = ["Full-wave (centre tap or bridge)", "Half-wave"]
 FULL, HALF = 0, 1
-FILTERS = ["First node (reservoir)", "RC", "LC (choke)", "Other (no values)"]
-FIRST, RC, LC, OTHER = range(4)
+FILTERS = ["First node (reservoir)", "RC", "LC (choke)", "Other (no values)",
+           "Same node again (branch)"]
+FIRST, RC, LC, OTHER, AGAIN = range(5)      # the settings keep the number: new ones at the end
 N_LINES = 6                 # mains harmonics analysed (to 300 / 360 Hz)
 F_LOW, F_HIGH = 20.0, 2000.0
 IMBAL_WARN, IMBAL_BAD = 0.2, 0.5        # mains / 2 × mains at the reservoir (full-wave)
@@ -81,17 +82,18 @@ TWO_CODES = 0.99    # ... also when B+ lies on the edge between two codes, which
 
 
 def below_step(records, flat, step):
-    """Whether the converter's steps hide what the records (and flat, the same without their
-    slope) hold: see DITHER and TWO_CODES."""
+    """0, or the largest line (V rms) the converter's steps can hide in the records (and flat,
+    the same without their slope): see DITHER and TWO_CODES. A sine of one step peak about the
+    edge between two codes still gives only these two (review HB27-3)."""
     if not step:
-        return False
+        return 0.0
     if max(float(np.std(x)) for x in flat) < DITHER * step:
-        return True
+        return step / 2
     share = []
     for x in records:
         n = np.sort(np.unique(np.asarray(x), return_counts=True)[1])
         share.append(n[-2:].sum() / n.sum())
-    return float(np.median(share)) >= TWO_CODES
+    return step / math.sqrt(2) if float(np.median(share)) >= TWO_CODES else 0.0
 
 
 def analyze_node(records, fs, dc, mains=50.0, step=0.0):
@@ -110,9 +112,10 @@ def analyze_node(records, fs, dc, mains=50.0, step=0.0):
     res = ha.analyze(recs, fs, mains=mains, n_harmonics=N_LINES, f_low=F_LOW,
                      f_high=min(F_HIGH, 0.4 * fs))
     total = float(res.hum_rms)
-    if below_step(records, recs, step):
+    hidden = below_step(records, recs, step)
+    if hidden:
         for ln in res.lines:
-            ln.upper_vrms = max(ln.vrms, ln.upper_vrms or 0.0, step / 2)
+            ln.upper_vrms = max(ln.vrms, ln.upper_vrms or 0.0, hidden)
             ln.present, ln.vrms = False, 0.0
         total = 0.0
     return dict(dc=float(dc), mains=float(res.mains), mains_found=bool(res.mains_found),
@@ -221,7 +224,12 @@ def ripple_map(nodes, rectifier=FULL, mains=50.0):
         if m.get("mains_note"):
             r["notes"].append(f"mains {m['mains']:.1f} Hz: {m['mains_note']}")
         levels = []
-        if i == 0 or kind == FIRST:
+        if kind == AGAIN:
+            # the source of the branch below it. The rectifier's limits hold at the reservoir:
+            # a choke lowers 100 Hz about 4 x more than 50 Hz, and 62 of 100 good supplies
+            # were blamed here (review SH27-2)
+            r["notes"].append("the start of a branch: no verdict of its own")
+        elif i == 0 or kind == FIRST:
             levels += _reservoir(m, rectifier, r["notes"])
         else:
             prev = nodes[i - 1].get("meas")

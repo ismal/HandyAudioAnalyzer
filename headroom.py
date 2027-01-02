@@ -451,16 +451,18 @@ class HeadroomWorker(StepWorker):
 # --------------------------------------------------------------------------- #
 def summarize(snap):
     """Per channel: p_cont, p_burst {ms: W}, headroom_db (IHF), tau_s, droop (env_point of
-    the IHF burst) and capped notes {stage key: why}."""
+    the IHF burst), capped notes {stage key: why} and top {stage key: highest power measured}."""
     out = {}
     stages = snap["stages"]
     for ch in snap["channels"]:
         r = dict(p_cont=None, p_burst={}, headroom_db=None, tau_s=None, droop=None,
-                 droop_pos=None, droop_neg=None, capped={})
+                 droop_pos=None, droop_neg=None, capped={}, top={})
         for st in stages:
             p = st["p_thr"].get(ch)
             if st["capped"].get(ch):
                 r["capped"][st["key"]] = st["capped"][ch]
+            r["top"][st["key"]] = max((p["ch"][ch]["p"] for p in ha.valid(st["points"], ch)),
+                                      default=None)
             if st["key"] == "cont":
                 r["p_cont"] = p
             else:
@@ -491,7 +493,11 @@ def env_point(st, ch, thr):
     return pts[-1] if pts else None
 
 
-def _capped_text(why, cont, snap):
+CAP_REACHED = 0.9           # of the cap: a channel that got less far did not reach it
+
+
+def _capped_text(why, cont, snap, top=None):
+    """Why a stage gave no power; top: the highest power measured on that channel in it."""
     lim = snap["max_power"] * (1 if cont else BURST_CAP)
     if why == "above":
         more = [t for t in THRESHOLDS if t > snap["thr"]]
@@ -509,6 +515,12 @@ def _capped_text(why, cont, snap):
     if why == "input":
         return ("not reached: an HS3 input clipped first (use a 1:10 probe, factor 10 on the "
                 "Amplifier tab)")
+    if top is not None and top < CAP_REACHED * lim:
+        # the same drive for both: the louder one reached the cap, this one may clip just
+        # above what it was driven to (review DS27-2)
+        return (f"not reached up to {fmt_w(top)}, the highest measured here"
+                + (": the other channel came to the limit first" if len(snap["channels"]) > 1
+                   else ""))
     return f"not reached up to {fmt_w(lim)}" + ("" if cont else " (2 × Max. output power)")
 
 
@@ -529,12 +541,14 @@ def summary_html(snap, ref=None):
         col = CH_COLORS[ch]
         lines.append(f"<b style='color:{col}'>CH{ch + 1}</b>")
         cont = (fmt_w(r["p_cont"]) if r["p_cont"] else
-                _capped_text(r["capped"].get("cont"), True, snap) if "cont" in r["capped"]
+                _capped_text(r["capped"].get("cont"), True, snap, r["top"].get("cont"))
+                if "cont" in r["capped"]
                 else "–")
         lines.append(f"&nbsp;&nbsp;continuous at {thr:g} % THD: <b>{cont}</b>")
         if ha.IHF_MS in r["p_burst"] or ha.IHF_MS in r["capped"]:
             pb = r["p_burst"].get(ha.IHF_MS)
-            txt = (fmt_w(pb) if pb else _capped_text(r["capped"].get(ha.IHF_MS), False, snap)
+            txt = (fmt_w(pb) if pb else _capped_text(r["capped"].get(ha.IHF_MS), False, snap,
+                                                      r["top"].get(ha.IHF_MS))
                    if ha.IHF_MS in r["capped"] else "–")
             lines.append(f"&nbsp;&nbsp;{ha.IHF_MS} ms burst (IHF): <b>{txt}</b>")
             if r["headroom_db"] is not None:
@@ -598,7 +612,7 @@ def csv_rows(snap):
                        _v(r["droop_pos"]), _v(r["droop_neg"]),
                        # the reason the screen gives for an empty power (review DS25-3)
                        "; ".join(("continuous: " if k == "cont" else f"{k} ms: ")
-                                 + _capped_text(why, k == "cont", snap)
+                                 + _capped_text(why, k == "cont", snap, r["top"].get(k))
                                  for k, why in r["capped"].items())])
     pts = []
     for st in snap["stages"]:

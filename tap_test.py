@@ -1131,7 +1131,7 @@ class TapMode(QObject):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(tab, "setup", None)))
+                w.writerows(dut_rows(getattr(tab, "setup", None), kind == "all" or " ".join(tag)))
                 w.writerow(["# Microphonics tap test", time.strftime("%Y-%m-%d %H:%M:%S"),
                             f"{len(taps)} taps", f"{FS:g} Sa/s", f"{N_REC} samples",
                             f"{PRE_S * 1e3:g} ms pre-trigger"] + tag)

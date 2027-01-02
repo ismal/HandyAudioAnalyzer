@@ -124,6 +124,35 @@ def period_fit(e, p0=None):
     return float(t0), float(p)
 
 
+PERIOD_TOL = 0.02         # a fitted period further than this from the generator's is no fit,
+EDGES_FOUND = 0.9         # nor one through fewer of the edges than this
+
+
+def locate(x, p0=None):
+    """(the record to fold, t0, period) of a square wave; t0 and period None without one. p0: the
+    generator's period in samples. Hum as large as the square wave hides its edges, or moves
+    them (a period up to 31 % off): the mean over whole periods, which holds the hum but not the
+    square wave, is taken off then (review SQ27-4)."""
+    def fit(x):
+        e = edges(x)
+        t0, p = period_fit(e, p0)
+        return t0, p, p is not None and (not p0 or abs(p / p0 - 1) <= PERIOD_TOL
+                                         and len(e) >= EDGES_FOUND * (len(x) / p0 - 2))
+    x = np.asarray(x, float)
+    t0, p, good = fit(x)
+    if good or not p0 or len(x) < 3 * p0:
+        return x, t0, p
+    k = min(range(1, max(2, int(len(x) / p0 / 3) + 1))[:20],
+            key=lambda k: abs(k * p0 - round(k * p0)) / k)
+    n = max(1, int(round(k * p0)))
+    s = np.concatenate([[0.0], np.cumsum(x)])
+    y = x[n // 2:n // 2 + len(x) - n + 1] - (s[n:] - s[:-n]) / n
+    t1, p1, good = fit(y)
+    if good:
+        return y, t1, p1
+    return x, t0, p
+
+
 def fold(x, t0, period, m):
     """Average every period of x into m bins; the rising edge (at t0) lands at EDGE_AT·m."""
     x = np.asarray(x, float)

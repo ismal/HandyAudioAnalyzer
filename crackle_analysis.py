@@ -128,7 +128,8 @@ PART_S = 0.001              # judged part by part of an event: samples this clos
                             # (two pulses a few ms apart are one event: review HB24-1)
 PART_WEAK = 1.5             # a part this near the threshold, seen now and then, needs no step,
 PART_MATES = 3              # only so many others at its place in the half cycle (HB25-1)
-CLEAR_SHARE = 0.2           # crackle of its own: at least this share of the clicks beyond that
+CLEAR_SHARE = 0.2           # crackle of its own: at least this share of the clicks beyond that,
+CLEAR_RATE = 1.0            # or so many of them a minute, however many faint ones (HB27-1)
 PULSE_PARTS = 1200          # so many parts of the last events
 PULSE_SPAN_S = 10.0         # they are looked for in the last events of a channel within this
 PULSE_EVENTS = 400          # time, and at most so many
@@ -1285,9 +1286,10 @@ def summarize(records, events, channels, elapsed=None, series=None, more=None):
     return out
 
 
-def verdict(summary, channels):
+def verdict(summary, channels, lowest=False):
     """Lines of (level, text) for the result. With one channel logged nothing tells its own
-    crackle from what both channels share: no verdict on its parts then (review HB20-3)."""
+    crackle from what both channels share: no verdict on its parts then (review HB20-3).
+    lowest: "Event at" is as low as it goes."""
     lines = []
     chs = summary["ch"]
     if not chs:
@@ -1309,12 +1311,16 @@ def verdict(summary, channels):
         if r is None:
             continue
         short = (c["n_only"] - c["n_long"]) / minutes
-        if r >= 0.1 and not c["n_long"] and c["n_clear"] < CLEAR_SHARE * c["n_only"]:
+        if r >= 0.1 and not c["n_long"] and c["n_clear"] < CLEAR_SHARE * c["n_only"] \
+                and c["n_clear"] < CLEAR_RATE * minutes:
             # pulses of which a few only pass the threshold look the same (review HB26-4)
             lines.append(("warn", f"CH{ch + 1}: faint clicks ({r:.2g} per minute), hardly any "
                           f"more than {PART_WEAK:g} × the level of “Event at”: crackle, or pulses of the "
-                          "rectifier or a dimmer of which only a few pass it. Measure again with "
-                          "a lower “Event at”: pulses in step with the mains are then recognised."))
+                          "rectifier or a dimmer of which only a few pass it. "
+                          + ("“Event at” is at its lowest: switch dimmers off and log again while "
+                             "tapping the parts gently; crackle answers to it." if lowest else
+                             "Measure again with a lower “Event at”: pulses in step with the "
+                             "mains are then recognised.")))
             continue
         if len(channels) == 1:
             if r >= 0.1 or c["n_long"]:

@@ -31,10 +31,13 @@ N_SLOTS = 4
 _FREQ_COLS = ("freq_hz", "frequency_hz", "frequency", "freq", "f")
 _GAIN_COLS = ("gain_db", "gain", "magnitude_db", "mag_db", "magnitude", "mag", "db")
 _PHASE_COLS = ("phase_deg", "phase", "phase_degrees", "deg", "ph")
-_NO_PHASE = re.compile(r"db|hz|(?<![a-z])[mµu]?v(?![a-z])")      # a second level or frequency
+# a second level or frequency, also 'Vrms', 'mVpp', or a channel's name alone (review OD27-3)
+_NO_PHASE = re.compile(r"db|hz|(?<![a-z])[mµu]?v(?:rms|pp|pk|p|eff|ss)?(?![a-z])"
+                       r"|^\s*(?:left|right|links|rechts|ch\s?\d)\s*$")
 _IS_PHASE = re.compile(r"(?<![^\W\d_])ph(?![^\W\d_])|phas|fas|f[áa]z|deg|°")
 # LTspice's own export of a level and a phase: '(-2.9e+01dB,8.8e+01°)' (review OD26-6)
 _LTSPICE = re.compile(r"\(\s*([-+.\de]+)\s*dB\s*,\s*([-+.\de]+)\s*°\s*\)", re.I)
+_LT_STEP = re.compile(r"^\s*Step Information:", re.I | re.M)     # … one per run of a .step
 LOG_MAX = 9.5                       # a column of log10(Hz) has no value above this
 # this program's flags of a point that is not valid (review R26-06)
 _FLAG_COLS = ("clip_ch1", "clip_ch2", "dead_ch1", "trigger_failed")
@@ -353,6 +356,26 @@ def read_text(path):
         return ungroup(raw.decode("cp1252", errors="replace"))
 
 
+def _ltspice(text):
+    """An LTspice export with its '(… dB, … °)' cells made two columns each, the names above
+    them as well: with two traces in the file the phase came from the second one (OD27-1)."""
+    if not _LTSPICE.search(text):
+        return text
+    if len(_LT_STEP.findall(text)) > 1:
+        raise ValueError("This LTspice file holds several runs (.step), one after the other. "
+                         "Export one run: take the .step out, or select one step in the plot.")
+    lines = re.split(r"\r\n|\r|\n", text)
+    first = next(i for i, ln in enumerate(lines) if _LTSPICE.search(ln))
+    cells = lines[first].split("\t")
+    for i in reversed(range(first)):
+        names = lines[i].split("\t")
+        if len(names) == len(cells) > 1:
+            lines[i] = "\t".join(f"{n} dB\t{n} deg" if _LTSPICE.search(c) else n
+                                 for n, c in zip(names, cells))
+            break
+    return _LTSPICE.sub(r"\1\t\2", "\n".join(lines))
+
+
 def load_bode_csv(path):
     """Read a Bode CSV. Uses named columns (freq/gain/phase) when present, otherwise the
     first numeric columns. Lines starting with '#' are comments (this program writes the
@@ -360,7 +383,7 @@ def load_bode_csv(path):
     comma (European spreadsheets: '1,5;-3,2'). A file with only frequency and gain gives a
     gain curve without phase. Returns a list (Points) of dicts (phase_deg None when there is
     none); the phase nearest 1 kHz lies in (-270\u00b0, 90\u00b0], as in a sweep."""
-    text = _LTSPICE.sub(r"\1\t\2", read_text(path))
+    text = _ltspice(read_text(path))
     # physical lines split at CR / LF only (str.splitlines also splits at VT, FF, ...)
     lines = [ln for ln in re.split(r"\r\n|\r|\n", text) if ln.strip() and
              not ln.lstrip().startswith("#")]
@@ -465,14 +488,26 @@ def _bode_points(rows, delim, unit=1.0):
             return None
         return fallback if fallback < n_cols else None
 
-    def no_phase(i):
-        """Whether the name or unit of column i says that it holds no phase (OD26-6)."""
+    def label(i):
+        """The name of column i and the unit in the row below it."""
         name = header[i] if i < len(header) else ""
         unit_ = data[0][i].strip().lower() if data and i < len(data[0]) else ""
-        name += "" if is_num(unit_) else " " + unit_
-        return bool(_NO_PHASE.search(name)) and not _IS_PHASE.search(name)
+        return name + ("" if is_num(unit_) else " " + unit_)
+
+    def no_phase(i):
+        """Whether the name or unit of column i says that it holds no phase (OD26-6)."""
+        return bool(_NO_PHASE.search(label(i))) and not is_phase(i)
+
+    def is_phase(i):
+        return bool(_IS_PHASE.search(label(i))) and not re.search("db|hz", label(i))
 
     fi, gi, pi = pick(_FREQ_COLS + _FREQ_OTHER, 0), pick(_GAIN_COLS, 1), pick(_PHASE_COLS, 2)
+    if header and pi is None:
+        # the phase and the level by their words first: 'Frekvens;Fas;Nivå dB' gave the phase as
+        # the gain (reviews OD26-1, OD27-4)
+        pi = next((i for i in range(n_cols) if i not in (fi, gi) and is_phase(i)), None)
+    if header and gi is None:
+        gi = next((i for i in range(n_cols) if i not in (fi, pi) and "db" in label(i)), None)
     if header and (fi is None or gi is None):
         # unknown names (e.g. "Frequenz;Verstärkung"): keep every recognised column and
         # fill only the missing ones from the lowest unused columns, so
@@ -488,9 +523,6 @@ def _bode_points(rows, delim, unit=1.0):
         fi = fi if fi is not None else filled["f"]
         gi = gi if gi is not None else filled["g"]
         pi = pi if pi is not None else filled["p"]
-    if header and pi is None:               # 'Frekvens;Gain;Fas': in the words of OD26-1
-        pi = next((i for i, h in enumerate(header[:n_cols]) if i not in (fi, gi)
-                   and _IS_PHASE.search(h) and not _NO_PHASE.search(h)), None)
     if fi is None or gi is None:
         raise ValueError("No frequency and gain columns found.")
     log_f = False

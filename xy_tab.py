@@ -240,7 +240,7 @@ class XYWorker(StepWorker):
                                  max(mp0, c.max_power))
         amp = self._sync_after_capture(dev, amp, gain)
         amp_rng = amp                     # the drive the HS3 ranges were set for (HIS10-5)
-        rnd = 0
+        rnd, was_other = 0, False
         while not self._stop:
             rnd += 1
             reranged = 0
@@ -315,7 +315,17 @@ class XYWorker(StepWorker):
                       else xa.transfer(None, folded[ch], self_ref=True))
                 chans[ch] = dict(t=tr, m=xa.metrics(tr), clip=clipped[ch] or
                                  (c.mode == 0 and clipped[0]), range=rng[ch])
-            self.result.emit(dict(run=c.run, simulate=bool(c.simulate), f=f, fs=fs, chans=chans, amp=amp, gain=gain,
+            # the volume turned while it repeats: the gain of this round (review SQ27-3)
+            g_now, out = gain, math.sqrt(2 * p_out * c.load)
+            other = self._other_amp(amp, out)
+            if other:
+                g_now = out / amp
+                self._p_actual = p_out
+            if other or was_other:
+                self.level.emit(amp, g_now)
+            was_other = other
+            self.result.emit(dict(run=c.run, simulate=bool(c.simulate), f=f, fs=fs, chans=chans,
+                                  amp=amp, gain=g_now, other_amp=other,
                                   round=rnd, mode=c.mode, power=c.power,
                                   power_achieved=self._p_actual,
                                   power_out=p_out, load=c.load,
@@ -709,7 +719,11 @@ class XYTab(QWidget):
     def _summary(self, r):
         lines = []
         got = r.get("power_achieved")
-        if got is not None and got < 0.999 * r["power"]:
+        if r.get("other_amp"):
+            lines.append("<span style='color:#cc0000'>⚠ the output is no longer the one the level "
+                         f"was set for: {fmt_w(r['power_out'])} at the same drive (volume, load?). "
+                         "Change the output power or start again to set it anew</span>")
+        elif got is not None and got < 0.999 * r["power"]:
             # the generator limit cut the level: the run is not the one asked for
             # (review SEQ4-5)
             lines.append(f"<span style='color:#cc0000'>⚠ generator limit: {fmt_w(got)} "

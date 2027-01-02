@@ -279,7 +279,7 @@ def test_fft_h2_tile_min_hold_and_reset(app):
         assert pump(app, 60, lambda: not tab.is_running())
         h = thd_tab.h2_of(tab.last["chans"][0]["res"])
         assert h is not None and h.pct == pytest.approx(1.0, rel=0.05)    # Simulate: 1 % H2
-        assert tab.tiles["h2"][0].text().startswith("1.0")
+        assert float(tab.tiles["h2"][0].text().split()[0]) == pytest.approx(1.0, rel=0.05)
         assert "lowest 1.0" in tab.tiles["h2"][1].text()
         d = tab.last
         c0 = d["chans"][0]

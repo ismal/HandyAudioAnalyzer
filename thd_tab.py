@@ -2123,7 +2123,7 @@ class ThdTab(QWidget):
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(["# FFT analysis", time.strftime("%Y-%m-%d %H:%M:%S")])
-            w.writerows(dut_rows(getattr(self, "setup", None)))
+            w.writerows(dut_rows(getattr(self, "setup", None), c is not None and bool(c.simulate)))
             w.writerow(["parameter", "value", "unit"])
             if c is not None:
                 if c.source == "gen":

@@ -562,7 +562,8 @@ class CracklePage(QWidget):
         self._span.set_span(self.elapsed / 60 if self.records else None)
         self._fill_table()
         self.summary.setText(summary_html(self.records, self.events, self.channels,
-                                          self.duration, self.series, self.more))
+                                          self.duration, self.series, self.more,
+                                          getattr(self, "lowest", False)))
 
     def _ch_cols(self):
         return [QColor(theme_color(c)) for c in CH_COLORS[:2]]
@@ -654,7 +655,7 @@ class CracklePage(QWidget):
                                 "above 1 kHz (what is detected)</span>")
 
 
-def summary_html(records, events, channels, duration=None, series=None, more=None):
+def summary_html(records, events, channels, duration=None, series=None, more=None, lowest=False):
     if not records:
         return "Start the log: the result appears here."
     s = ca.summarize(records, events, channels, series=series, more=more)
@@ -681,7 +682,7 @@ def summary_html(records, events, channels, duration=None, series=None, more=Non
         lines.append(f"<b>Both channels at once</b>: {s['n_both']}")
     if more is not None:
         lines.append(listed_text(events, s))
-    for level, text in ca.verdict(s, channels):
+    for level, text in ca.verdict(s, channels, lowest):
         col = {"ok": "#1d7a1d", "warn": "#a85400", "bad": "#c62828"}.get(level)
         lines.append(f"<span style='color:{col}'>{text}</span>" if col else text)
     return "<br>".join(lines)
@@ -779,6 +780,7 @@ class CrackleMode(QObject):
                 return
             tab._holding = True
         self.cfg = cfg
+        self.page.lowest = cfg.factor <= FACTOR_MIN     # a lower "Event at" is no advice then
         self.page.clear(cfg.channels, cfg.duration)
         self._stopping = False
         self._old_worker = self.worker
@@ -879,7 +881,7 @@ def write_csv(path, page, cfg=None, setup=None):
     s = ca.summarize(page.records, page.events, chs, more=page.more)
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerows(dut_rows(setup))
+        w.writerows(dut_rows(setup, cfg is not None and bool(cfg.simulate)))
         head = ["# Crackle hunter / warm-up log", time.strftime("%Y-%m-%d %H:%M:%S"),
                 "logged (s)", s["elapsed"], "recorded (s)", s["covered"]]
         if cfg is not None:

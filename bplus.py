@@ -555,28 +555,28 @@ class RipplePage(QWidget):
                   (3 - k, CH_COLORS[1], f"at {'2 × ' if k == 1 else ''}mains"))
         keys = []
         for kk, col, label in series:
-            xs, ys, xu, yu = [], [], [], []
+            ys, xu, yu = [math.nan] * len(nodes), [], []
             for i, n in enumerate(nodes):
                 m = n["meas"]
                 if m is None:
                     continue
                 v, present, up = ba.line(m, kk)
                 if present and v > 0:
-                    xs.append(i)
-                    ys.append(v)
+                    ys[i] = v
                 elif up and math.isfinite(up) and up > 0:
                     xu.append(i)
                     yu.append(up)
-            if xs:
-                self.plot.plot(xs, ys, pen=pg.mkPen(col, width=1.5), symbol="o",
-                               symbolBrush=col, symbolPen=col, symbolSize=8)
+            # not drawn across a node without a figure (review HB27-4)
+            if any(map(math.isfinite, ys)):
+                self.plot.plot(list(range(len(ys))), ys, pen=pg.mkPen(col, width=1.5), symbol="o",
+                               symbolBrush=col, symbolPen=col, symbolSize=8, connect="finite")
             if xu:
                 self.plot.plot(xu, yu, pen=None, symbol="t", symbolBrush=None,
                                symbolPen=col, symbolSize=9)
             keys.append(f"<span style='color:{col}'>● {label}</span>")
-        xt = [i for i, n in enumerate(nodes) if n["meas"] is not None and n["meas"]["total"]]
-        if xt:
-            self.plot.plot(xt, [nodes[i]["meas"]["total"] for i in xt],
+        yt = [(n["meas"] or {}).get("total") or math.nan for n in nodes]
+        if any(map(math.isfinite, yt)):
+            self.plot.plot(list(range(len(yt))), yt, connect="finite",
                            pen=pg.mkPen("#999", width=1, style=Qt.DashLine))
         keys.append("<span style='color:#666666'>- - total</span>")
         keys.append("▽ below the noise: at most")
@@ -649,7 +649,7 @@ class RippleMode(QObject):
             "clip the probe on one node after the other, from the reservoir onwards, and "
             "enter each stage's R (or the choke's L) and C in the table. Each row is compared "
             "with the row above it: for a second branch from the same node, add that node "
-            "again as “First node (reservoir)”, measure it, and put the branch below it.")
+            f"again as “{ba.FILTERS[ba.AGAIN]}”, measure it, and put the branch below it.")
         wiring.setWordWrap(True)
         form = QFormLayout()
         form.addRow(wiring)
@@ -846,7 +846,7 @@ def write_ripple_csv(path, page, setup=None):
            ["partly simulated (see the simulated column)"] if any(sims) else [])
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerows(dut_rows(setup))
+        w.writerows(dut_rows(setup, bool(sims) and all(sims) or " ".join(tag)))
         w.writerow(["# B+ ripple map", time.strftime("%Y-%m-%d %H:%M:%S"),
                     "rectifier", ba.RECTIFIERS[page.rectifier]] + tag)
         w.writerow([])
@@ -1642,7 +1642,7 @@ def write_sag_csv(path, points, cfg=None, setup=None, rectifier=ba.FULL):
     b0 = idle["b_plus"] if idle else None
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerows(dut_rows(setup))
+        w.writerows(dut_rows(setup, cfg is not None and bool(cfg.simulate)))
         head = ["# B+ sag", time.strftime("%Y-%m-%d %H:%M:%S"),
                 "rectifier", ba.RECTIFIERS[rectifier]]
         if cfg is not None:

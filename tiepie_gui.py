@@ -311,6 +311,7 @@ def _ordered_result(r):
 # --------------------------------------------------------------------------- #
 MODE_TRANSFER = "Transfer: CH2 / CH1"
 LIVE_DB, LIVE_POINTS = -40.0, 3     # a channel with so many points above this is not dead
+WEAK_DB = -40.0                     # … but always this far below the other one it may be (OD27-2)
 MODE_STEREO = "Stereo: CH1 and CH2 vs generator"
 GAIN_COLOR, PHASE_COLOR = "#1f77b4", "#d62728"       # transfer mode traces
 CLIP_COLOR = "#ff7f0e"                                # marks clipped (invalid) points
@@ -1030,6 +1031,21 @@ class BodeTab(QWidget):
         return [ch for ch in (1, 2) if 2 * sum(noise(r, ch) for r in pts) > len(pts)
                 and sum(live(r, ch) for r in pts) < LIVE_POINTS]
 
+    def _weak_channels(self):
+        """{channel: dB below the other} (stereo) for a channel in the noise at more than half of
+        the points, and WEAK_DB or more below the other one at all the rest: a dead channel reads
+        like that when the other one's crosstalk comes through (review OD27-2)."""
+        out, silent = {}, self._silent_channels()
+        pts = [r for r in self.raw_results if "gain2_db" in r]
+        for ch, own, other in ((1, "gain_db", "gain2_db"), (2, "gain2_db", "gain_db")):
+            noise = [(r.get(f"noise_only_ch{ch}") or 0) >= (r.get("captures") or 1) for r in pts]
+            d = [r[own] - r[other] for r, n in zip(pts, noise)
+                 if not n and math.isfinite(r[own]) and math.isfinite(r[other])]
+            if ch not in silent and 3 - ch not in silent and d and 2 * sum(noise) > len(pts) \
+                    and max(d) < WEAK_DB:
+                out[ch] = -max(d)
+        return out
+
     def _uncalibrated(self, side):
         """Per point of trace `side`: a calibration for its kind of data exists and is
         applied, but the point is outside its frequencies (so it is shown uncorrected)."""
@@ -1081,7 +1097,7 @@ class BodeTab(QWidget):
         if res_mode is not None and res_mode != ui_mode:
             lines.append(f"⚠ the shown result was measured in <b>{res_mode}</b> mode; "
                          f"Mode is {ui_mode} – run a sweep to measure in {ui_mode}.")
-        silent = self._silent_channels()
+        silent, weak = self._silent_channels(), self._weak_channels()
         for side, s in enumerate(self._summ):
             if s is None:
                 continue
@@ -1094,6 +1110,9 @@ class BodeTab(QWidget):
             pol = ("<b>inverted</b>" if s.inverted else "normal") + f" ({s.phase_deg:+.0f}°)"
             lines.append(f"<b style='color:{col}'>{name}</b> {s.gain_db:+.2f} dB at "
                          f"{fmt_freq(s.ref_hz)}<br>&nbsp;&nbsp;polarity {pol}")
+            if stereo and side + 1 in weak:
+                lines.append(f"&nbsp;&nbsp;⚠ {weak[side + 1]:.0f} dB or more below CH{2 - side}, "
+                             "mostly noise: dead, with crosstalk from it?")
             for level in (3.0, 1.0):
                 lo, hi = s.edges[level]
                 lo_t = fmt_freq(lo) if lo else f"&lt; {fmt_freq(s.f_min)}"
@@ -1249,6 +1268,10 @@ class BodeTab(QWidget):
         for ch in silent:
             self.status.setText(f"{self.status.text()}  ⚠ only noise at CH{ch}: a dead channel, or "
                                 "its lead is off? Its curve is no measurement.")
+        for ch, db in self._weak_channels().items():
+            self.status.setText(f"{self.status.text()}  ⚠ CH{ch} hardly has a signal, {db:.0f} dB "
+                                f"or more below CH{3 - ch}: only crosstalk from it, the channel "
+                                "dead?")
         gone = [r["freq_hz"] for r in self.raw_results if any(
             0 < (r.get(f"noise_only_ch{ch}") or 0) < (r.get("captures") or 1)
             for ch in (1, 2) if ch not in silent)]

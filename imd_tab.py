@@ -53,7 +53,8 @@ PROBE_TRIES = 4            # this often at most
 RESOLUTION = 16
 SETTLE = 0.5               # seconds after a level change
 CLIP_FRACTION = 0.99
-SWEEP_STOP = 0.10          # a power sweep ends once the IMD passes 10 % (past clipping)
+SWEEP_STOP = 0.10          # a power sweep ends once the IMD passes 10 % and has risen by
+SWEEP_RISE = 1.05          # this from its lowest: clipping; crossover distortion falls (DS27-3)
 POWER_MARGIN = 1.2         # an output peak (equivalent sine) above 1.2 × Max. output power is
                            # re-levelled (review HIS10-2): 0.8 dB, as compression near clipping
                            # lowers the small f2 the level comes from more than the peak (up to
@@ -607,6 +608,7 @@ class ImdWorker(QThread):
             target_power = 0.0
             base_power = None
             prev_target = None
+            lowest = math.inf                       # the sweep's lowest IMD so far
             self._base_power = None
 
             def recut(dev):
@@ -798,8 +800,14 @@ class ImdWorker(QThread):
                                 chans[ch]["spectrum"] ** 2, fs, dev.fa, N_BUF, counts,
                                 c.averages, mains=c.mains)
                             chans[ch].update(mt=mt, res=mt["res"], ref_amp=mt["ref"],
-                                             as_read=mt["td_raw"],
-                                             p_eq=(mt["ref"] / a_tone) ** 2 / 2 / c.load)
+                                             as_read=mt["td_raw"])
+                            # the power is that of the tone the level is set on: the mean of
+                            # them all, mostly treble, is lower with the roll-off of any output
+                            # transformer, and read as the generator's limit (review DS27-1)
+                            i = int(np.argmin(np.abs(mt["tone_f"] - f_ref)))
+                            lvl = float(mt["tone_amp"][i])
+                            chans[ch].update(level_amp=lvl,
+                                             p_eq=(lvl / a_tone) ** 2 / 2 / c.load)
                     else:
                         # Reference mode subtracts the input (CH1) from the output, so both
                         # need one time base: CH1's. In stereo each channel is lined up on
@@ -819,7 +827,7 @@ class ImdWorker(QThread):
                             cc = chans[ch]
                             mags, ok = ia.magnitudes(cc["mean"], cc["se"], c.averages)
                             v2 = abs(cc["raw_mean"][1])
-                            cc.update(mags=mags, ok=ok, ref_amp=v2,
+                            cc.update(mags=mags, ok=ok, ref_amp=v2, level_amp=v2,
                                       res=ia.results(c.method, comps, mags, ok),
                                       as_read=ia.results(c.method, comps, np.abs(cc["mean"]),
                                                          ok)[ia.MAIN[c.method]][0],
@@ -841,7 +849,7 @@ class ImdWorker(QThread):
                     at_limit, capped = self._held(gain, base_power, amp_avg)
                     # the power and the gain of these captures, not of the last levelling read
                     # (review DS25-1)
-                    v_ref = [chans[ch]["ref_amp"] for ch in (0, 1)]
+                    v_ref = [chans[ch]["level_amp"] for ch in (0, 1)]
                     g_avg = (v_ref[1] / max(v_ref[0], 1e-12) if c.reference else
                              max(v_ref) / max(amp_avg * a_ref, 1e-12)) or gain
                     p_act = (amp_avg * g_avg) ** 2 / 2 / c.load
@@ -891,10 +899,16 @@ class ImdWorker(QThread):
                                          f"({where})."
                                          + self._note())
                         return
-                    if v > SWEEP_STOP:
-                        self.status.emit(f"Done: {ia.pct(v):.1f} % at {fmt_w(p_act)}, past "
-                                         "clipping." + self._note())
+                    # output tubes biased cold give their most at low power: on while it
+                    # falls (review DS27-3)
+                    if v > SWEEP_STOP and li and v > SWEEP_RISE * lowest:
+                        self.status.emit(
+                            f"Done: {ia.pct(v):.1f} % at {fmt_w(p_act)}, past clipping"
+                            + ("" if lowest <= SWEEP_STOP else
+                               " (above 10 % at every level: crossover distortion too?)")
+                            + "." + self._note())
                         return
+                    lowest = min(lowest, v)
                     if point["power_capped"]:
                         # the tones together reach Max. output power: the next levels
                         # would be held at the same peak (review HIS10-2)
@@ -1004,8 +1018,8 @@ class ImdTab(QWidget):
         self.sweep = QCheckBox("Sweep the power (IMD vs power)")
         self.sweep.setToolTip("Measure at a series of levels, from the output power above up\n"
                               "to the end power, and plot the IMD against the power. Ends\n"
-                              "early at 10 % IMD (past clipping), at the generator limit or\n"
-                              "when the HS3 input clips.")
+                              "early above 10 % IMD once it rises (past clipping), at the\n"
+                              "generator limit or when the HS3 input clips.")
         self.sweep_to = PowerSpin()
         self.sweep_to.setRange(0.01, 100)
         self.sweep_to.setDecimals(2)
@@ -1388,7 +1402,10 @@ class ImdTab(QWidget):
                 # _on_level's warning, so a run held back by the generator limit ended
                 # "Done" and the sequence passed the step at the wrong power (IMD-R3-2)
                 want, got = self.cfg.power, self.level[2]
-                if got < want * 0.98:
+                if got < want * 0.98 and not pt.get("at_limit", True):
+                    st += (f"  ⚠ {got:.3g} W instead of {want:g} W: the output changed after the "
+                           "level was set (volume, warming up?). Measure again.")
+                elif got < want * 0.98:
                     st += (f"  ⚠ generator limit: {got:.3g} W instead of {want:g} W: "
                            "raise the generator limit or lower the power.")
             elif self.cfg.sweep and (

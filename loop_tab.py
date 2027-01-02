@@ -131,6 +131,8 @@ TRIM_AT = ((3, 1.15), (2, 1.15))        # … and up to so many more at the f180
                             # passes before, as long as they are this near to the present one:
                             # a resonance there lies between the sweep's points (FL25-1)
 TRIM_NEW = 1.005            # a crossing this near to a point of the pass has its point
+TRIM_CROSS = 3              # fc: so many places where |T| crosses 1 get these points (FL27-4)
+TRIM_BEYOND = 0.35          # a new point above the sweep's end: so much of its level first (FL27-1)
 TRIM_MOVED = 1.05           # f180 this far from the sweep's: a full sweep has to tell
 TRIM_POINTS = 12            # live trim: points per pass, fc_HF/3 … 3·f180_HF
 RES16_F_MAX = 60e3          # 16 bit up to here (195 kSa/s) …
@@ -586,12 +588,19 @@ def trim_grid(lo, hi, f180, f, T=None):
 
 def trim_extra(extra, freqs, hf):
     """The points a pass takes besides freqs: at the f180 and the fc of the pass before (hf: its
-    margins, None: none), and those of earlier passes still near them (review FL25-1)."""
-    out = []
+    margins, None: none), and those of earlier passes still near them (review FL25-1). Where |T|
+    crosses 1 more than once, at each: with a point only at the one the margin came from, that
+    moved to the other one in every second pass (review FL27-4)."""
+    out, at = [], []
     for key, (n, near) in zip(("f180_hz", "fc_hz"), TRIM_AT):
-        x = hf and hf[key]
-        if not x:
-            continue
+        if hf and hf[key]:
+            at.append((hf[key], n, near))
+    fc = at[-1][0] if hf and hf["fc_hz"] else None
+    others = sorted((x["f_hz"] for x in (hf or {}).get("crossovers", ()) if fc
+                     and abs(math.log(x["f_hz"] / fc)) > math.log(TRIM_AT[1][1])),
+                    key=lambda x: abs(math.log(x / fc)))
+    at += [(x, *TRIM_AT[1]) for x in others[:TRIM_CROSS - 1]]
+    for x, n, near in at:
         keep = [e for e in extra if abs(math.log(e / x)) < math.log(near)]
         if all(abs(math.log(e / x)) > math.log(TRIM_NEW) for e in (*keep, *freqs)):
             keep = [float(x), *keep]
@@ -600,15 +609,25 @@ def trim_extra(extra, freqs, hf):
     return out
 
 
-def trim_warning(t, full):
+def trim_warning(t, full, lost=()):
     """What limits the margins t of a live-trim pass, full being the full sweep's; "" for
-    nothing. On the screen and in the results file (reviews FL26-2, FL26-5)."""
+    nothing. lost: where the pass lost two or more points in a row (loop_gain.lost_runs). On the
+    screen and in the results file (reviews FL26-2, FL26-5, FL27-2)."""
+    def parts(gaps):
+        return "no valid T " + ", ".join(
+            dict.fromkeys(f"{fmt_freq(x)} to {fmt_freq(y)}" for x, y in gaps))
+    gaps = [(a, b) for a, b in full.get("holes", ()) if b > (full.get("f_ref") or 0.0)]
+    steep = any(w.startswith("The phase changes by") for w in t.get("warnings", ()))
     t, full = t["hf"], full["hf"]
-    if t["unseen"]:
-        return "points lost: no valid T " + ", ".join(
-            f"{fmt_freq(x)} to {fmt_freq(y)}" for x, y in t["unseen"])
+    if t["unseen"] or lost:
+        return "points lost: " + parts(sorted([*t["unseen"], *lost]))
+    if steep:                           # margins() says where (review FL27-4)
+        return ("the phase changes too much between two points where |T| is near 1: PM is "
+                "uncertain, finish with a full sweep")
     x, y = t["f180_hz"], full["f180_hz"]
     if y and (not x or abs(math.log(x / y)) > math.log(TRIM_MOVED)):
+        if gaps:                        # its f180 was told beside them
+            return f"the full sweep has {parts(gaps)}: f180 is not compared, sweep again"
         return "f180 has moved: finish with a full sweep"
     if x and not y:
         return "the full sweep has no f180 to compare with"
@@ -692,7 +711,7 @@ def results_rows(m, pred=None, search=None, trim=None):
                      ["live trim GM_HF", t["gm_db"], "dB"],
                      ["live trim Ms_HF", t["ms_db"], "dB"],
                      ["live trim f180_HF", t["f180_hz"], "Hz"]]
-            w = trim_warning(trim["margins"], m) if m is not None else ""
+            w = trim_warning(trim["margins"], m, trim.get("lost", ())) if m is not None else ""
             if w:
                 rows.append(["live trim warning", w, ""])
     return [[q, "" if isinstance(v, float) and not math.isfinite(v) else
@@ -2207,7 +2226,9 @@ class LoopWorker(QThread):
         c = self.cfg
         self._idle_check(dev, rng)
         lf_, lT = np.asarray(c.level_f, float), np.asarray(c.level_T, complex)
-        freqs, extra = list(c.trim_freqs), []
+        freqs, extra, new = list(c.trim_freqs), [], ()
+        end = np.asarray(c.sweep_f, float)[np.isfinite(np.asarray(c.sweep_T, complex))]
+        end = float(end.max()) if len(end) else math.inf
         if self._stop:
             raise Aborted
         self._adopt(dev)
@@ -2229,6 +2250,8 @@ class LoopWorker(QThread):
                 d = self._drive_for(t_near(lf_, lT, f), f)
                 # each point without CH2 in a row halves the next level (review FL17-1)
                 d = max(d * LOST_STEP ** self._dead2_row, min(d, VX_MIN))
+                if f in new and f > end:        # no T known there, only the line between two
+                    d = max(d * TRIM_BEYOND, min(d, VX_MIN))
                 pts.append(self._measure(dev, f, d, "trim", rng, t_exp=tn))
                 self.progress.emit(i + 1, len(at))
             self.trim_pass.emit(dict(n=k, points=pts))
@@ -2255,7 +2278,17 @@ class LoopWorker(QThread):
                 fu, Tu = lg.update_t(c.sweep_f, c.sweep_T, pf, pT)
                 fin = np.isfinite(Tu)
                 lf_, lT = fu[fin], Tu[fin]
+                # where points were lost the sweep's own T tells of a resonance, the line
+                # across them does not: the larger of the two (review FL27-1)
+                own = lg.interp_t(c.sweep_f, c.sweep_T, fu[~fin])
+                line = np.array([t_near(lf_, lT, x) for x in fu[~fin]], complex)
+                own = np.where(np.isfinite(own) & (np.abs(own) > np.abs(line)), own, line)
+                order = np.argsort(np.concatenate([lf_, fu[~fin]]), kind="stable")
+                lf_ = np.concatenate([lf_, fu[~fin]])[order]
+                lT = np.concatenate([lT, own])[order]
+                before = extra
                 extra = trim_extra(extra, freqs, lg.margins(fu, Tu)["hf"])
+                new = [x for x in extra if x not in before]
 
     def run(self):
         c = self.cfg
@@ -2912,9 +2945,13 @@ class LoopTab(QWidget):
         self.cl_plot.addLegend(offset=(-5, 5))
         self.cl_ratio = self.cl_plot.plot(pen=pg.mkPen(PRED_COLOR, width=2),
                                           name="change A′/A")
-        self.cl_meas = self.cl_plot.plot(pen=pg.mkPen(T_COLOR, width=2),
+        # (symbols: a single valid point between two gaps is no line; review FL27-3)
+        self.cl_meas = self.cl_plot.plot(pen=pg.mkPen(T_COLOR, width=2), symbol="o",
+                                         symbolSize=4, symbolBrush=T_COLOR, symbolPen=None,
                                          name="Bode tab (re 1 kHz)")
         self.cl_new = self.cl_plot.plot(pen=pg.mkPen(PRED_COLOR, width=2, style=Qt.DashLine),
+                                        symbol="o", symbolSize=4, symbolBrush=PRED_COLOR,
+                                        symbolPen=None,
                                         name="predicted")
         self.sq_plot = pg.PlotWidget()
         self.sq_plot.showGrid(x=True, y=True, alpha=0.3)
@@ -3356,7 +3393,7 @@ class LoopTab(QWidget):
             return
         pts = d["points"]
         pf, pT = points_t(pts)
-        mt = None
+        mt, lost = None, lg.lost_runs(pf, pT)
         if np.isfinite(pT).sum() >= 2:
             # the change against the sweep as measured, and the sweep's loading correction on
             # top: with nothing touched the figures are the sweep's (review FL25-3)
@@ -3370,7 +3407,9 @@ class LoopTab(QWidget):
                     x, lx = np.log(fu), np.log(f[ok][o])
                     Tu = Tu * (np.interp(x, lx, k.real) + 1j * np.interp(x, lx, k.imag))
             mt = lg.margins(fu, Tu)
-        self.trim = dict(n=d["n"], points=pts, margins=mt)
+            if self.margins is not None:
+                lg.lose_margins(mt, self.margins, lost)
+        self.trim = dict(n=d["n"], points=pts, margins=mt, lost=lost)
         self._show_trim()
         self._redraw()
 
@@ -3393,7 +3432,7 @@ class LoopTab(QWidget):
                 if _finite(vb) else ""
             return f"{name} {va:{spec}}{unit}{d}"
         col = VERDICT_COLORS.get(a["hf"]["verdict"], "#666666")
-        warn = trim_warning(a, b)
+        warn = trim_warning(a, b, t.get("lost", ()))
         self.big.setText(
             f"<span style='color:{col}'>"
             + " &nbsp; ".join([part("PM", a["hf"]["pm_deg"], b["hf"]["pm_deg"], ".1f", "°"),
@@ -4197,12 +4236,14 @@ class LoopTab(QWidget):
             r[(fb < p["cut"][0]) | (fb > p["cut"][1])] = np.nan
         ref = lg.interp_t(fb, H, [F_REF])[0]
         norm = abs(ref) if np.isfinite(ref) and abs(ref) > 0 else 1.0
+        gaps = lg.wide_gaps(*self._bode_closed(lost=True))
         self.cl_meas.setData(*lg.break_at(                  # (review FL26-4)
-            fb, lg.wide_gaps(*self._bode_closed(lost=True)),
+            fb, gaps,
             20 * np.log10(np.maximum(np.abs(H) / norm, 1e-12))))
         ok = np.isfinite(r)
         self.cl_new.setData(*lg.break_at(
-            fb[ok], lg.wide_gaps(p["f"], p["ratio"]) if ok.sum() > 1 else [],
+            fb[ok], sorted({*gaps, *lg.wide_gaps(p["f"], p["ratio"])})      # (FL27-3)
+            if ok.sum() > 1 else [],
             20 * np.log10(np.maximum(np.abs((H * r)[ok]) / norm, 1e-12))))
 
     def _square_record(self):

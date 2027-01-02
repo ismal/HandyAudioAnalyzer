@@ -262,7 +262,7 @@ def test_sh26_1_no_ac_coupling_on_b_plus(steps, rng):
     for dc in (320.0, -250.0):
         text = _advice(dc, steps, rng=rng)
         assert "Do NOT use AC coupling" in text and "lead" not in text
-    assert "use AC coupling" in _advice(0.2)                    # guard
+    assert "only there AC coupling helps" in _advice(0.2)       # guard (words: HB27-2)
     assert "check the lead" in _advice(0.0, "flat")
 
 
@@ -432,9 +432,10 @@ def test_hb26_4_only_faint_clicks_are_no_red_verdict():
 
 
 # ------------------------------------------------------------------------------ live trim (FL26)
-def _trim_run(monkeypatch, passes=5, top=2e6):
+def _trim_run(monkeypatch, passes=5, top=2e6, cut=None, turned=1.0):
     """The worker's live trim on an amplifier with a narrow resonance near f180; Cfb turned
-    after the first pass. Returns [(f, output V pk)] and the targets."""
+    after the first pass. cut: where the full sweep ended. Returns [(f, output V pk)] and the
+    targets."""
     f = np.geomspace(10, top, 200)
     T = r24._peaky(f)
     hf = lg.margins(f, T)["hf"]
@@ -442,11 +443,14 @@ def _trim_run(monkeypatch, passes=5, top=2e6):
         vx_max=5.0, vy_target_pk=0.4, gen_limit=12.0, wiring=0, rk=220.0, rfb=4700.0, cfb=0.0,
         sweep_f=f, sweep_T=T, level_f=f, level_T=T, trim=True, trim_freqs=loop_tab.trim_grid(
             hf["fc_hz"] / 3, 3 * hf["f180_hz"], hf["f180_hz"], f, T))
+    if cut:
+        c.sweep_f = c.level_f = f[f <= cut]
+        c.sweep_T = c.level_T = T[f <= cut]
     w = loop_tab.LoopWorker(c)
     seen, n = [], [0]
 
     def measure(dev, fq, d, kind, rng, t_exp=None, **k):
-        t = r24._peaky(np.array([fq]), 1.0 if n[0] else 0.0)[0]
+        t = r24._peaky(np.array([fq]), turned if n[0] else 0.0)[0]
         seen.append((fq, abs(t) * d))
         return dict(freq_hz=fq, gain_db=20 * math.log10(abs(t)),
                     phase_deg=math.degrees(np.angle(t)))

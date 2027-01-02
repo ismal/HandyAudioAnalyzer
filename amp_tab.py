@@ -1273,23 +1273,27 @@ class AmpTab(QWidget):
 
     def _dead(self):
         """Per channel: next to nothing at the last level, against the other one (review
-        SH25-2) or at all (MIN_GAIN, which ends the run; review SH26-2): a dead channel, or a
-        lead off."""
+        SH25-2), or both at next to nothing (MIN_GAIN, which ends the run; review SH26-2): a dead
+        channel, or a lead off. A gain just below MIN_GAIN beside one just above it is no dead
+        channel (review SH27-3)."""
         g = self.results[-1]["gain"]
         if not any(math.isfinite(x) for x in g):
             return [False] * len(g)             # no valid capture: that is said, not "dead"
         g = [x if math.isfinite(x) else 0.0 for x in g]
-        return [x < max(DEAD_RATIO * max(g), MIN_GAIN) for x in g]
+        return [max(g) < MIN_GAIN or x < DEAD_RATIO * max(g) for x in g]
 
     def _fill_table(self):
         rows = []
         load = self.results[0]["load"]
         dead = self._dead()
+
+        def some(res):                          # an output at this level
+            return any(math.isfinite(g) and g >= MIN_GAIN for g in res["gain"])
         for res in self.results:
             rows.append((f"Input ({res['label']})", [fmt_v(res["vin"]) + " rms"] * 2))
             rows.append(("  Output", [f"{fmt_v(v)} rms = {fmt_w(p)}" + (" ⚠ clipped" if c else "")
                                       for v, p, c in zip(res["vout"], res["power"], res["clip"])]))
-            rows.append(("  Gain", ["–" if all(dead) else f"{gd:.2f} dB (×{g:.3g})"
+            rows.append(("  Gain", ["–" if all(dead) and not some(res) else f"{gd:.2f} dB (×{g:.3g})"
                                     for gd, g in zip(res["gain_db"], res["gain"])]))
             rows.append(("  Phase / polarity", ["–" if d else f"{ph:+.1f}° · {polarity(ph)}"
                                                 for ph, d in zip(res["phase"], dead)]))
@@ -1335,8 +1339,12 @@ class AmpTab(QWidget):
         notes = [f"At {fmt_freq(last['freq'])} into {load:g} Ω. Gain is the output over the "
                  "generator's set level (±0.1 dB); phase is against the generator."]
         if all(dead):
-            notes = ["⚠ Hardly any signal at either output: is the amplifier on and warm, the volume "
-                     "up, the input connected? No gain, polarity or balance is given."]
+            notes = ["⚠ Hardly any signal at either output"
+                     + (" at the last level, but there was at the one before: did a fuse blow, a "
+                        "protection trip or a lead come off? No polarity or balance is given."
+                        if any(map(some, self.results[:-1])) else
+                        ": is the amplifier on and warm, the volume "
+                        "up, the input connected? No gain, polarity or balance is given.")]
             self.note.setText("\n".join(notes))
             return
         if any(dead):

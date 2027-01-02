@@ -667,7 +667,7 @@ class StepWorker(QThread):
         which the level must not make up for. last False: the level itself is not driven.
         slope: as told by a climb before, dB of output per dB of drive."""
         c = self.cfg
-        top, v, near = max(gain, self._climbed[1]), gain * driven, 0
+        top, v, near, sure = max(gain, self._climbed[1]), gain * driven, 0, False
         for _ in range(CLIMB_TRIES):
             self._adopt_limit()              # lowered or raised meanwhile (SQ22-5, SQ23-2)
             if self._stop:
@@ -705,6 +705,23 @@ class StepWorker(QThread):
                 break
             if abs(a / driven - 1) > CLIMB_SLOPE:
                 slope = min(math.log(out / v) / math.log(a / driven), 5.0)
+                self._adopt_limit()          # not back up above a level lowered meanwhile
+                if slope < CLIMB_FLAT and a > driven and not sure \
+                        and v <= CHANGED * target() and driven <= c.gen_limit:
+                    # it clips, or the volume was turned down meanwhile, and the old volume's
+                    # largest gain kept the output far below the level: the drive before tells
+                    # (review SQ27-2)
+                    sure = True
+                    self._set_amp(dev, driven)
+                    self._settle(settle_s, dev)
+                    if self._stop:
+                        raise Aborted
+                    top = max(top, out / a)
+                    out, a = read()
+                    if not a or not out > 0:
+                        break
+                    if out < v / CHANGED ** 2:
+                        top, slope, near, self._changed = 0.0, None, 0, True
             driven, v = a, out
             top = max(top, out / a)
         flat = slope is not None and slope < CLIMB_FLAT
@@ -719,6 +736,15 @@ class StepWorker(QThread):
         at, top = self._climbed[:2]
         return out / max(gain, top) if amp < CLIMB_LOWER * at else amp
 
+    def _other_amp(self, a, out):
+        """Whether the output out at the drive a is not what the amplifier gave when the level
+        was set: another volume, load or amplifier."""
+        at, _top, slope, v = self._climbed
+        if not (a and v > 0 and 1 / CLIMB_LAST < a / at < CLIMB_LAST):
+            return False
+        e = v * (a / at) ** max(slope or 1.0, 1.0)
+        return out > 0 and not min(v, e) / CHANGED < out < max(v, e) * CHANGED
+
     def _follow_up(self, dev, gain, amp, settle_s, target, read):
         """A limit, power or load raised after the climb: followed by climbing on from the
         present drive amp, not in one jump with the gain read at that lower level, which gave
@@ -732,12 +758,11 @@ class StepWorker(QThread):
         self._goal = goal
         if before is not None and goal != before and self._seen is not None:
             a, output = self._seen
-            at, _top, slope, v = self._climbed
-            if a and v > 0 and 1 / CLIMB_LAST < a / at < CLIMB_LAST:
-                out, e = output(), v * (a / at) ** max(slope or 1.0, 1.0)
-                if out > 0 and not min(v, e) / CHANGED < out < max(v, e) * CHANGED:
-                    gain = out / a
-                    self._climbed, self._changed = (a, gain, None, out), True
+            self._seen = None                # older than what is read from here on (SQ27-1)
+            out = output()
+            if self._other_amp(a, out):
+                gain = out / a
+                self._climbed, self._changed = (a, gain, None, out), True
         low = min(self._drive_to(target(), gain), self.cfg.gen_limit, amp)
         at, top, slope, v = self._climbed
         if low < CLIMB_LOWER * at:
@@ -859,7 +884,7 @@ class StepWorker(QThread):
         """(square_metrics or None, period in samples or None) of a record; f: the
         generator's frequency (see step_analysis.period_fit)."""
         try:
-            t0, p = sa.period_fit(sa.edges(x), fs / f if f else None)
+            x, t0, p = sa.locate(x, fs / f if f else None)
             if p is None:
                 return None, None
             return sa.square_metrics(sa.fold(x, t0, p, sa.fold_bins(p)), p / fs), p
@@ -920,7 +945,7 @@ class StepWorker(QThread):
     def _square_rms(x, fs, f=None):
         """Rms of a square wave about its mean, over its periods: rms² / R is its power.
         Ringing through the half period makes it larger than the plateaus' level (TS19-3)."""
-        t0, p = sa.period_fit(sa.edges(x), fs / f if f else None)
+        x, t0, p = sa.locate(x, fs / f if f else None)
         return 0.0 if p is None else float(np.std(sa.fold(x, t0, p, sa.fold_bins(p))))
 
     def _note_limited(self, amp, gain):
@@ -1005,7 +1030,10 @@ class StepWorker(QThread):
 
         set_share(xs, max(amps[ch] for ch in live))
 
+        normal = []                      # the gain shown before a round that had another (SQ27-3)
+
         def shown(gain):
+            normal.clear()
             (mid, pk, midband), a = last or ((None, 0.0, False), 0.0)
             # the probe's gain was too low; or, with a crossover notch, the level is now below
             # the probe's and its gain too (review SQ26-3); or the amplifier has changed
@@ -1101,22 +1129,25 @@ class StepWorker(QThread):
                         amp_rng, restart = None, True
                         break
                     self._check_square_power(xs, fs, c.max_power, f_act)      # HIS8-1
-                    fit = None
+                    found = {ch: sa.locate(xs[ch], fs / f_act) for ch in live}
+                    fit = next((v[1:] for v in found.values() if v[2] is not None), None)
+                    if fit is None:
+                        raise RuntimeError(
+                            "No square wave found on " + " and ".join(f"CH{ch + 1}" for ch in live)
+                            + ": hum or noise hides it. Raise the output level, or look for the "
+                              "hum first (Hum & noise tab).")
                     for ch in live + self._dead:
-                        if ch in self._dead:
+                        x, t0, p = found.get(ch, (xs[ch], None, None))
+                        if p is None:
                             # no signal: folded on a live channel's edges (same generator),
-                            # so its trace and CSV column keep the shape; no metrics (HIS9-1)
+                            # so its trace and CSV column keep the shape; no metrics (HIS9-1).
+                            # So is one whose edges the hum hides (review SQ27-4)
                             t0, p = fit
-                        else:
-                            e = sa.edges(xs[ch])
-                            t0, p = sa.period_fit(e, fs / f_act)
-                            if p is None:
-                                raise RuntimeError(f"No square wave found on CH{ch + 1}.")
+                        if ch in live:
                             periods.append(p)
-                            fit = fit or (t0, p)
                         if m is None:
                             m = sa.fold_bins(p)
-                        y = sa.fold(xs[ch], t0, p, m)
+                        y = sa.fold(x, t0, p, m)
                         sums[ch] = y if sums[ch] is None else sums[ch] + y
                         clipped[ch] = clipped[ch] or clip[ch]
                     amp_avg = a0
@@ -1134,12 +1165,23 @@ class StepWorker(QThread):
                                  clip=clipped[ch], range=rng[ch], no_signal=dead)
             self._note_limited(amp_avg, gain)
             self._seen = amp_avg, lambda x=xs, a=amp_avg: seen(x, a)
+            # the volume turned while it repeats: the gain of this round (review SQ27-3)
+            out, g_peak = seen(xs, amp_avg), gain
+            if self._other_amp(amp_avg, out):
+                normal[:] = normal or [(self._gain_shown, c.gain_midband)]
+                (mid, pk, midband), g_peak = last[0], out / amp_avg
+                self._gain_shown = (mid if mid is not None else pk) / amp_avg
+                c.gain_midband = bool(midband and mid is not None)
+                self._emit_level(amp_avg, g_peak)
+            elif normal:
+                self._gain_shown, c.gain_midband = normal.pop()
+                self._emit_level(amp_avg, gain)
             # gain: the midband gain shown; gain_peak: output peak at the edges / drive,
             # the one the level is set with (review HIS10-1)
             self.result.emit(dict(run=c.run, simulate=bool(c.simulate),
                                   mode=0, f=f_act, fs=fs, bits=bits,
                                   period=period_s, chans=chans, amp=amp_avg,
-                                  gain=self._gain_shown, gain_peak=gain, round=rnd,
+                                  gain=self._gain_shown, gain_peak=g_peak, round=rnd,
                                   load=c.load_note, dead=list(self._dead)))
             if not c.repeat:
                 break

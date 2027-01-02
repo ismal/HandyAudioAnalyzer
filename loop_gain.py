@@ -230,6 +230,40 @@ def interp_t(f, T, f_new, outside=np.nan, gaps=False):
     return out
 
 
+def lost_runs(f_new, T_new):
+    """[(from, to)]: the valid points on either side of each place where more than one point in
+    a row of a pass gave no valid T (the pass's own end where there is none)."""
+    f_new, T_new = np.asarray(f_new, float), np.asarray(T_new, complex)
+    order = np.argsort(f_new)
+    f_new, T_new = f_new[order], T_new[order]
+    ok = np.isfinite(T_new) & (np.abs(T_new) > 0)
+    out, i = [], 0
+    while i < len(ok):
+        k = i
+        while k < len(ok) and not ok[k]:
+            k += 1
+        if k - i > 1:
+            out.append((float(f_new[i - 1] if i else f_new[0] * (1 - 1e-9)),
+                        float(f_new[k] if k < len(ok) else f_new[-1] * (1 + 1e-9))))
+        i = k + 1
+    return out
+
+
+def lose_margins(m, full, runs):
+    """Take the HF margins away from m (margins()) that a live-trim pass cannot tell: the f180
+    or fc, of this pass or of the full sweep, lies where the pass lost its points (runs, see
+    lost_runs). The line across them gave a GM up to 22 dB too high, and 2.8 dB for a loop that
+    oscillates (review FL27-2)."""
+    s, o = m["hf"], full["hf"]
+    for at, val in (("fc_hz", "pm_deg"), ("f180_hz", "gm_db")):
+        if any(x and a < x < b for x in (s[at], o[at]) for a, b in runs):
+            s[at] = s[val] = s["ms_db"] = s["f_ms_hz"] = None
+            m["ms"] = m["ms_db"] = m["f_ms_hz"] = m["stable"] = None
+            poor = (s["pm_deg"] is not None and s["pm_deg"] < PM_MARGINAL
+                    or s["gm_db"] is not None and s["gm_db"] < GM_MARGINAL)
+            s["verdict"] = m["verdict"] = "poor" if poor else "unknown"
+
+
 def update_t(f, T, f_new, T_new):
     """A sweep T(f) brought up to date with a few points of a later, shorter one, as the live
     trim measures it: (f, T) with the change T_new / T, which is smooth, interpolated over the
@@ -255,16 +289,8 @@ def update_t(f, T, f_new, T_new):
     x, lx = np.log(f), np.log(f_new[use])
     out = T * np.exp(np.interp(x, lx, np.log(np.abs(r[use])))
                      + 1j * np.interp(x, lx, np.unwrap(np.angle(r[use]))))
-    i = 0
-    while i < len(ok):                              # the runs of lost points
-        k = i
-        while k < len(ok) and not ok[k]:
-            k += 1
-        if k - i > 1:
-            lo = f_new[i - 1] if i else f_new[0] * (1 - 1e-9)
-            hi = f_new[k] if k < len(ok) else f_new[-1] * (1 + 1e-9)
-            out[(f > lo) & (f < hi)] = np.nan
-        i = k + 1
+    for lo, hi in lost_runs(f_new, T_new):
+        out[(f > lo) & (f < hi)] = np.nan
     # a single lost point is drawn across: its neighbours and the sweep's shape tell enough
     lone = ~ok & np.r_[True, ok[:-1]] & np.r_[ok[1:], True]
     gone = gone[~np.isin(gone, f_new[ok])]

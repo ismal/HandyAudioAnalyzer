@@ -58,7 +58,7 @@ CHANNEL_CHOICES = [("CH1 + CH2", [0, 1]), ("CH1", [0]), ("CH2", [1])]
 # lines must be resolved (0.6 s of signal at least), so a shorter record would not be faster.
 RESOLUTIONS = [(1, "1.5 Hz (0.67 s)"), (2, "0.75 Hz (1.3 s)"), (4, "0.37 Hz (2.7 s)")]
 FLOOR_RANGES = [0.2, 0.4, 0.8, 2.0, 4.0, 8.0]   # instrument floor measured on these
-HIGH_DC = 50.0          # V at the probe tip: from here on never advise AC coupling (SH26-1)
+HIGH_DC = 50.0          # V at the probe tip, as read: a B+ node (SH26-1)
 BIG_SIGNAL = 0.1        # V rms: more than hum + noise of any amplifier at rest
 # Continuous with Auto range: a range raised by one switch-on thump comes back down one step
 # after DOWN_RECORDS records in a row whose peak fits the next lower range with DOWN_MARGIN
@@ -1011,9 +1011,16 @@ class HumTab(QWidget):
                            "read. Do NOT use AC coupling here: measure at the amplifier's output")
         if c.range is not None and c.range > HS3_RANGES[0]:
             return what + "choose a smaller range or Auto"
-        if x["steps"] == "flat":
+        if x["steps"] == "flat" and abs(dc) <= 1:
             return what + "no signal arrives, check the lead"
-        return what + ("measure again" if c.coupling_ac else "use AC coupling")
+        # never a plain "use AC coupling": B+ behind a 1:10 or 1:100 probe whose factor was left
+        # at 1 reads as a few volts (review HB27-2)
+        return what + ("measure again" if c.coupling_ac else
+                       ("the hum is too small to read"
+                        + (f" beside {dc:.3g} V DC (is the probe factor on the Amplifier tab right?)"
+                           if abs(dc) > 1 else "")
+                        + ". Measure at the amplifier's output: only there AC coupling helps, "
+                          "never use it on B+"))
 
     def _fill_table(self, chans):
         steps = {x["ch"] for x in chans if x.get("steps")}
@@ -1167,7 +1174,7 @@ class HumTab(QWidget):
         try:
             with open(path, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerows(dut_rows(getattr(self, "setup", None)))
+                w.writerows(dut_rows(getattr(self, "setup", None), getattr(c, "simulate", False)))
                 w.writerow(["# Hum and noise", time.strftime("%Y-%m-%d %H:%M:%S")])
                 w.writerow(["Simulated", "yes" if getattr(c, "simulate", False) else "no",
                             ""])                                        # HB24-4
